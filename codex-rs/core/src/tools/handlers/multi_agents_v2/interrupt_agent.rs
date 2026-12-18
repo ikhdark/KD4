@@ -1,5 +1,5 @@
 use super::*;
-use crate::tools::handlers::multi_agents_spec::create_interrupt_agent_tool_v2;
+use codex_tools::builtin_specs::create_interrupt_agent_tool_v2;
 use codex_protocol::error::CodexErr;
 use codex_tools::ToolSpec;
 use std::sync::Arc;

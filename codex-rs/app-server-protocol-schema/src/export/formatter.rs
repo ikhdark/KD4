@@ -4,6 +4,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use std::env;
+#[cfg(not(unix))]
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -18,7 +20,99 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-pub(super) fn run_prettier_batches(prettier: &Path, batches: Vec<&[PathBuf]>) -> Result<()> {
+pub(super) fn run_prettier(prettier_bin: &Path, ts_files: &[PathBuf]) -> Result<()> {
+    let prettier_files = match std::env::current_dir() {
+        Ok(current_dir) => {
+            std::borrow::Cow::Owned(prettier_file_arguments(ts_files, &current_dir))
+        }
+        Err(_) => std::borrow::Cow::Borrowed(ts_files),
+    };
+    run_prettier_batches(
+        prettier_bin,
+        prettier_file_batches(prettier_bin, &prettier_files)?,
+    )
+}
+
+fn prettier_file_arguments(files: &[PathBuf], current_dir: &Path) -> Vec<PathBuf> {
+    files
+        .iter()
+        .map(|file| {
+            // Keep the process cwd unchanged: executable, config, and ignore-file
+            // resolution must not change merely to shorten repeated prefixes.
+            let Ok(relative) = file.strip_prefix(current_dir) else {
+                return file.clone();
+            };
+            let relative = Path::new(".").join(relative);
+            if relative.as_os_str().as_encoded_bytes().len()
+                < file.as_os_str().as_encoded_bytes().len()
+            {
+                relative
+            } else {
+                file.clone()
+            }
+        })
+        .collect()
+}
+
+fn prettier_file_batches<'a>(
+    prettier: &Path,
+    files: &'a [PathBuf],
+) -> Result<Vec<&'a [PathBuf]>> {
+    #[cfg(not(unix))]
+    let (limit, argument_size) = {
+        // Windows quoting/escaping and cmd.exe's lower batch-wrapper ceiling.
+        let is_batch = prettier
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+            });
+        let limit = if is_batch { 7_000 } else { 30_000 };
+        (limit, |path: &Path| path.as_os_str().as_encoded_bytes().len() * 2 + 3)
+    };
+    #[cfg(unix)]
+    let (limit, argument_size) = {
+        // Conservative initial budget, including environment, NUL terminators,
+        // and pointer tables. E2BIG at exec time splits the unstarted batch.
+        const EXEC_BYTES: usize = 128 * 1024;
+        const POINTER_BYTES: usize = std::mem::size_of::<*const ()>();
+        let environment_bytes = std::env::vars_os().fold(0usize, |bytes, (key, value)| {
+            bytes.saturating_add(
+                key.as_encoded_bytes().len() + value.as_encoded_bytes().len() + 2 + POINTER_BYTES,
+            )
+        });
+        (
+            EXEC_BYTES.saturating_sub(environment_bytes),
+            |path: &Path| path.as_os_str().as_encoded_bytes().len() + 1 + POINTER_BYTES,
+        )
+    };
+    let base = argument_size(prettier) + 64;
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut size = base;
+    for (index, file) in files.iter().enumerate() {
+        let next = argument_size(file);
+        #[cfg(not(unix))]
+        anyhow::ensure!(
+            base + next <= limit,
+            "Prettier file argument is too long: {}",
+            file.display()
+        );
+        // On Unix the budget is an estimate, not a hard single-file limit.
+        if index > start && size + next > limit {
+            batches.push(&files[start..index]);
+            start = index;
+            size = base;
+        }
+        size += next;
+    }
+    if start < files.len() {
+        batches.push(&files[start..]);
+    }
+    Ok(batches)
+}
+
+fn run_prettier_batches(prettier: &Path, batches: Vec<&[PathBuf]>) -> Result<()> {
     let timeout = match env::var(TIMEOUT_ENV) {
         Ok(value) => {
             let seconds: u64 = value

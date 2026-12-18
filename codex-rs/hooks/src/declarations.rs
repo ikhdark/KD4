@@ -6,6 +6,23 @@ use codex_config::version_for_toml;
 use codex_plugin::PluginHookSource;
 use codex_protocol::protocol::HookEventName;
 
+/// Returns the hook event label used in persisted hook-state keys.
+pub fn hook_event_key_label(event_name: HookEventName) -> &'static str {
+    match event_name {
+        HookEventName::PreToolUse => "pre_tool_use",
+        HookEventName::PermissionRequest => "permission_request",
+        HookEventName::PostToolUse => "post_tool_use",
+        HookEventName::PreCompact => "pre_compact",
+        HookEventName::PostCompact => "post_compact",
+        HookEventName::SessionStart => "session_start",
+        HookEventName::UserPromptSubmit => "user_prompt_submit",
+        HookEventName::SubagentStart => "subagent_start",
+        HookEventName::SubagentStop => "subagent_stop",
+        HookEventName::Stop => "stop",
+        HookEventName::Interrupt => "interrupt",
+    }
+}
+
 /// Count only identical declarations, so inserting a different handler or
 /// matcher group never changes the key of an existing hook.
 #[derive(Default)]
@@ -32,7 +49,7 @@ impl HookKeyBuilder {
             hooks: [&'a HookHandlerConfig; 1],
         }
         let identity = Identity {
-            matcher: crate::events::common::matcher_pattern_for_event(event_name, matcher),
+            matcher: crate::matcher::matcher_pattern_for_event(event_name, matcher),
             hooks: [handler],
         };
         let version = if matches!(handler, HookHandlerConfig::McpTool { .. }) {
@@ -43,7 +60,7 @@ impl HookKeyBuilder {
         };
         let base = format!(
             "{key_source}:{}:v2:{}",
-            crate::hook_event_key_label(event_name),
+            hook_event_key_label(event_name),
             version,
         );
         let occurrence = self.occurrences.entry(base.clone()).or_default();

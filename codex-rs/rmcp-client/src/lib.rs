@@ -1,4 +1,5 @@
 mod elicitation_client_service;
+mod elicitation_timing;
 mod executor_process_transport;
 mod logging_client_handler;
 mod program_resolver;

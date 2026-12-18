@@ -6,7 +6,8 @@ mod typescript;
 
 use direct_output::OutputAttempt;
 use direct_output::with_output_attempt;
-use formatter::run_prettier_batches;
+use direct_output::ensure_fresh_output_dir;
+use formatter::run_prettier;
 use json_schema::constrain_fixed_width_integers;
 use json_schema::filter_experimental_schema_with_metadata;
 use json_schema::json_schema_relative_path;
@@ -21,8 +22,6 @@ use schema_bundle::ensure_referenced_definitions_present;
 use typescript::filter_experimental_ts;
 use typescript::generate_index_ts;
 use typescript::prepare_ts_with_header;
-use typescript::prettier_file_arguments;
-use typescript::prettier_file_batches;
 use typescript::normalize_ts_files;
 use typescript::ts_files_in_recursive;
 
@@ -54,8 +53,6 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_protocol::protocol::RolloutLine;
-use schemars::JsonSchema;
-use schemars::schema_for;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -66,7 +63,6 @@ use std::path::PathBuf;
 use std::thread;
 use ts_rs::TS;
 
-pub(crate) const GENERATED_TS_HEADER: &str = "// GENERATED CODE! DO NOT MODIFY BY HAND!\n\n";
 const JSON_V1_ALLOWLIST: &[&str] = &["InitializeParams", "InitializeResponse"];
 
 // This request-only union has a runtime capability gate on one of its
@@ -260,16 +256,7 @@ fn finish_ts_export(
 
     // Prettier sees the header before formatting, as on the separate-pass path.
     if let Some(prettier_bin) = prettier {
-        let prettier_files = match std::env::current_dir() {
-            Ok(current_dir) => {
-                std::borrow::Cow::Owned(prettier_file_arguments(ts_files, &current_dir))
-            }
-            Err(_) => std::borrow::Cow::Borrowed(ts_files),
-        };
-        run_prettier_batches(
-            prettier_bin,
-            prettier_file_batches(prettier_bin, &prettier_files)?,
-        )?;
+        run_prettier(prettier_bin, ts_files)?;
     }
 
     if !options.ensure_headers || prettier.is_some() {
@@ -302,31 +289,6 @@ fn write_json_tree(
         output.write_all(&bytes).with_context(|| {
             format!("Failed to write {}", out_dir.join(relative_path).display())
         })?;
-    }
-    Ok(())
-}
-
-/// Public exports own a fresh tree; refusing reused output avoids retired schemas
-/// and prevents postprocessing unrelated files supplied by the caller.
-fn ensure_fresh_output_dir(out_dir: &Path, extension: &str) -> Result<()> {
-    if out_dir.exists() {
-        let mut directories = vec![out_dir.to_path_buf()];
-        while let Some(directory) = directories.pop() {
-            for entry in fs::read_dir(directory)? {
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                let path = entry.path();
-                anyhow::ensure!(!kind.is_symlink(), "linked schema output is not supported: {}", path.display());
-                if kind.is_dir() {
-                    directories.push(path);
-                } else {
-                    anyhow::ensure!(
-                        path.extension().and_then(|value| value.to_str()) != Some(extension),
-                        "schema output tree already contains {extension} files: {}", path.display()
-                    );
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -494,56 +456,7 @@ fn collect_experimental_type_names(entries: &[&str], out: &mut HashSet<String>) 
     }
 }
 
-fn remove_generated_type_files(
-    out_dir: &Path,
-    type_names: &HashSet<String>,
-    extension: &str,
-) -> Result<()> {
-    for type_name in type_names {
-        for subdir in ["", "v1", "v2"] {
-            let path = if subdir.is_empty() {
-                out_dir.join(format!("{type_name}.{extension}"))
-            } else {
-                out_dir
-                    .join(subdir)
-                    .join(format!("{type_name}.{extension}"))
-            };
-            if path.exists() {
-                fs::remove_file(&path)
-                    .with_context(|| format!("Failed to remove {}", path.display()))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-
-pub(crate) fn generate_json_schema<T>(name: &str) -> Result<GeneratedSchema>
-where
-    T: JsonSchema,
-{
-    let schema = schema_for!(T);
-    normalize_json_schema(name, serde_json::to_value(schema)?)
-}
-
 fn ensure_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)
         .with_context(|| format!("Failed to create output directory {}", dir.display()))
 }
-
-pub(crate) fn trim_trailing_line_whitespace(content: &str) -> String {
-    let mut trimmed = String::with_capacity(content.len());
-    for line in content.split_inclusive('\n') {
-        let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
-            (body, "\r\n")
-        } else if let Some(body) = line.strip_suffix('\n') {
-            (body, "\n")
-        } else {
-            (line, "")
-        };
-        trimmed.push_str(body.trim_end_matches([' ', '\t']));
-        trimmed.push_str(ending);
-    }
-    trimmed
-}
-

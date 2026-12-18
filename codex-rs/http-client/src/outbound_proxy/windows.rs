@@ -14,9 +14,7 @@ use std::time::Duration;
 use super::RequestOrigin;
 use super::RouteFailureClass;
 use super::SystemProxyDecision;
-use super::parse_static_proxy_list;
 use super::native_proxy_decision;
-use super::wildcard_host_match;
 use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::FALSE;
@@ -543,6 +541,64 @@ fn proxy_bypass_matches_origin(proxy_bypass: &str, origin: &RequestOrigin) -> bo
         })
 }
 
+fn wildcard_host_match(pattern: &str, host: &str) -> bool {
+    let mut remaining = host;
+    let mut first = true;
+    let mut parts = pattern.split('*').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            continue;
+        }
+        if first && !pattern.starts_with('*') {
+            let Some(stripped) = remaining.strip_prefix(part) else {
+                return false;
+            };
+            remaining = stripped;
+        } else if parts.peek().is_none() {
+            return remaining.ends_with(part);
+        } else {
+            let Some(index) = remaining.find(part) else {
+                return false;
+            };
+            remaining = &remaining[index + part.len()..];
+        }
+        first = false;
+    }
+    pattern.ends_with('*') || remaining.is_empty()
+}
+
+fn parse_static_proxy_list(input: &str, target_scheme: &str) -> SystemProxyDecision {
+    // A scheme-specific mapping takes precedence over an unqualified entry.
+    // A nonempty proxy setting that supplies no route for this scheme is inconclusive.
+    let mut default = None;
+    for token in input.split(|ch: char| ch == ';' || ch.is_whitespace())
+        .filter(|token| !token.is_empty())
+    {
+        if let Some((scheme, authority)) = token.split_once('=') {
+            if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "ftp" | "socks") {
+                return SystemProxyDecision::Unavailable { failure: RouteFailureClass::InvalidProxyConfig };
+            }
+            if scheme.eq_ignore_ascii_case(target_scheme) {
+                return static_proxy_decision(authority);
+            }
+        } else {
+            default.get_or_insert(token);
+        }
+    }
+    match default {
+        Some(authority) => static_proxy_decision(authority),
+        None => SystemProxyDecision::Unavailable { failure: RouteFailureClass::InvalidProxyConfig },
+    }
+}
+
+fn static_proxy_decision(authority: &str) -> SystemProxyDecision {
+    let url = if authority.contains("://") {
+        authority.to_owned()
+    } else {
+        format!("http://{authority}")
+    };
+    native_proxy_decision(url)
+}
 
 fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()

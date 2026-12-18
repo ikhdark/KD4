@@ -1,3 +1,5 @@
+pub(crate) mod catalog_identity;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -16,7 +18,6 @@ use sha2::Sha256;
 
 use crate::bearer_auth_provider::BearerAuthProvider;
 
-const MODELS_CACHE_AUTH_SCOPE_DOMAIN: &[u8] = b"CODEX_MODELS_CACHE_AUTH_SCOPE_V1\0";
 const MODELS_CACHE_CREDENTIAL_SCOPE_DOMAIN: &[u8] = b"CODEX_MODELS_CACHE_CREDENTIAL_SCOPE_V1\0";
 
 /// Account-scoped request authority derived from the same auth snapshot used
@@ -82,62 +83,6 @@ fn credential_scope_digest(credential: &[u8]) -> Vec<u8> {
     hasher.update(MODELS_CACHE_CREDENTIAL_SCOPE_DOMAIN);
     hasher.update(credential);
     hasher.finalize().to_vec()
-}
-
-/// Non-sensitive material incorporated into the complete model-cache identity.
-pub(crate) struct ProviderCacheAuthIdentity {
-    pub(crate) account_scope_digest: String,
-}
-
-/// Returns a stable digest of the current authoritative account/workspace
-/// scope. Raw account and user identifiers never leave this function.
-pub(crate) fn provider_cache_auth_identity(
-    auth_manager: Option<&AuthManager>,
-) -> ProviderCacheAuthIdentity {
-    let auth = auth_manager.and_then(AuthManager::auth_cached);
-    provider_cache_auth_identity_for_auth(auth.as_ref(), auth_manager)
-}
-
-pub(crate) fn provider_cache_auth_identity_for_auth(
-    auth: Option<&CodexAuth>,
-    auth_manager: Option<&AuthManager>,
-) -> ProviderCacheAuthIdentity {
-    let account_scope = ProviderAccountScope::from_auth(auth);
-    let effective_chatgpt_workspaces = auth_manager
-        .and_then(AuthManager::effective_chatgpt_workspaces)
-        .map(|mut workspaces| {
-            workspaces.sort();
-            workspaces.dedup();
-            workspaces
-        });
-    let canonical = serde_json::to_vec(&serde_json::json!({
-        "version": 3,
-        "auth_mode": account_scope.auth_mode,
-        "account_id": account_scope.account_id,
-        "chatgpt_user_id": account_scope.chatgpt_user_id,
-        "account_plan_type": account_scope.account_plan_type,
-        "workspace_account": account_scope.workspace_account,
-        "fedramp_header": account_scope.fedramp_header,
-        "credential_scope_digest": account_scope.credential_scope_digest,
-        "effective_chatgpt_workspaces": effective_chatgpt_workspaces,
-    }))
-    .unwrap_or_else(|error| {
-        let mut fallback = b"\0provider-auth-cache-identity-serialization-error:".to_vec();
-        fallback.extend_from_slice(error.to_string().as_bytes());
-        fallback
-    });
-    let mut hasher = Sha256::new();
-    hasher.update(MODELS_CACHE_AUTH_SCOPE_DOMAIN);
-    hasher.update(canonical);
-    let account_scope_digest = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-
-    ProviderCacheAuthIdentity {
-        account_scope_digest,
-    }
 }
 
 /// Provider auth resolved for a request.

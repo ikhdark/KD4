@@ -16,7 +16,10 @@ use std::sync::Weak;
 
 use super::ExecContext;
 use super::PUBLIC_TOOL_NAME;
+use super::delivery::attach_delivery_decision;
+use super::delivery::attach_sealed_receipt_handoff;
 use super::is_exec_tool_name;
+use super::packet_observation::CellDispatchLease;
 use super::runtime_response::emit_failed_code_mode_cell_item;
 use super::runtime_response::handle_runtime_response;
 use super::wait_handler::OwnerHeldCodeModeExit;
@@ -66,172 +69,6 @@ impl TimeoutCatalogKey {
     }
 }
 
-pub(super) struct ValidatedDelivery {
-    pub(super) text: String,
-    pub(super) text_tokens: usize,
-}
-
-fn direct_delivery_text(
-    response: &codex_code_mode::RuntimeResponse,
-    limit: usize,
-) -> Result<ValidatedDelivery, serde_json::Value> {
-    use codex_code_mode::FunctionCallOutputContentItem;
-    let codex_code_mode::RuntimeResponse::Result {
-        content_items,
-        error_text: None,
-        output_loss: None,
-        ..
-    } = response
-    else {
-        let category = match response {
-            codex_code_mode::RuntimeResponse::Result {
-                error_text: Some(_),
-                ..
-            } => "runtime_error",
-            codex_code_mode::RuntimeResponse::Result {
-                output_loss: Some(_),
-                ..
-            } => "output_loss",
-            codex_code_mode::RuntimeResponse::Terminated { .. } => "terminated",
-            _ => "cell_running",
-        };
-        return Err(serde_json::json!({"category":category}));
-    };
-    let mut parts = Vec::with_capacity(content_items.len());
-    let mut text_parts = Vec::new();
-    for item in content_items {
-        match item {
-            FunctionCallOutputContentItem::InputText { text }
-            | FunctionCallOutputContentItem::AttributedText { text, .. } => {
-                text_parts.push(text.as_str());
-                parts.push(text.clone());
-            }
-            FunctionCallOutputContentItem::InputImage { image_url, .. } => {
-                // Use the already-produced media; never fetch or re-encode it.
-                // Reject Markdown delimiters/control characters rather than
-                // allowing a media URL to introduce additional response text.
-                let supported = image_url.split_once(':').is_some_and(|(scheme, rest)| {
-                    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-                        && rest.starts_with("//"))
-                        || (scheme.eq_ignore_ascii_case("data")
-                            && rest
-                                .get(..6)
-                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/")))
-                }) || std::path::Path::new(image_url).is_absolute();
-                if image_url
-                    .chars()
-                    .any(|ch| ch.is_control() || matches!(ch, '<' | '>'))
-                    || !supported
-                {
-                    return Err(serde_json::json!({"category":"unsupported_media"}));
-                }
-                parts.push(format!("![image](<{image_url}>)"));
-            }
-        }
-    }
-    let message = parts.join("\n");
-    if message.trim().is_empty() {
-        return Err(serde_json::json!({"category":"empty_output"}));
-    }
-    // Native media already crossed runtime byte admission. Charge only its
-    // accompanying text, never base64 image bytes as model text tokens.
-    let text_tokens = codex_utils_output_truncation::model_token_count(&text_parts.join("\n"));
-    if text_tokens > limit {
-        return Err(serde_json::json!({"category":"output_budget", "limit":limit}));
-    }
-    Ok(ValidatedDelivery {
-        text: message,
-        text_tokens,
-    })
-}
-
-pub(super) fn schema_validated_delivery(
-    response: &codex_code_mode::RuntimeResponse,
-    limit: usize,
-    schema: Option<&crate::session::turn_context::PreparedOutputSchema>,
-) -> Result<ValidatedDelivery, serde_json::Value> {
-    let delivery = direct_delivery_text(response, limit)?;
-    if let Some(schema) = schema {
-        schema.validate_text(Some(&delivery.text))?;
-    }
-    Ok(delivery)
-}
-
-pub(super) fn attach_delivery_decision(
-    output: &mut FunctionToolOutput,
-    decision: Result<Option<ValidatedDelivery>, serde_json::Value>,
-) {
-    let refusal = match decision {
-        Ok(None) => return,
-        Err(refusal) => refusal,
-        Ok(Some(delivery)) => {
-            if output.success != Some(true) {
-                serde_json::json!({"category":"failed_output"})
-            } else if output
-                .essential_inline
-                .contains_key(super::VISIBLE_OUTPUT_TRUNCATED_KEY)
-            {
-                serde_json::json!({"category":"output_truncated"})
-            } else if let Some(signal) = output
-                .sampling_request_signal
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                // Unlike a sealed-receipt handoff, this answer passed the cell owner's
-                // command and artifact settlement checks.
-                signal.insert("explicit_completion_delivery_verified".into(), true.into());
-                signal.insert("explicit_completion_message".into(), delivery.text.into());
-                signal.insert("explicit_completion_text_tokens".into(), delivery.text_tokens.into());
-                return;
-            } else {
-                serde_json::json!({"category":"completion_signal_unavailable"})
-            }
-        }
-    };
-    output
-        .essential_inline
-        .insert("delivery_refused".into(), refusal.clone());
-    let item = codex_protocol::models::FunctionCallOutputContentItem::InputText {
-        text: serde_json::json!({"delivery_refused":refusal}).to_string(),
-    };
-    output.body.push(item.clone());
-    if let Some(canonical) = &mut output.canonical_body {
-        canonical.push(item);
-    }
-}
-
-/// A cell that sealed the worker's typed receipt has produced the hand-off.
-/// Offer it as that turn's result so the settled cell ends the turn; the same
-/// completion proof as an explicit delivery still decides whether it is used,
-/// and a refused offer leaves the ordinary tool-free final generation.
-pub(super) fn attach_sealed_receipt_handoff(
-    output: &mut FunctionToolOutput,
-    turn: &crate::session::turn_context::TurnContext,
-) {
-    if output.success != Some(true) {
-        return;
-    }
-    let Some(sealed) = turn
-        .extension_data
-        .get::<crate::agent::task_coordinator::AuthoredReceiptSealed>()
-    else {
-        return;
-    };
-    let Some(signal) = output
-        .sampling_request_signal
-        .as_mut()
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    if signal.contains_key("explicit_completion_message") {
-        return;
-    }
-    let text_tokens = codex_utils_output_truncation::model_token_count(&sealed.handoff);
-    signal.insert("explicit_completion_message".into(), sealed.handoff.clone().into());
-    signal.insert("explicit_completion_text_tokens".into(), text_tokens.into());
-}
-
 /// Headroom added to the longest wait a nested tool can be asked to perform, so
 /// dispatch, hooks, transport, and lock queueing cannot turn a full-length
 /// cooperative yield into a guaranteed hard-timeout failure.
@@ -256,50 +93,6 @@ fn nested_tool_timeout_override(
             None
         }
     })
-}
-
-#[derive(Clone)]
-pub(super) struct CellDispatchLease {
-    state: Arc<CellDispatchLeaseState>,
-}
-
-struct CellDispatchLeaseState {
-    session: Arc<crate::session::session::Session>,
-    cell_id: codex_code_mode::CellId,
-    keep_open: std::sync::atomic::AtomicBool,
-}
-
-impl CellDispatchLease {
-    pub(super) fn new(
-        session: Arc<crate::session::session::Session>,
-        cell_id: codex_code_mode::CellId,
-    ) -> Self {
-        Self {
-            state: Arc::new(CellDispatchLeaseState {
-                session,
-                cell_id,
-                keep_open: std::sync::atomic::AtomicBool::new(false),
-            }),
-        }
-    }
-
-    pub(super) fn keep_open(&self) {
-        self.state
-            .keep_open
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-}
-
-impl Drop for CellDispatchLeaseState {
-    fn drop(&mut self) {
-        if !self.keep_open.load(std::sync::atomic::Ordering::Acquire) {
-            self.session
-                .services
-                .code_mode_service
-                .finish_cell_dispatch(&self.cell_id);
-        }
-    }
 }
 
 impl CodeModeExecuteHandler {

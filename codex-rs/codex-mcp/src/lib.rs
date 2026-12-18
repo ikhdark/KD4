@@ -8,7 +8,6 @@ pub use connection_manager::McpServerCollectionError;
 pub use connection_manager::McpStartupOrigin;
 pub use connection_manager::mcp_tool_contract_matches;
 pub use connection_manager::redacted_mcp_diagnostic;
-pub use connection_manager::tool_is_model_visible;
 pub use elicitation::ElicitationLifecycle;
 pub use elicitation::ElicitationRequestRouter;
 pub use elicitation::StartupElicitationHandler;
@@ -18,7 +17,11 @@ pub use rmcp_client::DEFAULT_TOOL_TIMEOUT;
 pub use rmcp_client::MCP_SANDBOX_STATE_META_CAPABILITY;
 pub use runtime::McpRuntimeContext;
 pub use runtime::SandboxState;
+pub use tools::LEGACY_MCP_TOOL_NAME_PREFIX;
+pub use tools::MCP_TOOL_NAME_DELIMITER;
 pub use tools::ToolInfo;
+pub use tools::qualified_mcp_tool_name_prefix;
+pub use tools::tool_is_model_visible;
 
 pub use catalog::McpCatalogBuilder;
 pub use catalog::McpPluginAttribution;
@@ -29,8 +32,6 @@ pub use catalog::McpServerSource;
 pub use catalog::ResolvedMcpCatalog;
 pub use catalog::ResolvedMcpServer;
 
-pub use mcp::LEGACY_MCP_TOOL_NAME_PREFIX;
-pub use mcp::MCP_TOOL_NAME_DELIMITER;
 pub use mcp::McpConfig;
 pub use mcp::ToolPluginProvenance;
 
@@ -49,7 +50,6 @@ pub use mcp::read_mcp_resource;
 
 pub use mcp::McpPermissionPromptAutoApproveContext;
 pub use mcp::mcp_permission_prompt_is_auto_approved;
-pub use mcp::qualified_mcp_tool_name_prefix;
 
 mod catalog;
 pub(crate) mod connection_manager;

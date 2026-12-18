@@ -1,5 +1,5 @@
 //! Preserve full model-attempt detail without serializing unbounded log fields.
-use super::session_telemetry::ModelAttemptTelemetry;
+use super::model_attempt::ModelAttemptTelemetry;
 use std::io;
 use std::io::Write;
 

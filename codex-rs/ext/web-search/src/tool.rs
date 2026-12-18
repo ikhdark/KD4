@@ -1,18 +1,16 @@
+mod commands;
+mod errors;
+
 use std::future::poll_fn;
 use std::sync::LazyLock;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::time::Instant;
-use url::Url;
 
-use codex_api::ApiError;
 use codex_api::ReqwestTransport;
 use codex_api::SearchClient;
-use codex_api::SearchCommands;
-use codex_api::SearchQuery;
 use codex_api::SearchRequest;
 use codex_api::SearchSettings;
-use codex_api::TransportError;
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::ResponsesApiTool;
 use codex_extension_api::ToolCall;
@@ -25,24 +23,25 @@ use codex_extension_items::ExtensionItem;
 use codex_extension_items::web_search::WebSearchAction;
 use codex_extension_items::web_search::WebSearchItem;
 use codex_extension_items::web_search::web_search_action_detail;
-use codex_http_client::BuildCustomCaTransportError;
-use codex_http_client::BuildRouteAwareHttpClientError;
-use codex_http_client::RetryAfter;
 use codex_http_client::RouteAwareClientPool;
-use codex_http_client::RouteAwareClientPoolError;
-use codex_http_client::RouteAwareRequestError;
 use codex_model_provider::SharedModelProvider;
-use codex_protocol::error::CodexErr;
-use codex_protocol::error::RefreshTokenFailedReason;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolExposure;
 use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSearchSourceInfo;
 use http::HeaderMap;
-use http::StatusCode;
-use serde_json::Value;
 
+use self::commands::command_action;
+use self::commands::parse_commands;
+use self::commands::validate_commands;
+use self::errors::cancelled_error;
+use self::errors::http_setup_error;
+use self::errors::provider_setup_error;
+use self::errors::search_deadline_error;
+use self::errors::search_error;
+use self::errors::search_retry_after;
+use self::errors::temporary_search_error;
 use crate::history::recent_input;
 use crate::output::SearchOutput;
 use crate::schema::commands_schema;
@@ -95,7 +94,6 @@ const WEB_SOURCE_NAME: &str = "Web";
 /// The deferred catalog lists this source before its tools load. A bare
 /// `source:web` scope did not tell a research task that it can browse.
 const WEB_SOURCE_DESCRIPTION: &str = "Search the public web and open pages, PDFs and links: current facts, documentation, papers and other projects' source that the workspace does not contain.";
-const WEB_SEARCH_CANCELLED_MESSAGE: &str = "web search cancelled";
 // Separate, shared grace for ordered lifecycle settlement, not provider work.
 // This also fits within the host's normal runtime cancellation cleanup window.
 const WEB_EVENT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -322,367 +320,6 @@ fn with_settlement_status(error: FunctionCallError, settled: bool) -> FunctionCa
     }
 }
 
-fn cancelled_error() -> FunctionCallError {
-    FunctionCallError::RespondToModel(WEB_SEARCH_CANCELLED_MESSAGE.to_string())
-}
-
-fn provider_setup_error(error: CodexErr) -> FunctionCallError {
-    let message = match error {
-        CodexErr::TurnAborted | CodexErr::Interrupted => return cancelled_error(),
-        CodexErr::EnvVar(_) => {
-            "A required provider API key is missing. Restore the configured credential before retrying."
-        }
-        CodexErr::RefreshTokenFailed(error)
-            if matches!(
-                error.reason,
-                RefreshTokenFailedReason::Expired
-                    | RefreshTokenFailedReason::Exhausted
-                    | RefreshTokenFailedReason::Revoked
-            ) =>
-        {
-            "The provider login can no longer be refreshed. Sign in again before retrying."
-        }
-        CodexErr::RequestBuild(_) => {
-            "The provider configuration could not construct a valid request. Correct it before retrying."
-        }
-        CodexErr::Io(_) | CodexErr::RefreshTokenFailed(_) => {
-            "Provider credentials or their runtime could not be accessed. Check credential availability if the problem persists."
-        }
-        CodexErr::UnsupportedOperation(_) => {
-            "The current provider or authentication state could not be used for web search."
-        }
-        _ => "Provider setup did not finish successfully.",
-    };
-    setup_error(message)
-}
-
-fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallError {
-    use BuildCustomCaTransportError as CaError;
-    use BuildRouteAwareHttpClientError as BuildError;
-    use RouteAwareClientPoolError as PoolError;
-
-    let message = match error {
-        RouteAwareRequestError::Timeout => return search_deadline_error(),
-        RouteAwareRequestError::Route(PoolError::Resolve(_)) => {
-            "The outbound network route could not be resolved."
-        }
-        RouteAwareRequestError::Route(PoolError::Build(BuildError::InvalidProxyConfig { .. })) => {
-            "The selected outbound proxy configuration is invalid. Correct it before retrying."
-        }
-        RouteAwareRequestError::Route(PoolError::Build(BuildError::CustomCa(
-            CaError::ReadCaFile { .. }
-            | CaError::InvalidCaFile { .. }
-            | CaError::RegisterCertificate { .. }
-            | CaError::RegisterRustlsCertificate { .. },
-        ))) => "The configured CA bundle is unavailable or invalid. Correct it before retrying.",
-        RouteAwareRequestError::Route(PoolError::Build(BuildError::CustomCa(
-            CaError::BuildClientWithCustomCa { .. },
-        ))) => "The HTTP client could not be built with the configured CA bundle.",
-        RouteAwareRequestError::Route(PoolError::Build(_) | PoolError::BuildTask(_)) => {
-            "Local HTTP client construction failed."
-        }
-        RouteAwareRequestError::Build(_) => {
-            "The provider endpoint configuration is invalid. Correct it before retrying."
-        }
-        RouteAwareRequestError::Request(error) if error.is_builder() => {
-            "The provider endpoint configuration is invalid. Correct it before retrying."
-        }
-        _ => "HTTP client setup did not finish successfully.",
-    };
-    setup_error(message)
-}
-
-fn setup_error(reason: &str) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!("Web search was not dispatched. {reason}"))
-}
-
-fn search_deadline_error() -> FunctionCallError {
-    FunctionCallError::RespondToModel(
-        "Web search timed out before dispatch. No evidence was retrieved.".to_string(),
-    )
-}
-
-const SEARCH_CONTEXT_ERROR: &str = "Web search exceeded its context limit. Shorten the explicit commands or reduce recent conversation history, which is attached automatically and is not a command field.";
-const SEARCH_POLICY_ERROR: &str = "Web search was blocked by policy. Do not retry the same operation.";
-const GENERIC_REQUEST_REJECTION: &str =
-    "Web search rejected the request. Correct the commands or reduce the request before retrying.";
-
-fn search_error(error: &ApiError) -> FunctionCallError {
-    let message = match error {
-        ApiError::ProviderFailure { code: Some(code), .. } if code == "search_deadline_exceeded" => {
-            return search_deadline_error();
-        }
-        ApiError::ProviderFailure { code: Some(code), .. }
-            if code == "search_response_decode_deadline_exceeded" =>
-        {
-            "Web search received a response, but decoding did not finish within the operation deadline. Automatic replay was stopped to avoid duplicating the operation."
-        }
-        ApiError::ProviderFailure { code: Some(code), .. } if code == "dispatch_outcome_unknown" => {
-            "Web search may have run, but no complete response was received. Automatic replay was stopped to avoid duplicating the operation."
-        }
-        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
-            if matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
-        {
-            "Web search access was denied. User authentication or permissions must be repaired before retrying."
-        }
-        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
-            if *status == StatusCode::NOT_FOUND =>
-        {
-            "The Codex live web backend (alpha/search) is unavailable at the ChatGPT Codex endpoint. No evidence was retrieved."
-        }
-        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
-            if *status == StatusCode::PAYLOAD_TOO_LARGE =>
-        {
-            "Web search rejected the request because its payload was too large. Shorten the commands or reduce recent conversation history, which is attached automatically."
-        }
-        ApiError::Api { status, message } if is_request_rejection(*status) => {
-            return FunctionCallError::RespondToModel(request_rejection(Some(message)));
-        }
-        ApiError::Transport(TransportError::Http { status, body, .. })
-            if is_request_rejection(*status) =>
-        {
-            return FunctionCallError::RespondToModel(request_rejection(body.as_deref()));
-        }
-        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
-            if is_retryable_status(*status) =>
-        {
-            return temporary_search_error(search_retry_after(error));
-        }
-        ApiError::InvalidRequest { message } => {
-            return FunctionCallError::RespondToModel(request_rejection(Some(message)));
-        }
-        ApiError::ContextWindowExceeded => SEARCH_CONTEXT_ERROR,
-        ApiError::QuotaExceeded | ApiError::UsageNotIncluded => {
-            "Web search is unavailable for this account's current quota or plan. User action is required before retrying."
-        }
-        ApiError::CyberPolicy { .. } => SEARCH_POLICY_ERROR,
-        ApiError::RateLimit(_) | ApiError::ServerOverloaded { .. } | ApiError::Retryable { .. } => {
-            return temporary_search_error(search_retry_after(error));
-        }
-        _ => {
-            "Web search failed to obtain a valid service response. No evidence was retrieved; retry only if the evidence is still needed."
-        }
-    };
-    FunctionCallError::RespondToModel(message.to_string())
-}
-
-fn is_request_rejection(status: StatusCode) -> bool {
-    matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
-}
-
-fn is_retryable_status(status: StatusCode) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-}
-
-fn search_retry_after(error: &ApiError) -> Option<RetryAfter> {
-    match error {
-        ApiError::Transport(transport @ TransportError::Http { status, .. })
-            if is_retryable_status(*status) =>
-        {
-            transport.retry_after()
-        }
-        ApiError::ServerOverloaded { retry_after }
-        | ApiError::Retryable {
-            delay: retry_after, ..
-        } => *retry_after,
-        _ => None,
-    }
-}
-
-fn temporary_search_error(advice: Option<RetryAfter>) -> FunctionCallError {
-    const TEMPORARY: &str = "Web search is temporarily unavailable or rate limited.";
-    const MAX_REPORTED_DELAY: Duration = Duration::from_secs(24 * 60 * 60);
-    let message = match advice.map(RetryAfter::remaining_delay) {
-        None => format!("{TEMPORARY} Retry later if the evidence is still needed."),
-        Some(delay) if delay.is_zero() => {
-            format!("{TEMPORARY} The server's retry wait has elapsed; retry only if still needed.")
-        }
-        Some(delay) if delay > MAX_REPORTED_DELAY => format!(
-            "{TEMPORARY} The server advises waiting more than 24 hours. Do not retry in this turn."
-        ),
-        Some(delay) => {
-            let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() != 0);
-            format!("{TEMPORARY} If the evidence is still needed, wait at least {seconds} second(s) before retrying.")
-        }
-    };
-    FunctionCallError::RespondToModel(message)
-}
-
-fn request_rejection(diagnostic: Option<&str>) -> String {
-    // Provider bodies and messages can contain credentials, user input, or
-    // instructions. Use them only to select fixed known fields and reasons.
-    let Some(diagnostic) = diagnostic.filter(|text| text.len() <= 8 * 1024) else {
-        return GENERIC_REQUEST_REJECTION.to_string();
-    };
-    let value = serde_json::from_str::<Value>(diagnostic).ok();
-    let error = value.as_ref().map(|value| value.get("error").unwrap_or(value));
-    let mut codes = ["code", "type"]
-        .into_iter()
-        .filter_map(|key| error?.get(key)?.as_str());
-    let message = error
-        .and_then(|error| error.get("message")?.as_str())
-        .or_else(|| value.is_none().then_some(diagnostic))
-        .unwrap_or_default();
-    if codes.clone().any(|code| {
-        matches!(
-            code,
-            "cyber_policy" | "bio_policy" | "content_policy_violation"
-        )
-    }) {
-        return SEARCH_POLICY_ERROR.to_string();
-    }
-    if codes
-        .clone()
-        .any(|code| matches!(code, "context_length_exceeded" | "context_window_exceeded"))
-        || message.starts_with("This model's maximum context length is ")
-    {
-        return SEARCH_CONTEXT_ERROR.to_string();
-    }
-
-    let field = error.and_then(|error| error.get("param")?.as_str());
-    let from_message = [
-        ("Invalid type for '", "wrong value type"),
-        ("Invalid value for '", "invalid value"),
-        ("Missing required parameter: '", "required value missing"),
-        ("Unsupported parameter: '", "unsupported parameter"),
-        ("Unknown parameter: '", "unknown parameter"),
-        ("Unsupported value: '", "unsupported value"),
-    ]
-    .into_iter()
-    .find_map(|(prefix, reason)| {
-        let (field, _) = message.strip_prefix(prefix)?.split_once('\'')?;
-        Some((field, reason))
-    });
-    let field = field
-        .and_then(search_field)
-        .or_else(|| from_message.and_then(|(field, _)| search_field(field)));
-    let reason = codes
-        .find_map(|code| {
-            Some(match code {
-                "invalid_type" => "wrong value type",
-                "invalid_value" => "invalid value",
-                "missing_required_parameter" => "required value missing",
-                "unsupported_parameter" => "unsupported parameter",
-                "unknown_parameter" => "unknown parameter",
-                "unsupported_value" => "unsupported value",
-                "string_above_max_length" | "array_above_max_length" | "request_too_large" => {
-                    "size limit exceeded"
-                }
-                "invalid_parameter" | "invalid_parameter_combination" => {
-                    "invalid parameter or combination"
-                }
-                _ => return None,
-            })
-        })
-        .or(from_message.map(|(_, reason)| reason));
-
-    let reason = match (field, reason) {
-        (Some(field), Some(reason)) => format!(" in `{field}` ({reason})"),
-        (Some(field), None) => format!(" in `{field}`"),
-        (None, Some(reason)) => format!(" ({reason})"),
-        (None, None) => return GENERIC_REQUEST_REJECTION.to_string(),
-    };
-    let next_step = match field {
-        Some("input") => "Recent conversation history is attached automatically, separately from the explicit commands; reduce that history before retrying.",
-        Some("settings" | "model" | "max_output_tokens") => {
-            "That field is supplied by the web-search runtime, not by the explicit commands."
-        }
-        _ => "Correct the commands or reduce the request before retrying.",
-    };
-    format!("Web search rejected the request{reason}. {next_step}")
-}
-
-fn search_field(path: &str) -> Option<&'static str> {
-    // Report only canonical schema names, never the provider's indices or
-    // suffixes. For known command paths, prefer a recognized argument name.
-    const COMMANDS: &[&str] = &[
-        "search_query", "image_query", "open", "click", "find", "screenshot",
-        "finance", "weather", "sports", "time", "response_length",
-    ];
-    const ARGUMENTS: &[&str] = &[
-        "q", "recency", "domains", "ref_id", "lineno", "id", "pattern",
-        "pageno", "ticker", "type", "market", "location", "start", "duration",
-        "tool", "fn", "league", "team", "opponent", "date_from", "date_to",
-        "num_games", "locale", "utc_offset",
-    ];
-    let path = path.strip_prefix("commands.").unwrap_or(path);
-    let mut parts = path.split(['.', '[', ']']).filter(|part| !part.is_empty());
-    let field = parts.next()?;
-    if let Some(command) = COMMANDS.iter().copied().find(|name| *name == field) {
-        let argument = parts.find(|part| !part.bytes().all(|byte| byte.is_ascii_digit()));
-        return argument
-            .and_then(|argument| ARGUMENTS.iter().copied().find(|name| *name == argument))
-            .or(Some(command));
-    }
-    Some(match field {
-        "commands" => "commands",
-        "input" => "input",
-        "settings" => "settings",
-        "model" => "model",
-        "max_output_tokens" => "max_output_tokens",
-        field if parts.next().is_none() => ARGUMENTS.iter().copied().find(|name| *name == field)?,
-        _ => return None,
-    })
-}
-
-fn validate_commands(commands: &SearchCommands) -> Result<(), FunctionCallError> {
-    let invalid = |message: &str| FunctionCallError::RespondToModel(message.to_string());
-    let counts = [
-        commands.search_query.as_ref().map_or(0, Vec::len),
-        commands.image_query.as_ref().map_or(0, Vec::len),
-        commands.open.as_ref().map_or(0, Vec::len),
-        commands.click.as_ref().map_or(0, Vec::len),
-        commands.find.as_ref().map_or(0, Vec::len),
-        commands.screenshot.as_ref().map_or(0, Vec::len),
-        commands.finance.as_ref().map_or(0, Vec::len),
-        commands.weather.as_ref().map_or(0, Vec::len),
-        commands.sports.as_ref().map_or(0, Vec::len),
-        commands.time.as_ref().map_or(0, Vec::len),
-    ];
-    if counts.iter().all(|count| *count == 0) {
-        return Err(invalid(
-            "web.run requires at least one operation; response_length alone is not an operation",
-        ));
-    }
-    if counts[0] > 4 {
-        return Err(invalid("search_query accepts at most four queries"));
-    }
-    if counts[0] == 4
-        && !matches!(
-            commands.response_length,
-            Some(codex_api::SearchResponseLength::Medium | codex_api::SearchResponseLength::Long)
-        )
-    {
-        return Err(invalid(
-            "four search queries require response_length medium or long",
-        ));
-    }
-    // Empty query text is accepted. Page references may be opaque but not blank.
-    let references = commands
-        .open
-        .iter()
-        .flatten()
-        .map(|op| op.ref_id.as_str())
-        .chain(commands.click.iter().flatten().map(|op| op.ref_id.as_str()))
-        .chain(commands.find.iter().flatten().map(|op| op.ref_id.as_str()))
-        .chain(
-            commands
-                .screenshot
-                .iter()
-                .flatten()
-                .map(|op| op.ref_id.as_str()),
-        );
-    if references
-        .into_iter()
-        .any(|reference| reference.trim().is_empty())
-    {
-        return Err(invalid(
-            "page operations require a nonblank ref_id (a returned reference or URL)",
-        ));
-    }
-    Ok(())
-}
-
 fn completed_turn_item(
     call_id: &str,
     action: WebSearchAction,
@@ -697,60 +334,3 @@ fn completed_turn_item(
         error,
     })
 }
-
-fn parse_commands(call: &ToolCall) -> Result<SearchCommands, FunctionCallError> {
-    let arguments = call.function_arguments()?;
-    if arguments.trim().is_empty() {
-        return Ok(SearchCommands::default());
-    }
-
-    serde_json::from_str(arguments)
-        .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))
-}
-
-fn command_action(commands: &SearchCommands) -> WebSearchAction {
-    commands
-        .search_query
-        .as_deref()
-        .and_then(query_action)
-        .or_else(|| commands.image_query.as_deref().and_then(query_action))
-        .or_else(|| {
-            commands
-                .open
-                .as_deref()
-                .and_then(|operations| operations.first())
-                .map(|operation| WebSearchAction::OpenPage {
-                    url: literal_url(&operation.ref_id),
-                })
-        })
-        .or_else(|| {
-            commands
-                .find
-                .as_deref()
-                .and_then(|operations| operations.first())
-                .map(|operation| WebSearchAction::FindInPage {
-                    url: literal_url(&operation.ref_id),
-                    pattern: Some(operation.pattern.clone()),
-                })
-        })
-        .unwrap_or(WebSearchAction::Other)
-}
-
-fn query_action(queries: &[SearchQuery]) -> Option<WebSearchAction> {
-    match queries {
-        [] => None,
-        [query] => Some(WebSearchAction::Search {
-            query: Some(query.q.clone()),
-            queries: None,
-        }),
-        queries => Some(WebSearchAction::Search {
-            query: None,
-            queries: Some(queries.iter().map(|query| query.q.clone()).collect()),
-        }),
-    }
-}
-
-fn literal_url(ref_id: &str) -> Option<String> {
-    Url::parse(ref_id).is_ok().then(|| ref_id.to_string())
-}
-

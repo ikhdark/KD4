@@ -1,55 +1,42 @@
+mod approval;
+mod events;
+
+use events::notify_mcp_tool_call_completed;
+use events::notify_mcp_tool_call_skip;
+use events::notify_mcp_tool_call_started;
+use events::truncate_mcp_tool_result_for_event;
+
+use approval::McpToolApprovalDecision;
+use approval::maybe_request_mcp_tool_approval;
+
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::hook_runtime::run_permission_request_hooks;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::tools::hook_names::HookToolName;
-use crate::tools::sandboxing::PermissionRequestPayload;
 use crate::turn_metadata::McpTurnMetadataContext;
-use codex_config::types::AppToolApproval;
-use codex_hooks::PermissionRequestDecision;
 use codex_mcp::McpConnectionManager;
 use codex_mcp::McpOutputContractError;
 use codex_mcp::mcp_tool_contract_matches;
-use codex_mcp::McpPermissionPromptAutoApproveContext;
 use codex_mcp::SandboxState;
 use codex_mcp::ToolInfo;
-use codex_mcp::mcp_permission_prompt_is_auto_approved;
 use codex_mcp::tool_is_model_visible;
 use codex_protocol::approvals::ElicitationReplyFailure;
-use codex_protocol::approvals::ElicitationRequest;
-use codex_protocol::items::McpToolCallError;
-use codex_protocol::items::McpToolCallItem;
-use codex_protocol::items::McpToolCallStatus;
-use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::mcp::with_tool_call_progress_token_meta;
 use codex_protocol::mcp::with_tool_call_thread_id_meta;
-use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY as MCP_TOOL_APPROVAL_KIND_KEY;
-use codex_protocol::mcp_approval_meta::APPROVAL_KIND_MCP_TOOL_CALL as MCP_TOOL_APPROVAL_KIND_MCP_TOOL_CALL;
-use codex_protocol::mcp_approval_meta::PERSIST_KEY as MCP_TOOL_APPROVAL_PERSIST_KEY;
-use codex_protocol::mcp_approval_meta::PERSIST_SESSION as MCP_TOOL_APPROVAL_PERSIST_SESSION;
-use codex_protocol::mcp_approval_meta::TOOL_DESCRIPTION_KEY as MCP_TOOL_APPROVAL_TOOL_DESCRIPTION_KEY;
-use codex_protocol::mcp_approval_meta::TOOL_PARAMS_DISPLAY_KEY as MCP_TOOL_APPROVAL_TOOL_PARAMS_DISPLAY_KEY;
-use codex_protocol::mcp_approval_meta::TOOL_PARAMS_KEY as MCP_TOOL_APPROVAL_TOOL_PARAMS_KEY;
-use codex_protocol::mcp_approval_meta::TOOL_TITLE_KEY as MCP_TOOL_APPROVAL_TOOL_TITLE_KEY;
 use codex_protocol::protocol::McpInvocation;
-use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::tool_failure::ToolDispatchState;
 use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
-use codex_rmcp_client::ElicitationAction;
-use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::is_timeout_error;
 use codex_rmcp_client::is_transport_failure;
 use codex_utils_path_uri::PathUri;
-use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
-use serde::Serialize;
 use serde_json::Value as JsonValue;
 use sha2::Digest;
 use std::sync::Arc;
@@ -63,17 +50,8 @@ mod telemetry;
 use telemetry::McpCallMetricOutcome;
 use telemetry::emit_mcp_call_metrics;
 use telemetry::mcp_call_metric_outcome;
-use telemetry::record_mcp_call_outcome_span_telemetry;
+use telemetry::record_mcp_result_span_telemetry;
 
-const MCP_RESULT_TELEMETRY_META_KEY: &str = "codex/telemetry";
-const MCP_RESULT_TELEMETRY_SPAN_KEY: &str = "span";
-const MCP_RESULT_TELEMETRY_TARGET_ID_KEY: &str = "target_id";
-const MCP_RESULT_TELEMETRY_DID_TRIGGER_SERVER_USER_FLOW_KEY: &str = "did_trigger_server_user_flow";
-const MCP_RESULT_TELEMETRY_TARGET_ID_SPAN_ATTR: &str = "codex.mcp.target.id";
-const MCP_RESULT_TELEMETRY_SERVER_USER_FLOW_SPAN_ATTR: &str =
-    "codex.mcp.server_user_flow.triggered";
-const MCP_RESULT_TELEMETRY_TARGET_ID_MAX_CHARS: usize = 256;
-const MCP_TOOL_CALL_EVENT_RESULT_MAX_BYTES: usize = DEFAULT_OUTPUT_BYTES_CAP;
 // Dropping the in-flight request stops local work, but the MCP transport does not
 // currently provide an acknowledgement that the remote server stopped too.
 const MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE: &str =
@@ -601,54 +579,6 @@ struct McpToolCallSpanFields<'a> {
     call_id: &'a str,
 }
 
-fn record_mcp_result_span_telemetry(span: &Span, result: &Result<CallToolResult, String>) {
-    if span.is_disabled() {
-        return;
-    }
-    record_mcp_call_outcome_span_telemetry(span, result);
-
-    let Some(span_telemetry) = result
-        .as_ref()
-        .ok()
-        .and_then(|result| result.meta.as_ref())
-        .and_then(JsonValue::as_object)
-        .and_then(|meta| meta.get(MCP_RESULT_TELEMETRY_META_KEY))
-        .and_then(JsonValue::as_object)
-        .and_then(|telemetry| telemetry.get(MCP_RESULT_TELEMETRY_SPAN_KEY))
-        .and_then(JsonValue::as_object)
-    else {
-        return;
-    };
-
-    if let Some(target_id) = span_telemetry
-        .get(MCP_RESULT_TELEMETRY_TARGET_ID_KEY)
-        .and_then(JsonValue::as_str)
-        .filter(|target_id| !target_id.is_empty())
-    {
-        span.record(
-            MCP_RESULT_TELEMETRY_TARGET_ID_SPAN_ATTR,
-            truncate_str_to_char_boundary(target_id, MCP_RESULT_TELEMETRY_TARGET_ID_MAX_CHARS),
-        );
-    }
-
-    if let Some(did_trigger_server_user_flow) = span_telemetry
-        .get(MCP_RESULT_TELEMETRY_DID_TRIGGER_SERVER_USER_FLOW_KEY)
-        .and_then(JsonValue::as_bool)
-    {
-        span.record(
-            MCP_RESULT_TELEMETRY_SERVER_USER_FLOW_SPAN_ATTR,
-            did_trigger_server_user_flow,
-        );
-    }
-}
-
-fn truncate_str_to_char_boundary(value: &str, max_chars: usize) -> &str {
-    match value.char_indices().nth(max_chars) {
-        Some((index, _)) => &value[..index],
-        None => value,
-    }
-}
-
 async fn execute_mcp_tool_call(
     sess: &Session,
     step_context: &StepContext,
@@ -793,212 +723,6 @@ async fn augment_mcp_tool_request_meta_with_sandbox_state(
     Ok(meta)
 }
 
-fn truncate_mcp_tool_result_for_event(
-    result: &Result<CallToolResult, String>,
-) -> Result<CallToolResult, String> {
-    match result {
-        Ok(result) => {
-            let mut budget = EventPreviewBudget {
-                bytes: MCP_TOOL_CALL_EVENT_RESULT_MAX_BYTES / 8,
-                nodes: 512,
-                truncated: false,
-            };
-            let mut content = Vec::new();
-            for block in &result.content {
-                if budget.nodes == 0 || budget.bytes == 0 {
-                    budget.truncated = true;
-                    break;
-                }
-                content.push(budget.project(block, 0));
-            }
-            let structured = result
-                .structured_content
-                .as_ref()
-                .map(|value| budget.project(value, 0));
-            let meta = result.meta.as_ref().map(|value| budget.project(value, 0));
-            if !budget.truncated {
-                return Ok(CallToolResult {
-                    content,
-                    structured_content: structured,
-                    is_error: result.is_error,
-                    meta,
-                });
-            }
-            let preview = serde_json::json!({
-                "content": content, "structuredContent": structured, "_meta": meta,
-                "notice": "event preview truncated; this event does not contain the original result or certify its retention",
-            })
-            .to_string();
-            Ok(CallToolResult {
-                content: vec![serde_json::json!({"type": "text", "text": preview})],
-                structured_content: None,
-                is_error: result.is_error,
-                meta: None,
-            })
-        }
-        Err(message) if message.len() > MCP_TOOL_CALL_EVENT_RESULT_MAX_BYTES => {
-            let end = message.floor_char_boundary(MCP_TOOL_CALL_EVENT_RESULT_MAX_BYTES);
-            Err(format!("{} [event error truncated]", &message[..end]))
-        }
-        Err(message) => Err(message.clone()),
-    }
-}
-
-// Bound traversal before serialization, including objects, keys, strings and
-// nesting. In particular, never scan an entire base64 body or count omitted
-// characters simply to display an event preview.
-struct EventPreviewBudget {
-    bytes: usize,
-    nodes: usize,
-    truncated: bool,
-}
-
-impl EventPreviewBudget {
-    fn text(&mut self, value: &str) -> String {
-        let end = value.floor_char_boundary(self.bytes.min(value.len()));
-        self.bytes -= end;
-        self.truncated |= end != value.len();
-        value[..end].to_string()
-    }
-
-    fn project(&mut self, value: &JsonValue, depth: usize) -> JsonValue {
-        if self.nodes == 0 || self.bytes == 0 || depth == 16 {
-            self.truncated = true;
-            return JsonValue::Null;
-        }
-        self.nodes -= 1;
-        match value {
-            JsonValue::String(text) => JsonValue::String(self.text(text)),
-            JsonValue::Number(number) => {
-                // With arbitrary_precision, a number can own a long string.
-                let bytes = number.as_str().len();
-                if bytes > self.bytes {
-                    self.truncated = true;
-                    return JsonValue::Null;
-                }
-                self.bytes -= bytes;
-                JsonValue::Number(number.clone())
-            }
-            JsonValue::Array(values) => {
-                let mut output = Vec::new();
-                for value in values {
-                    if self.nodes == 0 || self.bytes == 0 {
-                        self.truncated = true;
-                        break;
-                    }
-                    output.push(self.project(value, depth + 1));
-                }
-                JsonValue::Array(output)
-            }
-            JsonValue::Object(values) => {
-                let mut output = serde_json::Map::new();
-                for (key, value) in values {
-                    if self.nodes == 0 || self.bytes == 0 {
-                        self.truncated = true;
-                        break;
-                    }
-                    let key = self.text(key);
-                    // A key cut at the budget can equal an earlier delivered key;
-                    // stop instead of replacing that property with a truncated value.
-                    if output.contains_key(&key) {
-                        self.truncated = true;
-                        break;
-                    }
-                    output.insert(key, self.project(value, depth + 1));
-                }
-                JsonValue::Object(output)
-            }
-            value => value.clone(),
-        }
-    }
-}
-
-async fn notify_mcp_tool_call_started(
-    sess: &Session,
-    turn_context: &TurnContext,
-    call_id: &str,
-    invocation: McpInvocation,
-    item_metadata: McpToolCallItemMetadata,
-) {
-    let McpInvocation {
-        server,
-        tool,
-        arguments,
-    } = invocation;
-    let item = TurnItem::McpToolCall(McpToolCallItem {
-        id: call_id.to_string(),
-        server,
-        tool,
-        arguments: arguments.unwrap_or(JsonValue::Null),
-        connector_id: None,
-        mcp_app_resource_uri: item_metadata.mcp_app_resource_uri,
-        link_id: None,
-        app_name: None,
-        template_id: None,
-        action_name: None,
-        plugin_id: item_metadata.plugin_id,
-        status: McpToolCallStatus::InProgress,
-        result: None,
-        error: None,
-        duration: None,
-    });
-    sess.emit_turn_item_started(turn_context, &item).await;
-}
-
-async fn notify_mcp_tool_call_completed(
-    sess: &Session,
-    turn_context: &TurnContext,
-    call_id: &str,
-    invocation: McpInvocation,
-    item_metadata: McpToolCallItemMetadata,
-    duration: Duration,
-    result: Result<CallToolResult, String>,
-) {
-    let (status, result, error) = match result {
-        Ok(result) if result.is_error.unwrap_or(false) => {
-            (McpToolCallStatus::Failed, Some(result), None)
-        }
-        Ok(result) => (McpToolCallStatus::Completed, Some(result), None),
-        Err(message) => (
-            McpToolCallStatus::Failed,
-            None,
-            Some(McpToolCallError { message }),
-        ),
-    };
-    let McpInvocation {
-        server,
-        tool,
-        arguments,
-    } = invocation;
-    let item = TurnItem::McpToolCall(McpToolCallItem {
-        id: call_id.to_string(),
-        server,
-        tool,
-        arguments: arguments.unwrap_or(JsonValue::Null),
-        connector_id: None,
-        mcp_app_resource_uri: item_metadata.mcp_app_resource_uri,
-        link_id: None,
-        app_name: None,
-        template_id: None,
-        action_name: None,
-        plugin_id: item_metadata.plugin_id,
-        status,
-        result,
-        error,
-        duration: Some(duration),
-    });
-    sess.emit_turn_item_completed(turn_context, item).await;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum McpToolApprovalDecision {
-    Accept,
-    AcceptForSession,
-    Decline { message: Option<String> },
-    Cancel,
-    NoDecision(ElicitationReplyFailure),
-}
-
 #[derive(Clone)]
 pub(crate) struct McpToolApprovalMetadata {
     authority: Option<String>,
@@ -1039,133 +763,6 @@ fn build_mcp_tool_call_request_meta(
     }
 
     (!request_meta.is_empty()).then_some(serde_json::Value::Object(request_meta))
-}
-
-#[derive(Serialize)]
-struct RenderedMcpToolApprovalParam {
-    name: String,
-    value: JsonValue,
-    display_name: String,
-}
-
-struct McpToolApprovalElicitationRequest<'a> {
-    metadata: Option<&'a McpToolApprovalMetadata>,
-    tool_params: Option<&'a serde_json::Value>,
-    tool_params_display: Option<&'a [RenderedMcpToolApprovalParam]>,
-    message: String,
-    allow_session_remember: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct McpToolApprovalKey {
-    authority: String,
-    server: String,
-    tool_name: String,
-}
-
-async fn maybe_request_mcp_tool_approval(
-    sess: &Arc<Session>,
-    step_context: &Arc<StepContext>,
-    call_id: &str,
-    invocation: &McpInvocation,
-    hook_tool_name: &HookToolName,
-    metadata: Option<&McpToolApprovalMetadata>,
-    approval_mode: AppToolApproval,
-) -> Option<McpToolApprovalDecision> {
-    let turn_context = &step_context.turn;
-
-    if mcp_permission_prompt_is_auto_approved(
-        turn_context.approval_policy.value(),
-        &turn_context.permission_profile(),
-        McpPermissionPromptAutoApproveContext {
-            tool_approval_mode: Some(approval_mode),
-        },
-    ) {
-        return None;
-    }
-
-    let session_approval_key = session_mcp_tool_approval_key(invocation, metadata, approval_mode);
-    if let Some(key) = session_approval_key.as_ref()
-        && mcp_tool_approval_is_remembered(sess, key).await
-    {
-        return Some(McpToolApprovalDecision::Accept);
-    }
-
-    match run_permission_request_hooks(
-        sess,
-        turn_context,
-        call_id,
-        PermissionRequestPayload {
-            tool_name: hook_tool_name.clone(),
-            tool_input: invocation
-                .arguments
-                .clone()
-                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
-        },
-        /*tool_cwd*/ None,
-    )
-    .await
-    {
-        Some(PermissionRequestDecision::Allow) => {
-            return Some(McpToolApprovalDecision::Accept);
-        }
-        Some(PermissionRequestDecision::Deny { message }) => {
-            return Some(McpToolApprovalDecision::Decline {
-                message: Some(message),
-            });
-        }
-        None => {}
-    }
-
-    let tool_params_display = build_mcp_tool_approval_display_params(invocation.arguments.as_ref());
-    let message = format!(
-        "Allow the {} MCP server to run tool \"{}\"?",
-        invocation.server, invocation.tool,
-    );
-    let request = build_mcp_tool_approval_elicitation_request(McpToolApprovalElicitationRequest {
-        metadata,
-        tool_params: invocation.arguments.as_ref(),
-        tool_params_display: tool_params_display.as_deref(),
-        message,
-        allow_session_remember: session_approval_key.is_some(),
-    });
-    let outcome = sess
-        .request_mcp_server_elicitation(
-            turn_context.as_ref(),
-            invocation.server.clone(),
-            rmcp::model::RequestId::String(call_id.to_owned().into()),
-            request,
-        )
-        .await;
-    let decision = normalize_approval_decision_for_mode(
-        match outcome.failure {
-            Some(failure) => McpToolApprovalDecision::NoDecision(failure),
-            None => parse_mcp_tool_approval_elicitation_response(outcome.response),
-        },
-        approval_mode,
-    );
-    if matches!(decision, McpToolApprovalDecision::AcceptForSession)
-        && let Some(key) = session_approval_key
-    {
-        remember_mcp_tool_approval(sess, key).await;
-    }
-    Some(decision)
-}
-
-fn session_mcp_tool_approval_key(
-    invocation: &McpInvocation,
-    metadata: Option<&McpToolApprovalMetadata>,
-    approval_mode: AppToolApproval,
-) -> Option<McpToolApprovalKey> {
-    if approval_mode != AppToolApproval::Auto {
-        return None;
-    }
-
-    Some(McpToolApprovalKey {
-        authority: metadata?.authority.clone()?,
-        server: invocation.server.clone(),
-        tool_name: invocation.tool.clone(),
-    })
 }
 
 async fn mcp_tool_metadata_from_tool_info(
@@ -1228,181 +825,4 @@ fn get_mcp_app_resource_uri(
             })
             .map(str::to_string)
     })
-}
-
-fn build_mcp_tool_approval_elicitation_request(
-    request: McpToolApprovalElicitationRequest<'_>,
-) -> ElicitationRequest {
-    ElicitationRequest::Form {
-        meta: build_mcp_tool_approval_elicitation_meta(
-            request.metadata,
-            request.tool_params,
-            request.tool_params_display,
-            request.allow_session_remember,
-        ),
-        message: request.message,
-        requested_schema: serde_json::json!({
-            "type": "object",
-            "properties": {},
-        }),
-    }
-}
-
-fn build_mcp_tool_approval_elicitation_meta(
-    metadata: Option<&McpToolApprovalMetadata>,
-    tool_params: Option<&serde_json::Value>,
-    tool_params_display: Option<&[RenderedMcpToolApprovalParam]>,
-    allow_session_remember: bool,
-) -> Option<serde_json::Value> {
-    let mut meta = serde_json::Map::new();
-    meta.insert(
-        MCP_TOOL_APPROVAL_KIND_KEY.to_string(),
-        serde_json::Value::String(MCP_TOOL_APPROVAL_KIND_MCP_TOOL_CALL.to_string()),
-    );
-    if allow_session_remember {
-        meta.insert(
-            MCP_TOOL_APPROVAL_PERSIST_KEY.to_string(),
-            serde_json::Value::String(MCP_TOOL_APPROVAL_PERSIST_SESSION.to_string()),
-        );
-    }
-    if let Some(metadata) = metadata {
-        if let Some(tool_title) = metadata.tool_title.as_ref() {
-            meta.insert(
-                MCP_TOOL_APPROVAL_TOOL_TITLE_KEY.to_string(),
-                serde_json::Value::String(tool_title.clone()),
-            );
-        }
-        if let Some(tool_description) = metadata.tool_description.as_ref() {
-            meta.insert(
-                MCP_TOOL_APPROVAL_TOOL_DESCRIPTION_KEY.to_string(),
-                serde_json::Value::String(tool_description.clone()),
-            );
-        }
-    }
-    if let Some(tool_params) = tool_params {
-        meta.insert(
-            MCP_TOOL_APPROVAL_TOOL_PARAMS_KEY.to_string(),
-            tool_params.clone(),
-        );
-    }
-    if let Some(tool_params_display) = tool_params_display
-        && let Ok(tool_params_display) = serde_json::to_value(tool_params_display)
-    {
-        meta.insert(
-            MCP_TOOL_APPROVAL_TOOL_PARAMS_DISPLAY_KEY.to_string(),
-            tool_params_display,
-        );
-    }
-    (!meta.is_empty()).then_some(serde_json::Value::Object(meta))
-}
-
-fn build_mcp_tool_approval_display_params(
-    tool_params: Option<&serde_json::Value>,
-) -> Option<Vec<RenderedMcpToolApprovalParam>> {
-    let tool_params = tool_params?.as_object()?;
-    let mut display_params = tool_params
-        .iter()
-        .map(
-            |(name, value)| RenderedMcpToolApprovalParam {
-                name: name.clone(),
-                value: value.clone(),
-                display_name: name.clone(),
-            },
-        )
-        .collect::<Vec<_>>();
-    display_params.sort_by(|left, right| left.name.cmp(&right.name));
-    Some(display_params)
-}
-
-fn parse_mcp_tool_approval_elicitation_response(
-    response: Option<ElicitationResponse>,
-) -> McpToolApprovalDecision {
-    let Some(response) = response else {
-        return McpToolApprovalDecision::Cancel;
-    };
-    match response.action {
-        ElicitationAction::Accept
-            if !response
-                .content
-                .as_ref()
-                .and_then(JsonValue::as_object)
-                .is_some_and(serde_json::Map::is_empty)
-                || response.meta.as_ref().is_some_and(|meta| !meta.is_object()) =>
-        {
-            McpToolApprovalDecision::NoDecision(ElicitationReplyFailure::InvalidResponse)
-        }
-        ElicitationAction::Accept => match response
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get(MCP_TOOL_APPROVAL_PERSIST_KEY))
-        {
-            None => McpToolApprovalDecision::Accept,
-            Some(persist) => match persist.as_str() {
-                Some(MCP_TOOL_APPROVAL_PERSIST_SESSION) => McpToolApprovalDecision::AcceptForSession,
-                _ => McpToolApprovalDecision::NoDecision(ElicitationReplyFailure::InvalidResponse),
-            },
-        },
-        ElicitationAction::Decline => McpToolApprovalDecision::Decline { message: None },
-        ElicitationAction::Cancel => McpToolApprovalDecision::Cancel,
-        _ => McpToolApprovalDecision::NoDecision(ElicitationReplyFailure::InvalidResponse),
-    }
-}
-
-fn normalize_approval_decision_for_mode(
-    decision: McpToolApprovalDecision,
-    approval_mode: AppToolApproval,
-) -> McpToolApprovalDecision {
-    if matches!(
-        approval_mode,
-        AppToolApproval::Prompt | AppToolApproval::Writes
-    ) && matches!(decision, McpToolApprovalDecision::AcceptForSession)
-    {
-        McpToolApprovalDecision::Accept
-    } else {
-        decision
-    }
-}
-
-async fn mcp_tool_approval_is_remembered(sess: &Session, key: &McpToolApprovalKey) -> bool {
-    let store = sess.services.tool_approvals.lock().await;
-    matches!(
-        store.get(&key.tool_name, key),
-        Some(ReviewDecision::ApprovedForSession)
-    )
-}
-
-async fn remember_mcp_tool_approval(sess: &Session, key: McpToolApprovalKey) {
-    let mut store = sess.services.tool_approvals.lock().await;
-    let tool_name = key.tool_name.clone();
-    store.put(&tool_name, key, ReviewDecision::ApprovedForSession);
-}
-
-async fn notify_mcp_tool_call_skip(
-    sess: &Session,
-    turn_context: &TurnContext,
-    call_id: &str,
-    invocation: McpInvocation,
-    item_metadata: McpToolCallItemMetadata,
-    message: String,
-) -> Result<CallToolResult, String> {
-    notify_mcp_tool_call_started(
-        sess,
-        turn_context,
-        call_id,
-        invocation.clone(),
-        item_metadata.clone(),
-    )
-    .await;
-
-    notify_mcp_tool_call_completed(
-        sess,
-        turn_context,
-        call_id,
-        invocation,
-        item_metadata,
-        Duration::ZERO,
-        truncate_mcp_tool_result_for_event(&Err(message.clone())),
-    )
-    .await;
-    Err(message)
 }

@@ -1,11 +1,6 @@
 #![recursion_limit = "256"]
 
-use clap::Args;
-use clap::CommandFactory;
-use clap::FromArgMatches;
 use clap::Parser;
-use clap_complete::Shell;
-use clap_complete::generate;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else_with_pre_runtime;
 use codex_arg0::exit_on_runtime_retirement_failure;
@@ -26,7 +21,6 @@ use codex_utils_cli::CliConfigOverrides;
 use codex_utils_cli::ProfileV2Name;
 use codex_utils_cli::SharedCliOptions;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 /// Like `println!`, but returns the write error instead of panicking. A reader
 /// such as `head` closing the pipe early is not a failure (see `write_plugin_list`).
@@ -63,34 +57,39 @@ fn write_stdout_with(
 }
 
 mod app_cmd;
+mod app_server_cmd;
+mod completion_cmd;
+mod debug_cmd;
 mod desktop_app;
 mod doctor;
+mod features_cmd;
 mod marketplace_cmd;
 mod mcp_cmd;
+mod parse;
 mod plugin_cmd;
 mod sandbox_setup;
 mod task_usage;
 
+use crate::app_server_cmd::AppServerCommand;
+use crate::app_server_cmd::app_server_subcommand_name;
+use crate::completion_cmd::CompletionCommand;
+use crate::completion_cmd::print_completion;
+use crate::debug_cmd::DebugCommand;
+use crate::debug_cmd::DebugSubcommand;
+use crate::debug_cmd::run_debug_models_command;
+use crate::debug_cmd::run_debug_prompt_input_command;
+use crate::features_cmd::FeaturesCli;
+use crate::features_cmd::FeaturesSubcommand;
 use crate::mcp_cmd::McpCli;
+use crate::parse::FeatureToggles;
+use crate::parse::parse_multitool_cli;
 use crate::plugin_cmd::PluginCli;
 use crate::plugin_cmd::PluginSubcommand;
 use doctor::DoctorCommand;
 
 use codex_config::LoaderOverrides;
-use codex_core::build_models_manager;
-use codex_core::config::ConfigBuilder;
-use codex_core::config::ConfigOverrides;
-use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::find_codex_home_async;
 use codex_core::config::resolve_profile_v2_config_path;
-use codex_features::Stage;
-use codex_features::feature_for_key;
-use codex_features::user_settable_feature_for_key;
-use codex_features::user_settable_features;
-use codex_home::CodexHomeUserInstructionsProvider;
-use codex_login::AuthManager;
-
-use codex_protocol::user_input::UserInput;
 
 /// Codex CLI
 #[derive(Debug, Parser)]
@@ -300,55 +299,6 @@ impl Subcommand {
 }
 
 #[derive(Debug, Parser)]
-struct CompletionCommand {
-    /// Shell to generate completions for
-    #[clap(value_enum, default_value_t = Shell::Bash)]
-    shell: Shell,
-
-    /// Emit JSON for a slash-separated public command path, or "." for the root.
-    #[arg(long, value_name = "COMMAND_PATH", conflicts_with = "shell")]
-    describe: Option<String>,
-}
-
-#[derive(Debug, Parser)]
-struct DebugCommand {
-    #[command(subcommand)]
-    subcommand: DebugSubcommand,
-}
-
-#[derive(Debug, clap::Subcommand)]
-enum DebugSubcommand {
-    /// Render the authenticated model catalog as JSON.
-    Models,
-
-    /// Render the model-visible prompt input list as JSON.
-    PromptInput(DebugPromptInputCommand),
-
-}
-
-#[derive(Debug, Parser)]
-struct DebugPromptInputCommand {
-    /// Optional user prompt to append after session context.
-    #[arg(value_name = "PROMPT")]
-    prompt: Option<String>,
-
-    /// Image(s) to attach to the user prompt. Repeat -i or use comma-separated paths.
-    /// For a filename containing a comma, use --image-path.
-    #[arg(
-        long = "image",
-        short = 'i',
-        value_name = "FILE",
-        value_delimiter = ',',
-        num_args = 1
-    )]
-    images: Vec<PathBuf>,
-
-    /// Attach one literal image path per occurrence, without comma splitting.
-    #[arg(long = "image-path", value_name = "FILE", num_args = 1)]
-    image_paths: Vec<PathBuf>,
-}
-
-#[derive(Debug, Parser)]
 struct ReviewCommand {
     /// Error out when config.toml contains fields that are not recognized by this version of Codex.
     #[arg(long = "strict-config", default_value_t = false)]
@@ -423,108 +373,6 @@ struct LogoutCommand {
 }
 
 #[derive(Debug, Parser)]
-struct AppServerCommand {
-    /// Omit to run the app server; specify a subcommand for tooling.
-    #[command(subcommand)]
-    subcommand: Option<AppServerSubcommand>,
-
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", default_value_t = false)]
-    strict_config: bool,
-
-    /// Transport endpoint URL. Supported values: `stdio://` (default),
-    /// `unix://`, `unix://PATH`, `ws://IP:PORT`, `off`.
-    #[arg(long = "listen", value_name = "URL")]
-    listen: Option<codex_app_server::AppServerTransport>,
-
-    /// Use stdio as the transport (equivalent to `--listen stdio://`).
-    #[arg(long = "stdio", conflicts_with = "listen")]
-    stdio: bool,
-
-    /// Enable remote control for this app-server process without changing persistence.
-    #[arg(long = "remote-control", hide = true)]
-    remote_control: bool,
-
-    /// Controls whether analytics are enabled by default.
-    ///
-    /// Analytics are disabled by default for app-server. Users have to explicitly opt in
-    /// via the `analytics` section in the config.toml file.
-    ///
-    /// However, for first-party use cases like the VSCode IDE extension, we default analytics
-    /// to be enabled by default by setting this flag. Users can still opt out by setting this
-    /// in their config.toml:
-    ///
-    /// ```toml
-    /// [analytics]
-    /// enabled = false
-    /// ```
-    ///
-    /// See https://developers.openai.com/codex/config-advanced/#metrics for more details.
-    #[arg(long = "analytics-default-enabled")]
-    analytics_default_enabled: bool,
-
-    #[command(flatten)]
-    auth: codex_app_server::AppServerWebsocketAuthArgs,
-}
-
-#[derive(Debug, clap::Subcommand)]
-#[allow(clippy::enum_variant_names)]
-enum AppServerSubcommand {
-    /// Proxy stdio bytes to the running app-server control socket.
-    Proxy(AppServerProxyCommand),
-
-    /// [experimental] Generate TypeScript bindings for the app server protocol.
-    GenerateTs(GenerateTsCommand),
-
-    /// [experimental] Generate JSON Schema for the app server protocol.
-    GenerateJsonSchema(GenerateJsonSchemaCommand),
-
-    /// [internal] Generate internal JSON Schema artifacts for Codex tooling.
-    #[clap(hide = true)]
-    GenerateInternalJsonSchema(GenerateInternalJsonSchemaCommand),
-}
-
-#[derive(Debug, Args)]
-struct AppServerProxyCommand {
-    /// Path to the app-server Unix domain socket to connect to.
-    #[arg(long = "sock", value_name = "SOCKET_PATH", value_parser = parse_socket_path)]
-    socket_path: Option<AbsolutePathBuf>,
-}
-
-#[derive(Debug, Args)]
-struct GenerateTsCommand {
-    /// Output directory where .ts files will be written
-    #[arg(short = 'o', long = "out", value_name = "DIR")]
-    out_dir: PathBuf,
-
-    /// Optional path to the Prettier executable to format generated files
-    #[arg(short = 'p', long = "prettier", value_name = "PRETTIER_BIN")]
-    prettier: Option<PathBuf>,
-
-    /// Include experimental methods and fields in the generated output
-    #[arg(long = "experimental", default_value_t = false)]
-    experimental: bool,
-}
-
-#[derive(Debug, Args)]
-struct GenerateJsonSchemaCommand {
-    /// Output directory where the schema bundle will be written
-    #[arg(short = 'o', long = "out", value_name = "DIR")]
-    out_dir: PathBuf,
-
-    /// Include experimental methods and fields in the generated output
-    #[arg(long = "experimental", default_value_t = false)]
-    experimental: bool,
-}
-
-#[derive(Debug, Args)]
-struct GenerateInternalJsonSchemaCommand {
-    /// Output directory where internal JSON Schema artifacts will be written
-    #[arg(short = 'o', long = "out", value_name = "DIR")]
-    out_dir: PathBuf,
-}
-
-#[derive(Debug, Parser)]
 struct StdioToUdsCommand {
     /// Path to the Unix domain socket to connect to.
     #[arg(value_name = "SOCKET_PATH", value_parser = parse_socket_path)]
@@ -534,283 +382,6 @@ struct StdioToUdsCommand {
 fn parse_socket_path(raw: &str) -> Result<AbsolutePathBuf, String> {
     AbsolutePathBuf::relative_to_current_dir(raw)
         .map_err(|err| format!("failed to resolve socket path `{raw}`: {err}"))
-}
-
-#[derive(Debug, Default, Parser, Clone)]
-struct FeatureToggles {
-    /// Enable a feature (repeatable). Equivalent to `-c features.<name>=true`.
-    #[arg(long = "enable", value_name = "FEATURE", action = clap::ArgAction::Append, global = true)]
-    enable: Vec<String>,
-
-    /// Disable a feature (repeatable). Equivalent to `-c features.<name>=false`.
-    #[arg(long = "disable", value_name = "FEATURE", action = clap::ArgAction::Append, global = true)]
-    disable: Vec<String>,
-}
-
-impl FeatureToggles {
-    fn scope_to_each_command_level(command: clap::Command) -> clap::Command {
-        let mut command = if command.get_arguments().any(|arg| arg.get_id() == "enable") {
-            command
-        } else {
-            Self::augment_args(command)
-        }
-        .mut_arg("enable", |arg| arg.global(false))
-        .mut_arg("disable", |arg| arg.global(false));
-        for subcommand in command.get_subcommands_mut() {
-            *subcommand = Self::scope_to_each_command_level(std::mem::take(subcommand));
-        }
-        command
-    }
-
-    fn ordered_config_overrides(
-        matches: &clap::ArgMatches,
-    ) -> Result<CliConfigOverrides, clap::Error> {
-        let mut raw_overrides = Vec::new();
-        let mut level = Some(matches);
-        while let Some(matches) = level {
-            let mut occurrences = Vec::new();
-            for (id, enabled) in [
-                ("raw_overrides", None),
-                ("enable", Some(true)),
-                ("disable", Some(false)),
-            ] {
-                if let (Some(indices), Some(values)) =
-                    (matches.indices_of(id), matches.get_many::<String>(id))
-                {
-                    for (index, value) in indices.zip(values) {
-                        let value = if let Some(enabled) = enabled {
-                            Self::validate_feature(value).map_err(|error| {
-                                clap::Error::raw(
-                                    clap::error::ErrorKind::ValueValidation,
-                                    error.to_string(),
-                                )
-                            })?;
-                            format!("features.{value}={enabled}")
-                        } else {
-                            value.clone()
-                        };
-                        occurrences.push((index, value));
-                    }
-                }
-            }
-            occurrences.sort_by_key(|(index, _)| *index);
-            raw_overrides.extend(occurrences.into_iter().map(|(_, value)| value));
-            level = matches.subcommand().map(|(_, matches)| matches);
-        }
-        Ok(CliConfigOverrides { raw_overrides })
-    }
-
-    fn validate_feature(feature: &str) -> anyhow::Result<()> {
-        if user_settable_feature_for_key(feature).is_some() {
-            return Ok(());
-        }
-        anyhow::bail!("Unknown feature flag: {feature}")
-    }
-}
-
-#[derive(Debug, Parser)]
-struct FeaturesCli {
-    #[command(subcommand)]
-    sub: FeaturesSubcommand,
-}
-
-#[derive(Debug, Parser)]
-enum FeaturesSubcommand {
-    /// List known features with their stage and effective state.
-    List,
-    /// Enable a feature in config.toml.
-    Enable(FeatureSetArgs),
-    /// Disable a feature in config.toml.
-    Disable(FeatureSetArgs),
-}
-
-#[derive(Debug, Parser)]
-struct FeatureSetArgs {
-    /// Feature key to update (see `codex features list`).
-    feature: String,
-}
-
-fn stage_str(stage: Stage) -> &'static str {
-    match stage {
-        Stage::UnderDevelopment => "under development",
-        Stage::Experimental { .. } => "experimental",
-        Stage::Stable => "stable",
-        Stage::Deprecated => "deprecated",
-        Stage::Internal => "internal",
-    }
-}
-
-/// Parses the command line, keeping config overrides at their original command
-/// levels before applying precedence.
-///
-/// Raw config and feature spellings share last-occurrence precedence, and are
-/// handed to consumers exactly once instead of replaying propagated child copies.
-fn parse_multitool_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> MultitoolCli {
-    try_parse_multitool_cli(args).unwrap_or_else(|error| error.exit())
-}
-
-fn try_parse_multitool_cli(
-    args: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Result<MultitoolCli, clap::Error> {
-    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
-    let setup_child_delimited = args
-        .iter()
-        .position(|arg| arg == "--")
-        .is_some_and(|index| args.get(index + 1).is_some_and(|arg| arg == "setup"));
-    let command = MultitoolCli::command();
-    let matches = command.clone().try_get_matches_from(&args)?;
-    let has_overrides = matches.get_many::<String>("raw_overrides").is_some()
-        || matches.get_many::<String>("enable").is_some()
-        || matches.get_many::<String>("disable").is_some();
-    let config_overrides = if has_overrides {
-        let scoped_command = FeatureToggles::scope_to_each_command_level(
-            CliConfigOverrides::scope_to_each_command_level(command.clone()),
-        );
-        let scoped_matches = scoped_command.try_get_matches_from(&args)?;
-        FeatureToggles::ordered_config_overrides(&scoped_matches)?
-    } else {
-        CliConfigOverrides::default()
-    };
-    let matches = if has_overrides {
-        let trailing_child_values = trailing_child_value_count(&command, &matches);
-        command.try_get_matches_from(without_config_flags(args, trailing_child_values))?
-    } else {
-        matches
-    };
-    let mut cli = MultitoolCli::from_arg_matches(&matches)?;
-    cli.config_overrides = config_overrides;
-    match &mut cli.subcommand {
-        Some(Subcommand::Exec(exec)) => {
-            let (_, exec_matches) = matches.subcommand().ok_or_else(|| {
-                MultitoolCli::command().error(clap::error::ErrorKind::MissingSubcommand, "expected exec")
-            })?;
-            exec.apply_cli_image_order(exec_matches);
-        }
-        Some(Subcommand::Debug(DebugCommand {
-            subcommand: DebugSubcommand::PromptInput(prompt),
-        })) => {
-            let (_, prompt_matches) = matches
-                .subcommand()
-                .and_then(|(_, debug_matches)| debug_matches.subcommand())
-                .ok_or_else(|| MultitoolCli::command().error(
-                    clap::error::ErrorKind::MissingSubcommand,
-                    "expected debug prompt-input",
-                ))?;
-            SharedCliOptions::merge_image_paths_in_arg_order(
-                prompt_matches,
-                &mut prompt.images,
-                &mut prompt.image_paths,
-            );
-        }
-        _ if !cli.root.image_paths.is_empty() => {
-            return Err(MultitoolCli::command().error(
-                clap::error::ErrorKind::ArgumentConflict,
-                "root --image-path is supported with exec and debug prompt-input",
-            ));
-        }
-        _ => {}
-    }
-    SharedCliOptions::merge_image_paths_in_arg_order(
-        &matches,
-        &mut cli.root.shared.images,
-        &mut cli.root.image_paths,
-    );
-    if cli.root.permissions.is_some()
-        && !matches!(
-            cli.subcommand.as_ref(),
-            Some(
-                Subcommand::Exec(_)
-                    | Subcommand::Review(_)
-                    | Subcommand::Doctor(_)
-                    | Subcommand::Debug(DebugCommand {
-                        subcommand: DebugSubcommand::PromptInput(_),
-                    })
-            )
-        )
-    {
-        return Err(MultitoolCli::command().error(
-            clap::error::ErrorKind::ArgumentConflict,
-            "root --permissions is supported with exec, doctor, and debug prompt-input; for sandbox pass --permissions after the subcommand",
-        ));
-    }
-    // Clap intentionally permits inherited global args on subcommands, so
-    // args_conflicts_with_subcommands does not enforce this setup-only boundary.
-    if let Some(Subcommand::Sandbox(sandbox)) = &cli.subcommand
-        && ((!setup_child_delimited
-            && sandbox
-                .execution
-                .command
-                .first()
-                .is_some_and(|command| command == "setup"))
-            || (matches!(&sandbox.action, Some(SandboxAction::Setup(_)))
-                && (cli.root.config_profile_v2.is_some()
-                    || cli.root.cwd.is_some()
-                    || sandbox.execution.config_profile.is_some()
-                    || sandbox.execution.cwd.is_some())))
-    {
-        return Err(MultitoolCli::command().error(
-            clap::error::ErrorKind::ArgumentConflict,
-            "sandbox setup does not support execution flags; use `sandbox [OPTIONS] -- setup ...` to run a child named setup",
-        ));
-    }
-    Ok(cli)
-}
-
-/// Counts the argv suffix captured by a trailing var-arg positional, such as the
-/// child command of `sandbox`, `mcp add`, or `execpolicy check`. Clap treats
-/// every token after its first value as a value, never as a Codex flag.
-fn trailing_child_value_count(command: &clap::Command, matches: &clap::ArgMatches) -> usize {
-    let mut command = command;
-    let mut matches = matches;
-    loop {
-        if let Some(count) = command
-            .get_positionals()
-            .filter(|arg| arg.is_trailing_var_arg_set())
-            .find_map(|arg| matches.get_raw(arg.get_id().as_str()))
-            .map(Iterator::count)
-        {
-            return count;
-        }
-        let Some((name, sub_matches)) = matches.subcommand() else {
-            return 0;
-        };
-        let Some(sub_command) = command.find_subcommand(name) else {
-            return 0;
-        };
-        command = sub_command;
-        matches = sub_matches;
-    }
-}
-
-fn without_config_flags(
-    mut args: Vec<std::ffi::OsString>,
-    trailing_child_values: usize,
-) -> Vec<std::ffi::OsString> {
-    // Clap exposes no mutable subcommand matches. Reparse the already-validated
-    // argv without globals after preserving their canonical, ordered values.
-    // Child-command values (for example `sandbox bash -c ...`) stay verbatim.
-    let child_args = args.split_off(args.len().saturating_sub(trailing_child_values));
-    let mut args = args.into_iter();
-    let mut filtered: Vec<_> = args.next().into_iter().collect();
-    while let Some(arg) = args.next() {
-        let text = arg.to_str().unwrap_or_default();
-        if text == "--" {
-            filtered.push(arg);
-            filtered.extend(args);
-            break;
-        }
-        if matches!(text, "-c" | "--config" | "--enable" | "--disable") {
-            let _ = args.next();
-        } else if !(text.starts_with("-c")
-            || text.starts_with("--config=")
-            || text.starts_with("--enable=")
-            || text.starts_with("--disable="))
-        {
-            filtered.push(arg);
-        }
-    }
-    filtered.extend(child_args);
-    filtered
 }
 
 fn main() -> anyhow::Result<()> {
@@ -912,81 +483,14 @@ async fn cli_main(
             }
         }
         Some(Subcommand::AppServer(app_server_cli)) => {
-            validate_app_server_options(&root, &app_server_cli)?;
-            let AppServerCommand {
-                subcommand,
-                strict_config: app_server_strict_config,
-                listen,
-                stdio,
-                remote_control,
-                analytics_default_enabled,
-                auth,
-            } = app_server_cli;
-            let strict_config = app_server_strict_config || root_strict_config;
-            reject_strict_config_for_app_server_subcommand(strict_config, subcommand.as_ref())?;
-            match subcommand {
-                None => {
-                    let transport = app_server_transport(listen, stdio);
-                    let auth = auth.try_into_settings()?;
-                    let runtime_options = codex_app_server::AppServerRuntimeOptions {
-                        remote_control_startup_mode: match (remote_control, remote_control_disabled)
-                        {
-                            (true, _) => {
-                                codex_app_server::RemoteControlStartupMode::EnabledEphemeral
-                            }
-                            (false, true) => {
-                                codex_app_server::RemoteControlStartupMode::DisabledEphemeral
-                            }
-                            (false, false) => {
-                                codex_app_server::RemoteControlStartupMode::ResolvePersisted
-                            }
-                        },
-                        ..Default::default()
-                    };
-                    codex_app_server::run_main(
-                        arg0_paths.clone(),
-                        root_config_overrides,
-                        LoaderOverrides::default(),
-                        strict_config,
-                        analytics_default_enabled,
-                        transport,
-                        codex_protocol::protocol::SessionSource::VSCode,
-                        auth,
-                        runtime_options,
-                    )
-                    .await?;
-                }
-                Some(AppServerSubcommand::Proxy(proxy_cli)) => {
-                    let socket_path = match proxy_cli.socket_path {
-                        Some(socket_path) => socket_path,
-                        None => {
-                            let codex_home = find_codex_home_async().await?;
-                            codex_app_server::app_server_control_socket_path(&codex_home)?
-                        }
-                    };
-                    codex_stdio_to_uds::run(socket_path.as_path()).await?;
-                }
-                Some(AppServerSubcommand::GenerateTs(gen_cli)) => {
-                    let options = codex_app_server_protocol::GenerateTsOptions {
-                        experimental_api: gen_cli.experimental,
-                        ..Default::default()
-                    };
-                    codex_app_server_protocol::generate_ts_with_options(
-                        &gen_cli.out_dir,
-                        gen_cli.prettier.as_deref(),
-                        options,
-                    )?;
-                }
-                Some(AppServerSubcommand::GenerateJsonSchema(gen_cli)) => {
-                    codex_app_server_protocol::generate_json_with_experimental(
-                        &gen_cli.out_dir,
-                        gen_cli.experimental,
-                    )?;
-                }
-                Some(AppServerSubcommand::GenerateInternalJsonSchema(gen_cli)) => {
-                    codex_app_server_protocol::generate_internal_json_schema(&gen_cli.out_dir)?;
-                }
-            }
+            app_server_cmd::run(
+                app_server_cli,
+                &root,
+                root_config_overrides,
+                &arg0_paths,
+                remote_control_disabled,
+            )
+            .await?;
         }
         Some(Subcommand::App(app_cli)) => {
             app_cmd::run_app(app_cli).await?;
@@ -1104,40 +608,9 @@ async fn cli_main(
             let socket_path = cmd.socket_path;
             codex_stdio_to_uds::run(socket_path.as_path()).await?;
         }
-        Some(Subcommand::Features(FeaturesCli { sub })) => match sub {
-            FeaturesSubcommand::List => {
-                let cli_kv_overrides = root_config_overrides
-                    .parse_overrides()
-                    .map_err(anyhow::Error::msg)?;
-
-                let config = ConfigBuilder::default()
-                    .cli_overrides(cli_kv_overrides)
-                    .build()
-                    .await?;
-                let mut rows = Vec::new();
-                let mut name_width = 0;
-                let mut stage_width = 0;
-                for def in user_settable_features() {
-                    let name = def.key;
-                    let stage = stage_str(def.stage);
-                    let enabled = config.features.enabled(def.id);
-                    name_width = name_width.max(name.len());
-                    stage_width = stage_width.max(stage.len());
-                    rows.push((name, stage, enabled));
-                }
-                rows.sort_unstable_by_key(|(name, _, _)| *name);
-
-                for (name, stage, enabled) in rows {
-                    out_println!("{name:<name_width$}  {stage:<stage_width$}  {enabled}")?;
-                }
-            }
-            FeaturesSubcommand::Enable(FeatureSetArgs { feature }) => {
-                enable_feature_in_config(&feature, &root_config_overrides).await?;
-            }
-            FeaturesSubcommand::Disable(FeatureSetArgs { feature }) => {
-                disable_feature_in_config(&feature).await?;
-            }
-        },
+        Some(Subcommand::Features(FeaturesCli { sub })) => {
+            features_cmd::run(sub, root_config_overrides).await?;
+        }
     }
 
     Ok(())
@@ -1160,32 +633,6 @@ fn profile_v2_for_subcommand<'a>(
     }
 }
 
-async fn enable_feature_in_config(
-    feature: &str,
-    overrides: &CliConfigOverrides,
-) -> anyhow::Result<()> {
-    FeatureToggles::validate_feature(feature)?;
-    let codex_home = find_codex_home_async().await?;
-    ConfigEditsBuilder::new(&codex_home)
-        .set_feature_enabled(feature, /*enabled*/ true)
-        .apply()
-        .await?;
-    out_println!("Enabled feature `{feature}` in config.toml.")?;
-    maybe_print_under_development_feature_warning(&codex_home, feature, overrides).await;
-    Ok(())
-}
-
-async fn disable_feature_in_config(feature: &str) -> anyhow::Result<()> {
-    FeatureToggles::validate_feature(feature)?;
-    let codex_home = find_codex_home_async().await?;
-    ConfigEditsBuilder::new(&codex_home)
-        .set_feature_enabled(feature, /*enabled*/ false)
-        .apply()
-        .await?;
-    out_println!("Disabled feature `{feature}` in config.toml.")?;
-    Ok(())
-}
-
 async fn loader_overrides_for_profile(
     profile_v2: Option<&ProfileV2Name>,
 ) -> anyhow::Result<LoaderOverrides> {
@@ -1200,130 +647,6 @@ async fn loader_overrides_for_profile(
         }
         None => Ok(LoaderOverrides::default()),
     }
-}
-
-async fn maybe_print_under_development_feature_warning(
-    codex_home: &std::path::Path,
-    feature: &str,
-    overrides: &CliConfigOverrides,
-) {
-    let Some(feature) = feature_for_key(feature) else {
-        return;
-    };
-    if !matches!(feature.stage(), Stage::UnderDevelopment) {
-        return;
-    }
-    let config = match async {
-        let overrides = overrides.parse_overrides().map_err(anyhow::Error::msg)?;
-        ConfigBuilder::default()
-            .cli_overrides(overrides)
-            .build()
-            .await
-            .map_err(anyhow::Error::from)
-    }
-    .await
-    {
-        Ok(config) => config,
-        Err(error) => {
-            eprintln!(
-                "Feature was enabled, but its warning configuration could not be loaded: {error:#}"
-            );
-            return;
-        }
-    };
-    let config_path = codex_home.join(codex_config::CONFIG_TOML_FILE);
-    let effective = config.config_layer_stack.effective_config();
-    if let Some(event) = codex_features::unstable_features_warning_event(
-        effective.get("features").and_then(toml::Value::as_table),
-        config.suppress_unstable_features_warning,
-        &config.features,
-        &config_path.display().to_string(),
-    ) && let codex_protocol::protocol::EventMsg::Warning(warning) = event.msg
-    {
-        eprintln!("{}", warning.message);
-    }
-}
-
-async fn run_debug_prompt_input_command(
-    cmd: DebugPromptInputCommand,
-    root_config_overrides: CliConfigOverrides,
-    root: RootOptions,
-    arg0_paths: Arg0DispatchPaths,
-) -> anyhow::Result<()> {
-    let loader_overrides =
-        loader_overrides_for_profile(root.shared.config_profile_v2.as_ref()).await?;
-    let shared = root.shared;
-    let cli_kv_overrides = root_config_overrides
-        .parse_overrides()
-        .map_err(anyhow::Error::msg)?;
-
-    let overrides = ConfigOverrides {
-        model: shared.model,
-        approval_policy: root.approval_policy.map(Into::into),
-        default_permissions: shared.permissions,
-        cwd: shared.cwd,
-        codex_self_exe: arg0_paths.codex_self_exe,
-        bypass_hook_trust: shared.bypass_hook_trust.then_some(true),
-        additional_writable_roots: shared.add_dir,
-        ..Default::default()
-    };
-    let config = ConfigBuilder::default()
-        .cli_overrides(cli_kv_overrides)
-        .harness_overrides(overrides)
-        .loader_overrides(loader_overrides)
-        .build()
-        .await?;
-
-    let mut input = shared
-        .images
-        .into_iter()
-        .chain(cmd.images)
-        .map(|path| UserInput::LocalImage { path, detail: None })
-        .collect::<Vec<_>>();
-    if let Some(prompt) = cmd.prompt {
-        input.push(UserInput::Text {
-            text: codex_utils_string::normalize_newlines(prompt).into_owned(),
-            text_elements: Vec::new(),
-        });
-    }
-
-    let user_instructions_provider = Arc::new(CodexHomeUserInstructionsProvider::new(
-        config.codex_home.clone(),
-    ));
-    let prompt_input = codex_core::build_prompt_input(
-        config,
-        input,
-        /*state_db*/ None,
-        user_instructions_provider,
-    )
-    .await?;
-    out_println!("{}", serde_json::to_string_pretty(&prompt_input)?)?;
-
-    Ok(())
-}
-
-async fn run_debug_models_command(
-    root_config_overrides: CliConfigOverrides,
-) -> anyhow::Result<()> {
-    let cli_overrides = root_config_overrides
-        .parse_overrides()
-        .map_err(anyhow::Error::msg)?;
-    let config = ConfigBuilder::default()
-        .cli_overrides(cli_overrides)
-        .build()
-        .await?;
-    let auth_manager = AuthManager::shared_from_config(&config).await;
-    let models_manager = build_models_manager(&config, auth_manager);
-    let catalog = models_manager
-        .raw_model_catalog(config.http_client_factory())
-        .await?;
-
-    use std::io::Write as _;
-    write_stdout_with(|stdout| {
-        serde_json::to_writer(&mut *stdout, &catalog)?;
-        stdout.write_all(b"\n")
-    })?;
-    Ok(())
 }
 
 fn inherit_exec_root_options(exec: &mut ExecCli, root: &RootOptions) -> anyhow::Result<()> {
@@ -1378,74 +701,6 @@ fn unsupported_subcommand_name_for_strict_config(
     (!policy.supports_strict_config).then_some(policy.strict_config_name)
 }
 
-fn reject_strict_config_for_app_server_subcommand(
-    strict_config: bool,
-    subcommand: Option<&AppServerSubcommand>,
-) -> anyhow::Result<()> {
-    if subcommand.is_none() {
-        return Ok(());
-    }
-    reject_strict_config_for_unsupported_subcommand(
-        strict_config,
-        app_server_subcommand_name(subcommand),
-    )
-}
-
-fn validate_app_server_options(root: &RootOptions, command: &AppServerCommand) -> anyhow::Result<()> {
-    let unsupported_root_option = if root.model.is_some() {
-        Some(("--model", "use `-c model=...` to set the server-wide default"))
-    } else if root.cwd.is_some() {
-        Some((
-            "--cd",
-            "launch from the intended directory or specify `cwd` in the client request",
-        ))
-    } else {
-        None
-    };
-    if let Some((flag, hint)) = unsupported_root_option {
-        let name = app_server_subcommand_name(command.subcommand.as_ref());
-        if command.subcommand.is_none() {
-            anyhow::bail!("`{flag}` is not supported for `codex {name}`; {hint}");
-        }
-        anyhow::bail!("`{flag}` is not supported for `codex {name}`");
-    }
-
-    let Some(subcommand) = command.subcommand.as_ref() else {
-        return Ok(());
-    };
-    let option = if command.listen.is_some() {
-        Some("--listen")
-    } else if command.stdio {
-        Some("--stdio")
-    } else if command.remote_control {
-        Some("--remote-control")
-    } else if command.analytics_default_enabled {
-        Some("--analytics-default-enabled")
-    } else if command.auth != codex_app_server::AppServerWebsocketAuthArgs::default() {
-        Some("websocket authentication options")
-    } else {
-        None
-    };
-    if let Some(option) = option {
-        anyhow::bail!(
-            "`{option}` is only supported when running `codex app-server` without a tooling subcommand; it does not apply to `codex {}`",
-            app_server_subcommand_name(Some(subcommand))
-        );
-    }
-    Ok(())
-}
-
-fn app_server_transport(
-    listen: Option<codex_app_server::AppServerTransport>,
-    stdio: bool,
-) -> codex_app_server::AppServerTransport {
-    if stdio {
-        codex_app_server::AppServerTransport::Stdio
-    } else {
-        listen.unwrap_or(codex_app_server::AppServerTransport::Stdio)
-    }
-}
-
 fn reject_strict_config_for_unsupported_subcommand(
     strict_config: bool,
     subcommand: &str,
@@ -1455,95 +710,3 @@ fn reject_strict_config_for_unsupported_subcommand(
     }
     Ok(())
 }
-
-fn app_server_subcommand_name(subcommand: Option<&AppServerSubcommand>) -> &'static str {
-    match subcommand {
-        None => "app-server",
-        Some(AppServerSubcommand::Proxy(_)) => "app-server proxy",
-        Some(AppServerSubcommand::GenerateTs(_)) => "app-server generate-ts",
-        Some(AppServerSubcommand::GenerateJsonSchema(_)) => "app-server generate-json-schema",
-        Some(AppServerSubcommand::GenerateInternalJsonSchema(_)) => {
-            "app-server generate-internal-json-schema"
-        }
-    }
-}
-
-fn print_completion(cmd: CompletionCommand) -> std::io::Result<()> {
-    use std::io::Write as _;
-    if let Some(path) = cmd.describe {
-        let mut app = MultitoolCli::command();
-        app.build();
-        let mut target = &app;
-        if path != "." {
-            for name in path.split('/') {
-                target = target
-                    .find_subcommand(name)
-                    .filter(|child| !child.is_hide_set())
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("unknown public command path: {path}"),
-                        )
-                    })?;
-            }
-        }
-        let json = describe_cli(target);
-        return write_stdout_with(|stdout| {
-            serde_json::to_writer(&mut *stdout, &json)?;
-            stdout.write_all(b"\n")
-        });
-    }
-    let mut app = MultitoolCli::command();
-    let name = "codex";
-    // clap_complete's generators assume an infallible sink. Keep generation
-    // separate from actual stdout I/O so a closed reader cannot panic.
-    let mut script = Vec::new();
-    generate(cmd.shell, &mut app, name, &mut script);
-    write_stdout_with(|stdout| stdout.write_all(&script))
-}
-
-fn describe_cli(command: &clap::Command) -> serde_json::Value {
-    let arguments: Vec<_> = command
-        .get_arguments()
-        .filter(|arg| !arg.is_hide_set())
-        .map(|arg| {
-            let arity = arg.get_num_args().map(|range| {
-                serde_json::json!({
-                    "min": range.min_values(),
-                    "max": (range.max_values() != usize::MAX).then(|| range.max_values()),
-                })
-            });
-            let possible_values: Vec<_> = arg
-                .get_possible_values()
-                .into_iter()
-                .filter(|value| !value.is_hide_set())
-                .map(|value| value.get_name().to_owned())
-                .collect();
-            serde_json::json!({
-                "id": arg.get_id().as_str(),
-                "short": arg.get_short(),
-                "long": arg.get_long(),
-                "index": arg.get_index(),
-                "required": arg.is_required_set(),
-                "value_names": arg.get_value_names().map(|names|
-                    names.iter().map(clap::builder::Str::as_str).collect::<Vec<_>>()),
-                "arity": arity,
-                "possible_values": possible_values,
-                "repeatable": matches!(arg.get_action(), clap::ArgAction::Append | clap::ArgAction::Count),
-            })
-        })
-        .collect();
-    let subcommands: Vec<_> = command
-        .get_subcommands()
-        .filter(|child| !child.is_hide_set())
-        .map(clap::Command::get_name)
-        .collect();
-    serde_json::json!({
-        "command": command.get_name(),
-        "arguments": arguments,
-        "subcommands": subcommands,
-        "subcommand_required": command.is_subcommand_required_set(),
-    })
-}
-
-

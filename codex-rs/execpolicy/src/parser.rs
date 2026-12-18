@@ -1,3 +1,5 @@
+mod examples;
+
 use codex_utils_absolute_path::AbsolutePathBuf;
 use multimap::MultiMap;
 use starlark::any::ProvidesStaticType;
@@ -37,8 +39,9 @@ use crate::rule::PatternToken;
 use crate::rule::PrefixPattern;
 use crate::rule::PrefixRule;
 use crate::rule::RuleRef;
-use crate::rule::validate_match_examples;
-use crate::rule::validate_not_match_examples;
+use examples::parse_examples;
+use examples::validate_match_examples;
+use examples::validate_not_match_examples;
 
 pub(crate) const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_POLICY_EVAL_TICKS: u64 = 10_000_000;
@@ -287,10 +290,6 @@ fn parse_pattern_token<'v>(value: Value<'v>) -> Result<PatternToken> {
     }
 }
 
-fn parse_examples<'v>(examples: UnpackList<Value<'v>>) -> Result<Vec<Vec<String>>> {
-    examples.items.into_iter().map(parse_example).collect()
-}
-
 fn parse_literal_absolute_path(raw: &str) -> Result<AbsolutePathBuf> {
     if !Path::new(raw).is_absolute() {
         return Err(Error::InvalidRule(format!(
@@ -349,59 +348,6 @@ fn attach_validation_location(error: Error, location: Option<ErrorLocation>) -> 
     match location {
         Some(location) => error.with_location(location),
         None => error,
-    }
-}
-
-fn parse_example<'v>(value: Value<'v>) -> Result<Vec<String>> {
-    if let Some(raw) = value.unpack_str() {
-        parse_string_example(raw)
-    } else if let Some(list) = ListRef::from_value(value) {
-        parse_list_example(list)
-    } else {
-        Err(Error::InvalidExample(format!(
-            "example must be a string or list of strings (got {})",
-            value.get_type()
-        )))
-    }
-}
-
-fn parse_string_example(raw: &str) -> Result<Vec<String>> {
-    let tokens = shlex::split(raw).ok_or_else(|| {
-        Error::InvalidExample("example string has invalid shell syntax".to_string())
-    })?;
-
-    if tokens.is_empty() {
-        Err(Error::InvalidExample(
-            "example cannot be an empty string".to_string(),
-        ))
-    } else {
-        Ok(tokens)
-    }
-}
-
-fn parse_list_example(list: &ListRef) -> Result<Vec<String>> {
-    let tokens: Vec<String> = list
-        .content()
-        .iter()
-        .map(|value| {
-            value
-                .unpack_str()
-                .ok_or_else(|| {
-                    Error::InvalidExample(format!(
-                        "example tokens must be strings (got {})",
-                        value.get_type()
-                    ))
-                })
-                .map(str::to_string)
-        })
-        .collect::<Result<_>>()?;
-
-    if tokens.is_empty() {
-        Err(Error::InvalidExample(
-            "example cannot be an empty list".to_string(),
-        ))
-    } else {
-        Ok(tokens)
     }
 }
 

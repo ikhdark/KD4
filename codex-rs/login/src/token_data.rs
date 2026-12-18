@@ -5,6 +5,7 @@ use codex_protocol::auth::PlanType;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value as JsonValue;
 use thiserror::Error;
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Default)]
@@ -175,6 +176,29 @@ pub(crate) fn decode_jwt_payload<T: DeserializeOwned>(jwt: &str) -> Result<T, Id
     let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64)?;
     let claims = serde_json::from_slice(&payload_bytes)?;
     Ok(claims)
+}
+
+pub(crate) fn jwt_auth_claims(jwt: &str) -> serde_json::Map<String, serde_json::Value> {
+    match decode_jwt_payload::<serde_json::Map<String, JsonValue>>(jwt) {
+        Ok(mut claims) => {
+            if let Some(JsonValue::Object(auth)) = claims.remove("https://api.openai.com/auth") {
+                return auth;
+            }
+            eprintln!("JWT payload missing expected 'https://api.openai.com/auth' object");
+        }
+        Err(error) => eprintln!("Failed to decode JWT claims: {error}"),
+    }
+    serde_json::Map::new()
+}
+
+pub(crate) fn access_token_expiration(
+    token: &str,
+) -> Result<Option<DateTime<Utc>>, IdTokenInfoError> {
+    // Opaque legacy tokens have no JWT claims; reject malformed compact tokens.
+    if !token.contains('.') {
+        return Ok(None);
+    }
+    parse_jwt_expiration(token)
 }
 
 pub fn parse_jwt_expiration(jwt: &str) -> Result<Option<DateTime<Utc>>, IdTokenInfoError> {

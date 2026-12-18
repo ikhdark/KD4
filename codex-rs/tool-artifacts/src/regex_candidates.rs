@@ -110,6 +110,63 @@ fn required(hir: &Hir) -> Option<Seq> {
     best
 }
 
+// A case-insensitive byte literal becomes a sequence of [Aa] classes.
+// Expanding the Cartesian product can exhaust the extractor or shorten
+// every branch to a common prefix. Keep one spelling per branch instead.
+// Only admit a fixed ASCII prefix in every arm. The original regex still
+// decides whether the hit matches, including any optional suffix.
+fn ascii_prefix_matcher(hir: &Hir) -> Option<AhoCorasick> {
+    let arms = match hir.kind() {
+        HirKind::Alternation(arms) => arms.as_slice(),
+        _ => std::slice::from_ref(hir),
+    };
+    if arms.len() > 256 {
+        return None;
+    }
+    let mut needles = Vec::with_capacity(arms.len());
+    let mut remaining = 16 * 1024_usize;
+    for arm in arms {
+        let parts = match arm.kind() {
+            HirKind::Concat(parts) => parts.as_slice(),
+            _ => std::slice::from_ref(arm),
+        };
+        let mut prefix = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            match part.kind() {
+                HirKind::Literal(lit) if !lit.0.iter().any(u8::is_ascii_alphabetic) => {
+                    prefix.extend_from_slice(&lit.0);
+                }
+                HirKind::Class(Class::Bytes(set)) => {
+                    let [upper, lower] = set.ranges() else {
+                        return None;
+                    };
+                    if upper.start() != upper.end()
+                        || lower.start() != lower.end()
+                        || !upper.start().is_ascii_uppercase()
+                        || upper.start().to_ascii_lowercase() != lower.start()
+                    {
+                        return None;
+                    }
+                    prefix.push(lower.start());
+                }
+                HirKind::Repetition(rep)
+                    if index + 1 == parts.len() && rep.min == 0 && rep.max == Some(1) => break,
+                _ => return None,
+            }
+        }
+        if prefix.len() < 3 {
+            return None;
+        }
+        remaining = remaining.checked_sub(prefix.len())?;
+        needles.push(prefix);
+    }
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .match_kind(MatchKind::LeftmostFirst)
+        .build(needles)
+        .ok()
+}
+
 impl Candidates {
     pub(super) fn new(query: &str, case_insensitive: bool) -> Option<Self> {
         let hir = regex_syntax::ParserBuilder::new()
@@ -120,6 +177,12 @@ impl Candidates {
             .build()
             .parse(query)
             .ok()?;
+        if case_insensitive
+            && let Some(width) = hir.properties().maximum_len()
+            && let Some(matcher) = ascii_prefix_matcher(&hir)
+        {
+            return Some(Self::with_matcher(matcher, Window::Prefix(width)));
+        }
         let (window, seq) = if let Some(width) = hir.properties().maximum_len()
             && let Some(seq) = literals(&hir, ExtractKind::Prefix)
         {
@@ -145,12 +208,16 @@ impl Candidates {
             .match_kind(MatchKind::LeftmostFirst)
             .build(needles.iter().map(regex_syntax::hir::literal::Literal::as_bytes))
             .ok()?;
-        Some(Self {
+        Some(Self::with_matcher(matcher, window))
+    }
+
+    fn with_matcher(matcher: AhoCorasick, window: Window) -> Self {
+        Self {
             matcher,
             window,
             remaining: ARTIFACT_REGEX_MAX_SEARCH_BYTES,
             candidates: 4096,
-        })
+        }
     }
 
     pub(super) fn find(

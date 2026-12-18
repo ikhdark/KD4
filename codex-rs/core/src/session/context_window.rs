@@ -1,3 +1,5 @@
+use super::AutoCompactWindowSnapshot;
+use super::BaseInstructions;
 use super::session::Session;
 use super::turn_context::TurnContext;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
@@ -127,5 +129,87 @@ async fn context_window_token_status_for_pressure(
         auto_compact_window_prefill_tokens,
         full_context_window_limit_reached,
         token_limit_reached,
+    }
+}
+
+impl Session {
+    pub(crate) async fn get_total_token_usage(&self) -> i64 {
+        let (history, base_instructions) = {
+            let state = self.state.lock().await;
+            (
+                state.history.clone(),
+                BaseInstructions {
+                    text: state.session_configuration.base_instructions.clone(),
+                },
+            )
+        };
+        history.get_total_token_usage(false, &base_instructions)
+    }
+
+    pub(crate) async fn get_context_tokens_for_turn(&self, turn: &TurnContext) -> i64 {
+        let history = self.state.lock().await.history.clone();
+        history.get_total_token_usage_for_modalities(
+            &turn.base_instructions,
+            &turn.model_info.input_modalities,
+        )
+    }
+
+    pub(crate) async fn projected_prompt_state(
+        &self,
+        turn: &TurnContext,
+        pending_user_boundary: bool,
+        body_after_prefix: bool,
+    ) -> (i64, Option<i64>, Option<AutoCompactWindowSnapshot>) {
+        let (history, window) = {
+            let state = self.state.lock().await;
+            (state.history.clone(), body_after_prefix.then(|| state.auto_compact_window_snapshot()))
+        };
+        let (active, committed) = history.projected_token_estimates(
+            &turn.base_instructions, &turn.model_info.input_modalities, pending_user_boundary,
+        );
+        (active, committed, window)
+    }
+
+    pub(crate) async fn auto_compact_window_snapshot(&self) -> AutoCompactWindowSnapshot {
+        let state = self.state.lock().await;
+        state.auto_compact_window_snapshot()
+    }
+
+    pub(crate) async fn estimated_tokens_after_last_model_generated_item(&self) -> i64 {
+        let state = self.state.lock().await;
+        state
+            .history
+            .estimated_tokens_after_last_model_generated_item()
+    }
+
+    pub(crate) async fn get_estimated_token_count(
+        &self,
+        turn_context: &TurnContext,
+    ) -> Option<i64> {
+        let history = self.state.lock().await.history.clone();
+        history.estimate_token_count(&turn_context.model_info.input_modalities, turn_context.base_instructions.as_ref())
+    }
+
+    pub(super) async fn set_auto_compact_window_estimated_prefill_for_scope(
+        &self,
+        turn_context: &TurnContext,
+        tokens: i64,
+    ) {
+        if !matches!(
+            turn_context.config.model_auto_compact_token_limit_scope,
+            AutoCompactTokenLimitScope::BodyAfterPrefix
+        ) {
+            return;
+        }
+
+        let mut state = self.state.lock().await;
+        state.set_auto_compact_window_estimated_prefill(tokens);
+    }
+
+    pub(crate) async fn current_window_id(&self) -> String {
+        let state = self.state.lock().await;
+        let thread_id = self.thread_id;
+        let window_number = state.auto_compact_window_number();
+        format!("{thread_id}:{window_number}")
     }
 }

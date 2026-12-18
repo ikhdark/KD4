@@ -56,6 +56,7 @@ pub use runtime::ExecuteRequest;
 pub use runtime::MAX_NESTED_COMMAND_OUTPUT_TOKENS;
 pub use runtime::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
 pub use runtime::MAX_TOOL_TIMEOUT_MS;
+pub use runtime::NESTED_TOOL_TIMEOUT_GRACE_MS;
 pub use runtime::OWNER_HELD_DECISION_YIELD_TIME_MS;
 pub use runtime::OWNER_HELD_STATE_CHANGE_YIELD_TIME_MS;
 pub use runtime::OutputLoss;
@@ -63,6 +64,7 @@ pub use runtime::ReceiptRecovery;
 pub use runtime::RuntimeResponse;
 pub use runtime::WaitOutcome;
 pub use runtime::WaitRequest;
+pub use runtime::tool_owned_timeout_with_grace;
 pub use session::CellId;
 pub use session::CodeModeSession;
 pub use session::CodeModeSessionDelegate;
@@ -82,17 +84,3 @@ pub const WAIT_TOOL_NAME: &str = "wait";
 
 /// Optional host capability for producer-attributed text response items.
 pub const OUTPUT_ATTRIBUTION_CAPABILITY: &str = "output-attribution-v1";
-
-/// Leave dispatch/transport time around a deadline owned by the invoked tool.
-pub const NESTED_TOOL_TIMEOUT_GRACE_MS: u64 = 15_000;
-
-pub fn tool_owned_timeout_with_grace(timeout_ms: u64) -> u64 {
-    let extended = timeout_ms.saturating_add(NESTED_TOOL_TIMEOUT_GRACE_MS);
-    if extended > MAX_TOOL_TIMEOUT_MS {
-        // The tool still enforces its deadline. Do not substitute an earlier
-        // wrapper cutoff when its wait exceeds the explicit wrapper option cap.
-        0
-    } else {
-        extended.max(DEFAULT_TOOL_TIMEOUT_MS)
-    }
-}

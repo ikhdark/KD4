@@ -1,9 +1,9 @@
 //! SQLite-backed state for rollout metadata.
 //!
-//! This crate owns the SQLite schema, migrations, and runtime APIs. The
-//! rollout-specific initialization, backfill orchestration, reconciliation,
-//! and filesystem fallback bridge lives in `codex-rollout::state_integration`
-//! so this crate does not depend on the rollout representation.
+//! This crate owns the SQLite schema, migrations, runtime APIs, and reduction
+//! of protocol rollout items into thread metadata. `codex-rollout::state_integration`
+//! owns JSONL-specific initialization, backfill orchestration, reconciliation,
+//! and filesystem fallback.
 
 const _: () = assert!(
     libsqlite3_sys::SQLITE_VERSION_NUMBER >= 3_051_003,
@@ -43,9 +43,7 @@ pub use bugs::BugFailureCategory;
 pub use bugs::BugStore;
 pub use extract::RolloutProviderAttribution;
 pub use extract::ThreadMetadataRolloutReducer;
-/// Low-level storage engine: useful for focused tests.
-///
-/// Most consumers should prefer [`StateRuntime`].
+/// Apply one protocol item in memory. Use [`StateRuntime`] for persistence.
 pub use extract::apply_rollout_item;
 pub use extract::apply_rollout_items;
 pub use extract::latest_rollout_recency_at;

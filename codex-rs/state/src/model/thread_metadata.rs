@@ -501,15 +501,3 @@ pub(crate) fn epoch_seconds_to_datetime(value: i64) -> Result<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp(value, 0)
         .ok_or_else(|| anyhow::anyhow!("invalid unix timestamp seconds: {value}"))
 }
-
-/// Statistics about a backfill operation.
-#[derive(Debug, Clone)]
-pub struct BackfillStats {
-    /// The number of rollout files scanned.
-    pub scanned: usize,
-    /// The number of rows upserted successfully.
-    pub upserted: usize,
-    /// The number of rows that failed to upsert.
-    pub failed: usize,
-}
-

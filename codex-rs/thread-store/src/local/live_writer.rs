@@ -12,7 +12,7 @@ use tracing::warn;
 
 use super::LocalThreadStore;
 use super::create_thread;
-use super::update_thread_metadata::recover_git_compatibility_before_write;
+use super::git_compatibility::recover_git_compatibility_before_write;
 use crate::CreateThreadParams;
 use crate::ReadThreadParams;
 use crate::ResumeThreadParams;

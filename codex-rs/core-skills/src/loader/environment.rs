@@ -11,9 +11,6 @@ use crate::model::SkillDependencies;
 use crate::model::SkillPolicy;
 
 use super::MAX_QUALIFIED_NAME_LEN;
-use super::ParsedSkillFrontmatter;
-use super::SkillMetadataFile;
-use super::parse_optional_metadata;
 use super::discovery::DirectorySymlinkPolicy;
 use super::discovery::DiscoveredSkill;
 use super::discovery::HiddenDirectoryPolicy;
@@ -22,11 +19,14 @@ use super::discovery::SkillDiscoveryOptions;
 use super::discovery::SkillMetadataDiscovery;
 use super::discovery::discover_skills;
 use super::namespace::SkillNamespaceResolver;
-use super::parse_skill_frontmatter_metadata_inner;
-use super::resolve_dependencies;
-use super::resolve_policy;
-use super::sanitize_single_line;
-use super::validate_len;
+use super::parse::ParsedSkillFrontmatter;
+use super::parse::SkillMetadataFile;
+use super::parse::parse_optional_metadata;
+use super::parse::parse_skill_frontmatter_metadata_inner;
+use super::parse::resolve_dependencies;
+use super::parse::resolve_policy;
+use super::parse::sanitize_single_line;
+use super::parse::validate_len;
 
 struct ParsedEnvironmentSkill {
     path_to_skills_md: PathUri,
@@ -240,7 +240,7 @@ async fn read_skill_contents(
     skill_path: &PathUri,
     sandbox: Option<&FileSystemSandboxContext>,
 ) -> Result<String, String> {
-    super::read_skill_frontmatter(file_system, skill_path, sandbox)
+    super::parse::read_skill_frontmatter(file_system, skill_path, sandbox)
         .await.map_err(|err| format!("failed to read file: {err}"))
 }
 

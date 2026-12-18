@@ -20,7 +20,8 @@ codex-utils-template = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
+# Keep Cargo updates on KD4's patched Hyper rather than a newer registry copy.
+hyper = { version = "=1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 os_info = { workspace = true }
 rand = { workspace = true }

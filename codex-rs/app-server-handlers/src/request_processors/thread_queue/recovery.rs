@@ -1,0 +1,296 @@
+use super::AcceptedSubmission;
+use super::MAX_ACCEPTED_SUBMISSIONS;
+use super::Queue;
+use super::QueueAttemptError;
+use super::QueuePauseSnapshot;
+use super::ThreadQueueRequestProcessor;
+use super::queue_error;
+use super::storage::QueueAdmission;
+use codex_app_server_protocol_projection::ThreadHistoryBuilder;
+use crate::request_processors::AgentStatus;
+use crate::request_processors::EventMsg;
+use crate::request_processors::JSONRPCErrorError;
+use crate::request_processors::Result;
+use crate::request_processors::RolloutItem;
+use crate::request_processors::ThreadId;
+use crate::request_processors::ThreadStore;
+use crate::request_processors::internal_error;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingInputOutcome {
+    NotRecorded,
+    Recorded,
+    RolledBack,
+}
+
+impl ThreadQueueRequestProcessor {
+    // The queue lock is still held. The previous holder either settled its
+    // owned steer or exited; only a durable core steer receipt transfers custody.
+    pub(super) async fn recover_steer(&self, id: ThreadId, queue: &mut Queue) -> Result<(), QueueAttemptError> {
+        let Some(pending) = &queue.pending_steer else {
+            return Ok(());
+        };
+        let accepted = self
+            .db()?
+            .input_receipt(id, "steer", &pending.turn_id, &pending.client_user_message_id)
+            .await
+            .map_err(QueueAttemptError::database)?
+            .is_some();
+        self.settle_steer(id, queue, accepted).await
+    }
+
+    pub(super) async fn settle_steer(
+        &self,
+        id: ThreadId,
+        queue: &mut Queue,
+        accepted: bool,
+    ) -> Result<(), QueueAttemptError> {
+        let Some(pending) = queue.pending_steer.take() else {
+            return Ok(());
+        };
+        if accepted
+            && let Some(index) = queue
+                .submissions
+                .iter()
+                .position(|item| item.id == pending.submission_id)
+        {
+            queue.accepted.push(
+                AcceptedSubmission::from_submission(&queue.submissions.remove(index), pending.turn_id, true)
+                    .map_err(queue_error)?,
+            );
+            if queue.accepted.len() > MAX_ACCEPTED_SUBMISSIONS {
+                queue.accepted.remove(0);
+            }
+        }
+        self.save(id, queue).await?;
+        if accepted {
+            self.remove_origin(id, &pending.submission_id);
+        }
+        let processor = self.clone();
+        let revision = queue.revision;
+        let publication = self.publication(id);
+        self.background_tasks.spawn(async move {
+            processor.changed(id, revision, publication).await;
+        });
+        Ok(())
+    }
+
+    pub(super) async fn recover(&self, id: ThreadId, queue: &mut Queue) -> Result<(), QueueAttemptError> {
+        self.recover_steer(id, queue).await?;
+        let refused = self.origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refused_starts.get(&id).cloned();
+        if let Some(refused) = refused {
+            if queue.pending_start.as_ref().is_some_and(|pending| {
+                pending.turn_id == refused.turn_id && pending.submission_id == refused.submission_id
+            }) {
+                queue.pending_start = None;
+                queue.paused = refused.paused_before_claim;
+                if let Some(observation) = queue.task_observations.get_mut(&refused.submission_id) {
+                    observation.execution_started_at_unix_ms = refused.execution_started_before_claim;
+                }
+                self.save(id, queue).await?;
+                self.publish_recovery(id, queue.revision);
+            }
+            self.origins
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refused_starts.remove(&id);
+        }
+        let Some(pending) = &queue.pending_start else {
+            return Ok(());
+        };
+        let thread = self.thread_manager.get_thread(id).await.ok();
+        let live_receipt = match &thread {
+            Some(thread) => thread.durable_input_recorded(&pending.turn_id).await.map_err(QueueAttemptError::history)?,
+            None => None,
+        };
+        let outcome = if let Some(recorded) = live_receipt {
+            if recorded {
+                PendingInputOutcome::Recorded
+            } else {
+                PendingInputOutcome::NotRecorded
+            }
+        } else {
+            if let Some(thread) = &thread {
+                thread.flush_rollout().await.map_err(QueueAttemptError::io)?;
+            }
+            let history = self
+                .thread_store
+                .read_thread(codex_thread_store::ReadThreadParams {
+                    thread_id: id,
+                    include_archived: false,
+                    include_history: true,
+                })
+                .await
+                .map_err(QueueAttemptError::history)?;
+            let history = history.history.ok_or_else(|| {
+                internal_error("thread store did not return history for pending queue recovery")
+            })?;
+            // An incomplete history cannot prove either absence or ownership:
+            // an omitted input or rollback can change either conclusion.
+            // Keep the pending claim and let a later recovery re-read the store.
+            let turn_id = pending.turn_id.clone();
+            self.queue_codec(move || {
+                codex_rollout::ensure_rollout_source_integrity(&history.items)?;
+                Ok::<_, std::io::Error>(pending_input_outcome(&history.items, &turn_id))
+            })
+            .await?
+            .map_err(queue_error)?
+        };
+        // Accepted input belongs to history even while the turn is running.
+        // Without that evidence, worker installation is not enough to release
+        // custody: it may still be starting or recording the prompt.
+        if outcome == PendingInputOutcome::NotRecorded {
+            let live = self.thread_state_manager.thread_state(id).await;
+            if live.lock().await.in_progress_turn_id() == Some(pending.turn_id.as_str()) {
+                return Ok(());
+            }
+            if let Some(thread) = &thread
+                && matches!(thread.agent_status().await, AgentStatus::Running)
+            {
+                return Ok(());
+            }
+        }
+        let origin_present = self.origin(id, &pending.submission_id).is_some();
+        let pending = queue.pending_start.take().ok_or_else(|| {
+            internal_error("pending thread queue start disappeared during recovery")
+        })?;
+        if outcome != PendingInputOutcome::NotRecorded
+            && let Some(index) = queue
+                .submissions
+                .iter()
+                .position(|item| item.id == pending.submission_id)
+        {
+            let submission = queue.submissions.remove(index);
+            if outcome == PendingInputOutcome::RolledBack {
+                queue.retire_rolled_back_submission(&submission, pending.turn_id);
+            } else {
+                queue.accepted.push(
+                    AcceptedSubmission::from_submission(&submission, pending.turn_id, false)
+                        .map_err(queue_error)?,
+                );
+                if queue.accepted.len() > MAX_ACCEPTED_SUBMISSIONS {
+                    queue.accepted.remove(0);
+                }
+            }
+        }
+        // Never silently replay a rolled-back or unaccepted start, or resume
+        // after process death.
+        queue.paused |= outcome != PendingInputOutcome::Recorded || !origin_present;
+        self.save(id, queue).await?;
+        if outcome != PendingInputOutcome::NotRecorded {
+            self.remove_origin(id, &pending.submission_id);
+        }
+        self.publish_recovery(id, queue.revision);
+        Ok(())
+    }
+
+    pub(super) fn publish_recovery(&self, id: ThreadId, revision: u64) {
+        let processor = self.clone();
+        let publication = self.publication(id);
+        // Publication is owned independently of the request and never extends
+        // the file-lock critical section with a transport wait. A later
+        // revision can overtake it; changed() coalesces that stale invalidation.
+        self.background_tasks.spawn(async move {
+            processor.changed(id, revision, publication).await;
+        });
+    }
+
+    pub(super) async fn recover_owned(&self, id: ThreadId) -> Result<(), QueueAttemptError> {
+        let _admission = self.lock_for_queue(id).await?;
+        let mut queue = self.load(id).await?;
+        self.recover(id, &mut queue).await
+    }
+
+    pub(super) async fn mutate_locked<R>(
+        &self,
+        id: ThreadId,
+        admission: QueueAdmission,
+        mutation: impl FnOnce(&mut Queue) -> Result<(R, bool), JSONRPCErrorError>,
+    ) -> Result<(R, Option<u64>), JSONRPCErrorError> {
+        self.mutate_locked_with_pause_snapshot(id, admission, None, mutation)
+            .await
+    }
+
+    pub(super) async fn mutate_locked_with_pause_snapshot<R>(
+        &self,
+        id: ThreadId,
+        admission: QueueAdmission,
+        snapshot: Option<QueuePauseSnapshot>,
+        mutation: impl FnOnce(&mut Queue) -> Result<(R, bool), JSONRPCErrorError>,
+    ) -> Result<(R, Option<u64>), JSONRPCErrorError> {
+        let (guard, publication) = admission;
+        let mut queue = self.load_with_pause_snapshot(id, snapshot).await?;
+        self.recover(id, &mut queue).await?;
+        let (result, changed) = mutation(&mut queue)?;
+        if changed {
+            self.save(id, &mut queue).await?;
+        }
+        drop(guard);
+        if changed {
+            self.changed(id, queue.revision, publication).await;
+        }
+        Ok((result, changed.then_some(queue.revision)))
+    }
+}
+
+fn pending_input_outcome(items: &[RolloutItem], turn_id: &str) -> PendingInputOutcome {
+    use codex_protocol::items::TurnItem;
+
+    if !items.iter().any(|item| {
+        matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)))
+    }) {
+        return if pending_input_recorded(items, turn_id) {
+            PendingInputOutcome::Recorded
+        } else {
+            PendingInputOutcome::NotRecorded
+        };
+    }
+
+    // Use the history reducer's exact suffix removal, including raw user
+    // boundaries, instead of counting lifecycle events. Removal alone is
+    // not evidence the pending input was recorded.
+    let mut history = ThreadHistoryBuilder::new();
+    let mut outcome = PendingInputOutcome::NotRecorded;
+    let mut removed_owner = false;
+    for item in items {
+        match item {
+            RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)) => {
+                let changes = history.handle_rollout_item_with_changes(item);
+                if changes.removed_turn_ids.iter().any(|id| id == turn_id) {
+                    removed_owner = true;
+                    if outcome == PendingInputOutcome::Recorded {
+                        outcome = PendingInputOutcome::RolledBack;
+                    }
+                }
+            }
+            RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                if event.turn_id == turn_id && matches!(&event.item, TurnItem::UserMessage(_)) =>
+            {
+                // An exact scoped completion is proof without a lifecycle
+                // marker, except when the owner is known to have been removed.
+                // A late scoped event cannot recreate that owner.
+                if !removed_owner || history.contains_turn(turn_id) {
+                    outcome = PendingInputOutcome::Recorded;
+                }
+                history.handle_rollout_item(item);
+            }
+            _ => history.handle_rollout_item(item),
+        }
+    }
+    outcome
+}
+
+// A TurnStarted record alone says nothing about recoverable input ownership.
+fn pending_input_recorded(items: &[RolloutItem], turn_id: &str) -> bool {
+    items.iter().any(|item| {
+        matches!(
+            item,
+            RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                if event.turn_id == turn_id
+                    && matches!(&event.item, codex_protocol::items::TurnItem::UserMessage(_))
+        )
+    })
+}

@@ -1,27 +1,22 @@
+use crate::handle_info::file_identity;
+use crate::handle_info::file_information;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::path::Prefix;
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
-use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
-use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
 fn invalid_output(reason: &'static str) -> io::Error {
@@ -162,48 +157,4 @@ fn verify_output_path(file: &File, path: &Path) -> io::Result<()> {
         return Err(invalid_output("output path was replaced"));
     }
     Ok(())
-}
-
-fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: the file owns the handle and a successful call initializes info.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr()) }
-        == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call above succeeded.
-    Ok(unsafe { info.assume_init() })
-}
-
-/// Full 128-bit file ID (ReFS needs it). Filesystems without FileIdInfo, such
-/// as FAT, fall back to the 64-bit index; an all-zero ID cannot identify a file.
-pub fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
-    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
-    // SAFETY: the open handle is valid and FileIdInfo fills this exact structure on success.
-    let success = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle() as HANDLE,
-            FileIdInfo,
-            info.as_mut_ptr().cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    let (volume, id) = if success != 0 {
-        // SAFETY: the call above succeeded.
-        let info = unsafe { info.assume_init() };
-        (info.VolumeSerialNumber, info.FileId.Identifier)
-    } else {
-        let info = file_information(file)?;
-        let mut id = [0u8; 16];
-        id[..4].copy_from_slice(&info.nFileIndexLow.to_le_bytes());
-        id[4..8].copy_from_slice(&info.nFileIndexHigh.to_le_bytes());
-        (u64::from(info.dwVolumeSerialNumber), id)
-    };
-    if id == [0; 16] {
-        return Err(invalid_output(
-            "filesystem did not provide an output file ID",
-        ));
-    }
-    Ok((volume, id))
 }

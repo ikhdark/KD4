@@ -1,0 +1,185 @@
+use super::ClientTracker;
+use crate::transport::remote_control::protocol::ClientId;
+use crate::transport::remote_control::protocol::PongStatus;
+use crate::transport::remote_control::protocol::ServerEvent;
+use crate::transport::remote_control::protocol::StreamId;
+use crate::outgoing_message::ConnectionId;
+use crate::outgoing_message::QueuedOutgoingMessage;
+use crate::transport::remote_control::QueuedServerEnvelope;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::sync::watch;
+use tokio::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const UNKNOWN_PONG_REPLAY_TTL: Duration = Duration::from_secs(30);
+/// Most unacknowledged data envelopes one stream may have in flight. With one,
+/// every message waited a relay round trip for the previous ACK and a busy
+/// session outran its phone. The window starts at one and widens by one per
+/// acknowledged envelope, so a stream that never acknowledges still holds a
+/// single shared replay slot.
+const REMOTE_CONTROL_STREAM_REPLAY_WINDOW: usize = 8;
+
+#[derive(Clone)]
+pub(super) struct OutboundLane {
+    sender: mpsc::Sender<QueuedServerEnvelope>,
+    slots: Arc<tokio::sync::Semaphore>,
+    bytes: Arc<tokio::sync::Semaphore>,
+}
+
+impl OutboundLane {
+    pub(super) fn new(sender: mpsc::Sender<QueuedServerEnvelope>, bytes: usize) -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(sender.max_capacity())),
+            bytes: Arc::new(tokio::sync::Semaphore::new(bytes)),
+            sender,
+        }
+    }
+
+    async fn acquire_credit(
+        &self, stream: tokio::sync::OwnedSemaphorePermit, cost: u32,
+    ) -> Option<Arc<super::super::ReplayCredit>> {
+        let bytes = Arc::clone(&self.bytes).acquire_many_owned(cost).await.ok()?;
+        let global = Arc::clone(&self.slots).acquire_owned().await.ok()?;
+        Some(Arc::new(super::super::ReplayCredit {
+            _stream: Some(stream),
+            _global: global,
+            _bytes: bytes,
+            attempted_frames: std::sync::atomic::AtomicUsize::new(0),
+        }))
+    }
+}
+
+impl ClientTracker {
+    pub(super) fn send_unknown(&mut self, client_id: ClientId, stream_id: StreamId) {
+        // Unknown heartbeats are best effort. Waiting here would prevent the
+        // reader from handling ACKs that free outbound capacity.
+        let Some(cost) = super::super::status_replay_byte_cost(&client_id, &stream_id) else { return };
+        let Ok(unknown) = Arc::clone(&self.unknown_replay).try_acquire_owned() else { return };
+        let Ok(slot) = Arc::clone(&self.data_lane.slots).try_acquire_owned() else { return };
+        let Ok(bytes) = Arc::clone(&self.data_lane.bytes).try_acquire_many_owned(cost) else { return };
+        let expired = self.shutdown_token.child_token();
+        if self.data_lane.sender.try_send(QueuedServerEnvelope {
+            event: ServerEvent::Pong {
+                status: PongStatus::Unknown,
+            },
+            prepared: None,
+            message_observation_id: None,
+            client_id,
+            stream_id,
+            write_complete_tx: None,
+            delivery_failure: Some(expired.clone()),
+            replay_credit: Arc::new(super::super::ReplayCredit {
+                _stream: Some(unknown),
+                _global: slot,
+                _bytes: bytes,
+                attempted_frames: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        }).is_ok() {
+            let retired = self.replay_retired_tx.clone();
+            self.unknown_expiry = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                tokio::time::sleep(UNKNOWN_PONG_REPLAY_TTL).await;
+                expired.cancel();
+                retired.send_modify(|()| {});
+            })));
+        }
+    }
+
+    pub(super) async fn run_client_outbound(
+        client_id: ClientId,
+        stream_id: StreamId,
+        connection_id: ConnectionId,
+        (data_lane, status_lane): (OutboundLane, OutboundLane),
+        mut writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
+        mut status_rx: watch::Receiver<PongStatus>,
+        (disconnect_token, replay_retired_tx): (CancellationToken, watch::Sender<()>),
+    ) -> (ClientId, StreamId, ConnectionId) {
+        // Preserve a bounded replay window per stream. A data envelope
+        // waiting for global capacity must not prevent polling the status slot.
+        let data = async {
+            let stream_slot = Arc::new(tokio::sync::Semaphore::new(1));
+            let mut window = 1;
+            loop {
+                // While the stream lives only an ACK returns a permit, so having
+                // had to wait for one is the evidence that widens the window.
+                let awaited_ack = stream_slot.available_permits() == 0;
+                let Ok(permit) = Arc::clone(&stream_slot).acquire_owned().await else { break };
+                if awaited_ack && window < REMOTE_CONTROL_STREAM_REPLAY_WINDOW {
+                    stream_slot.add_permits(1);
+                    window += 1;
+                }
+                let Some(mut queued_message) = writer_rx.recv().await else { break };
+                if queued_message.encoded_json.is_none()
+                    && queued_message.prepare_stdio_json(16 * 1024).is_err()
+                {
+                    break;
+                }
+                let Some(encoded) = queued_message.encoded_json.take() else { break };
+                let bytes = encoded.streamed_len.unwrap_or(encoded.bytes.len());
+                let prepared = super::super::segment::PreparedServerMessage {
+                    len: bytes,
+                    bytes: encoded.streamed_len.is_none().then_some(encoded.bytes),
+                };
+                // Upstream staging retains its separate delivery credit until
+                // this transfer to replay custody is complete.
+                let _delivery_credit = encoded.delivery_credit;
+                let message_observation_id = queued_message.remote_observation_id;
+                if let Some(observation) = super::super::delivery_observation::DeliveryObservation::new(&client_id, &stream_id, 0, None) {
+                    let mut facts = super::super::delivery_observation::response_observation(&queued_message.message);
+                    facts["connection_id"] = connection_id.0.into();
+                    facts["message_observation_id"] = serde_json::json!(message_observation_id);
+                    facts["bytes"] = serde_json::json!(bytes);
+                    observation.record("mobile_response_dequeued", facts);
+                }
+                let Some(cost) = super::super::replay_byte_cost(bytes, &client_id, &stream_id) else {
+                    disconnect_token.cancel();
+                    break;
+                };
+                let Some(replay_credit) = data_lane.acquire_credit(permit, cost).await else { break };
+                if data_lane.sender.send(QueuedServerEnvelope {
+                    event: ServerEvent::ServerMessage { message: Box::new(queued_message.message) },
+                    prepared: Some(prepared),
+                    message_observation_id,
+                    client_id: client_id.clone(),
+                    stream_id: stream_id.clone(),
+                    write_complete_tx: queued_message.write_complete_tx,
+                    delivery_failure: Some(disconnect_token.clone()),
+                    replay_credit,
+                }).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let status = async {
+            let stream_slot = Arc::new(tokio::sync::Semaphore::new(1));
+            while let Ok(permit) = Arc::clone(&stream_slot).acquire_owned().await {
+                if status_rx.changed().await.is_err() { break; }
+                let status = status_rx.borrow_and_update().clone();
+                let Some(cost) = super::super::status_replay_byte_cost(&client_id, &stream_id) else { continue };
+                let Some(replay_credit) = status_lane.acquire_credit(permit, cost).await else { break };
+                if status_lane.sender.send(QueuedServerEnvelope {
+                    event: ServerEvent::Pong { status },
+                    prepared: None,
+                    message_observation_id: None,
+                    client_id: client_id.clone(),
+                    stream_id: stream_id.clone(),
+                    write_complete_tx: None,
+                    delivery_failure: Some(disconnect_token.clone()),
+                    replay_credit,
+                }).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = disconnect_token.cancelled() => {}
+            _ = status => {}
+            _ = data => {}
+        }
+        // The app-server and encoder may cancel the token directly without
+        // going through close_client. Wake replay cleanup in that case too.
+        replay_retired_tx.send_replace(());
+        (client_id, stream_id, connection_id)
+    }
+}

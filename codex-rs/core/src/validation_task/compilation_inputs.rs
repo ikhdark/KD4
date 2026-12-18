@@ -1,0 +1,177 @@
+//! Input selection, fingerprints and bounded module-link cache for compilation reuse.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::file_dependency::DependencyState;
+use crate::file_dependency::file_dependency_state;
+
+/// Reobserve only named compilation inputs; never enumerate the repository.
+/// Unavailable/oversized/concurrently changed files provide no change proof.
+pub(super) fn compilation_input_fingerprints(paths: Vec<PathBuf>) -> BTreeMap<PathBuf, String> {
+    let mut result = BTreeMap::new();
+    let mut remaining = 16 * 1024 * 1024u64;
+    for path in paths.into_iter().take(256) {
+        let limit = remaining.min(8 * 1024 * 1024);
+        let state = match File::open(&path) {
+            Ok(file) => file_dependency_state(file, Some(limit), Some(&mut remaining)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(DependencyState::Missing),
+            Err(_) => None,
+        };
+        let fingerprint = match state {
+            Some(DependencyState::Missing) => "missing".to_owned(),
+            Some(DependencyState::File { digest, .. }) => hex::encode(digest),
+            _ => continue,
+        };
+        result.insert(path, fingerprint);
+    }
+    result
+}
+
+/// Follow only selected Cargo manifests and declared Rust module links. This
+/// names inputs before the first compilation, including missing generated
+/// modules, so external repairs need neither an apply_patch receipt nor a
+/// repository-wide traversal. The existing source parser owns module syntax.
+pub(super) fn compilation_rust_inputs(
+    manifests: Vec<PathBuf>, roots: Vec<PathBuf>,
+) -> Option<(Vec<PathBuf>, BTreeMap<PathBuf, String>)> {
+    const MAX_INPUTS: usize = 16_384;
+    const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_DISCOVERY_TIME: Duration = Duration::from_secs(10);
+    let deadline = Instant::now() + MAX_DISCOVERY_TIME;
+    let mut paths_left = MAX_INPUTS;
+    let mut path_bytes_left = MAX_PATH_BYTES;
+    let mut read_bytes_left = 128 * 1024 * 1024u64;
+    let mut enqueue = |pending: &mut std::collections::VecDeque<_>, path: PathBuf, crate_root| {
+        paths_left = paths_left.checked_sub(1)?;
+        path_bytes_left = path_bytes_left.checked_sub(path.as_os_str().len())?;
+        pending.push_back((path, crate_root));
+        Some(())
+    };
+    let mut pending = std::collections::VecDeque::new();
+    for path in roots {
+        enqueue(&mut pending, path, true)?;
+    }
+    for path in manifests {
+        enqueue(&mut pending, path, false)?;
+    }
+    let mut named = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
+    let mut fingerprints = BTreeMap::new();
+    while let Some((path, crate_root)) = pending.pop_front() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let Ok(path) = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(path) else { continue; };
+        let path = path.to_path_buf();
+        if !named.insert(path.clone()) { continue; }
+        let bytes = match File::open(&path) {
+            Ok(mut file) => {
+                let before = file.metadata().ok();
+                let mut bytes = Vec::new();
+                let allowance = (MAX_FILE_BYTES + 1).min(read_bytes_left);
+                if allowance == 0 {
+                    return None;
+                }
+                let mut limited = (&mut file).take(allowance);
+                let read = limited.read_to_end(&mut bytes);
+                read_bytes_left -= allowance - limited.limit();
+                if read_bytes_left == 0 {
+                    return None;
+                }
+                if read.is_err() || bytes.len() as u64 > MAX_FILE_BYTES { continue; }
+                let after = file.metadata().ok();
+                if before.as_ref().map(|value| (value.len(), value.modified().ok()))
+                    != after.as_ref().map(|value| (value.len(), value.modified().ok())) { continue; }
+                bytes
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                fingerprints.insert(path, "missing".into());
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        fingerprints.insert(path.clone(), hex::encode(digest));
+        if path.extension().is_some_and(|extension| extension == "rs")
+            && expanded.insert(dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()))
+            && let Ok(source) = std::str::from_utf8(&bytes) {
+            for dependency in cached_compilation_module_paths(&path, source, digest, crate_root, deadline)? {
+                enqueue(&mut pending, dependency, false)?;
+            }
+        }
+    }
+    // An expired traversal cannot publish partial fingerprints as repair or
+    // reuse proof; only a returned observation reaches the validation owner.
+    (Instant::now() < deadline).then(|| (named.into_iter().collect(), fingerprints))
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct CompilationModuleKey {
+    path: PathBuf,
+    digest: [u8; 32],
+    crate_root: bool,
+}
+
+struct CompilationModuleEntry {
+    paths: Vec<PathBuf>,
+    bytes: usize,
+}
+
+struct CompilationModuleCache {
+    entries: lru::LruCache<CompilationModuleKey, CompilationModuleEntry>,
+    bytes: usize,
+}
+
+// Only compact derived module links are retained, never source bytes, input
+// fingerprints or compilation results. Binary-local lifetime versions the parser.
+const COMPILATION_MODULE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const COMPILATION_MODULE_CACHE_ENTRIES: usize = 4096;
+static COMPILATION_MODULES: std::sync::LazyLock<StdMutex<CompilationModuleCache>> =
+    std::sync::LazyLock::new(|| StdMutex::new(CompilationModuleCache {
+        entries: lru::LruCache::unbounded(), bytes: 0,
+    }));
+
+fn cached_compilation_module_paths(
+    path: &Path, source: &str, digest: [u8; 32], crate_root: bool, deadline: Instant,
+) -> Option<Vec<PathBuf>> {
+    let key = CompilationModuleKey { path: path.to_owned(), digest, crate_root };
+    if let Some(paths) = COMPILATION_MODULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries.get(&key).map(|entry| entry.paths.clone())
+    {
+        return Some(paths);
+    }
+    // Fresh reads/hashes remain with the graph owner. Neither parsing nor graph
+    // traversal holds the cache lock; concurrent cold misses may parse twice.
+    let parsed = codex_tool_artifacts::source::code_sections::compilation_module_paths(
+        path, source, crate_root, deadline.min(Instant::now() + Duration::from_secs(2)),
+    )?;
+    let complete = parsed.syntax_complete && parsed.discovery_complete;
+    let paths = parsed.paths;
+    let bytes = std::mem::size_of::<CompilationModuleKey>()
+        .saturating_add(std::mem::size_of::<CompilationModuleEntry>())
+        .saturating_add(key.path.capacity().saturating_mul(2))
+        .saturating_add(paths.capacity().saturating_mul(std::mem::size_of::<PathBuf>()))
+        .saturating_add(paths.iter().map(|path| path.capacity().saturating_mul(2)).sum::<usize>());
+    // Failed, timed-out and recovered parses never become complete warm hits.
+    if complete && bytes <= COMPILATION_MODULE_CACHE_BYTES {
+        let mut cache = COMPILATION_MODULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !cache.entries.contains(&key) {
+            while cache.entries.len() >= COMPILATION_MODULE_CACHE_ENTRIES
+                || cache.bytes.saturating_add(bytes) > COMPILATION_MODULE_CACHE_BYTES
+            {
+                let Some((_, entry)) = cache.entries.pop_lru() else { break; };
+                cache.bytes = cache.bytes.saturating_sub(entry.bytes);
+            }
+            cache.bytes += bytes;
+            cache.entries.put(key, CompilationModuleEntry { paths: paths.clone(), bytes });
+        }
+    }
+    Some(paths)
+}

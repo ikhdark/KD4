@@ -1,3 +1,6 @@
+mod delivery;
+
+use self::delivery::StdioDelivery;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::OutgoingWriteReceipt;
@@ -5,21 +8,18 @@ use codex_app_server_protocol_types::ExperimentalApi;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::JSONRPCRequest;
-use codex_app_server_protocol_types::OverloadReason;
-use codex_app_server_protocol_types::RequestId;
-use codex_app_server_protocol_types::overloaded_error;
-use codex_app_server_transport::OutgoingError;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::RwLock;
-use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+
+// Keep delivery warnings on the router's original tracing target.
+const TRANSPORT_TARGET: &str = module_path!();
 
 pub use codex_app_server_transport::AppServerTransport;
 pub(crate) use codex_app_server_transport::CHANNEL_CAPACITY;
@@ -234,234 +234,6 @@ impl StdioOutboundDrain {
     }
 }
 
-struct StdioStagedMessage {
-    message: QueuedOutgoingMessage,
-    credit: tokio::sync::OwnedSemaphorePermit,
-    single_frame: bool,
-}
-
-struct StdioDelivery {
-    sender: mpsc::Sender<Arc<Mutex<Option<StdioStagedMessage>>>>,
-    tail: Weak<Mutex<Option<StdioStagedMessage>>>,
-    bytes: Arc<tokio::sync::Semaphore>,
-    single_frame_reserve: Arc<tokio::sync::Semaphore>,
-}
-
-const STDIO_DELIVERY_BYTES: usize = 16 * 1024 * 1024;
-const STDIO_COALESCED_TEXT_BYTES: usize = 64 * 1024;
-// Account for each handoff node as well as its payload. A small-message burst
-// must not retire the entire stdio session at 128 frames while bytes are free.
-const STDIO_STAGED_MESSAGE_BYTES: usize = 1024;
-const REMOTE_PREPARED_JSON_BYTES: usize = 16 * 1024;
-
-impl StdioDelivery {
-    fn try_reserve_remote_response(
-        &self,
-        remote_preview: bool,
-        message: &OutgoingMessage,
-        error: tokio::sync::TryAcquireError,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        if remote_preview
-            && matches!(error, tokio::sync::TryAcquireError::NoPermits)
-            && matches!(message, OutgoingMessage::Response(_))
-        {
-            // A response burst may use the existing one-frame allowance,
-            // but never alongside an oversized frame. Keep the exact value
-            // in the same FIFO; real pressure can still retire this client.
-            Arc::clone(&self.single_frame_reserve).try_acquire_owned().ok()
-        } else {
-            None
-        }
-    }
-
-    fn try_send(
-        &mut self,
-        connection_id: ConnectionId,
-        is_stdio: bool,
-        remote_preview: bool,
-        mut message: QueuedOutgoingMessage,
-    ) -> bool {
-        // Charge typed payload before staging, not after dequeue. Legal large
-        // frames use a separate single-frame allowance through physical flush;
-        // ordinary following frames still have their bounded byte budget.
-        let mut size = codex_app_server_transport::serialized_request_bytes_up_to(
-            &message.message, STDIO_DELIVERY_BYTES,
-        );
-        let oversized_credit = if size > STDIO_DELIVERY_BYTES {
-            match Arc::clone(&self.single_frame_reserve).try_acquire_owned() {
-                Ok(credit) => Some(credit),
-                Err(error) => {
-                    warn_stdio_rejected_frame(
-                        connection_id, &message.message, size, "oversized_frame_credit",
-                    );
-                    let OutgoingMessage::Response(response) = message.message else {
-                        return false;
-                    };
-                    if !is_stdio
-                        || !matches!(error, tokio::sync::TryAcquireError::NoPermits)
-                        || !response.retryable_history_page
-                        || message.write_complete_tx.is_some()
-                    {
-                        return false;
-                    }
-                    // Keep the admitted frame and its physical-flush credit.
-                    // Discard only the unadmitted read-only value; the caller
-                    // gets an ordinary, same-ID retryable error in wire order.
-                    message = QueuedOutgoingMessage::new(OutgoingMessage::Error(OutgoingError {
-                        id: response.id,
-                        error: overloaded_error(
-                            OverloadReason::TransportEgress,
-                            "Another large response is being delivered; retry the history page.",
-                        ),
-                    }));
-                    size = codex_app_server_transport::serialized_request_bytes_up_to(
-                        &message.message, STDIO_DELIVERY_BYTES,
-                    );
-                    // Even the error is bounded; a client ID can be large.
-                    if size > STDIO_DELIVERY_BYTES {
-                        return false;
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let (mut credit, mut single_frame) = if let Some(credit) = oversized_credit {
-            (credit, true)
-        } else {
-            match Arc::clone(&self.bytes).try_acquire_many_owned(size.max(1) as u32) {
-                Ok(credit) => (credit, false),
-                Err(error) => {
-                    let Some(credit) =
-                        self.try_reserve_remote_response(remote_preview, &message.message, error)
-                    else {
-                        warn_stdio_rejected_frame(
-                            connection_id, &message.message, size, "payload_byte_credit",
-                        );
-                        return false;
-                    };
-                    (credit, true)
-                }
-            }
-        };
-        // mpsc does not expose a mutable queued tail. The handoff node permits
-        // adjacent text to append only until the existing consumer takes it.
-        // No lock survives encoding, a capacity wait or a physical write.
-        if let Some(tail) = self.tail.upgrade() {
-            let Ok(mut queued) = tail.lock() else { return false; };
-            if let Some(queued) = queued.as_mut()
-                && !single_frame && !queued.single_frame
-                && coalesce_stdio_text(&mut queued.message, &message, remote_preview)
-            {
-                queued.credit.merge(credit);
-                return true;
-            }
-        }
-        // Coalesced fragments share their existing node; charge this minimum
-        // only for a new node, retaining the physical-flush credit lifetime.
-        if !single_frame && size < STDIO_STAGED_MESSAGE_BYTES {
-            match Arc::clone(&self.bytes).try_acquire_many_owned(
-                (STDIO_STAGED_MESSAGE_BYTES - size.max(1)) as u32,
-            ) {
-                Ok(overhead) => credit.merge(overhead),
-                Err(error) => {
-                    let Some(reserve) =
-                        self.try_reserve_remote_response(remote_preview, &message.message, error)
-                    else {
-                        warn_stdio_rejected_frame(
-                            connection_id, &message.message, size, "node_byte_credit",
-                        );
-                        return false;
-                    };
-                    credit = reserve;
-                    single_frame = true;
-                }
-            }
-        }
-        let Ok(slot) = self.sender.try_reserve() else {
-            return false;
-        };
-        if remote_preview {
-            codex_app_server_transport::observe_remote_response(
-                "mobile_response_staging_admitted", connection_id.0, &message.message,
-            );
-        }
-        let queued = Arc::new(Mutex::new(Some(StdioStagedMessage { message, credit, single_frame })));
-        slot.send(Arc::clone(&queued));
-        self.tail = Arc::downgrade(&queued);
-        true
-    }
-}
-
-fn warn_stdio_rejected_frame(
-    connection_id: ConnectionId,
-    message: &OutgoingMessage,
-    size_probe: usize,
-    reason: &'static str,
-) {
-    let (message_kind, request_id) = match message {
-        OutgoingMessage::Response(response) => ("response", Some(&response.id)),
-        OutgoingMessage::Error(error) => ("error", Some(&error.id)),
-        OutgoingMessage::Request(_) => ("request", None),
-        OutgoingMessage::AppServerNotification(_) => ("notification", None),
-    };
-    let request_id = request_id.filter(|id| match id {
-        RequestId::Integer(_) => true,
-        RequestId::String(id) => id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic()),
-    });
-    warn!(
-        ?connection_id,
-        message_kind,
-        ?request_id,
-        measured_bytes = ?(size_probe != usize::MAX).then_some(size_probe),
-        size_probe_limit = STDIO_DELIVERY_BYTES,
-        reason,
-        "stdio staging credit refused outgoing frame"
-    );
-}
-
-fn coalesce_stdio_text(left: &mut QueuedOutgoingMessage, right: &QueuedOutgoingMessage, remote_preview: bool) -> bool {
-    // Receipts and all non-text/lifecycle messages remain exact wire boundaries.
-    // Canonical publication and output recovery remain with upstream owners.
-    if left.write_complete_tx.is_some() || right.write_complete_tx.is_some()
-        || left.encoded_json.is_some() || right.encoded_json.is_some()
-    {
-        return false;
-    }
-    let (
-        OutgoingMessage::AppServerNotification(left),
-        OutgoingMessage::AppServerNotification(right),
-    ) = (&mut left.message, &right.message) else { return false; };
-    macro_rules! append {
-        ($a:ident, $b:ident $(, $part:ident)?) => {{
-            if $a.thread_id != $b.thread_id || $a.turn_id != $b.turn_id
-                || $a.item_id != $b.item_id $(|| $a.$part != $b.$part)?
-                || $b.delta.len() > STDIO_COALESCED_TEXT_BYTES.saturating_sub($a.delta.len())
-            {
-                false
-            } else {
-                $a.delta.push_str(&$b.delta);
-                true
-            }
-        }};
-    }
-    use codex_app_server_protocol_types::ServerNotification;
-    match (left, right) {
-        (ServerNotification::AgentMessageDelta(a), ServerNotification::AgentMessageDelta(b))
-            if a.source_occurrence.is_none() && b.source_occurrence.is_none()
-                && a.replayed == b.replayed => append!(a, b),
-        (ServerNotification::ReasoningSummaryTextDelta(a), ServerNotification::ReasoningSummaryTextDelta(b)) => append!(a, b, summary_index),
-        (ServerNotification::ReasoningTextDelta(a), ServerNotification::ReasoningTextDelta(b)) => append!(a, b, content_index),
-        (ServerNotification::CommandExecutionOutputDelta(a), ServerNotification::CommandExecutionOutputDelta(b))
-            if a.stream == b.stream && a.decoding_lossy == b.decoding_lossy
-                && (!remote_preview || b.delta.len() <=
-                    codex_app_server_transport::REMOTE_PREVIEW_FIELD_BYTES.saturating_sub(a.delta.len())) =>
-                append!(a, b),
-        _ => false,
-    }
-}
-
 impl OutboundConnectionState {
     pub(crate) fn new(
         writer: mpsc::Sender<QueuedOutgoingMessage>,
@@ -667,121 +439,14 @@ async fn send_message_to_connection(
         }
         let drain = connection_state.stdio_drain.clone();
         let delivery = connection_state.stdio_delivery.get_or_insert_with(|| {
-            let (sender, mut receiver) =
-                mpsc::channel::<Arc<Mutex<Option<StdioStagedMessage>>>>(
-                    STDIO_DELIVERY_BYTES / STDIO_STAGED_MESSAGE_BYTES + 1,
-                );
-            let bytes = Arc::new(tokio::sync::Semaphore::new(STDIO_DELIVERY_BYTES));
-            let single_frame_reserve = Arc::new(tokio::sync::Semaphore::new(1));
-            let drained_bytes = Arc::clone(&bytes);
-            let drained_single_frame = Arc::clone(&single_frame_reserve);
-            let shutdown = shutdown.clone();
-            let remote = connection_state.remote_preview;
-            let encode_limit = if remote {
-                REMOTE_PREPARED_JSON_BYTES
-            } else {
-                STDIO_DELIVERY_BYTES
-            };
-            delivery_tasks.spawn(async move {
-                // The lease also covers dequeued frames and frames already
-                // handed to the native writer, not just this channel's length.
-                let idle = || {
-                    drained_bytes.available_permits() == STDIO_DELIVERY_BYTES
-                        && drained_single_frame.available_permits() == 1
-                };
-                let complete = loop {
-                    let next = tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => {
-                            if drain.is_some() {
-                                receiver.close();
-                            }
-                            break idle();
-                        }
-                        next = receiver.recv() => next,
-                    };
-                    let Some(queued) = next else {
-                        break true;
-                    };
-                    let message = match queued.lock() {
-                        Ok(mut queued) => queued.take(),
-                        Err(_) => { shutdown.cancel(); break false; }
-                    };
-                    let Some(StdioStagedMessage { mut message, credit, .. }) = message else {
-                        shutdown.cancel();
-                        break false;
-                    };
-                    if remote {
-                        codex_app_server_transport::observe_remote_response(
-                            "mobile_response_staging_dequeued", connection_id.0, &message.message,
-                        );
-                    }
-                    // Remote framing reuses prepared small JSON messages; larger
-                    // messages retain only their wire length until replay admission.
-                    let encoded_bytes = match message.prepare_stdio_json(encode_limit) {
-                        Ok(encoded_bytes) => encoded_bytes,
-                        Err(error) => {
-                            warn!(?connection_id, %error, "failed to encode bounded stdio output");
-                            shutdown.cancel();
-                            break false;
-                        }
-                    };
-                    if encoded_bytes > STDIO_DELIVERY_BYTES {
-                        let (message_kind, request_id) = match &message.message {
-                            OutgoingMessage::Response(response) => ("response", Some(&response.id)),
-                            OutgoingMessage::Error(error) => ("error", Some(&error.id)),
-                            OutgoingMessage::Request(_) => ("request", None),
-                            OutgoingMessage::AppServerNotification(_) => ("notification", None),
-                        };
-                        warn!(
-                            ?connection_id,
-                            message_kind,
-                            ?request_id,
-                            encoded_bytes,
-                            "streaming stdio output larger than the staging budget"
-                        );
-                    }
-                    // Carry staging credit into the writer rather than releasing
-                    // it on dequeue. This includes validated oversized frames.
-                    if let Some(encoded) = &mut message.encoded_json {
-                        encoded.delivery_credit = Some(credit);
-                    }
-                    if remote {
-                        codex_app_server_transport::observe_remote_response(
-                            "mobile_response_writer_offered", connection_id.0, &message.message,
-                        );
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break false,
-                        result = writer.reserve() => {
-                            let Ok(slot) = result else { shutdown.cancel(); break false };
-                            if remote {
-                                codex_app_server_transport::observe_remote_response(
-                                    "mobile_response_writer_admitted", connection_id.0, &message.message,
-                                );
-                            }
-                            slot.send(message);
-                        }
-                    }
-                };
-                // Closing staging is not a physical-delivery barrier. Wait for
-                // the writer-held credits before reporting this owner retired.
-                let drained = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => false,
-                    _ = async {
-                        let _bytes = drained_bytes.acquire_many(STDIO_DELIVERY_BYTES as u32).await;
-                        let _single_frame = drained_single_frame.acquire().await;
-                    } => true,
-                };
-                if let Some(drain) = drain
-                    && !(complete && (drained || idle()))
-                {
-                    drain.mark_incomplete();
-                }
-            });
-            StdioDelivery { sender, tail: Weak::new(), bytes, single_frame_reserve }
+            StdioDelivery::start(
+                connection_id,
+                writer,
+                &shutdown,
+                drain,
+                connection_state.remote_preview,
+                delivery_tasks,
+            )
         });
         if connection_state.remote_preview {
             codex_app_server_transport::observe_remote_response(

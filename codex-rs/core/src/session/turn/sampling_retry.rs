@@ -42,9 +42,10 @@ use super::enforce_terminal_prompt_contract;
 use super::prepare_sampling_prompt_for_client;
 use super::record_context_notice_if_changed;
 use super::request_scaffold::build_projected_prompt_from_scaffold;
+use super::sampling_attempt::SamplingAttemptProgress;
+use super::sampling_attempt::try_run_sampling_request;
 use super::tool_surface::built_tools;
 use super::tool_surface::finalized_router_matches_current_exposure;
-use super::try_run_sampling_request;
 
 /// One new logical generation from a confirmed tool checkpoint per turn.
 #[derive(Default)]
@@ -53,21 +54,6 @@ pub(super) struct StreamInterruptionRecovery {
     // Move the abandoned response's accepted identities into its successor.
     // This is not a ledger keyed by arguments or by provider call ID alone.
     accepted_tool_items: HashMap<ResponseItemId, ResponseItem>,
-}
-
-#[derive(Default)]
-pub(super) struct SamplingAttemptProgress {
-    pub(super) accepted_output: bool,
-    pub(super) response_id: Option<String>,
-    pub(super) provider_action_possible: bool,
-    pub(super) continued_after_interruption: bool,
-    pub(super) retry_source: Option<codex_model_client::client_common::ResponseAttemptIdentity>,
-}
-
-impl SamplingAttemptProgress {
-    fn requires_authoritative_retry_input(&self) -> bool {
-        self.accepted_output
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

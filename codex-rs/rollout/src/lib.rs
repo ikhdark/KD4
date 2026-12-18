@@ -21,6 +21,7 @@ pub mod state_integration;
 mod tool_manifest;
 #[cfg(windows)]
 mod windows_append_file;
+mod wire;
 mod writer_lock;
 pub use compression::open_regular_rollout_identity_file;
 pub use compression::restore_staged_rollout_no_replace;

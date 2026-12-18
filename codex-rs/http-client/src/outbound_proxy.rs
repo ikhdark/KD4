@@ -8,20 +8,13 @@
 //! is not a result, so static settings or a direct route apply, as in Windows.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
-use std::sync::OnceLock;
-use std::sync::Weak;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use std::time::Instant;
 
-use tokio::sync::Notify;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use tokio::sync::Semaphore;
 
@@ -31,15 +24,17 @@ use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
 use crate::custom_ca::BuildCustomCaTransportError;
 use crate::custom_ca::CustomCaPolicy;
 use crate::custom_ca::build_reqwest_client_with_custom_ca_policy;
-use sha2::Digest;
-use sha2::Sha256;
 use thiserror::Error;
 
-const SYSTEM_PROXY_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(60);
-const SYSTEM_PROXY_UNAVAILABLE_CACHE_TTL: Duration = Duration::from_secs(5);
-const SYSTEM_PROXY_CACHE_MAX_ENTRIES: usize = 256;
+mod cache;
+
+use cache::cached_system_proxy_decision;
+use cache::lookup_system_proxy;
+use cache::system_proxy_cache_key;
+use cache::system_proxy_resolution_gate;
+
 // Bound native jobs from async callers without serializing distinct destinations.
-// The key lease below suppresses duplicate lookups across both sync and async callers.
+// The cache's per-key lease suppresses duplicate lookups across sync and async callers.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 static ASYNC_SYSTEM_PROXY_CAPACITY: Semaphore = Semaphore::const_new(8);
 
@@ -401,26 +396,6 @@ enum SystemProxyDecision {
     Unavailable { failure: RouteFailureClass },
 }
 
-fn lookup_system_proxy(
-    key: [u8; 32],
-    request_url: &str,
-    origin: &RequestOrigin,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Option<SystemProxyDecision> {
-    // The resolution lease remains with this operation, including while native
-    // work winds down after cancellation. An expired worker must not publish.
-    if is_cancelled() {
-        return None;
-    }
-    let decision = resolve_platform_system_proxy(request_url, origin, is_cancelled);
-    let mut cache = lock_proxy_cache();
-    if is_cancelled() {
-        return None;
-    }
-    insert_system_proxy_cache_entry(&mut cache.entries, key, decision.clone(), Instant::now());
-    Some(decision)
-}
-
 #[cfg(target_os = "macos")]
 fn resolve_platform_system_proxy(
     request_url: &str,
@@ -496,217 +471,6 @@ impl Drop for CancelSystemProxyLookup {
             worker.abort();
         }
     }
-}
-
-#[derive(Default)]
-struct ResolutionGate {
-    busy: Mutex<bool>,
-    sync_ready: Condvar,
-    async_ready: Notify,
-}
-
-impl ResolutionGate {
-    fn acquire_sync(self: Arc<Self>, deadline: Option<Instant>) -> io::Result<ResolutionLease> {
-        let mut busy = self.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *busy {
-            busy = if let Some(deadline) = deadline {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(proxy_resolution_timeout());
-                }
-                self.sync_ready.wait_timeout(busy, deadline - now)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner).0
-            } else {
-                self.sync_ready.wait(busy)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            };
-        }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            // A timed-out waiter that was notified must pass the wake-up on.
-            self.sync_ready.notify_one();
-            return Err(proxy_resolution_timeout());
-        }
-        *busy = true;
-        drop(busy);
-        Ok(ResolutionLease(self))
-    }
-
-    async fn acquire_async(self: Arc<Self>) -> ResolutionLease {
-        loop {
-            // notify_waiters also marks a Notified future created before the state check.
-            let ready = self.async_ready.notified();
-            let acquired = {
-                let mut busy = self.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *busy {
-                    false
-                } else {
-                    *busy = true;
-                    true
-                }
-            };
-            if acquired {
-                drop(ready);
-                return ResolutionLease(self);
-            }
-            ready.await;
-        }
-    }
-}
-
-struct ResolutionLease(Arc<ResolutionGate>);
-
-impl Drop for ResolutionLease {
-    fn drop(&mut self) {
-        *self.0.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        self.0.sync_ready.notify_one();
-        self.0.async_ready.notify_waiters();
-    }
-}
-
-fn system_proxy_resolution_gate(key: [u8; 32]) -> Arc<ResolutionGate> {
-    let mut cache = lock_proxy_cache();
-    if let Some(gate) = cache.gates.get(&key).and_then(Weak::upgrade) {
-        return gate;
-    }
-    cache.gates.retain(|_, gate| gate.strong_count() != 0);
-    let gate = Arc::new(ResolutionGate::default());
-    cache.gates.insert(key, Arc::downgrade(&gate));
-    gate
-}
-
-struct CachedSystemProxyDecision {
-    resolved: SystemProxyDecision,
-    expires_at: Instant,
-}
-
-#[derive(Default)]
-struct SystemProxyCache {
-    entries: HashMap<[u8; 32], CachedSystemProxyDecision>,
-    gates: HashMap<[u8; 32], Weak<ResolutionGate>>,
-}
-
-static SYSTEM_PROXY_CACHE: OnceLock<Mutex<SystemProxyCache>> = OnceLock::new();
-
-fn lock_proxy_cache() -> std::sync::MutexGuard<'static, SystemProxyCache> {
-    SYSTEM_PROXY_CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn cached_system_proxy_decision(key: &[u8; 32]) -> Option<SystemProxyDecision> {
-    let mut cache = lock_proxy_cache();
-    let cached = cache.entries.get(key)?;
-    if cached.expires_at > Instant::now() {
-        return Some(cached.resolved.clone());
-    }
-    cache.entries.remove(key);
-    None
-}
-
-fn insert_system_proxy_cache_entry(
-    cache: &mut HashMap<[u8; 32], CachedSystemProxyDecision>,
-    key: [u8; 32],
-    resolved: SystemProxyDecision,
-    now: Instant,
-) {
-    let ttl = match &resolved {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        SystemProxyDecision::Direct | SystemProxyDecision::Proxy { .. } => {
-            SYSTEM_PROXY_SUCCESS_CACHE_TTL
-        }
-        SystemProxyDecision::Unavailable { .. } => SYSTEM_PROXY_UNAVAILABLE_CACHE_TTL,
-    };
-
-    cache.retain(|_, cached| cached.expires_at > now);
-    if cache.len() >= SYSTEM_PROXY_CACHE_MAX_ENTRIES
-        && !cache.contains_key(&key)
-        && let Some(cache_key_to_evict) = cache
-            .iter()
-            .min_by_key(|(_, cached)| cached.expires_at)
-            .map(|(cache_key, _)| *cache_key)
-    {
-        cache.remove(&cache_key_to_evict);
-    }
-    cache.insert(
-        key,
-        CachedSystemProxyDecision {
-            resolved,
-            expires_at: now + ttl,
-        },
-    );
-}
-
-fn system_proxy_cache_key(request_url: &str) -> [u8; 32] {
-    // Keep URL-specific PAC decisions without retaining the raw routed URL.
-    // The cache is process-local: hexadecimal encoding only adds an allocation
-    // and doubles the hashed key bytes on every warm lookup.
-    let mut hasher = Sha256::new();
-    hasher.update(b"system-proxy-cache-v1\0");
-    hasher.update(request_url.as_bytes());
-    hasher.finalize().into()
-}
-
-#[cfg(target_os = "windows")]
-fn wildcard_host_match(pattern: &str, host: &str) -> bool {
-    let mut remaining = host;
-    let mut first = true;
-    let mut parts = pattern.split('*').peekable();
-    while let Some(part) = parts.next() {
-        if part.is_empty() {
-            continue;
-        }
-        if first && !pattern.starts_with('*') {
-            let Some(stripped) = remaining.strip_prefix(part) else {
-                return false;
-            };
-            remaining = stripped;
-        } else if parts.peek().is_none() {
-            return remaining.ends_with(part);
-        } else {
-            let Some(index) = remaining.find(part) else {
-                return false;
-            };
-            remaining = &remaining[index + part.len()..];
-        }
-        first = false;
-    }
-    pattern.ends_with('*') || remaining.is_empty()
-}
-
-#[cfg(target_os = "windows")]
-fn parse_static_proxy_list(input: &str, target_scheme: &str) -> SystemProxyDecision {
-    // A scheme-specific mapping takes precedence over an unqualified entry.
-    // A nonempty proxy setting that supplies no route for this scheme is inconclusive.
-    let mut default = None;
-    for token in input.split(|ch: char| ch == ';' || ch.is_whitespace())
-        .filter(|token| !token.is_empty())
-    {
-        if let Some((scheme, authority)) = token.split_once('=') {
-            if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "ftp" | "socks") {
-                return SystemProxyDecision::Unavailable { failure: RouteFailureClass::InvalidProxyConfig };
-            }
-            if scheme.eq_ignore_ascii_case(target_scheme) {
-                return static_proxy_decision(authority);
-            }
-        } else {
-            default.get_or_insert(token);
-        }
-    }
-    match default {
-        Some(authority) => static_proxy_decision(authority),
-        None => SystemProxyDecision::Unavailable { failure: RouteFailureClass::InvalidProxyConfig },
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn static_proxy_decision(authority: &str) -> SystemProxyDecision {
-    let url = if authority.contains("://") {
-        authority.to_owned()
-    } else {
-        format!("http://{authority}")
-    };
-    native_proxy_decision(url)
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]

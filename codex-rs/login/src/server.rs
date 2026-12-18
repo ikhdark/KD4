@@ -8,7 +8,9 @@
 //!   engineers to diagnose failed sign-ins
 //! - avoid persisting secrets or sensitive URL/query data into normal application logs
 //!
-//! This module therefore keeps the user-facing error path and the structured-log path separate.
+//! `oauth_login` shares workspace policy and credential commits with device login.
+//! `error_page` renders browser failures; `token_exchange` keeps caller-facing error
+//! detail separate from redacted structured logs.
 //! Returned `io::Error` values still carry the detail needed by CLI/browser callers, while
 //! structured logs only emit explicitly reviewed fields plus redacted URL/error values.
 use std::convert::Infallible;
@@ -16,32 +18,28 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::net::SocketAddrV4;
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
 
-use crate::auth::AuthDotJson;
 use crate::auth::PreparedAuthCommit;
-use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
-use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
-use crate::auth_body::bounded_auth_response;
 use crate::callback_params::LoginCallbackResult;
 use crate::callback_params::login_callback_result_from_state;
-use crate::default_client::create_raw_auth_client_pool;
 use crate::default_client::originator;
-use crate::outbound_proxy::AuthRouteConfig;
+use crate::error_page::oauth_callback_error_message;
+use crate::error_page::render_login_error_page;
+use crate::oauth_login::DEFAULT_PORT;
+use crate::oauth_login::ServerOptions;
+use crate::oauth_login::ensure_workspace_allowed;
+use crate::oauth_login::normalize_login_options;
+use crate::oauth_login::persist_tokens_async;
 use crate::pkce::PkceCodes;
 use crate::pkce::generate_pkce;
-use crate::success_page::LoginSuccessPage;
 use crate::success_page::LoginSuccessRedirect;
 use crate::success_page::compose_success_url;
-use crate::success_page::jwt_auth_claims;
-use crate::token_data::TokenData;
-use crate::token_data::parse_chatgpt_jwt_claims;
+use crate::token_exchange::exchange_code_for_tokens;
+use crate::token_exchange::oauth_error_category;
 use base64::Engine;
-use chrono::Utc;
 use http::HeaderValue;
 use http::Response;
 use http::StatusCode;
@@ -53,10 +51,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use hyper_util::rt::TokioTimer;
-use codex_protocol::auth::AuthMode;
-use codex_utils_template::Template;
 use rand::Rng;
-use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -66,57 +61,12 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
-pub(super) const DEFAULT_ISSUER: &str = "https://auth.openai.com";
-
-const DEFAULT_PORT: u16 = 1455;
 // Keep in sync with the Codex CLI Hydra redirect URI allow-list.
 const FALLBACK_PORT: u16 = 1457;
 const DISPLAY_GRACE: Duration = Duration::from_secs(60);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONNECTIONS: usize = 16;
 type CallbackResponse = Response<Full<Bytes>>;
-static LOGIN_ERROR_PAGE_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
-    Template::parse(include_str!("assets/error.html"))
-        .unwrap_or_else(|err| panic!("login error page template must parse: {err}"))
-});
-
-/// Options for launching the local login callback server.
-#[derive(Debug, Clone)]
-pub struct ServerOptions {
-    pub codex_home: PathBuf,
-    pub client_id: String,
-    pub issuer: String,
-    pub port: u16,
-    pub open_browser: bool,
-    pub force_state: Option<String>,
-    pub forced_chatgpt_workspace_id: Option<Vec<String>>,
-    pub codex_streamlined_login: bool,
-    pub login_success_page: LoginSuccessPage,
-    pub auth_route_config: AuthRouteConfig,
-}
-
-impl ServerOptions {
-    /// Creates a server configuration with the default issuer and port.
-    pub fn new(
-        codex_home: PathBuf,
-        client_id: String,
-        forced_chatgpt_workspace_id: Option<Vec<String>>,
-        auth_route_config: AuthRouteConfig,
-    ) -> Self {
-        Self {
-            codex_home,
-            client_id,
-            issuer: DEFAULT_ISSUER.to_string(),
-            port: DEFAULT_PORT,
-            open_browser: true,
-            force_state: None,
-            forced_chatgpt_workspace_id,
-            codex_streamlined_login: false,
-            login_success_page: LoginSuccessPage::default(),
-            auth_route_config,
-        }
-    }
-}
 
 /// Handle for a running login callback server.
 pub struct LoginServer {
@@ -217,18 +167,6 @@ pub async fn run_login_server_async(mut opts: ServerOptions) -> io::Result<Login
     .await
     .map_err(io::Error::other)??;
     start_login_server(opts, listener, prepared)
-}
-
-pub(crate) fn normalize_login_options(opts: &mut ServerOptions) -> io::Result<()> {
-    let issuer = url::Url::parse(&opts.issuer)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid OAuth issuer"))?;
-    let context = crate::auth::OAuthContext {
-        issuer: issuer.as_str().trim_end_matches('/').to_owned(),
-        client_id: opts.client_id.clone(),
-    };
-    context.endpoint("/oauth/token")?;
-    opts.issuer = context.issuer;
-    Ok(())
 }
 
 fn prepare_login(opts: &ServerOptions) -> io::Result<(TcpListener, Arc<PreparedAuthCommit>)> {
@@ -793,343 +731,6 @@ fn bind_server(port: u16) -> io::Result<TcpListener> {
     unreachable!("bind loop returns on its final attempt")
 }
 
-/// Tokens returned by the OAuth authorization-code exchange.
-pub(crate) struct ExchangedTokens {
-    pub id_token: String,
-    pub access_token: String,
-    pub refresh_token: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TokenEndpointErrorDetail {
-    error_code: Option<String>,
-    error_message: Option<String>,
-    display_message: String,
-}
-
-impl std::fmt::Display for TokenEndpointErrorDetail {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.display_message.fmt(f)
-    }
-}
-
-const REDACTED_URL_VALUE: &str = "<redacted>";
-const SENSITIVE_URL_QUERY_KEYS: &[&str] = &[
-    "access_token",
-    "api_key",
-    "client_secret",
-    "code",
-    "code_verifier",
-    "id_token",
-    "key",
-    "refresh_token",
-    "requested_token",
-    "state",
-    "subject_token",
-    "token",
-];
-
-fn redact_sensitive_query_value(key: &str, value: &str) -> String {
-    if SENSITIVE_URL_QUERY_KEYS
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(key))
-    {
-        REDACTED_URL_VALUE.to_string()
-    } else {
-        value.to_string()
-    }
-}
-
-/// Redacts URL components that commonly carry auth secrets while preserving the host/path shape.
-///
-/// This keeps developer-facing logs useful for debugging transport failures without persisting
-/// tokens, callback codes, fragments, or embedded credentials.
-fn redact_sensitive_url_parts(url: &mut url::Url) {
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_fragment(None);
-
-    let query_pairs = url
-        .query_pairs()
-        .map(|(key, value)| {
-            let key = key.into_owned();
-            let value = value.into_owned();
-            (key.clone(), redact_sensitive_query_value(&key, &value))
-        })
-        .collect::<Vec<_>>();
-
-    if query_pairs.is_empty() {
-        url.set_query(None);
-        return;
-    }
-
-    let redacted_query = query_pairs
-        .into_iter()
-        .fold(
-            url::form_urlencoded::Serializer::new(String::new()),
-            |mut serializer, (key, value)| {
-                serializer.append_pair(&key, &value);
-                serializer
-            },
-        )
-        .finish();
-    url.set_query(Some(&redacted_query));
-}
-
-/// Redacts any URL attached to an HTTP transport error before it is logged or returned.
-fn redact_sensitive_error_url(
-    mut err: codex_http_client::HttpError,
-) -> codex_http_client::HttpError {
-    if let Some(url) = err.url_mut() {
-        redact_sensitive_url_parts(url);
-    }
-    err
-}
-
-/// Sanitizes a free-form URL string for structured logging.
-///
-/// This is used for caller-supplied issuer values, which may contain credentials or query
-/// parameters on non-default deployments.
-fn sanitize_url_for_logging(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(mut url) => {
-            redact_sensitive_url_parts(&mut url);
-            url.to_string()
-        }
-        Err(_) => "<invalid-url>".to_string(),
-    }
-}
-/// Exchanges an authorization code for tokens.
-///
-/// The returned error remains suitable for user-facing CLI/browser surfaces, so backend-provided
-/// non-JSON error text is preserved there. Structured logging stays narrower: it logs reviewed
-/// fields from parsed token responses and redacted transport errors, but does not log the final
-/// callback-layer `%err` string.
-///
-/// Like the device user-code request, the exchange is bounded: a token endpoint
-/// that accepts the connection but never finishes its response must not hold the
-/// browser callback or the device login forever.
-pub(crate) async fn exchange_code_for_tokens(
-    issuer: &str,
-    client_id: &str,
-    redirect_uri: &str,
-    pkce: &PkceCodes,
-    code: &str,
-    auth_route_config: &AuthRouteConfig,
-) -> io::Result<ExchangedTokens> {
-    const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
-    tokio::time::timeout(
-        TOKEN_EXCHANGE_TIMEOUT,
-        exchange_code_for_tokens_unbounded(
-            issuer,
-            client_id,
-            redirect_uri,
-            pkce,
-            code,
-            auth_route_config,
-        ),
-    )
-    .await
-    .map_err(|_| {
-        warn!("oauth token exchange timed out");
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "token exchange timed out after 30 seconds",
-        )
-    })?
-}
-
-async fn exchange_code_for_tokens_unbounded(
-    issuer: &str,
-    client_id: &str,
-    redirect_uri: &str,
-    pkce: &PkceCodes,
-    code: &str,
-    auth_route_config: &AuthRouteConfig,
-) -> io::Result<ExchangedTokens> {
-    #[derive(serde::Deserialize)]
-    struct TokenResponse {
-        id_token: String,
-        access_token: String,
-        refresh_token: String,
-    }
-
-    let client = create_raw_auth_client_pool(auth_route_config);
-    let token_endpoint = format!("{}/oauth/token", issuer.trim_end_matches('/'));
-    info!(
-        issuer = %sanitize_url_for_logging(issuer),
-        token_endpoint = %sanitize_url_for_logging(&token_endpoint),
-        redirect_uri = %redirect_uri,
-        "starting oauth token exchange"
-    );
-    let resp = client
-        .post(token_endpoint)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
-            urlencoding::encode(code),
-            urlencoding::encode(redirect_uri),
-            urlencoding::encode(client_id),
-            urlencoding::encode(&pkce.code_verifier)
-        ))
-        .send()
-        .await;
-    let mut resp = match resp {
-        Ok(resp) => resp,
-        Err(error) => {
-            let codex_http_client::RouteAwareRequestError::Request(error) = error else {
-                return Err(io::Error::other(format!(
-                    "auth route failure: {}",
-                    error.safe_category()
-                )));
-            };
-            let error = redact_sensitive_error_url(error);
-            error!(
-                is_timeout = error.is_timeout(),
-                is_connect = error.is_connect(),
-                is_request = error.is_request(),
-                error = %error,
-                "oauth token exchange transport failure"
-            );
-            return Err(io::Error::other(error));
-        }
-    };
-
-    let status = resp.status();
-    if !status.is_success() {
-        let mut body = Vec::new();
-        let mut truncated = false;
-        while let Some(chunk) = resp.chunk().await.map_err(|err| {
-            let err = redact_sensitive_error_url(err);
-            io::Error::other(format!("token endpoint returned status {status}: {err}"))
-        })? {
-            let remaining = OAUTH_ERROR_BODY_LIMIT - body.len();
-            body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
-            if chunk.len() > remaining {
-                truncated = true;
-                break;
-            }
-        }
-        let mut detail = parse_token_endpoint_error(&String::from_utf8_lossy(&body));
-        if truncated {
-            detail.display_message.push_str(" [response truncated]");
-        }
-        warn!(
-            %status,
-            error_category = oauth_error_category(detail.error_code.as_deref()),
-            has_error_message = detail.error_message.is_some(),
-            truncated,
-            "oauth token exchange returned non-success status"
-        );
-        return Err(io::Error::other(format!(
-            "token endpoint returned status {status}: {detail}"
-        )));
-    }
-
-    let resp = bounded_auth_response(resp, "OAuth token exchange", OAUTH_TOKEN_BODY_LIMIT)
-        .await
-        .map_err(io::Error::other)?;
-    let tokens: TokenResponse = resp.json().await.map_err(io::Error::other)?;
-    crate::token_data::validate_chatgpt_tokens(&tokens.access_token, Some(&tokens.refresh_token))?;
-    info!(%status, "oauth token exchange succeeded");
-    Ok(ExchangedTokens {
-        id_token: tokens.id_token,
-        access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token,
-    })
-}
-
-/// Persists exchanged credentials to CODEX_HOME/auth.json.
-pub(crate) async fn persist_tokens_async(
-    opts: &ServerOptions,
-    id_token: String,
-    access_token: String,
-    refresh_token: String,
-    prepared: Arc<PreparedAuthCommit>,
-    admission: Option<Arc<std::sync::atomic::AtomicU8>>,
-) -> io::Result<()> {
-    // Reject incomplete credentials before the durable login commit can be admitted.
-    crate::token_data::validate_chatgpt_tokens(&access_token, Some(&refresh_token))?;
-    // Reuse existing synchronous logic but run it off the async runtime.
-    let oauth_context = (opts.issuer != DEFAULT_ISSUER || opts.client_id != crate::auth::CLIENT_ID)
-        .then(|| crate::auth::OAuthContext {
-            issuer: opts.issuer.clone(),
-            client_id: opts.client_id.clone(),
-        });
-    if let Some(context) = &oauth_context {
-        context.endpoint("/oauth/token")?;
-    }
-    tokio::task::spawn_blocking(move || {
-        let id_token = parse_chatgpt_jwt_claims(&id_token).map_err(io::Error::other)?;
-        let tokens = TokenData {
-            account_id: id_token.chatgpt_account_id.clone(),
-            id_token,
-            access_token,
-            refresh_token,
-        };
-        let auth = AuthDotJson {
-            oauth_context,
-            auth_mode: Some(AuthMode::Chatgpt),
-            tokens: Some(tokens),
-            last_refresh: Some(Utc::now()),
-        };
-        if let Some(admission) = admission
-            && admission
-                .compare_exchange(
-                    0,
-                    2,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                )
-                .is_err()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Login cancelled before credential commit",
-            ));
-        }
-        prepared.save(&auth)
-    })
-    .await
-    .map_err(|e| io::Error::other(format!("persist task failed: {e}")))?
-}
-
-/// Validates the ID token against an optional workspace restriction.
-pub(crate) fn ensure_workspace_allowed(
-    expected: Option<&[String]>,
-    id_token: &str,
-) -> Result<(), String> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-
-    let claims = jwt_auth_claims(id_token);
-    let Some(actual) = claims.get("chatgpt_account_id").and_then(JsonValue::as_str) else {
-        return Err("Login is restricted to a specific workspace, but the token did not include an chatgpt_account_id claim.".to_string());
-    };
-
-    ensure_workspace_account_allowed(Some(expected), actual)
-}
-
-/// Validates an already known ChatGPT account ID against an optional workspace restriction.
-pub(crate) fn ensure_workspace_account_allowed(
-    expected: Option<&[String]>,
-    actual: &str,
-) -> Result<(), String> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-
-    if expected.iter().any(|workspace_id| workspace_id == actual) {
-        Ok(())
-    } else {
-        Err(format!(
-            "Login is restricted to workspace id(s) {}.",
-            expected.join(", ")
-        ))
-    }
-}
-
 /// Builds a terminal callback response for login failures.
 fn login_error_response(
     message: &str,
@@ -1143,164 +744,3 @@ fn login_error_response(
         result: Err(io::Error::new(kind, message.to_string())),
     }
 }
-
-/// Returns true when the OAuth callback represents a missing Codex entitlement.
-fn is_missing_codex_entitlement_error(error_code: &str, error_description: Option<&str>) -> bool {
-    error_code == "access_denied"
-        && error_description.is_some_and(|description| {
-            description
-                .to_ascii_lowercase()
-                .contains("missing_codex_entitlement")
-        })
-}
-
-/// Converts OAuth callback errors into a user-facing message.
-fn oauth_callback_error_message(error_code: &str, error_description: Option<&str>) -> String {
-    if is_missing_codex_entitlement_error(error_code, error_description) {
-        return "Codex is not enabled for your workspace. Contact your workspace administrator to request access to Codex.".to_string();
-    }
-
-    if let Some(description) = error_description
-        && !description.trim().is_empty()
-    {
-        return format!("Sign-in failed: {description}");
-    }
-
-    format!("Sign-in failed: {error_code}")
-}
-
-fn oauth_error_category(code: Option<&str>) -> &'static str {
-    match code {
-        None => "missing",
-        Some("access_denied") => "access_denied",
-        Some("invalid_client") => "invalid_client",
-        Some("invalid_grant") => "invalid_grant",
-        Some("invalid_request") => "invalid_request",
-        Some("invalid_scope") => "invalid_scope",
-        Some("server_error") => "server_error",
-        Some("temporarily_unavailable") => "temporarily_unavailable",
-        Some("unauthorized_client") => "unauthorized_client",
-        Some("unsupported_grant_type") => "unsupported_grant_type",
-        Some("unsupported_response_type") => "unsupported_response_type",
-        Some(_) => "other",
-    }
-}
-
-/// Extracts caller-visible detail. Never log these server-supplied strings verbatim.
-fn parse_token_endpoint_error(body: &str) -> TokenEndpointErrorDetail {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return TokenEndpointErrorDetail {
-            error_code: None,
-            error_message: None,
-            display_message: "unknown error".to_string(),
-        };
-    }
-
-    let parsed = serde_json::from_str::<JsonValue>(trimmed).ok();
-    if let Some(json) = parsed {
-        let error_code = json
-            .get("error")
-            .and_then(JsonValue::as_str)
-            .filter(|error_code| !error_code.trim().is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                json.get("error")
-                    .and_then(JsonValue::as_object)
-                    .and_then(|error_obj| error_obj.get("code"))
-                    .and_then(JsonValue::as_str)
-                    .filter(|code| !code.trim().is_empty())
-                    .map(ToString::to_string)
-            });
-        if let Some(description) = json.get("error_description").and_then(JsonValue::as_str)
-            && !description.trim().is_empty()
-        {
-            return TokenEndpointErrorDetail {
-                error_code,
-                error_message: Some(description.to_string()),
-                display_message: description.to_string(),
-            };
-        }
-        if let Some(error_obj) = json.get("error")
-            && let Some(message) = error_obj.get("message").and_then(JsonValue::as_str)
-            && !message.trim().is_empty()
-        {
-            return TokenEndpointErrorDetail {
-                error_code,
-                error_message: Some(message.to_string()),
-                display_message: message.to_string(),
-            };
-        }
-        if let Some(error_code) = error_code {
-            return TokenEndpointErrorDetail {
-                display_message: error_code.clone(),
-                error_code: Some(error_code),
-                error_message: None,
-            };
-        }
-    }
-
-    // Preserve non-JSON token-endpoint bodies for the returned error so CLI/browser flows still
-    // surface the backend detail users and admins need without copying it into structured logs.
-    TokenEndpointErrorDetail {
-        error_code: None,
-        error_message: None,
-        display_message: trimmed.to_string(),
-    }
-}
-
-/// Renders the branded error page used by callback failures.
-fn render_login_error_page(
-    message: &str,
-    error_code: Option<&str>,
-    error_description: Option<&str>,
-) -> Vec<u8> {
-    let code = error_code.unwrap_or("unknown_error");
-    let (title, display_message, display_description, help_text) =
-        if is_missing_codex_entitlement_error(code, error_description) {
-            (
-                "You do not have access to Codex".to_string(),
-                "This account is not currently authorized to use Codex in this workspace."
-                    .to_string(),
-                "Contact your workspace administrator to request access to Codex.".to_string(),
-                "Contact your workspace administrator to get access to Codex, then return to Codex and try again."
-                    .to_string(),
-            )
-        } else {
-            (
-                "Sign-in could not be completed".to_string(),
-                message.to_string(),
-                error_description.unwrap_or(message).to_string(),
-                "Return to Codex to retry, switch accounts, or contact your workspace admin if access is restricted."
-                    .to_string(),
-            )
-        };
-    LOGIN_ERROR_PAGE_TEMPLATE
-        .render([
-            ("error_title", html_escape(&title)),
-            ("error_message", html_escape(&display_message)),
-            ("error_code", html_escape(code)),
-            ("error_description", html_escape(&display_description)),
-            ("error_help", html_escape(&help_text)),
-        ])
-        .unwrap_or_else(|err| panic!("login error page template must render: {err}"))
-        .into_bytes()
-}
-
-/// Escapes error strings before inserting them into HTML.
-fn html_escape(input: &str) -> String {
-    let mut escaped = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
-

@@ -18,7 +18,7 @@ use crate::loader::SkillRoot;
 use crate::loader::SkillRootSnapshot;
 use crate::loader::load_skill_root;
 use crate::model::SkillFileSystemsByPath;
-use crate::service::FileSystemIdentity;
+use crate::model::FileSystemIdentity;
 
 static NEXT_PLUGIN_SKILL_SNAPSHOT_IDENTITY: AtomicU64 = AtomicU64::new(1);
 

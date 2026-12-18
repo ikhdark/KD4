@@ -38,10 +38,16 @@ impl Default for ManagedFeatures {
 }
 
 impl ManagedFeatures {
-    pub(crate) fn from_configured(
-        configured_features: Features,
+    pub(super) fn from_config_toml(
+        cfg: &ConfigToml,
         feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
     ) -> std::io::Result<Self> {
+        let configured_features = Features::from_sources(
+            FeatureConfigSource {
+                features: cfg.features.as_ref(),
+            },
+            FeatureConfigSource::default(),
+        );
         let (pinned_features, source) = match feature_requirements {
             Some(Sourced {
                 value: feature_requirements,
@@ -196,7 +202,7 @@ fn explicit_feature_settings_in_config(cfg: &ConfigToml) -> Vec<(String, Feature
     explicit_settings
 }
 
-pub(crate) fn validate_explicit_feature_settings_in_config_toml(
+fn validate_explicit_feature_settings_in_config_toml(
     cfg: &ConfigToml,
     feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
 ) -> std::io::Result<()> {
@@ -233,16 +239,24 @@ pub(crate) fn validate_explicit_feature_settings_in_config_toml(
     Ok(())
 }
 
-pub(crate) fn validate_feature_requirements_in_config_toml(
+/// Validate user-visible feature settings against managed feature requirements.
+pub fn validate_feature_requirements_for_config_toml(
     cfg: &ConfigToml,
     feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
 ) -> std::io::Result<()> {
-    let configured_features = Features::from_sources(
-        FeatureConfigSource {
-            features: cfg.features.as_ref(),
-        },
-        FeatureConfigSource::default(),
-    );
-    ManagedFeatures::from_configured(configured_features, feature_requirements.cloned()).map(|_| ())
+    validate_explicit_feature_settings_in_config_toml(cfg, feature_requirements)?;
+    ManagedFeatures::from_config_toml(cfg, feature_requirements.cloned()).map(|_| ())
+}
+
+/// Resolves configured feature values without constructing a complete [`super::Config`].
+///
+/// Callers must provide requirements from the same layer stack that produced
+/// `cfg` so managed feature constraints remain consistent.
+pub fn resolve_configured_features(
+    cfg: &ConfigToml,
+    feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
+) -> std::io::Result<Features> {
+    let features = ManagedFeatures::from_config_toml(cfg, feature_requirements.cloned())?;
+    Ok(features.get().clone())
 }
 

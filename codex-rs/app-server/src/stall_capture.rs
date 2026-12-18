@@ -29,8 +29,14 @@ const OUTPUT_FILE: &str = "stall-capture.jsonl";
 // arbitrary build-supplied strings are exported in the sample.
 const OWNER_SOURCE_FNV1A64: u64 = owner_source_fingerprint(&[
     include_bytes!("lib.rs"),
+    include_bytes!("connection.rs"),
+    include_bytes!("shutdown.rs"),
+    include_bytes!("standalone.rs"),
+    include_bytes!("startup.rs"),
     include_bytes!("main.rs"),
     include_bytes!("stall_capture.rs"),
+    include_bytes!("stderr_log.rs"),
+    include_bytes!("analytics_utils.rs"),
 ]);
 
 const fn owner_source_fingerprint(sources: &[&[u8]]) -> u64 {

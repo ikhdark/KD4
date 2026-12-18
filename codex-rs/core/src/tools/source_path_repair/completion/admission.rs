@@ -1,0 +1,382 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use codex_apply_patch::{
+    AppliedPatchDelta, ApplyPatchAction, ApplyPatchFileChange, PatchByteIdentity, PatchFileOutcome,
+};
+use codex_utils_path_uri::PathUri;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
+
+use super::{
+    Contract, Endpoint, Hash, Intent, MANIFEST, MAX_CHANGES, MAX_ENDPOINTS, MAX_PENDING, Manifest,
+    Operation, Proof, QueuedReceipt, Record, Reference, State, TurnLedger, bounded, exact_absence,
+    flush_receipts, hash, inventory, managed, observe, persist, publish_custody, read_manifest,
+    recovery, restore_result, rust_cargo_proof,
+};
+use super::inventory::{Kind, Transition};
+use super::verification::{verify_endpoint, verify_endpoints};
+
+pub(in crate::tools::source_path_repair) struct Preparation(Operation);
+
+/// A supported default change or proved outer directory relocation requires
+/// a matching contract. The latter may use a proven moved consumer file under
+/// that directory as its operation. A standalone file move without an
+/// applicable contract still gets static reconciliation, not invented probes.
+/// Missing required or invalid matching declarations are not opt-outs.
+pub(in crate::tools::source_path_repair) async fn prepare(
+    root: PathBuf,
+    transitions: Vec<Transition>,
+    directories: Vec<Transition>,
+    rust_consumers: BTreeSet<String>,
+) -> Result<Preparation, &'static str> {
+    bounded(move || {
+        let mut contracts = Vec::new();
+        let mut preservation = BTreeMap::new();
+        let relevant = transitions.iter().chain(&directories).filter(|change| {
+            change.kind == Kind::Default || (change.kind == Kind::Path && change.new.is_some())
+        }).collect::<Vec<_>>();
+        if !relevant.is_empty() {
+            let manifest = if exact_absence(&root, MANIFEST) {
+                None
+            } else {
+                Some(read_manifest(&root).ok_or(
+                    "the checkout-local path/layout contract is unreadable or invalid; provide readable version-1 JSON in .codex/path-layout-diagnostics.json",
+                )?)
+            };
+            for change in relevant {
+                let contract = manifest.as_ref().and_then(|manifest| exact_contract(manifest, change));
+                let Some(contract) = contract else {
+                    let matching = manifest.as_ref().is_some_and(|manifest| {
+                        manifest.operations.iter().any(|spec| {
+                            spec.from == change.old && Some(spec.to.as_str()) == change.new.as_deref()
+                        })
+                    });
+                    if matching || change.kind == Kind::Default {
+                        return Err("the applicable checkout-local default/layout probe contract is missing, ambiguous, or invalid; register exactly one matching from/to operation in .codex/path-layout-diagnostics.json with distinct default and explicit argv for the same executable");
+                    }
+                    continue;
+                };
+                for path in &contract.preserve {
+                    let fingerprint = inventory::diagnostic_hash(&root, path).ok_or(
+                        "registered preservation input could not be read before mutation",
+                    )?;
+                    preservation.insert(path.clone(), fingerprint);
+                }
+                if !contracts.contains(contract) {
+                    contracts.push(contract.clone());
+                }
+            }
+        }
+        // The native pre-write census proves directory transitions. Require
+        // a diagnostic for each outer relocation, even without a default
+        // declaration edit. A consumer contract may name a moved file in
+        // that directory rather than the directory itself.
+        let case = inventory::CaseKeys::new(&root);
+        for directory in &directories {
+            let Some(to) = directory.new.as_deref() else {
+                unreachable!("proved directory destination");
+            };
+            let nested = directories.iter().any(|parent| {
+                parent.old != directory.old && relocation_contains(parent, &directory.old, to, &case)
+            });
+            if !nested && !contracts.iter().any(|spec| {
+                relocation_contains(directory, &spec.from, &spec.to, &case)
+            }) {
+                return Err("the proved directory relocation has no applicable checkout-local diagnostic contract; register the outer relocation or a proved consumer move within it in .codex/path-layout-diagnostics.json");
+            }
+        }
+        let mut rust_consumer_workspaces = BTreeMap::<PathBuf, BTreeSet<String>>::new();
+        for path in rust_consumers {
+            let workspace = rust_cargo_proof::project_root(&root, &path)
+                .ok_or("the Cargo workspace owning an affected Rust interface changed")?;
+            let endpoint = root.join(path);
+            let path = endpoint.strip_prefix(&workspace)
+                .ok().and_then(|path| path.to_str().map(|path| path.replace('\\', "/")))
+                .ok_or("the Rust consumer input is outside its Cargo workspace")?;
+            rust_consumer_workspaces.entry(workspace).or_default().insert(path);
+        }
+        Ok(Preparation(Operation {
+            root, references: transitions.into_iter().map(Reference::from).collect(),
+            directories: directories.into_iter().map(Reference::from).collect(),
+            contracts, preservation, rust_consumers: BTreeSet::new(), rust_consumer_workspaces,
+        }))
+    }).await.ok_or("the checkout-local completion scope could not be prepared")?
+}
+
+pub(crate) struct Admission {
+    id: Uuid,
+    intent: Intent,
+    state: Arc<State>,
+    custody: recovery::Custody,
+}
+
+fn patch_revision(action: &ApplyPatchAction) -> Hash {
+    let mut digest = Sha256::new();
+    digest.update(action.patch.len().to_le_bytes());
+    digest.update(action.patch.as_bytes());
+    digest.update(action.cwd.to_string().as_bytes());
+    digest.finalize().into()
+}
+
+fn endpoints(
+    root: &Path, action: &ApplyPatchAction,
+) -> Option<BTreeMap<String, Endpoint>> {
+    let mut endpoints = BTreeMap::new();
+    let mut keys = std::collections::BTreeSet::new();
+    let case = inventory::CaseKeys::new(root);
+    let image_limit = if super::super::transitions::large_js_in_place(root, action) {
+        inventory::LARGE_JS_IMAGE_LIMIT
+    } else {
+        inventory::PER_FILE_LIMIT
+    };
+    let mut insert = |path: &PathUri, before: Option<&str>, after: Option<&str>| {
+        let relative = super::super::relative_path(root, path)?;
+        if relative.len() > 2048 || !inventory::diagnostic_path(&relative)
+            || before.into_iter().chain(after).any(|text| text.len() > image_limit)
+            || !keys.insert(case.path(&relative)) || endpoints.len() == MAX_ENDPOINTS
+        {
+            return None;
+        }
+        endpoints.insert(relative, Endpoint { before: hash(before), after: hash(after) });
+        Some(())
+    };
+    for (path, change) in action.changes() {
+        match change {
+            ApplyPatchFileChange::Add { content } => {
+                insert(path, action.destination_preimage(path), Some(content.as_str()))?;
+            }
+            ApplyPatchFileChange::Delete { content } => {
+                insert(path, Some(content.as_str()), None)?;
+            }
+            ApplyPatchFileChange::Update { move_path, new_content, .. } => {
+                let preimage = Some(action.update_preimage(path)?);
+                match move_path {
+                    Some(dest) => {
+                        insert(path, preimage, None)?;
+                        insert(dest, action.destination_preimage(dest), Some(new_content.as_ref()))?;
+                    }
+                    None => insert(path, preimage, Some(new_content.as_ref()))?,
+                }
+            }
+        }
+    }
+    Some(endpoints)
+}
+
+pub(in crate::tools::source_path_repair) async fn register(
+    session: &Session, turn: &TurnContext, action: &ApplyPatchAction,
+    preparation: Option<Preparation>,
+) -> io::Result<Option<Admission>> {
+    if !managed(turn) || action.is_empty() {
+        return Ok(None);
+    }
+    restore_result(session, turn).await?;
+    let state = turn.extension_data.get::<TurnLedger>()
+        .ok_or_else(|| io::Error::other("managed-patch ledger unavailable"))?.0.clone();
+    let Preparation(operation) = preparation.ok_or_else(|| {
+        io::Error::other("required checkout reconciliation could not be prepared")
+    })?;
+    let endpoints = endpoints(&operation.root, action).ok_or_else(|| {
+        io::Error::other("mutation endpoints lack bounded, independent reconciliation fingerprints")
+    })?;
+    let proof_root = operation.root.clone();
+    let preimages = endpoints.clone();
+    if bounded(move || preimages.iter().all(|(path, endpoint)| {
+        verify_endpoint(&proof_root, path, endpoint.before)
+    })).await != Some(true) {
+        return Err(io::Error::other("managed patch preimages or absence cannot be authenticated within the readback bound"));
+    }
+    let mut journal = state.publication().await;
+    flush_receipts(session, &state, &mut journal.queued).await?;
+    {
+        let pending = state.pending();
+        if pending.history_error.is_some() || pending.entries.len() >= MAX_PENDING {
+            return Err(io::Error::other("managed-patch evidence is unavailable or at its bound"));
+        }
+        // A native invocation can credit multiple branches only if every
+        // matching branch expects the same exact stdout line.
+        pending.check_probe_compatibility(&operation)?;
+    }
+    let intent = Intent {
+        revision: patch_revision(action), operation: Some(operation), endpoints, durable_custody: true,
+    };
+    let id = Uuid::new_v4();
+    let custody = recovery::Custody::new(&turn.config.codex_home, session.thread_id.to_string(), id, &intent)?;
+    {
+        let record = Record::Begin { id, intent: Box::new(intent.clone()) };
+        state.pending().apply(record.clone());
+        if let Err(error) = persist(session, &record).await {
+            // No mutation has been invoked, including when the write outcome
+            // of the Begin row itself was uncertain.
+            let no_effect = Record::NoEffect { id, revision: intent.revision };
+            journal.queued.push(QueuedReceipt { record: no_effect, custody: None, custody_synced: true });
+            if let Err(error) = flush_receipts(session, &state, &mut journal.queued).await {
+                tracing::warn!(target: "codex_core::tools::handlers::source_path_repair::completion", %error, "could not persist no-effect managed-patch settlement");
+            }
+            return Err(error);
+        }
+    }
+    drop(journal);
+    Ok(Some(Admission { id, intent, state, custody }))
+}
+
+fn identity(value: PatchByteIdentity) -> Option<Option<Hash>> {
+    match value {
+        PatchByteIdentity::Unknown => None,
+        PatchByteIdentity::Absent => Some(None),
+        PatchByteIdentity::Present { sha256, .. } => {
+            let mut hash = [0; 32];
+            hex::decode_to_slice(sha256, &mut hash).ok()?;
+            Some(Some(hash))
+        }
+    }
+}
+
+impl Admission {
+    fn terminal_record(
+        &self, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
+    ) -> io::Result<Record> {
+        let revision = self.intent.revision;
+        let id = self.id;
+        let manifest = delta.manifest();
+        let mutation_revision = Sha256::digest(
+            serde_json::to_vec(&(delta.is_exact(), &manifest)).map_err(io::Error::other)?
+        ).into();
+        let uncertain = manifest.iter().any(|entry| {
+            entry.outcome == PatchFileOutcome::Uncertain || !entry.cleanup_required.is_empty()
+        });
+        let record = if delta.is_exact() && delta.is_empty() && !uncertain
+            && !manifest.iter().any(|entry| entry.outcome == PatchFileOutcome::Committed)
+        {
+            Record::NoEffect { id, revision }
+        } else {
+            let op = self.intent.operation.as_ref();
+            let exact = applied && delta.is_exact() && !uncertain && op.is_some_and(|op| {
+                let mut actual = BTreeMap::new();
+                manifest.into_iter().all(|entry| {
+                    matches!(entry.outcome, PatchFileOutcome::Committed | PatchFileOutcome::Unchanged)
+                        && PathUri::parse(&entry.path).ok()
+                            .and_then(|path| super::super::relative_path(&op.root, &path))
+                            .zip(identity(entry.before).zip(identity(entry.after)))
+                            .is_some_and(|(path, (before, after))| {
+                                actual.insert(path, Endpoint { before, after }).is_none()
+                            })
+                }) && actual == self.intent.endpoints
+            });
+            if exact {
+                Record::Proof { id, proof: Proof {
+                    revision, mutation_revision, inventory_revision: None,
+                    reconciliation_at_write: diagnostics.iter().take(16).cloned().collect(),
+                }}
+            } else {
+                let mut diagnostics = diagnostics.iter().take(16).cloned().collect::<Vec<_>>();
+                if !exact {
+                    diagnostics.push(
+                        "mutation did not have a complete native reconciliation receipt for the prepared endpoints".into(),
+                    );
+                }
+                Record::Unresolved { id, revision, mutation_revision, diagnostics }
+            }
+        };
+        Ok(record)
+    }
+
+    /// Seal a definitive native result at the producer boundary, before the
+    /// orchestrator publishes tool output or starts any follow-up action. An
+    /// exact no-effect failure can still be retried, so leave that receipt to
+    /// the outer operation after the final attempt has settled.
+    pub(crate) async fn checkpoint_native(
+        &self, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
+    ) -> io::Result<()> {
+        if !applied && delta.is_empty() && delta.is_exact() {
+            return Ok(());
+        }
+        let record = self.terminal_record(delta, applied, diagnostics)?;
+        publish_custody(self.custody.clone(), record).await
+    }
+
+    pub(in crate::tools) async fn finish(
+        self, session: &Session, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
+    ) -> io::Result<Vec<String>> {
+        let record = self.terminal_record(delta, applied, diagnostics)?;
+        // Seal the terminal result in native owner custody first, independently
+        // of rollout projection and before any deadline-bounded readback.
+        // A Begin without either exact record remains unknown.
+        let proved = matches!(&record, Record::Proof { .. });
+        let mut additions: Vec<_> = match &record {
+            Record::Unresolved { diagnostics: unresolved, .. } => unresolved.iter()
+                .filter(|note| !diagnostics.contains(note)).cloned().collect(),
+            _ => Vec::new(),
+        };
+        {
+            // Checkpoint outside the ledger lock: a temporary failure or a
+            // queued receipt for another operation must not strand this result.
+            let synced = publish_custody(self.custody.clone(), record.clone()).await;
+            let mut journal = self.state.publication().await;
+            journal.queued.push(QueuedReceipt {
+                record, custody: Some(self.custody), custody_synced: synced.is_ok(),
+            });
+            synced?;
+            flush_receipts(session, &self.state, &mut journal.queued).await?;
+        }
+        if proved && let Some(operation) = self.intent.operation {
+            let endpoints = self.intent.endpoints;
+            let observation = bounded(move || {
+                let mut issues = Vec::new();
+                verify_endpoints(&operation.root, &endpoints, &mut issues);
+                if issues.is_empty() {
+                    observe(&operation, false, &mut issues);
+                }
+                issues.truncate(24);
+                issues
+            }).await;
+            additions.extend(observation.unwrap_or_else(|| vec![
+                "exact managed-patch postimages or inventory readback did not finish; completion will recheck the native receipt".into(),
+            ]).into_iter().filter(|note| !diagnostics.contains(note)));
+        }
+        Ok(additions)
+    }
+}
+
+fn relocation_contains(directory: &Transition, from: &str, to: &str, case: &inventory::CaseKeys<'_>) -> bool {
+    let Some(destination) = directory.new.as_deref() else { return false; };
+    let Some(old_suffix) = case.strip_prefix(from, &directory.old) else { return false; };
+    let Some(new_suffix) = case.strip_prefix(to, destination) else { return false; };
+    from[old_suffix..] == to[new_suffix..]
+}
+
+fn exact_contract<'a>(manifest: &'a Manifest, change: &Transition) -> Option<&'a Contract> {
+    let to = change.new.as_deref()?;
+    let mut matches = manifest.operations.iter().filter(|contract| {
+        contract.from == change.old && contract.to == to
+    });
+    let contract = matches.next()?;
+    if matches.next().is_some()
+        || contract.override_path == to
+        || !inventory::diagnostic_path(&contract.override_path)
+        || !contract.explicit.get(1..).is_some_and(|args| args.iter().any(|arg| arg == &contract.override_path))
+        || contract.default.get(1..).is_some_and(|args| args.iter().any(|arg| arg == &contract.override_path))
+        || contract.default == contract.explicit
+        || !valid_argv(&contract.default)
+        || !valid_argv(&contract.explicit)
+        || contract.default.first() != contract.explicit.first()
+        || contract.preserve.len() > MAX_CHANGES
+        || !contract.preserve.iter().all(|path| inventory::diagnostic_path(path))
+    {
+        return None;
+    }
+    Some(contract)
+}
+
+fn valid_argv(argv: &[String]) -> bool {
+    argv.first().is_some_and(|program| {
+        let program = Path::new(program);
+        program.is_absolute() && program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    }) && argv.len() <= 32 && argv.iter().map(String::len).sum::<usize>() <= 2048 && argv.iter().all(|arg| !arg.is_empty() && arg.len() <= 2048 && !arg.chars().any(char::is_control))
+}

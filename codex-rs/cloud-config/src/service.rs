@@ -6,6 +6,7 @@
 use crate::backend::BackendBundleClient;
 use crate::backend::BundleRequestError;
 use crate::backend::RetryableFailureKind;
+use crate::metrics::FetchProgress;
 use crate::metrics::emit_fetch_attempt_metric;
 use crate::metrics::emit_fetch_final_metric;
 use crate::metrics::emit_load_metric;
@@ -34,23 +35,6 @@ const CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS: usize = 5;
 // permit until the worker exits, including after the startup observer times out.
 static BUNDLE_VALIDATION_SLOTS: Semaphore = Semaphore::const_new(2);
 const STARTUP_TRIGGER: &str = "startup";
-
-#[derive(Default)]
-struct FetchProgress {
-    attempt: usize,
-    request_count: usize,
-    last_status_code: Option<u16>,
-    phase: &'static str,
-    failure_reason: &'static str,
-}
-
-impl FetchProgress {
-    fn request_started(&mut self, attempt: usize) {
-        self.attempt = attempt;
-        self.request_count += 1;
-        self.phase = "request";
-    }
-}
 
 fn timeout_error(timeout: Duration) -> CloudConfigBundleLoadError {
     CloudConfigBundleLoadError::new(
@@ -182,29 +166,7 @@ impl CloudConfigBundleService {
                 Ok(result) if tokio::time::Instant::now() < deadline => result,
                 Ok(_) | Err(_) => Err(timeout_error(self.timeout)),
             };
-        if progress.request_count != 0 {
-            let (outcome, reason, bundle) = match &load_result {
-                Ok(bundle) => ("success", "none", bundle.as_ref()),
-                Err(err) => (
-                    "error",
-                    if err.code() == CloudConfigBundleLoadErrorCode::Timeout {
-                        "timeout"
-                    } else {
-                        progress.failure_reason
-                    },
-                    None,
-                ),
-            };
-            emit_fetch_final_metric(
-                STARTUP_TRIGGER,
-                outcome,
-                reason,
-                (progress.attempt, progress.request_count),
-                progress.phase,
-                progress.last_status_code,
-                bundle,
-            );
-        }
+        emit_fetch_final_metric(STARTUP_TRIGGER, &progress, &load_result);
 
         let result = match load_result {
             Ok(result) => result.and_then(optional_bundle),

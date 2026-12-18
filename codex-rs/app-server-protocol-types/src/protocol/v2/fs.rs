@@ -1,4 +1,4 @@
-use super::command_exec::ExactOutputBase64;
+use super::base64_schema::bounded_base64_schema;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use schemars::r#gen::SchemaGenerator;
@@ -117,28 +117,6 @@ impl FsWriteFileParams {
 
 fn write_file_data_schema(generator: &mut SchemaGenerator) -> Schema {
     bounded_base64_schema(generator, FsWriteFileParams::MAX_DECODED_BYTES)
-}
-
-pub(super) fn bounded_base64_schema(generator: &mut SchemaGenerator, max_decoded_bytes: usize) -> Schema {
-    let max_base64_chars = (max_decoded_bytes.div_ceil(3) * 4) as u32;
-    let mut schema = ExactOutputBase64::json_schema(generator).into_object();
-    schema.string().max_length = Some(max_base64_chars);
-
-    // Only strings in the last quartet's length bucket need extra padding.
-    let required_padding = match max_decoded_bytes % 3 {
-        1 => Some("==$"),
-        2 => Some("=$"),
-        _ => None,
-    };
-    if let Some(pattern) = required_padding {
-        let mut shorter = SchemaObject::default();
-        shorter.string().max_length = Some(max_base64_chars - 4);
-        let mut at_limit = SchemaObject::default();
-        at_limit.string().pattern = Some(pattern.to_owned());
-        schema.subschemas().any_of = Some(vec![shorter.into(), at_limit.into()]);
-    }
-
-    schema.into()
 }
 
 /// Successful response for `fs/writeFile`.

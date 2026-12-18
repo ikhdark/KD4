@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 const ATTEMPT_READS_IN_FLIGHT: usize = 8;
 const ATTEMPT_READS_BUFFERED: usize = 64;
+// Share one budget across the selected set, never a partial receipt.
+const INLINE_RECEIPT_BYTES: usize = 12 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +100,10 @@ impl AgentControl {
             pending,
             acceptance: "not_evaluated",
         };
+        // The exact-attempt read already supplies the sealed receipt. Bound
+        // serialization before allocating a JSON value for a large handoff.
+        let mut receipt_bytes = vec![0_u8; INLINE_RECEIPT_BYTES];
+        let mut receipt_budget = INLINE_RECEIPT_BYTES;
         let mut completed = vec![false; result.pending.len()];
         let mut remaining = completed.len();
         let work = async {
@@ -183,7 +189,7 @@ impl AgentControl {
                             );
                         }
                     }
-                    result.outcomes.push(json!({
+                    let mut outcome = json!({
                         "task_name": binding.agent_path, "thread_id": binding.thread_id,
                         "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
                         "state": attempt.state, "receipt_status": receipt.as_ref().map(|receipt| receipt.status),
@@ -194,7 +200,26 @@ impl AgentControl {
                                 "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id
                             }
                         }}
-                    }));
+                    });
+                    // Keep exact recovery even when all evidence fits. The
+                    // producer's claims are not current acceptance or proof.
+                    if let Some(receipt) = receipt.as_ref()
+                        && receipt.assignment_id == binding.assignment_id
+                        && receipt.attempt_id == binding.attempt_id
+                        && receipt_budget > 0
+                    {
+                        let mut space = &mut receipt_bytes[..receipt_budget];
+                        if serde_json::to_writer(&mut space, receipt).is_ok() {
+                            let remaining = space.len();
+                            if let Ok(value) = serde_json::from_slice::<Value>(
+                                &receipt_bytes[..receipt_budget - remaining],
+                            ) {
+                                outcome["receipt"] = value;
+                                receipt_budget = remaining;
+                            }
+                        }
+                    }
+                    result.outcomes.push(outcome);
                     // No await separates publication from resolving this
                     // pending obligation. Partition once when the wait ends.
                     completed[index] = true;

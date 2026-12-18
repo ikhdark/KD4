@@ -18,10 +18,40 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::AppInfo;
-use crate::ConnectorDirectoryCacheKey;
-use crate::SharedConnectorDirectory;
-use crate::cached_directory_connectors_in_memory;
-use crate::promote_disk_directory_connectors;
+
+mod memory;
+
+use memory::cached_directory_connectors_in_memory;
+use memory::promote_disk_directory_connectors;
+pub(super) use memory::unexpired_directory_connectors_in_memory;
+
+pub use memory::CONNECTORS_CACHE_TTL;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConnectorDirectoryCacheKey {
+    chatgpt_base_url: String,
+    account_id: Option<String>,
+    chatgpt_user_id: Option<String>,
+    pub(super) is_workspace_account: bool,
+}
+
+impl ConnectorDirectoryCacheKey {
+    pub fn new(
+        chatgpt_base_url: String,
+        account_id: Option<String>,
+        chatgpt_user_id: Option<String>,
+        is_workspace_account: bool,
+    ) -> Self {
+        Self {
+            chatgpt_base_url,
+            account_id,
+            chatgpt_user_id,
+            is_workspace_account,
+        }
+    }
+}
+
+pub(super) type SharedConnectorDirectory = Arc<Vec<AppInfo>>;
 
 pub(crate) const CONNECTOR_DIRECTORY_DISK_CACHE_SCHEMA_VERSION: u8 = 1;
 const CONNECTOR_DIRECTORY_DISK_CACHE_DIR: &str = "cache/codex_app_directory";
@@ -140,18 +170,28 @@ impl Drop for DiskLookupTask {
     }
 }
 
-pub(super) fn cached_directory_connectors(
+pub fn cached_directory_connectors(
     cache_context: &ConnectorDirectoryCacheContext,
-) -> Option<SharedConnectorDirectory> {
+) -> Option<Vec<AppInfo>> {
+    if let Some(cached_connectors) = cached_directory_connectors_in_memory(&cache_context.cache_key)
+    {
+        return Some(cached_connectors.as_ref().clone());
+    }
     let (lookup, _) = DirectoryDiskLookup::for_context(cache_context);
     DiskLookupTask::new(&lookup).run(cache_context);
     let result = lookup.result.wait();
-    cached_directory_connectors_in_memory(&cache_context.cache_key).or_else(|| result.clone())
+    cached_directory_connectors_in_memory(&cache_context.cache_key)
+        .or_else(|| result.clone())
+        .map(|connectors| connectors.as_ref().clone())
 }
 
-pub(super) async fn cached_directory_connectors_async(
+/// Looks up the directory without doing cold cache I/O on an async worker.
+pub async fn cached_directory_connectors_async(
     cache_context: ConnectorDirectoryCacheContext,
-) -> Option<SharedConnectorDirectory> {
+) -> Option<Vec<AppInfo>> {
+    if let Some(connectors) = cached_directory_connectors_in_memory(&cache_context.cache_key) {
+        return Some(connectors.as_ref().clone());
+    }
     let (lookup, start) = DirectoryDiskLookup::for_context(&cache_context);
     let cache_key = cache_context.cache_key.clone();
     if start {
@@ -159,7 +199,9 @@ pub(super) async fn cached_directory_connectors_async(
         drop(tokio::task::spawn_blocking(move || task.run(&cache_context)));
     }
     let result = lookup.wait().await;
-    cached_directory_connectors_in_memory(&cache_key).or(result)
+    cached_directory_connectors_in_memory(&cache_key)
+        .or(result)
+        .map(|connectors| connectors.as_ref().clone())
 }
 
 enum CachedConnectorDirectoryDiskLoad {
@@ -218,7 +260,19 @@ type DirectoryDiskWrites = HashMap<ConnectorDirectoryCacheKey, PendingDirectoryW
 static DIRECTORY_DISK_WRITES: LazyLock<Mutex<DirectoryDiskWrites>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(super) fn schedule_directory_write(
+pub(super) fn cache_directory_connectors(
+    cache_context: ConnectorDirectoryCacheContext,
+    connectors: SharedConnectorDirectory,
+) {
+    memory::write_cached_directory_connectors_in_memory(
+        cache_context.cache_key.clone(),
+        Arc::clone(&connectors),
+        CONNECTORS_CACHE_TTL,
+    );
+    schedule_directory_write(cache_context, connectors);
+}
+
+fn schedule_directory_write(
     cache_context: ConnectorDirectoryCacheContext,
     connectors: SharedConnectorDirectory,
 ) {

@@ -2,7 +2,7 @@
 
 use crate::accepted_lines::accepted_line_repo_hash_for_cwd;
 use crate::events::TrackEventRequest;
-use crate::reducer::skill_id_for_local_skill;
+use crate::skill_identity::skill_id_for_local_skill;
 use codex_git_utils::collect_git_info;
 use codex_git_utils::get_git_repo_root;
 use std::collections::HashMap;

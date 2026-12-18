@@ -1,8 +1,8 @@
 use serde_json::Value as JsonValue;
 use url::Url;
 
-use crate::server::DEFAULT_ISSUER;
-use crate::token_data::decode_jwt_payload;
+use crate::oauth_login::DEFAULT_ISSUER;
+use crate::token_data::jwt_auth_claims;
 
 pub const CODEX_OPEN_APP_URL: &str = "https://chatgpt.com/codex/open-app";
 
@@ -105,17 +105,3 @@ pub(crate) fn compose_success_url(
         .join("&");
     LoginSuccessRedirect::Local(format!("http://localhost:{port}/success?{query}"))
 }
-
-pub(crate) fn jwt_auth_claims(jwt: &str) -> serde_json::Map<String, serde_json::Value> {
-    match decode_jwt_payload::<serde_json::Map<String, JsonValue>>(jwt) {
-        Ok(mut claims) => {
-            if let Some(JsonValue::Object(auth)) = claims.remove("https://api.openai.com/auth") {
-                return auth;
-            }
-            eprintln!("JWT payload missing expected 'https://api.openai.com/auth' object");
-        }
-        Err(error) => eprintln!("Failed to decode JWT claims: {error}"),
-    }
-    serde_json::Map::new()
-}
-

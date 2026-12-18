@@ -5,6 +5,7 @@
 
 pub mod client_probe;
 pub mod observations;
+pub(crate) mod profile;
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;

@@ -352,7 +352,8 @@ fn decode_jwt_claims(token: &str, shared_secret: &[u8]) -> Result<JwtClaims, Web
     validation.validate_nbf = false;
     validation.validate_aud = false;
 
-    decode::<JwtClaims>(token, &DecodingKey::from_secret(shared_secret), &validation)
+    DecodingKey::from_secret(shared_secret)
+        .and_then(|key| decode::<JwtClaims>(token, &key, &validation))
         .map(|token_data| token_data.claims)
         .map_err(|_| unauthorized("invalid websocket jwt"))
 }

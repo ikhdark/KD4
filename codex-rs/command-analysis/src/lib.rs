@@ -6,7 +6,10 @@ pub mod command_mutation;
 pub mod command_preflight;
 pub mod command_search;
 pub mod command_shape;
+mod command_syntax;
+mod full_suite;
 pub mod git_dirs;
+mod managed_cargo_lane;
 pub mod shell_output_summary;
 pub mod validation;
 

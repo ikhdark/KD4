@@ -14,6 +14,7 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 
 use crate::auth::ResolvedProviderAuth;
+use crate::auth::catalog_identity;
 use crate::auth::resolve_provider_auth_for_scope;
 use crate::auth::resolve_unscoped_provider_auth;
 use crate::models_endpoint::OpenAiModelsEndpoint;
@@ -173,10 +174,7 @@ impl ModelProvider {
         expected_identity: Option<&str>,
         auth: Option<&CodexAuth>,
     ) -> Result<()> {
-        let request_identity = OpenAiModelsEndpoint::cache_identity_for_auth_identity(
-            crate::models_endpoint::service_base_url(self.auth_manager.as_deref()),
-            crate::auth::provider_cache_auth_identity_for_auth(auth, self.auth_manager.as_deref()),
-        );
+        let request_identity = catalog_identity::for_auth(auth, self.auth_manager.as_deref());
         if auth.is_none() || expected_identity != Some(request_identity.as_str()) {
             return Err(CodexErr::InvalidRequest(
                 "model metadata does not match the request account; reselect from the current catalog"

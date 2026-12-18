@@ -1,5 +1,6 @@
-use crate::loader::plugin_source_exit_error;
-use crate::loader::plugin_source_runner_error;
+use crate::plugin_source::plugin_source_exit_error;
+use crate::plugin_source::plugin_source_runner_error;
+use crate::plugin_source::plugin_source_tempdir;
 use crate::plugin_bundle_archive::unpack_plugin_bundle_tar_gz;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -15,7 +16,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
-const NPM_PLUGIN_SOURCE_STAGING_DIR: &str = "plugins/.marketplace-plugin-source-staging";
 const NPM_PLUGIN_SOURCE_MAX_ARCHIVE_BYTES: u64 = 50 * 1024 * 1024;
 const NPM_PLUGIN_SOURCE_MAX_EXTRACTED_BYTES: u64 = 250 * 1024 * 1024;
 const NPM_PACKAGE_ARCHIVE_ROOT: &str = "package";
@@ -26,7 +26,7 @@ pub(crate) fn materialize_npm_plugin_source(
     version: Option<&str>,
     registry: Option<&str>,
 ) -> Result<(AbsolutePathBuf, TempDir, String), String> {
-    let tempdir = npm_source_tempdir(codex_home)?;
+    let tempdir = plugin_source_tempdir(codex_home)?;
     let archive_path = acquire_npm_package(tempdir.path(), package, version, registry)?;
     let archive_bytes = read_npm_package_archive(&archive_path)?;
 
@@ -62,7 +62,7 @@ pub(crate) fn npm_remote_plugin_integrity(
     // Use the same npm config discovery context as pack. Npm may return an
     // array for a selector matching several releases; do not guess which
     // artifact pack would choose when the observation is not singular.
-    let staging = npm_source_tempdir(codex_home).ok()?;
+    let staging = plugin_source_tempdir(codex_home).ok()?;
     let mut command = Command::new(npm_command());
     command
         .current_dir(staging.path())
@@ -74,7 +74,7 @@ pub(crate) fn npm_remote_plugin_integrity(
         .arg("--")
         .arg(npm_package_spec(package, version))
         .arg("dist.integrity");
-    let output = crate::startup_sync::run_git_command_with_timeout(
+    let output = crate::bounded_command::run_command_with_timeout(
         &mut command,
         "npm view plugin integrity",
         std::time::Duration::from_secs(15),
@@ -86,25 +86,6 @@ pub(crate) fn npm_remote_plugin_integrity(
     serde_json::from_slice::<String>(&output.stdout)
         .ok()
         .filter(|integrity| is_immutable_npm_integrity(integrity))
-}
-
-fn npm_source_tempdir(codex_home: &Path) -> Result<TempDir, String> {
-    let staging_root = codex_home.join(NPM_PLUGIN_SOURCE_STAGING_DIR);
-    fs::create_dir_all(&staging_root).map_err(|err| {
-        format!(
-            "failed to create marketplace plugin source staging directory {}: {err}",
-            staging_root.display()
-        )
-    })?;
-    tempfile::Builder::new()
-        .prefix("marketplace-plugin-source-")
-        .tempdir_in(&staging_root)
-        .map_err(|err| {
-            format!(
-                "failed to create marketplace plugin source staging directory in {}: {err}",
-                staging_root.display()
-            )
-        })
 }
 
 fn npm_package_spec(package: &str, version: Option<&str>) -> String {
@@ -154,7 +135,7 @@ fn acquire_npm_package(
     }
 
     let operation = "npm package download";
-    let output = crate::startup_sync::run_git_command_with_timeout(
+    let output = crate::bounded_command::run_command_with_timeout(
         &mut command,
         operation,
         std::time::Duration::from_secs(60),
@@ -179,7 +160,7 @@ fn npm_runtime(destination: &Path) -> Result<(PathBuf, PathBuf), String> {
         "--logs-max=0",
         "--version",
     ]);
-    let output = crate::startup_sync::run_git_command_with_timeout(
+    let output = crate::bounded_command::run_command_with_timeout(
         &mut command,
         operation,
         std::time::Duration::from_secs(10),

@@ -6,10 +6,13 @@ use crate::agents_md::LoadedAgentsMd;
 use crate::agents_md::RepositoryStableContextBundle;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::McpRuntimeSnapshot;
+use crate::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::router::ToolRouter;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_mcp::ToolInfo;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
 use tokio::sync::OnceCell;
 
 #[derive(Clone, Debug)]
@@ -195,3 +198,77 @@ impl StepContext {
 
 }
 
+pub(super) struct StepContextTimer {
+    step: &'static str,
+    started: std::time::Instant,
+}
+
+impl StepContextTimer {
+    pub(super) fn start(step: &'static str) -> Self {
+        tracing::info!(target: "codex_core::session", step, "step context phase started");
+        Self {
+            step,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for StepContextTimer {
+    fn drop(&mut self) {
+        tracing::info!(target: "codex_core::session",
+            step = self.step,
+            duration_ms = self.started.elapsed().as_secs_f64() * 1000.0,
+            "step context phase finished"
+        );
+    }
+}
+
+impl Session {
+    /// Captures one request-scoped view of dynamic state.
+    ///
+    /// This may refresh filesystem-derived state. Normal turns should call it only from
+    /// `run_turn` and pass the result down; standalone request or history boundaries may capture
+    /// their own step.
+    #[tracing::instrument(target = "codex_core::session", name = "step_context.capture", level = "info", skip_all)]
+    pub(crate) async fn capture_step_context(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+    ) -> CodexResult<Arc<StepContext>> {
+        let _timer = StepContextTimer::start("capture_step_context");
+        let user_intent_epoch = self.input_queue.incorporated_user_intent_epoch();
+        let turn = &turn_context;
+        let prepare_tools = |environments: TurnEnvironmentSnapshot| async move {
+            let selected_capability_roots = self.resolve_selected_capability_roots_for_step(&environments);
+            let mcp = self
+                .mcp_runtime_for_step(turn.as_ref(), &environments, &selected_capability_roots)
+                .await?;
+            Ok::<_, CodexErr>((selected_capability_roots, mcp))
+        };
+        // Refresh project instructions before each sampling step, including
+        // same-scope file changes. Capture deferred environments inside instruction
+        // serialization so instruction discovery and tools use the same scope.
+        let (environments, agents_md_observation, prepared_tools) =
+            self.services
+                .agents_md_manager
+                .refresh_for_step(
+                    &turn_context.config,
+                    self.services.turn_environments.as_ref(),
+                    prepare_tools,
+                )
+                .await;
+        let (selected_capability_roots, mcp) = prepared_tools?;
+        let mut step_context = StepContext::new_with_agents_md_freshness(
+            turn_context,
+            environments,
+            selected_capability_roots,
+            mcp,
+            agents_md_observation.loaded,
+            agents_md_observation.stable_context,
+            agents_md_observation.freshness,
+        );
+        step_context.user_intent_epoch = user_intent_epoch;
+        step_context.plan_sampling_revision =
+            Some(self.services.plan_store.sampling_revision().await);
+        Ok(Arc::new(step_context))
+    }
+}

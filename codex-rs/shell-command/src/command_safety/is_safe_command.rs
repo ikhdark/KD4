@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use crate::command_safety::is_dangerous_command::executable_name_lookup_key;
 use crate::command_safety::is_dangerous_command::find_git_subcommand_in_args;
-use crate::parse_command::is_valid_sed_n_arg;
 
 use crate::command_safety::windows_safe_commands::is_safe_command_windows;
 
@@ -229,6 +228,29 @@ fn is_safe_executable_with_args(cmd0: &str, args: &[String]) -> bool {
         }
 
         // ── anything else ─────────────────────────────────────────────────
+        _ => false,
+    }
+}
+
+/// Validates that this is a `sed -n 123,123p` command.
+pub(crate) fn is_valid_sed_n_arg(arg: Option<&str>) -> bool {
+    let s = match arg {
+        Some(s) => s,
+        None => return false,
+    };
+    let core = match s.strip_suffix('p') {
+        Some(rest) => rest,
+        None => return false,
+    };
+    let parts: Vec<&str> = core.split(',').collect();
+    match parts.as_slice() {
+        [num] => !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()),
+        [a, b] => {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.chars().all(|c| c.is_ascii_digit())
+                && b.chars().all(|c| c.is_ascii_digit())
+        }
         _ => false,
     }
 }

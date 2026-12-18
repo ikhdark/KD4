@@ -1,4 +1,8 @@
 use std::env;
+#[cfg(windows)]
+use std::fs;
+#[cfg(windows)]
+use std::fs::OpenOptions;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,9 +18,92 @@ use std::process::Stdio;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
+#[cfg(windows)]
+use codex_app_server_transport::AppServerTransport;
+#[cfg(windows)]
+use codex_utils_cli::CliConfigOverrides;
 
 #[cfg(windows)]
-use anyhow::bail;
+const APP_SERVER_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(not(windows))]
+pub(super) fn serve(_codex_bin: &Path, _config_overrides: &[String], _listen: &str, _kill: bool) -> Result<()> {
+    bail!("serve is only supported on Windows; connect to an existing server with --url")
+}
+
+#[cfg(windows)]
+pub(super) fn serve(codex_bin: &Path, config_overrides: &[String], listen: &str, kill: bool) -> Result<()> {
+    let restart_port = if kill {
+        let transport = AppServerTransport::from_listen_url(listen)
+            .context("invalid restart listener; existing listeners were not changed")?;
+        let AppServerTransport::WebSocket { bind_address } = transport else {
+            bail!("serve --kill requires a WebSocket listener (ws://IP:PORT)");
+        };
+        // This launcher does not provide WebSocket authentication options.
+        // Refuse the same invalid bind that the selected server would reject.
+        codex_app_server_transport::validate_websocket_listener(
+            bind_address,
+            &codex_app_server_transport::auth::WebsocketAuthPolicy::default(),
+        )
+        .context("invalid restart listener; existing listeners were not changed")?;
+        CliConfigOverrides {
+            raw_overrides: config_overrides.to_vec(),
+        }
+        .parse_overrides()
+        .map_err(|error| anyhow::anyhow!("invalid restart config override; existing listeners were not changed: {error}"))?;
+        Some(bind_address.port())
+    } else {
+        None
+    };
+
+    let runtime_path = runtime_dir();
+    fs::create_dir_all(&runtime_path)
+        .with_context(|| format!("failed to create runtime dir {}", runtime_path.display()))?;
+    let log_path = runtime_path.join("app-server.log");
+    let mut command = build_serve_command(codex_bin, config_overrides, listen)?;
+
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open log file {}", log_path.display()))?;
+    let log_file_stderr = log_file
+        .try_clone()
+        .with_context(|| format!("failed to clone log file handle {}", log_path.display()))?;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_file_stderr));
+
+    let restart_deadline = Instant::now() + APP_SERVER_RESTART_TIMEOUT;
+    let child = start_prepared_serve(
+        kill,
+        || preflight_serve_restart(codex_bin, config_overrides, listen, restart_deadline),
+        || match restart_port {
+            Some(port) => kill_listeners_on_same_port(port, restart_deadline),
+            None => Ok(()),
+        },
+        || {
+            if kill && Instant::now() >= restart_deadline {
+                bail!("restart operation deadline expired before spawn");
+            }
+            command
+                .spawn()
+                .with_context(|| format!("failed to start `{}` app-server", codex_bin.display()))
+        },
+    )?;
+
+    let pid = child.id();
+
+    println!("spawned codex app-server (readiness not checked)");
+    println!("listen: {listen}");
+    println!("pid: {pid} (app-server process)");
+    println!("log: {}", log_path.display());
+
+    Ok(())
+}
 
 #[cfg(windows)]
 pub(super) fn runtime_dir() -> PathBuf {
@@ -129,7 +216,42 @@ pub(super) fn start_prepared_serve<T>(
 }
 
 #[cfg(windows)]
-pub(super) fn listener_pids_on_port(port: u16, deadline: Instant) -> Result<Vec<u32>> {
+pub(super) fn kill_listeners_on_same_port(port: u16, deadline: Instant) -> Result<()> {
+    let pids = listener_pids_on_port(port, deadline)?;
+    if pids.is_empty() {
+        return Ok(());
+    }
+
+    let grace_deadline = Instant::now() + Duration::from_millis(300);
+    for pid in pids {
+        println!("killing listener pid {pid} on port {port}");
+        let _ = terminate_process(pid, false, deadline)?;
+    }
+
+    let remaining = listeners_after_grace(
+        || listener_pids_on_port(port, deadline),
+        grace_deadline,
+        deadline,
+        std::thread::sleep,
+    )?;
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    for pid in remaining {
+        println!("force killing remaining listener pid {pid} on port {port}");
+        let status = terminate_process(pid, true, deadline)?;
+        if !status.success() {
+            bail!("failed to force terminate listener pid {pid}: {status}");
+        }
+    }
+    if !listener_pids_on_port(port, deadline)?.is_empty() {
+        bail!("port {port} still has listeners after restart cleanup");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn listener_pids_on_port(port: u16, deadline: Instant) -> Result<Vec<u32>> {
     // With no protocol filter, Windows includes both IPv4 and IPv6 rows.
     let mut command = Command::new("netstat");
     command.arg("-ano");
@@ -183,7 +305,7 @@ fn sorted_unique_pids(pids: impl IntoIterator<Item = u32>) -> Vec<u32> {
 }
 
 #[cfg(windows)]
-pub(super) fn terminate_process(
+fn terminate_process(
     pid: u32,
     force: bool,
     deadline: Instant,
@@ -327,7 +449,7 @@ fn wait_helper_until(
 }
 
 #[cfg(windows)]
-pub(super) fn listeners_after_grace(
+fn listeners_after_grace(
     mut inspect: impl FnMut() -> Result<Vec<u32>>,
     grace_deadline: Instant,
     operation_deadline: Instant,

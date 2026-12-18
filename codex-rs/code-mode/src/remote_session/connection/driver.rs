@@ -29,6 +29,7 @@ use self::session_registry::SessionRegistry;
 pub(super) use self::types::DriverCommand;
 pub(super) use self::types::DriverEvent;
 pub(in crate::remote_session) use self::types::RemoteSession;
+use super::backend_stall;
 
 mod cell_ids;
 mod cleanup;
@@ -195,16 +196,11 @@ pub(super) struct ConnectionDriver {
 type BackendStallProbe =
     std::pin::Pin<Box<dyn std::future::Future<Output = std::time::Duration> + Send>>;
 
-/// Waits at most `BACKEND_STALL_EVIDENCE` for a no-op on the blocking pool,
-/// which Windows child pipes share, and returns how long that took.
+/// Start only when polled, alongside driver traffic.
 fn backend_stall_probe() -> BackendStallProbe {
     Box::pin(async {
-        let started = tokio::time::Instant::now();
-        let _ = tokio::time::timeout(
-            super::BACKEND_STALL_EVIDENCE,
-            tokio::task::spawn_blocking(|| ()),
-        )
-        .await;
+        let (started, probe) = backend_stall::start_probe();
+        let _ = probe.await;
         started.elapsed()
     })
 }
@@ -256,8 +252,7 @@ impl ConnectionDriver {
             AbandonedControl(mpsc::OwnedPermit<DriverOutgoingFrame>),
             Command(Option<DriverCommand>),
         }
-        let mut ticks = tokio::time::interval(super::BACKEND_STALL_TICK);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticks = backend_stall::ticks();
         // Runs beside traffic rather than inline, so an acknowledgement that
         // arrives while it waits still settles its request.
         let mut stall_probe: Option<BackendStallProbe> = None;
@@ -325,7 +320,7 @@ impl ConnectionDriver {
             // driver sat idle before a deadline existed is not.
             if deadline.is_some() && !probing {
                 let mut stalled = std::time::Duration::ZERO;
-                super::note_backend_gap(&mut self.stall_observed, &mut stalled);
+                backend_stall::note_gap(&mut self.stall_observed, &mut stalled);
                 self.requests.note_control_stall(stalled, self.stall_observed);
             } else {
                 self.stall_observed = tokio::time::Instant::now();
@@ -390,9 +385,8 @@ impl ConnectionDriver {
     /// not observe. False when an expired window has no such evidence.
     fn backend_stalled_through_deadline(&mut self, probe_wait: std::time::Duration) -> bool {
         let now = tokio::time::Instant::now();
-        if probe_wait > super::BACKEND_STALL_TICK {
-            self.requests.note_control_stall(probe_wait, now);
-        }
+        self.requests
+            .note_control_stall(backend_stall::probe_stall(probe_wait), now);
         self.stall_observed = now;
         let Some(stalled) = self.requests.rearm_expired_control_deadlines(now) else {
             return false;

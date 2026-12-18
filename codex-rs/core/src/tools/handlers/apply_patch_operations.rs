@@ -323,23 +323,12 @@ fn mutation_binding_text(input: &str) -> Result<std::borrow::Cow<'_, str>, Funct
 }
 
 fn normalized_binding_hash(id: &str, patch: &str, environments: &[Value]) -> Result<String, FunctionCallError> {
-    struct HashWriter(Sha256);
-    impl Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut hash = HashWriter(Sha256::new());
+    let mut hasher = Sha256::new();
     // Envelope identity is separate. Keep every executable byte and the
     // exact environment scope in the binding.
-    serde_json::to_writer(&mut hash, &(3, id, patch, environments))
+    serde_json::to_writer(crate::digest_writer::DigestWriter(&mut hasher), &(3, id, patch, environments))
         .map_err(|error| unknown(error.to_string()))?;
-    Ok(hex::encode(hash.0.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn receipt_identity_error() -> FunctionCallError {

@@ -3,11 +3,14 @@
 //! cross-request cache, transport mutation, feature switch or canonical edit.
 #[path = "exec_layout/formats.rs"]
 mod formats;
+#[path = "exec_layout/json_formats.rs"]
+mod json_formats;
 use codex_utils_output_truncation::model_token_count;
 use formats::{
-    directory_stems, hit_sections, json_hits, line_ranges, literal_windows, numbered_json,
-    path_backrefs, visible_spans, window_bridge,
+    directory_stems, hit_sections, line_ranges, literal_windows, path_backrefs, visible_spans,
+    window_bridge,
 };
+use json_formats::{json_hits, numbered_json};
 
 type Owner<'a> = (&'a str, &'a str);
 const MAX_OWNERS: usize = 12;

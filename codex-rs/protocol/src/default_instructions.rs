@@ -12,8 +12,6 @@ use std::sync::TryLockError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use crate::models::BASE_INSTRUCTIONS_DEFAULT;
-
 mod embedded_policy;
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -233,6 +231,7 @@ fn embedded_prompt() -> &'static Arc<str> {
     EMBEDDED.get_or_init(|| Arc::from(BASE_INSTRUCTIONS_DEFAULT.trim()))
 }
 
+pub const BASE_INSTRUCTIONS_DEFAULT: &str = crate::compiled_base_policy!();
 const EMBEDDED_CHECKPOINT_POLICY: &str = crate::compiled_base_policy!(@render references);
 
 fn default_source() -> &'static Source {

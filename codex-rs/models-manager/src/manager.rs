@@ -1,6 +1,17 @@
+mod refresh_failure;
+
+use self::refresh_failure::ModelsRefreshFailure;
 use super::cache::ModelsCacheManager;
 use crate::ModelsManagerConfig;
-use crate::model_info;
+pub use crate::cache::ModelsCacheIdentity;
+use crate::catalog::NormalizedModelCatalog;
+use crate::catalog::build_available_models;
+use crate::catalog::default_model_from_available;
+use crate::catalog::prepare_catalog;
+use crate::catalog::require_model;
+use crate::catalog::select_model_info_with_rejections;
+use crate::catalog::validate_catalog_capabilities;
+use crate::model_info::construct_model_info_from_selected;
 use codex_http_client::HttpClientFactory;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CoreResult;
@@ -25,7 +36,6 @@ const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 // conditional fetch settles while consumers still read the fresh snapshot.
 // Expiry itself is unchanged: an unrevalidated catalog is never served past it.
 const MODEL_REFRESH_AHEAD_MARGIN: Duration = Duration::from_secs(30);
-const MODEL_REFRESH_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// The fixed endpoint owns auth and transport; the manager owns publication.
 pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
@@ -52,12 +62,6 @@ pub enum ModelsFetchResult {
     },
     NotModified,
 }
-
-/// Resolves the complete provider/auth/account identity used by the disk cache.
-///
-/// The resolver is evaluated for every cache operation so an account or
-/// workspace switch cannot keep using the identity captured at construction.
-pub type ModelsCacheIdentity = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// Demand signal for the periodic worker. Both use the same refresh gate.
 #[derive(Debug)]
@@ -112,122 +116,6 @@ struct PendingCatalogPersistence {
     scope: CatalogScope,
     renewal: bool,
     write: crate::cache::PendingCacheWrite,
-}
-
-#[derive(Debug)]
-struct ModelsRefreshFailure {
-    scope: CatalogScope,
-    request_etag: Option<String>,
-    http_client_factory: HttpClientFactory,
-    retry_at: Instant,
-    error: Option<CodexErr>,
-}
-
-impl ModelsRefreshFailure {
-    fn matches(
-        &self,
-        scope: &CatalogScope,
-        request_etag: Option<&str>,
-        http_client_factory: &HttpClientFactory,
-    ) -> bool {
-        &self.scope == scope
-            && self.request_etag.as_deref() == request_etag
-            && &self.http_client_factory == http_client_factory
-            && Instant::now() < self.retry_at
-    }
-}
-
-// Rebuild typed catalog errors for cooldown callers and return the original
-// error to the caller that performed the request. Unreplayable errors are not
-// replaced with fabricated results.
-fn replay_discovery_error(error: &CodexErr) -> Option<CodexErr> {
-    use codex_protocol::error::ConnectionFailedError;
-    use codex_protocol::error::EnvVarError;
-    use codex_protocol::error::ResponseStreamFailed;
-    use codex_protocol::error::RetryLimitReachedError;
-    use codex_protocol::error::UnexpectedResponseError;
-    use codex_protocol::error::UsageLimitReachedError;
-    let copy_status = |error: &UnexpectedResponseError| UnexpectedResponseError {
-        retry_after: error.retry_after,
-        status: error.status,
-        body: error.body.clone(),
-        user_message: error.user_message.clone(),
-        url: error.url.clone(),
-        cf_ray: error.cf_ray.clone(),
-        request_id: error.request_id.clone(),
-        identity_authorization_error: error.identity_authorization_error.clone(),
-        identity_error_code: error.identity_error_code.clone(),
-        refused_before_acceptance: error.refused_before_acceptance,
-    };
-    Some(match error {
-        CodexErr::InvalidRequest(message) => CodexErr::InvalidRequest(message.clone()),
-        CodexErr::RequestBuild(message) => CodexErr::RequestBuild(message.clone()),
-        CodexErr::UnsupportedOperation(message) => CodexErr::UnsupportedOperation(message.clone()),
-        CodexErr::PreDispatchRetryExhausted(message) => {
-            CodexErr::PreDispatchRetryExhausted(message.clone())
-        }
-        CodexErr::ProviderFailure { code, message } => CodexErr::ProviderFailure {
-            code: code.clone(),
-            message: message.clone(),
-        },
-        CodexErr::Timeout => CodexErr::Timeout,
-        CodexErr::RequestTimeout => CodexErr::RequestTimeout,
-        CodexErr::TurnAborted => CodexErr::TurnAborted,
-        CodexErr::Interrupted => CodexErr::Interrupted,
-        CodexErr::InvalidImageRequest() => CodexErr::InvalidImageRequest(),
-        CodexErr::ContextWindowExceeded => CodexErr::ContextWindowExceeded,
-        CodexErr::QuotaExceeded => CodexErr::QuotaExceeded,
-        CodexErr::UsageNotIncluded => CodexErr::UsageNotIncluded,
-        CodexErr::Stream(message, retry_after) => CodexErr::Stream(message.clone(), *retry_after),
-        CodexErr::CyberPolicy { message } => CodexErr::CyberPolicy {
-            message: message.clone(),
-        },
-        CodexErr::ServerOverloaded { retry_after } => CodexErr::ServerOverloaded {
-            retry_after: *retry_after,
-        },
-        CodexErr::InternalServerError { retry_after } => CodexErr::InternalServerError {
-            retry_after: *retry_after,
-        },
-        CodexErr::UnexpectedStatus(error) => CodexErr::UnexpectedStatus(copy_status(error)),
-        CodexErr::RegionRestricted(error) => CodexErr::RegionRestricted(copy_status(error)),
-        CodexErr::ConnectionFailed(error) => CodexErr::ConnectionFailed(ConnectionFailedError {
-            status: error.status,
-            message: error.message.clone(),
-        }),
-        CodexErr::ResponseStreamFailed(error) => {
-            CodexErr::ResponseStreamFailed(ResponseStreamFailed {
-                message: error.message.clone(),
-                status: error.status,
-                request_id: error.request_id.clone(),
-                idle_timeout: error.idle_timeout,
-                reconnectable_close: error.reconnectable_close,
-                connection_interrupted: error.connection_interrupted,
-                close_code: error.close_code,
-            })
-        }
-        CodexErr::RetryLimit(error) => CodexErr::RetryLimit(RetryLimitReachedError {
-            retry_after: error.retry_after,
-            status: error.status,
-            request_id: error.request_id.clone(),
-        }),
-        CodexErr::UsageLimitReached(error) => CodexErr::UsageLimitReached(UsageLimitReachedError {
-            plan_type: error.plan_type.clone(),
-            resets_at: error.resets_at,
-            rate_limits: error.rate_limits.clone(),
-            promo_message: error.promo_message.clone(),
-            rate_limit_reached_type: error.rate_limit_reached_type,
-        }),
-        CodexErr::RefreshTokenFailed(error) => CodexErr::RefreshTokenFailed(error.clone()),
-        CodexErr::EnvVar(error) => CodexErr::EnvVar(EnvVarError {
-            var: error.var.clone(),
-            instructions: error.instructions.clone(),
-        }),
-        CodexErr::Io(error) => CodexErr::Io(error.raw_os_error().map_or_else(
-            || std::io::Error::new(error.kind(), error.to_string()),
-            std::io::Error::from_raw_os_error,
-        )),
-        _ => return None,
-    })
 }
 
 enum CatalogPersistence {
@@ -632,8 +520,8 @@ impl OpenAiModelsManager {
             return Err(catalog_scope_changed());
         }
         if let Some(failure) = gate.last_failure.as_ref()
-            && failure.matches(&scope, current_etag.as_deref(), http_client_factory)
-            && let Some(error) = failure.error.as_ref().and_then(replay_discovery_error)
+            && let Some(error) =
+                failure.replay(&scope, current_etag.as_deref(), http_client_factory)
         {
             return Err(error);
         }
@@ -678,13 +566,12 @@ impl OpenAiModelsManager {
                 if !self.scope_is_current(&scope).await {
                     return Err(catalog_scope_changed());
                 }
-                gate.last_failure = Some(ModelsRefreshFailure {
+                gate.last_failure = Some(ModelsRefreshFailure::new(
                     scope,
-                    request_etag: current_etag,
-                    http_client_factory: http_client_factory.clone(),
-                    retry_at: Instant::now() + MODEL_REFRESH_FAILURE_COOLDOWN,
-                    error: replay_discovery_error(&error),
-                });
+                    current_etag,
+                    http_client_factory,
+                    &error,
+                ));
                 Err(error)
             }
         }
@@ -872,129 +759,4 @@ impl OpenAiModelsManager {
             );
         }
     }
-}
-
-fn build_available_models(models: &[ModelInfo]) -> Vec<ModelPreset> {
-    let mut models: Vec<_> = models.iter().collect();
-    models.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.slug.cmp(&b.slug)));
-    let mut presets: Vec<_> = models.into_iter().map(ModelPreset::from).collect();
-    if let Some(preset) = presets.iter_mut().find(|preset| preset.show_in_picker) {
-        preset.is_default = true;
-    } else if let Some(preset) = presets.first_mut() {
-        preset.is_default = true;
-    }
-    presets
-}
-
-fn prepare_catalog(models: Vec<ModelInfo>) -> CoreResult<NormalizedModelCatalog> {
-    let nonempty = !models.is_empty();
-    let catalog = normalize_model_catalog_with_rejections(models);
-    if nonempty && catalog.models.is_empty() {
-        return Err(CodexErr::InvalidRequest(
-            "nonempty model discovery catalog contained no usable definitions".into(),
-        ));
-    }
-    Ok(catalog)
-}
-
-/// A genuinely empty catalog is meaningful, but a nonempty catalog whose rows
-/// all fail capability validation must not replace the last good snapshot.
-/// Raw rows are retained on disk so quarantine can be rebuilt on cache load.
-pub(crate) fn validate_catalog_capabilities(models: &[ModelInfo]) -> Result<(), String> {
-    let Some((first, rest)) = models.split_first() else {
-        return Ok(());
-    };
-    match first.validate_capabilities() {
-        Err(error) if !rest.iter().any(|model| model.validate_capabilities().is_ok()) => Err(error),
-        _ => Ok(()),
-    }
-}
-
-struct NormalizedModelCatalog {
-    models: Vec<ModelInfo>,
-    rejected_slugs: std::collections::BTreeSet<String>,
-}
-
-fn normalize_model_catalog_with_rejections(models: Vec<ModelInfo>) -> NormalizedModelCatalog {
-    let mut by_slug = std::collections::BTreeMap::<String, Option<ModelInfo>>::new();
-    for model in models {
-        if let Err(error) = model.validate_capabilities() {
-            tracing::warn!(%error, "quarantining invalid model capabilities");
-            by_slug.insert(model.slug.clone(), None);
-            continue;
-        }
-        match by_slug.entry(model.slug.clone()) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Some(model));
-            }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.insert(None);
-            }
-        }
-    }
-    let mut normalized = NormalizedModelCatalog {
-        models: Vec::new(),
-        rejected_slugs: std::collections::BTreeSet::new(),
-    };
-    for (slug, model) in by_slug {
-        if let Some(model) = model {
-            normalized.models.push(model);
-        } else {
-            tracing::warn!(%slug, "quarantining rejected model definitions");
-            normalized.rejected_slugs.insert(slug);
-        }
-    }
-    normalized
-}
-
-fn select_model_info_with_rejections<'a>(
-    model: &str,
-    candidates: &'a [ModelInfo],
-    rejected_slugs: &std::collections::BTreeSet<String>,
-) -> Result<Option<&'a ModelInfo>, ()> {
-    if rejected_slugs.contains(model) {
-        return Err(());
-    }
-    Ok(candidates.iter().find(|candidate| candidate.slug == model))
-}
-
-fn default_model_from_available(available: impl AsRef<[ModelPreset]>) -> CoreResult<String> {
-    let available = available.as_ref();
-    available
-        .iter()
-        .find(|model| model.is_default)
-        .map(|model| model.model.clone())
-        .ok_or_else(|| CodexErr::Fatal(
-            "ChatGPT Codex catalog does not establish a supported default model".to_string()
-        ))
-}
-
-fn require_model(model: &str, selected: Result<Option<ModelInfo>, ()>) -> CoreResult<ModelInfo> {
-    match selected {
-        Ok(Some(info)) => Ok(info),
-        Ok(None) => Err(CodexErr::InvalidRequest(format!(
-            "model `{model}` is not in the current ChatGPT Codex catalog"
-        ))),
-        Err(()) => Err(CodexErr::InvalidRequest(format!(
-            "model `{model}` was quarantined because its provider metadata is invalid or duplicated"
-        ))),
-    }
-}
-
-async fn construct_model_info_from_selected(
-    mut model: ModelInfo,
-    config: &ModelsManagerConfig,
-) -> CoreResult<ModelInfo> {
-    if config.base_instructions.is_none() {
-        // Local prompt policy may read the live default file and cannot add
-        // capabilities. Apply it to the selected copy, never to persisted rows.
-        model = tokio::task::spawn_blocking(move || {
-            crate::prompt_resolver::apply_prompt_policy(std::slice::from_mut(&mut model));
-            model_info::apply_local_personality_messages(&mut model);
-            model
-        })
-        .await
-        .map_err(|error| std::io::Error::other(format!("model prompt worker failed: {error}")))?;
-    }
-    Ok(model_info::with_config_overrides(model, config))
 }

@@ -1,3 +1,5 @@
+mod doctor_report;
+
 use super::Arc;
 use super::AuthManager;
 use super::ClientResponsePayload;
@@ -240,7 +242,7 @@ impl FeedbackRequestProcessor {
         };
         let prepare_doctor = async {
             if include_logs {
-                super::feedback_doctor_report::doctor_feedback_report(&self.config).await
+                doctor_report::doctor_feedback_report(&self.config).await
             } else {
                 None
             }

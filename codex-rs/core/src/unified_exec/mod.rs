@@ -16,9 +16,11 @@
 //!
 //! This keeps policy logic and user interaction centralized while the PTY/process
 //! concerns remain isolated here. The implementation is split between:
-//! - `process.rs`: PTY process lifecycle + output buffering.
+//! - `process.rs`, `process/`: PTY lifecycle, output buffering, event filters and termination.
 //! - `process_state.rs`: shared exit/failure state for native processes.
-//! - `process_manager.rs`: orchestration (approvals, sandboxing, reuse) and request handling.
+//! - `process_manager.rs`, `process_manager/`: request handling, approvals, launch, registration,
+//!   startup delivery, interaction, output observation, completion and cleanup.
+//! - `async_watcher.rs`, `async_watcher/`: exit observation and streaming output delivery.
 
 use std::collections::HashMap;
 use std::collections::HashSet;

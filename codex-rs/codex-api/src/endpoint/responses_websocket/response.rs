@@ -1,0 +1,266 @@
+//! Interpret response frames and monitor progress.
+
+use super::errors::map_wrapped_websocket_error_event;
+use super::errors::websocket_read_error;
+use super::errors::websocket_response_close_error;
+use super::pump::WsReceiveFailure;
+use super::pump::WsStream;
+use crate::common::ResponseEvent;
+use crate::endpoint::responses_websocket_silence::ConnectionEnd;
+use crate::endpoint::responses_websocket_silence::SilenceMonitor;
+use crate::error::ApiError;
+use crate::response_event_channel::ResponseEventSender;
+use crate::responses_stream::ResponsesEventError;
+use crate::responses_stream::ResponsesEventInterpreter;
+use crate::responses_stream::ResponsesStreamMetadata;
+use crate::telemetry::WebsocketTelemetry;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::debug;
+
+/// The socket task only has to read local state to answer.
+const WEBSOCKET_OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(super) async fn run_websocket_response_stream(
+    ws_stream: &mut WsStream,
+    tx_event: ResponseEventSender<ApiError>,
+    idle_timeout: Duration,
+    telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+    metadata: ResponsesStreamMetadata,
+    turn_state: Option<Arc<OnceLock<String>>>,
+) -> Result<(), ApiError> {
+    let history = std::mem::take(&mut ws_stream.response_history);
+    let mut interpreter =
+        ResponsesEventInterpreter::new(&metadata, turn_state, history);
+    let mut progress_deadline = tokio::time::Instant::now() + idle_timeout;
+    let mut received_text = false;
+    let mut response_accepted = false;
+    let mut silence = telemetry.as_ref().map(|_| SilenceMonitor::new(idle_timeout));
+    let report_silence = |evidence| {
+        if let (Some(telemetry), Some(evidence)) = (telemetry.as_ref(), evidence) {
+            telemetry.on_response_silence(evidence);
+        }
+    };
+    loop {
+        if tokio::time::Instant::now() >= progress_deadline {
+            report_silence(silence.as_ref().map(SilenceMonitor::timed_out));
+            return Err(ApiError::WebsocketStreamInterrupted(
+                "model progress timeout waiting for websocket".into(),
+            ));
+        }
+        let poll_start = Instant::now();
+        let response = loop {
+            let wake_at = silence.as_mut().map_or(progress_deadline, |silence| {
+                silence.arm(progress_deadline.min(silence.next_probe_at()))
+            });
+            // Waking to probe only drops a wait. The read holds no message across an await.
+            let polled = tokio::select! {
+                biased;
+                _ = tx_event.closed() => {
+                    report_silence(silence.as_ref().and_then(|silence| silence.response_ended(None)));
+                    return Err(ApiError::Stream(
+                        "response event consumer dropped".to_string(),
+                    ));
+                }
+                polled = tokio::time::timeout_at(wake_at, ws_stream.next()) => polled,
+            };
+            if let Ok(message) = polled {
+                break Ok(message);
+            }
+            if let Some(silence) = silence.as_mut() {
+                silence.timer_fired();
+                if Instant::now() < progress_deadline {
+                    silence.arm(progress_deadline);
+                    let observation = ws_stream.request_link_observation(silence.link());
+                    // Keep consuming frames and honoring cancellation and the original
+                    // watchdog while the socket task services the optional diagnostic.
+                    tokio::select! {
+                        biased;
+                        _ = tx_event.closed() => {
+                            report_silence(silence.response_ended(/*end*/ None));
+                            return Err(ApiError::Stream("response event consumer dropped".into()));
+                        }
+                        response = tokio::time::timeout_at(progress_deadline, ws_stream.next()) => {
+                            if let Ok(message) = response {
+                                break Ok(message);
+                            }
+                            silence.timer_fired();
+                        }
+                        _ = tokio::time::timeout(WEBSOCKET_OBSERVE_TIMEOUT, observation) => {
+                            report_silence(silence.probe_due());
+                            ws_stream.request_ping(silence.link());
+                            continue;
+                        }
+                    };
+                }
+                report_silence(Some(silence.timed_out()));
+            }
+            break Err(ApiError::WebsocketStreamInterrupted(format!(
+                "idle timeout waiting for websocket after {}ms",
+                idle_timeout.as_millis()
+            )));
+        };
+        let dequeued_at = Instant::now();
+        let mut raw_ingress_residence = None;
+        // Every successful message below replaces this value with its original receipt.
+        let mut received_at = dequeued_at;
+        let mut socket_ended = false;
+        let response = response.map(|result| {
+            result.and_then(|result| match result {
+                Ok(staged) => {
+                    raw_ingress_residence = Some(dequeued_at.duration_since(staged.received_at));
+                    received_at = staged.received_at;
+                    Some(Ok(staged.message))
+                }
+                Err(WsReceiveFailure::Socket(error)) => {
+                    socket_ended = true;
+                    Some(Err(error))
+                }
+                Err(WsReceiveFailure::Eof) => {
+                    socket_ended = true;
+                    None
+                }
+                Err(WsReceiveFailure::Local(error)) => Some(Err(error)),
+            })
+        });
+        // Before the poll telemetry: a `tracing::enabled!` check there can make a filtered
+        // subscriber drop the next event on this thread.
+        if let Some(silence) = silence.as_mut() {
+            match &response {
+                Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))) => {
+                    report_silence(silence.frame_received(received_at));
+                }
+                Ok(Some(Ok(Message::Close(_)))) => {
+                    report_silence(silence.response_ended(Some(ConnectionEnd::Closed)));
+                }
+                Ok(Some(Err(error))) => {
+                    report_silence(silence.response_ended(ConnectionEnd::from_error(error)));
+                }
+                Ok(None) => report_silence(silence.response_ended(/*end*/ None)),
+                // A timeout has already been reported.
+                Ok(Some(Ok(_))) | Err(_) => {}
+            }
+        }
+        if let Some(t) = telemetry.as_ref() {
+            t.on_ws_event_with_ingress(
+                &response,
+                dequeued_at.duration_since(poll_start),
+                raw_ingress_residence,
+            );
+        }
+        let message = match response {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(err))) => return Err(websocket_read_error(err, socket_ended)),
+            Ok(None) if socket_ended => {
+                return Err(ApiError::WebsocketStreamInterrupted(
+                    "stream closed before response.completed".into(),
+                ));
+            }
+            Ok(None) => {
+                return Err(ApiError::Stream(
+                    "stream closed before response.completed".into(),
+                ));
+            }
+            Err(err) => {
+                return Err(err);
+            }
+        };
+
+        match message {
+            Message::Text(text) => {
+                received_text = true;
+                let observe = telemetry.as_ref().map(|t| {
+                    move |observation, created_with_response_id| {
+                        if created_with_response_id {
+                            t.on_response_created();
+                        }
+                        t.on_provider_observation(observation);
+                    }
+                });
+                let events = match interpreter.process_payload(
+                    &text,
+                    received_at,
+                    |envelope, interpreter| {
+                        map_wrapped_websocket_error_event(envelope, &text, received_at, |id| {
+                            interpreter.admits_error_response_id(id)
+                        })
+                    },
+                    observe,
+                    |kind| {
+                        if let Some(silence) = silence.as_mut() {
+                            silence.retain_frame_type(kind);
+                        }
+                    },
+                ) {
+                    Ok(events) => events,
+                    Err(ResponsesEventError::Parse(error)) => {
+                        debug!(
+                            target: super::TRACE_TARGET,
+                            payload_bytes = text.len(),
+                            category = ?error.classify(),
+                            line = error.line(),
+                            column = error.column(),
+                            "failed to parse websocket event"
+                        );
+                        return Err(ApiError::invalid_response(
+                            crate::responses_stream::decode_diagnostic(
+                                &format!(
+                                    "failed to parse websocket event ({} payload bytes)",
+                                    text.len()
+                                ),
+                                &error,
+                            ),
+                        ));
+                    }
+                    Err(ResponsesEventError::Api(ApiError::WebsocketRejected { reason, .. }))
+                        if response_accepted =>
+                    {
+                        // A late or inconsistent rejection cannot prove the
+                        // generation was never accepted; don't grant a free replay.
+                        return Err(ApiError::invalid_response(format!(
+                            "websocket rejected an already accepted response: {reason:?}"
+                        )));
+                    }
+                    Err(ResponsesEventError::Api(error)) => return Err(error),
+                };
+                let mut completed = false;
+                for event in events {
+                    if let Some(telemetry) = telemetry.as_ref() {
+                        telemetry.on_response_event();
+                    }
+                    let advances = event.advances_model_response();
+                    response_accepted |= advances || matches!(event, ResponseEvent::Created { .. });
+                    let is_completed = matches!(event, ResponseEvent::Completed { .. });
+                    let delivery_start = Instant::now();
+                    tx_event.send(Ok(event)).await?;
+                    if advances {
+                        progress_deadline = tokio::time::Instant::now() + idle_timeout;
+                    } else {
+                        progress_deadline += delivery_start.elapsed();
+                    }
+                    completed |= is_completed;
+                }
+                if interpreter.take_model_progress() {
+                    progress_deadline = tokio::time::Instant::now() + idle_timeout;
+                }
+                if completed {
+                    ws_stream.response_history = interpreter.into_connection_history();
+                    return Ok(());
+                }
+            }
+            Message::Binary(_) => {
+                return Err(ApiError::invalid_response(
+                    "unexpected binary websocket event",
+                ));
+            }
+            Message::Close(frame) => {
+                return Err(websocket_response_close_error(frame, received_text));
+            }
+            Message::Frame(_) => {}
+            Message::Ping(_) | Message::Pong(_) => {}
+        }
+    }
+}

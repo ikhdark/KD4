@@ -5,7 +5,7 @@ Audit: `Cargo_Performance_WallClock_Correctness_Audit.txt` (2026-12-08), SHA-256
 Build input: upstream `3acc79c0c841844675bc53a605922dbfc441e750` plus the
 listed overlays. The audit's historical tree is not a build input.
 
-[Windows build and provenance](../../../third_party/cargo/SOURCE.md)
+[Windows build and provenance](SOURCE.md)
 
 ## Disposition
 

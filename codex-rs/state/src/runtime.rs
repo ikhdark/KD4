@@ -1,22 +1,10 @@
 use crate::LOGS_DB_FILENAME;
-use crate::LogEntry;
-use crate::LogQuery;
-use crate::LogRow;
 use crate::STATE_DB_FILENAME;
-use crate::SortKey;
-use crate::ThreadMetadata;
-use crate::ThreadMetadataBuilder;
-use crate::ThreadsPage;
 use crate::migrations::migrate_tolerating_concurrent_initializers;
 use crate::migrations::repair_legacy_recency_migration_version;
 use crate::migrations::runtime_logs_migrator;
 use crate::migrations::runtime_migrator_for_pool;
 use crate::migrations::runtime_state_migrator;
-use crate::model::ThreadRow;
-use crate::model::anchor_from_item;
-use crate::model::datetime_to_epoch_millis;
-use crate::model::datetime_to_epoch_seconds;
-use crate::model::epoch_millis_to_datetime;
 use crate::telemetry::DbKind;
 use crate::telemetry::DbTelemetry;
 use crate::telemetry::DbTelemetryHandle;
@@ -24,9 +12,7 @@ use crate::telemetry::RuntimeInitTimer;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::RolloutItem;
 use log::LevelFilter;
-use serde_json::Value;
 use sqlx::ConnectOptions;
 use sqlx::QueryBuilder;
 use sqlx::Row;
@@ -48,9 +34,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use tracing::warn;
-use uuid::Uuid;
 
 mod backfill;
+mod deleted_thread_logs;
+mod durability;
 
 mod logs;
 pub use logs::LogReader;
@@ -62,12 +49,6 @@ mod thread_queues;
 mod input_receipts;
 pub use input_receipts::InputReceipt;
 mod threads;
-
-async fn file_modified_time_utc(path: &Path) -> Option<DateTime<Utc>> {
-    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
-    let updated_at: DateTime<Utc> = modified.into();
-    Some(updated_at)
-}
 
 pub use recovery::RuntimeDbBackup;
 pub use recovery::backup_runtime_db_for_fresh_start;
@@ -84,15 +65,6 @@ pub use threads::ThreadGitCompatibilityPrepare;
 pub use threads::ThreadGitCompatibilityRecord;
 pub use threads::ThreadMetadataPatchCommit;
 pub use threads::ThreadSpawnEdgeWriteError;
-
-// "Partition" is the retained-log-content bucket we cap at 10 MiB:
-// - one bucket per non-null thread_id
-// - one bucket per threadless (thread_id IS NULL) non-null process_uuid
-// - one bucket for threadless rows with process_uuid IS NULL
-// This budget tracks each row's persisted rendered log body plus non-body
-// metadata, rather than the exact sum of all persisted SQLite column bytes.
-const LOG_PARTITION_SIZE_LIMIT_BYTES: i64 = 10 * 1024 * 1024;
-const LOG_PARTITION_ROW_LIMIT: i64 = 1_000;
 
 #[derive(Clone, Copy)]
 struct RuntimeDbSpec {
@@ -140,7 +112,7 @@ pub struct StateRuntime {
     input_receipts_pool: Arc<tokio::sync::OnceCell<Option<sqlx::SqlitePool>>>,
     logs_pool: Arc<std::sync::OnceLock<SqlitePool>>,
     logs_initialization: Arc<tokio::sync::Mutex<()>>,
-    deleted_thread_log_cleanup: Arc<logs::DeletedThreadLogCleanup>,
+    deleted_thread_log_cleanup: Arc<deleted_thread_logs::DeletedThreadLogCleanup>,
     closing: Arc<AtomicBool>,
     db_telemetry: Option<DbTelemetryHandle>,
     thread_updated_at_millis: Arc<AtomicI64>,

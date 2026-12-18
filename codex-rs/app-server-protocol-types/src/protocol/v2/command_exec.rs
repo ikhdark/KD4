@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use ts_rs::TS;
 
 use super::PtyTerminalSize;
+use super::base64_schema::ExactOutputBase64;
 
 /// PTY size in character cells for `command/exec` PTY sessions.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -216,59 +217,6 @@ fn negated_schema(schema: Schema) -> Schema {
     negated.into()
 }
 
-/// The process and command writers share the PTY owner's 4 MiB decoded limit.
-pub(super) struct StdinDeltaBase64;
-
-impl JsonSchema for StdinDeltaBase64 {
-    fn is_referenceable() -> bool {
-        false
-    }
-
-    fn schema_name() -> String {
-        "StdinDeltaBase64".to_owned()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        super::fs::bounded_base64_schema(generator, 4 * 1024 * 1024)
-    }
-}
-
-/// Schema-only representation of bytes encoded by base64's STANDARD engine.
-pub(super) struct ExactOutputBase64;
-
-impl JsonSchema for ExactOutputBase64 {
-    fn is_referenceable() -> bool {
-        false
-    }
-
-    fn schema_name() -> String {
-        "ExactOutputBase64".to_owned()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let mut schema = String::json_schema(generator).into_object();
-        // Spell out the quartet so V8 compiles the greedy loop as fixed-width
-        // text without pushing a stack frame per iteration. A nested {4}
-        // exceeded the regexp stack on valid multi-megabyte payloads.
-        // The optional tail requires zero unused bits; empty bytes encode as "".
-        schema.string().pattern = Some(
-            concat!(
-                "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*",
-                "(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
-            )
-            .to_owned(),
-        );
-
-        // Some regex engines let $ match before a final newline. Exclude every
-        // non-alphabet character explicitly without requiring regex lookaround.
-        // The string type on the negated schema keeps Option's null valid.
-        let mut invalid_characters = String::json_schema(generator).into_object();
-        invalid_characters.string().pattern = Some("[^A-Za-z0-9+/=]".to_owned());
-        schema.subschemas().not = Some(Box::new(invalid_characters.into()));
-        schema.into()
-    }
-}
-
 /// Per-stream capture facts, independent of the root process exit status.
 /// Complete capture requires `reachedEof` and neither limit flag. A closed
 /// producer without EOF can indicate read failure or forced reader shutdown.
@@ -328,7 +276,7 @@ pub struct CommandExecWriteParams {
     /// `command/exec` request.
     pub process_id: String,
     /// Optional stdin bytes encoded as standard padded base64.
-    #[schemars(with = "Option<super::command_exec::StdinDeltaBase64>")]
+    #[schemars(with = "Option<super::base64_schema::StdinDeltaBase64>")]
     #[ts(optional = nullable)]
     pub delta_base64: Option<String>,
     /// Close pipe stdin after queued bytes. PTYs reject requests with this

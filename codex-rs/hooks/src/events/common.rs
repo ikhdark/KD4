@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
 use codex_protocol::protocol::HookCompletedEvent;
-use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookOutputEntry;
 use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
@@ -171,62 +170,6 @@ pub(crate) fn hook_run_for_tool_use(mut run: HookRunSummary, tool_use_id: &str) 
     run
 }
 
-pub(crate) fn matcher_pattern_for_event(
-    event_name: HookEventName,
-    matcher: Option<&str>,
-) -> Option<&str> {
-    if crate::hook_event_supports_matcher(event_name) {
-        matcher
-    } else {
-        None
-    }
-}
-
-/// Match-all (`*` or empty), whole-name literal alternatives (ASCII letters, digits,
-/// underscores and `|`), or a regex search for other patterns. Keep the two
-/// modes distinct: treating a simple name as an unanchored regex would broaden
-/// existing hook policies.
-/// A compiled regex shares the handler's lifetime.
-#[derive(Debug, Clone)]
-pub(crate) struct HookMatcher {
-    pattern: String,
-    regex: Option<regex::Regex>,
-    match_all: bool,
-}
-
-impl HookMatcher {
-    pub(crate) fn new(pattern: &str) -> Result<Self, regex::Error> {
-        let regex = if is_match_all_matcher(pattern) || is_exact_matcher(pattern) {
-            None
-        } else {
-            Some(regex::Regex::new(pattern)?)
-        };
-        Ok(Self {
-            pattern: pattern.to_owned(),
-            regex,
-            match_all: is_match_all_matcher(pattern),
-        })
-    }
-
-    pub(crate) fn matches(&self, input: Option<&str>) -> bool {
-        if self.match_all {
-            return true;
-        }
-        input.is_some_and(|input| match &self.regex {
-            Some(regex) => regex.is_match(input),
-            None => self.pattern.split('|').any(|candidate| candidate == input),
-        })
-    }
-}
-
-impl PartialEq for HookMatcher {
-    fn eq(&self, other: &Self) -> bool {
-        self.pattern == other.pattern
-    }
-}
-
-impl Eq for HookMatcher {}
-
 pub(crate) fn matcher_inputs<'a>(
     tool_name: &'a str,
     matcher_aliases: &'a [String],
@@ -236,14 +179,4 @@ pub(crate) fn matcher_inputs<'a>(
     std::iter::once(tool_name)
         .chain(matcher_aliases.iter().map(String::as_str))
         .collect()
-}
-
-fn is_match_all_matcher(matcher: &str) -> bool {
-    matcher.is_empty() || matcher == "*"
-}
-
-fn is_exact_matcher(matcher: &str) -> bool {
-    matcher
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '|')
 }

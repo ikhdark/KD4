@@ -1,4 +1,3 @@
-use codex_app_server_protocol_types::McpToolCallStatus;
 use codex_app_server_protocol_types::SurfacedToolResult;
 use codex_app_server_protocol_types::ThreadItem;
 use codex_app_server_protocol_types::Turn;
@@ -7,8 +6,6 @@ use codex_app_server_protocol_types::TurnError;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnStatus;
 use codex_app_server_protocol_types::TurnTiming;
-use codex_app_server_protocol_types::WebSearchItem;
-use codex_extension_items::image_generation::ImageGenerationItem;
 use codex_protocol::items::TurnItem as CoreItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ErrorEvent;
@@ -25,166 +22,24 @@ use std::collections::HashMap;
 use tracing::warn;
 
 mod changes;
+mod items;
+mod rollout;
 
 use changes::ThreadHistoryChangeAccumulator;
 pub use changes::ThreadHistoryChangeSet;
 pub use changes::ThreadHistoryItemChange;
 pub use changes::ThreadHistoryTurnChange;
+use items::replace_turn_item;
+pub use rollout::build_first_turns_page_from_rollout_items;
+pub use rollout::build_turns_from_rollout_items;
+pub use rollout::build_turns_from_rollout_items_with_items_view;
+pub use rollout::build_turns_from_rollout_items_with_observer;
 
 pub fn turn_abort_status(reason: &TurnAbortReason) -> TurnStatus {
     match reason {
         TurnAbortReason::InternalError | TurnAbortReason::ProcessLost => TurnStatus::Failed,
         _ => TurnStatus::Interrupted,
     }
-}
-
-/// Convert persisted [`RolloutItem`] entries into a sequence of [`Turn`] values.
-pub fn build_turns_from_rollout_items(items: &[RolloutItem]) -> Vec<Turn> {
-    build_turns_from_rollout_items_with_items_view(items, TurnItemsView::Full)
-}
-
-/// Replay the same structural history while omitting tool payloads that this view cannot return.
-/// Item slots remain present until replay finishes: rollback and late scoped
-/// updates depend on their identities and positions.
-pub fn build_turns_from_rollout_items_with_items_view<'a>(
-    items: impl IntoIterator<Item = &'a RolloutItem>,
-    items_view: TurnItemsView,
-) -> Vec<Turn> {
-    build_turns_from_rollout_items_with_observer(items, items_view, |_, _, _| {})
-}
-
-/// Observe the structural replay before and after each item, while its exact
-/// rollback ownership and turn positions are still available.
-pub fn build_turns_from_rollout_items_with_observer<'a>(
-    items: impl IntoIterator<Item = &'a RolloutItem>,
-    items_view: TurnItemsView,
-    observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
-) -> Vec<Turn> {
-    build_rollout_turn_window(items, items_view, observe, |length| 0..length).0
-}
-
-/// Select the initial page before hydrating retained item payloads.
-pub fn build_first_turns_page_from_rollout_items<'a>(
-    items: impl IntoIterator<Item = &'a RolloutItem>,
-    items_view: TurnItemsView,
-    limit: usize,
-    descending: bool,
-) -> (Vec<Turn>, bool) {
-    let window = |length: usize| {
-        if descending {
-            length.saturating_sub(limit)..length
-        } else {
-            0..length.min(limit)
-        }
-    };
-    let (mut turns, total) = if items_view == TurnItemsView::Full {
-        build_full_rollout_page(items, window)
-    } else {
-        build_rollout_turn_window(items, items_view, |_, _, _| {}, window)
-    };
-    if descending {
-        turns.reverse();
-    }
-    (turns, total > limit)
-}
-
-fn build_full_rollout_page<'a>(
-    items: impl IntoIterator<Item = &'a RolloutItem>,
-    window: impl FnOnce(usize) -> std::ops::Range<usize>,
-) -> (Vec<Turn>, usize) {
-    // Late events and rollback can revise already-finished turns, so collect
-    // event sources by their actual projected owner before choosing the page.
-    let mut structure = ThreadHistoryBuilder::new();
-    structure.omit_tool_payloads = true;
-    structure.omit_page_payloads = true;
-    structure.page_sources = Some(Vec::new());
-    let mut rollout = Vec::new();
-    for item in items {
-        structure.handle_rollout_item(item);
-        rollout.push(item);
-    }
-    structure.finish_current_turn();
-    let total = structure.turns.len();
-    let range = window(total);
-    if range.is_empty() {
-        return (Vec::new(), total);
-    }
-    let mut hydrate = vec![false; rollout.len()];
-    let Some(sources) = structure.page_sources.take() else {
-        unreachable!("page source tracking");
-    };
-    for source in sources.into_iter().skip(range.start).take(range.len()).flatten() {
-        hydrate[source] = true;
-    }
-    drop(structure);
-
-    // Apply the same reducer so selected turns keep canonical item order and
-    // ownership, including late updates. Unselected events still participate in
-    // structural and ownership decisions.
-    let mut builder = ThreadHistoryBuilder::new();
-    for (item, hydrate) in rollout.into_iter().zip(hydrate) {
-        builder.omit_tool_payloads = !hydrate;
-        builder.omit_page_payloads = !hydrate;
-        builder.handle_rollout_item(item);
-    }
-    let turns = builder.finish();
-    debug_assert_eq!(turns.len(), total);
-    (turns.into_iter().skip(range.start).take(range.len()).collect(), total)
-}
-
-fn build_rollout_turn_window<'a>(
-    items: impl IntoIterator<Item = &'a RolloutItem>,
-    items_view: TurnItemsView,
-    mut observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
-    window: impl FnOnce(usize) -> std::ops::Range<usize>,
-) -> (Vec<Turn>, usize) {
-    let mut builder = ThreadHistoryBuilder::new();
-    builder.omit_tool_payloads = items_view != TurnItemsView::Full;
-    builder.capture_summary_sources = items_view == TurnItemsView::Summary;
-    let mut message_sources = HashMap::new();
-    for item in items {
-        observe(&builder, item, /*applied*/ false);
-        builder.handle_rollout_item(item);
-        observe(&builder, item, /*applied*/ true);
-        if let RolloutItem::EventMsg(event) = item {
-            if let EventMsg::ItemCompleted(completion) = event
-                && let Some(location) = builder.summary_source_location.take()
-            {
-                message_sources.insert(location, &completion.item);
-            }
-            if matches!(event, EventMsg::ThreadRolledBack(_)) {
-                message_sources.retain(|location, _| location.turn < builder.turns.len());
-            }
-        }
-    }
-    let projected = builder.finish();
-    let total = projected.len();
-    let range = window(total);
-    let mut turns = if range.start == 0 && range.end == total {
-        projected
-    } else {
-        projected.into_iter().skip(range.start).take(range.len()).collect()
-    };
-    for (position, turn) in (range.start..).zip(&mut turns) {
-        if items_view != TurnItemsView::Full {
-            turn.timing = None;
-        }
-        match items_view {
-            TurnItemsView::Full => {}
-            TurnItemsView::NotLoaded => turn.items = Vec::new(),
-            TurnItemsView::Summary => {
-                let user = turn.items.iter().position(|item| matches!(item, ThreadItem::UserMessage { .. }));
-                let agent = turn.items.iter().rposition(|item| matches!(item, ThreadItem::AgentMessage { interruption: None, .. }))
-                    .filter(|&index| user.is_none_or(|user| turn.items[user].id() != turn.items[index].id()));
-                turn.items = user.into_iter().chain(agent).map(|item| {
-                    let source = message_sources[&ItemLocation { turn: position, item }];
-                    ThreadItem::from((*source).clone())
-                }).collect();
-            }
-        }
-        turn.items_view = items_view;
-    }
-    (turns, total)
 }
 
 fn has_visible_agent_message(item: &codex_protocol::items::AgentMessageItem) -> bool {
@@ -825,153 +680,6 @@ impl ThreadHistoryBuilder {
             changes.changed_turns.insert(turn_index);
         }
     }
-
-    fn skeletal_web_search(id: String) -> ThreadItem {
-        ThreadItem::WebSearch(WebSearchItem {
-            id,
-            status: None,
-            error: None,
-            query: String::new(),
-            action: None,
-        })
-    }
-
-    fn skeletal_mcp_call(id: String) -> ThreadItem {
-        ThreadItem::McpToolCall {
-            id,
-            server: String::new(),
-            tool: String::new(),
-            status: McpToolCallStatus::InProgress,
-            arguments: serde_json::Value::Null,
-            app_context: None,
-            mcp_app_resource_uri: None,
-            plugin_id: None,
-            result: None,
-            error: None,
-            duration_ms: None,
-        }
-    }
-
-    fn skeletal_image_generation(id: String) -> ThreadItem {
-        ThreadItem::ImageGeneration(ImageGenerationItem {
-            id,
-            status: String::new(),
-            revised_prompt: None,
-            result: None,
-            error: None,
-            saved_path: None,
-            provider_usage: None,
-        })
-    }
-
-    fn omitted_tool_item(id: String) -> ThreadItem {
-        ThreadItem::OmittedTool { id }
-    }
-
-    fn materialize_item(&self, item: &CoreItem) -> ThreadItem {
-        if !self.omit_tool_payloads {
-            // Settled file bodies are a live delivery detail, not retained
-            // history. A loaded resume should not return every before/after
-            // copy from the thread's lifetime.
-            if let CoreItem::FileChange(file_change) = item
-                && file_change.effects.is_some()
-            {
-                return ThreadItem::from(CoreItem::FileChange(
-                    codex_protocol::items::FileChangeItem {
-                        id: file_change.id.clone(),
-                        effects: None,
-                        environment: file_change.environment.clone(),
-                        changes: file_change.changes.clone(),
-                        status: file_change.status.clone(),
-                        auto_approved: file_change.auto_approved,
-                        stdout: file_change.stdout.clone(),
-                        stderr: file_change.stderr.clone(),
-                    },
-                ));
-            }
-            return ThreadItem::from(item.clone());
-        }
-        match item {
-            CoreItem::UserMessage(user) => ThreadItem::UserMessage {
-                id: user.id.clone(), client_id: None, content: Vec::new(),
-            },
-            CoreItem::AgentMessage(agent) => ThreadItem::AgentMessage {
-                id: agent.id.clone(), text: String::new(), phase: None,
-                interruption: agent.interruption.as_ref().map(|_| String::new()),
-            },
-            CoreItem::Extension(codex_extension_items::ExtensionItem::WebSearch(_)) => {
-                if self.omit_page_payloads {
-                    Self::skeletal_web_search(item.id())
-                } else {
-                    ThreadItem::from(item.clone())
-                }
-            }
-            CoreItem::McpToolCall(call) => Self::skeletal_mcp_call(call.id.clone()),
-            CoreItem::ImageGeneration(call) => Self::skeletal_image_generation(call.id.clone()),
-            CoreItem::Extension(codex_extension_items::ExtensionItem::ImageGeneration(call)) => {
-                Self::skeletal_image_generation(call.id.clone())
-            }
-            CoreItem::ContextCompaction(compaction) => ThreadItem::ContextCompaction {
-                id: compaction.id.clone(),
-                status: compaction.status,
-                tokens_before: None,
-                tokens_after: None,
-                omitted_image_count: None,
-                retained_image_count: None,
-                omitted_text: None,
-            },
-            CoreItem::Reasoning(_) => ThreadItem::Reasoning {
-                id: item.id(), summary: Vec::new(), content: Vec::new(),
-            },
-            CoreItem::CollabAgentToolCall(call) => ThreadItem::CollabAgentToolCall {
-                id: call.id.clone(), tool: call.tool.into(), status: call.status.into(),
-                sender_thread_id: String::new(), receiver_thread_ids: Vec::new(),
-                prompt: None, model: None, reasoning_effort: None, agents_states: HashMap::new(),
-            },
-            _ => Self::omitted_tool_item(item.id()),
-        }
-    }
-}
-
-fn replace_turn_item(existing: &mut ThreadItem, mut item: ThreadItem) {
-    // Keep command lineage that may have been available only at start, while
-    // the scoped terminal item owns the outcome.
-    if let (
-        ThreadItem::CommandExecution {
-            output_metadata,
-            parent_call_id,
-            parent_cell_id,
-            runtime_tool_call_id,
-            execution_id,
-            ..
-        },
-        ThreadItem::CommandExecution {
-            output_metadata: previous_metadata,
-            parent_call_id: previous_parent,
-            parent_cell_id: previous_cell,
-            runtime_tool_call_id: previous_runtime,
-            execution_id: previous_execution,
-            ..
-        },
-    ) = (&mut item, &mut *existing)
-    {
-        if output_metadata.is_none() {
-            *output_metadata = previous_metadata.take();
-        }
-        if parent_call_id.is_none() {
-            *parent_call_id = previous_parent.take();
-        }
-        if parent_cell_id.is_none() {
-            *parent_cell_id = previous_cell.take();
-        }
-        if runtime_tool_call_id.is_none() {
-            *runtime_tool_call_id = previous_runtime.take();
-        }
-        if execution_id.is_none() {
-            *execution_id = previous_execution.take();
-        }
-    }
-    *existing = item;
 }
 
 struct PendingTurn {

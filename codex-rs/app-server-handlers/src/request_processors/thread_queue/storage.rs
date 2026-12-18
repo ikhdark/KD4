@@ -1,0 +1,431 @@
+use super::LEGACY_QUEUE_VERSION;
+use super::MAX_QUEUE_BYTES;
+use super::QUEUE_VERSION;
+use super::Queue;
+use super::QueueAttemptError;
+use super::QueueGate;
+use super::QueuePauseSnapshot;
+use super::QueueWriteSnapshot;
+use super::ThreadQueueRequestProcessor;
+use super::queue_error;
+use crate::request_processors::Arc;
+use crate::request_processors::Duration;
+use crate::request_processors::HashSet;
+use crate::request_processors::JSONRPCErrorError;
+use crate::request_processors::Result;
+use crate::request_processors::StateDbHandle;
+use crate::request_processors::ThreadId;
+use crate::request_processors::internal_error;
+use crate::request_processors::invalid_params;
+use sha2::Digest as _;
+use sha2::Sha256;
+use std::fs::File;
+use std::fs::TryLockError;
+use tokio::sync::OwnedSemaphorePermit;
+
+const QUEUE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(super) struct QueueLock {
+    // Release the cross-process guard before admitting another local poller.
+    _file: File,
+    _local: OwnedSemaphorePermit,
+}
+
+pub(super) type QueueAdmission = (QueueLock, Arc<QueueGate>);
+
+impl ThreadQueueRequestProcessor {
+    pub(super) fn db(&self) -> Result<&StateDbHandle, JSONRPCErrorError> {
+        self.state_db
+            .as_ref()
+            .ok_or_else(|| internal_error("thread queue requires the state database"))
+    }
+
+    /// Wait for index coverage before taking the per-thread file lock.
+    async fn wait_for_queue_thread_index(&self, id: ThreadId) -> Result<(), QueueAttemptError> {
+        let db = self.db()?;
+        if self.thread_manager.get_thread(id).await.is_ok()
+            || db.get_thread(id).await.map_err(QueueAttemptError::database)?.is_some()
+        {
+            return Ok(());
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Self::thread_index_still_building());
+            }
+            let (certified, row) = tokio::time::timeout_at(deadline, Self::read_thread_index(db, id))
+                .await
+                .map_err(|_| Self::thread_index_still_building())??;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Self::thread_index_still_building());
+            }
+            if row.is_some() || certified || self.thread_manager.get_thread(id).await.is_ok() {
+                return Ok(());
+            }
+            let next_poll = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+            tokio::time::sleep_until(next_poll).await;
+        }
+    }
+
+    fn thread_index_still_building() -> QueueAttemptError {
+        QueueAttemptError {
+            error: internal_error("thread index is still being built; retry shortly"),
+            retryable: true,
+        }
+    }
+
+    async fn read_thread_index(
+        db: &StateDbHandle,
+        id: ThreadId,
+    ) -> Result<(bool, Option<codex_state::ThreadMetadata>), QueueAttemptError> {
+        // Read coverage before the row: a row indexed just before
+        // certification is then visible, so certified absence is real.
+        let certified = db
+            .get_backfill_state()
+            .await
+            .map_err(|error| {
+                tracing::warn!(target: "codex_app_server_handlers::request_processors::thread_queue", %error, "failed to read thread index coverage");
+                QueueAttemptError {
+                    retryable: QueueAttemptError::database(error).retryable,
+                    ..Self::thread_index_still_building()
+                }
+            })?
+            .coverage_certified();
+        let row = db.get_thread(id).await.map_err(QueueAttemptError::database)?;
+        Ok((certified, row))
+    }
+
+    pub(super) async fn queue_codec<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, JSONRPCErrorError> {
+        let permit = Arc::clone(&self.codecs).acquire_owned().await.map_err(queue_error)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(queue_error)
+    }
+
+    pub(super) async fn load_ready(&self, id: ThreadId) -> Result<Queue, JSONRPCErrorError> {
+        self.wait_for_queue_thread_index(id).await?;
+        Ok(self.load(id).await?)
+    }
+
+    async fn load_queue_payload(&self, id: ThreadId) -> Result<Option<String>, QueueAttemptError> {
+        let db = self.db()?;
+        let mut metadata = db.get_thread(id).await.map_err(QueueAttemptError::database)?;
+        let mut loaded = None;
+        if metadata.is_none() {
+            loaded = self.thread_manager.get_thread(id).await.ok();
+            if loaded.is_none() {
+                // Visibility can change while acquiring admission. Recheck
+                // without carrying another readiness wait under the lock.
+                let (certified, row) = Self::read_thread_index(db, id).await?;
+                metadata = row;
+                if metadata.is_none() && !certified {
+                    return Err(Self::thread_index_still_building());
+                }
+            }
+        }
+        if let Some(metadata) = metadata.as_ref() {
+            Self::ensure_indexed_thread_active(metadata)?;
+        } else if loaded.is_none() {
+            return Err(invalid_params("thread not found").into());
+        }
+        db.read_thread_queue(id).await.map_err(QueueAttemptError::database)
+    }
+
+    pub(super) async fn load(&self, id: ThreadId) -> Result<Queue, QueueAttemptError> {
+        self.load_with_pause_snapshot(id, None).await
+    }
+
+    pub(super) async fn load_with_pause_snapshot(
+        &self,
+        id: ThreadId,
+        snapshot: Option<QueuePauseSnapshot>,
+    ) -> Result<Queue, QueueAttemptError> {
+        let Some(payload) = self.load_queue_payload(id).await? else {
+            return Ok(Queue::default());
+        };
+        let queue = self.decode_queue(id, payload, snapshot).await?;
+        Self::validate_queue_version(&queue)?;
+        Ok(queue)
+    }
+
+    fn last_committed_queue(&self, id: ThreadId) -> Option<Arc<QueueWriteSnapshot>> {
+        self
+            .write_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry
+            .as_ref()
+            .filter(|entry| entry.id == id)
+            .cloned()
+    }
+
+    pub(super) async fn decode_queue(
+        &self,
+        id: ThreadId,
+        payload: String,
+        snapshot: Option<QueuePauseSnapshot>,
+    ) -> Result<Queue, JSONRPCErrorError> {
+        let committed = self.last_committed_queue(id);
+        self.queue_codec(move || {
+            // The database row remains authoritative even on a cache hit.
+            // Compare outside the memo lock and before considering preflight.
+            if let Some(committed) = committed
+                && committed.payload == payload
+            {
+                return Ok(committed.queue.as_ref().clone());
+            }
+            if let Some(snapshot) = snapshot {
+                let fingerprint: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+                if fingerprint == snapshot.fingerprint {
+                    return Ok(snapshot.queue);
+                }
+            }
+            serde_json::from_str(&payload)
+        })
+        .await?
+        .map_err(queue_error)
+    }
+
+    fn validate_queue_version(queue: &Queue) -> Result<(), JSONRPCErrorError> {
+        if !matches!(queue.version, LEGACY_QUEUE_VERSION | QUEUE_VERSION) {
+            return Err(internal_error("unsupported persisted thread queue version"));
+        }
+        Ok(())
+    }
+
+    // A page may reuse only the projection of the exact row this read obtained.
+    // This keeps the durable row readable/writable by older binaries, and never
+    // trusts a revision number alone across replacement or external writers.
+    pub(super) async fn load_list_snapshot(&self, id: ThreadId) -> Result<Arc<Queue>, JSONRPCErrorError> {
+        self.wait_for_queue_thread_index(id).await?;
+        let memo = Arc::clone(&self.list_memo);
+        let epoch = Arc::clone(&memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch);
+        let Some(payload) = self.load_queue_payload(id).await? else {
+            return Ok(Arc::new(Queue::default()));
+        };
+        let committed = self.last_committed_queue(id);
+        self.queue_codec(move || {
+            // A fresh visibility-checked read remains authoritative. On an
+            // exact match reuse the already decoded queue without retaining
+            // a second copy in the page memo. Do not bypass transfer recovery.
+            if let Some(committed) = committed
+                && committed.queue.pending_start.is_none()
+                && committed.queue.pending_steer.is_none()
+                && committed.payload == payload
+            {
+                return Ok(Arc::clone(&committed.queue));
+            }
+            let digest: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+            if let Some((_, _, queue)) = memo.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry.as_ref().filter(|(thread, hash, _)| *thread == id && *hash == digest)
+            {
+                return Ok(Arc::clone(queue));
+            }
+            let mut queue: Queue = serde_json::from_str(&payload).map_err(queue_error)?;
+            Self::validate_queue_version(&queue)?;
+            // No cache entry for an active transfer or an out-of-budget row.
+            // Store only what Queue::page uses, never the sealed execution data.
+            queue.execution_inputs.clear();
+            queue.task_observations.clear();
+            queue.rolled_back.clear();
+            queue.replacement_receipts.clear();
+            let queue = Arc::new(queue);
+            if payload.len() <= MAX_QUEUE_BYTES && queue.pending_start.is_none()
+                && queue.pending_steer.is_none()
+            {
+                let evicted = {
+                    let mut memo = memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Arc::ptr_eq(&memo.epoch, &epoch).then(|| {
+                        memo.entry.replace((id, digest, Arc::clone(&queue)))
+                    })
+                };
+                drop(evicted);
+            }
+            Ok(queue)
+        }).await?
+    }
+
+    pub(super) fn clear_list_memo(&self, id: ThreadId) {
+        let evicted = {
+            let mut memo = self.list_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            memo.epoch = Arc::new(());
+            if memo.entry.as_ref().is_some_and(|(thread, _, _)| *thread == id) {
+                memo.entry.take()
+            } else {
+                None
+            }
+        };
+        drop(evicted);
+    }
+
+    fn ensure_indexed_thread_active(
+        metadata: &codex_state::ThreadMetadata,
+    ) -> Result<(), QueueAttemptError> {
+        if metadata.archived_at.is_some() {
+            return Err(invalid_params("thread is archived").into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn save(&self, id: ThreadId, queue: &mut Queue) -> Result<(), QueueAttemptError> {
+        self.save_payload(id, queue, /*advance_revision*/ true, None)
+            .await
+    }
+
+    pub(super) async fn save_payload(
+        &self,
+        id: ThreadId,
+        queue: &mut Queue,
+        advance_revision: bool,
+        protected_operation: Option<&str>,
+    ) -> Result<(), QueueAttemptError> {
+        let epoch = Arc::clone(
+            &self.write_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .epoch,
+        );
+        if !queue.execution_inputs.is_empty() || !queue.task_observations.is_empty() {
+            let pending_ids: HashSet<&str> =
+                queue.submissions.iter().map(|item| item.id.as_str()).collect();
+            queue
+                .execution_inputs
+                .retain(|id, _| pending_ids.contains(id.as_str()));
+            if !queue.task_observations.is_empty() {
+                let accepted_ids: HashSet<&str> = queue
+                    .accepted
+                    .iter()
+                    .map(|item| item.0.queued_submission_id.as_str())
+                    .collect();
+                queue.task_observations.retain(|id, _| {
+                    pending_ids.contains(id.as_str()) || accepted_ids.contains(id.as_str())
+                });
+            }
+        }
+        // A pause protects the prompts queued when a turn was interrupted; it
+        // must not outlive them and silently disable later automatic follow-ups.
+        if queue.submissions.is_empty() && queue.pending_start.is_none() {
+            queue.paused = false;
+        }
+        if advance_revision {
+            queue.revision = queue
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| internal_error("queue revision overflow"))?;
+        }
+        // Accept persisted v1 receipts on read; write the compact v2 representation.
+        queue.version = QUEUE_VERSION;
+        // Move only the codec off-worker, not the durable write or its lock.
+        // A codec cancelled by its caller has no storage side effects.
+        let mut owned_queue = std::mem::take(queue);
+        let protected_operation = protected_operation.map(str::to_owned);
+        let (encoded_queue, payload) = self.queue_codec(move || {
+            let payload = owned_queue.encode_with_budget(MAX_QUEUE_BYTES, protected_operation.as_deref());
+            (owned_queue, payload)
+        }).await?;
+        *queue = encoded_queue;
+        let payload = payload?;
+        let db = self.db()?;
+        if let Some(metadata) = db.get_thread(id).await.map_err(QueueAttemptError::database)? {
+            // Archive visibility may have changed since the queue was loaded.
+            Self::ensure_indexed_thread_active(&metadata)?;
+        } else {
+            let thread = self
+                .thread_manager
+                .get_thread(id)
+                .await
+                .map_err(queue_error)?;
+            thread.ensure_rollout_materialized().await;
+            thread.flush_rollout().await.map_err(QueueAttemptError::io)?;
+        }
+        db.write_thread_queue(id, &payload)
+            .await
+            .map_err(QueueAttemptError::database)?;
+        self.clear_list_memo(id);
+        let snapshot = Arc::new(QueueWriteSnapshot {
+            id,
+            payload,
+            queue: Arc::new(queue.clone()),
+        });
+        let evicted = {
+            let mut memo = self.write_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if Arc::ptr_eq(&memo.epoch, &epoch) {
+                memo.entry.replace(snapshot)
+            } else {
+                Some(snapshot)
+            }
+        };
+        drop(evicted);
+        Ok(())
+    }
+
+    pub(super) async fn lock_for_queue(&self, id: ThreadId) -> Result<QueueAdmission, QueueAttemptError> {
+        self.wait_for_queue_thread_index(id).await?;
+        self.lock(id).await
+    }
+
+    /// File locks span SQLite writes *and* core admission without holding a DB
+    /// transaction while core itself writes state. OS release on exit also lets
+    /// another process safely reconcile an interrupted admission.
+    pub(super) async fn lock(&self, id: ThreadId) -> Result<QueueAdmission, QueueAttemptError> {
+        // Register publication lifetime before storage admission. A delayed
+        // older operation must share the gate retained by a newer publisher.
+        let deadline = tokio::time::Instant::now() + QUEUE_LOCK_TIMEOUT;
+        let busy = QueueAttemptError::busy;
+        let publication = self.publication(id);
+        let local = tokio::time::timeout_at(deadline, Arc::clone(&publication.admission).acquire_owned())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(busy());
+        }
+        let directory = self.codex_home.join("thread-queue-locks");
+        let file = tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&directory)?;
+            File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(directory.join(format!("{id}.lock")))
+        }))
+        .await
+        .map_err(|_| busy())?
+        .map_err(queue_error)?
+        .map_err(QueueAttemptError::io)?;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(busy());
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    let mut origins = self
+                        .origins
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // A ready lock can be observed after a delayed wake or
+                    // origins-lock acquisition. Do not admit it or change state.
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(busy());
+                    }
+                    origins.finish_retirement(id);
+                    return Ok((QueueLock { _file: file, _local: local }, publication));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let wake = (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline);
+                    tokio::time::sleep_until(wake).await;
+                }
+                Err(TryLockError::Error(error)) => return Err(QueueAttemptError::io(error)),
+            }
+        }
+    }
+}

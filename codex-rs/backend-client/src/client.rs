@@ -1,13 +1,7 @@
 use crate::types::AccountsCheckResponse;
-use crate::types::CodeTaskDetailsResponse;
 use crate::types::CodexUserSettingsResponse;
 use crate::types::CodexWorkspaceMessagesResponse;
 use crate::types::ConfigBundleResponse;
-use crate::types::PaginatedListTaskListItem;
-use crate::types::RateLimitReachedKind as BackendRateLimitReachedKind;
-use crate::types::RateLimitStatusPayload;
-use crate::types::TokenUsageProfile;
-use crate::types::TurnAttemptsSiblingTurnsResponse;
 use anyhow::Result;
 use codex_api::SharedAuthProvider;
 use codex_http_client::ClientRouteClass;
@@ -16,12 +10,6 @@ use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareRequestBuilder;
 use codex_login::CodexAuth;
 use codex_login::default_client::get_codex_user_agent;
-use codex_protocol::account::PlanType as AccountPlanType;
-use codex_protocol::protocol::CreditsSnapshot;
-use codex_protocol::protocol::RateLimitReachedType;
-use codex_protocol::protocol::RateLimitSnapshot;
-use codex_protocol::protocol::RateLimitWindow;
-use codex_protocol::protocol::SpendControlLimitSnapshot;
 use http::Method;
 use http::StatusCode;
 use http::header::CACHE_CONTROL;
@@ -36,15 +24,20 @@ use std::fmt;
 
 pub(crate) mod analytics;
 mod chatgpt_turn_cost;
+mod cloud_tasks;
 pub(crate) mod plan_history;
 pub(crate) mod profile;
 mod rate_limit_resets;
+mod rate_limits;
 pub(crate) mod task_usage;
 mod thread_usage;
 pub(crate) mod turn_usage;
+pub(crate) mod usage_capture;
 
 pub use chatgpt_turn_cost::ChatgptThreadTurnCosts;
 pub use chatgpt_turn_cost::ChatgptTurnCost;
+pub use cloud_tasks::CreateTaskError;
+pub use cloud_tasks::task_details_url;
 pub use thread_usage::ThreadUsage;
 pub use thread_usage::ThreadUsageBreakdownGroup;
 
@@ -180,35 +173,6 @@ pub enum AddCreditsNudgeCreditType {
     UsageLimit,
 }
 
-/// A task POST can have succeeded without returning a usable task ID.
-#[derive(Debug)]
-pub enum CreateTaskError {
-    Request(RequestError),
-    /// Reconcile with the backend before attempting another creation.
-    OutcomeUnknown(anyhow::Error),
-}
-
-impl fmt::Display for CreateTaskError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Request(error) => write!(f, "{error}"),
-            Self::OutcomeUnknown(error) => write!(
-                f,
-                "Task creation outcome unknown; check for an existing task before retrying: {error}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for CreateTaskError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Request(error) => Some(error),
-            Self::OutcomeUnknown(error) => Some(error.as_ref()),
-        }
-    }
-}
-
 #[derive(Serialize)]
 struct SendAddCreditsNudgeEmailRequest {
     credit_type: AddCreditsNudgeCreditType,
@@ -292,13 +256,6 @@ pub fn backend_request_url(base_url: &str, path: &str) -> Result<String> {
     ))
 }
 
-/// Build the task details URL with the same routing and ID validation as Client.
-pub fn task_details_url(base_url: &str, task_id: &str) -> Result<String> {
-    let base_url = backend_request_base(base_url).map_err(|message| anyhow::anyhow!(message))?;
-    let style = PathStyle::from_url(&base_url);
-    task_url(&base_url, style, task_id, None).map(Into::into)
-}
-
 fn backend_route_url<'route>(
     base_url: &url::Url,
     style: PathStyle,
@@ -311,35 +268,6 @@ fn backend_route_url<'route>(
         .extend(style.segments().iter().copied())
         .extend(route);
     Ok(url)
-}
-
-fn valid_task_id(task_id: &str) -> bool {
-    !matches!(task_id, "" | "." | "..")
-}
-
-fn task_url(
-    base_url: &url::Url,
-    style: PathStyle,
-    task_id: &str,
-    sibling_turn_id: Option<&str>,
-) -> Result<url::Url> {
-    anyhow::ensure!(
-        valid_task_id(task_id),
-        "Task ID must not be empty or a URL dot segment"
-    );
-    if let Some(turn_id) = sibling_turn_id {
-        anyhow::ensure!(
-            !matches!(turn_id, "" | "." | ".."),
-            "Turn ID must not be empty or a URL dot segment"
-        );
-        backend_route_url(
-            base_url,
-            style,
-            ["tasks", task_id, "turns", turn_id, "sibling_turns"],
-        )
-    } else {
-        backend_route_url(base_url, style, ["tasks", task_id])
-    }
 }
 
 #[derive(Clone)]
@@ -596,19 +524,6 @@ impl Client {
         }
     }
 
-    pub async fn get_rate_limits(&self) -> Result<RateLimitSnapshot> {
-        let snapshots = self.get_rate_limits_many().await?;
-        let preferred = snapshots
-            .iter()
-            .find(|snapshot| snapshot.limit_id.as_deref() == Some("codex"))
-            .cloned();
-        Ok(preferred.unwrap_or_else(|| snapshots[0].clone()))
-    }
-
-    pub async fn get_rate_limits_many(&self) -> Result<Vec<RateLimitSnapshot>> {
-        Ok(self.get_rate_limits_with_reset_credits().await?.rate_limits)
-    }
-
     pub async fn get_accounts_check(
         &self,
     ) -> std::result::Result<AccountsCheckResponse, RequestError> {
@@ -618,14 +533,6 @@ impl Client {
         let (body, _) = self.exec_request_detailed(req, "GET", url).await?;
         serde_json::from_str(&body)
             .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid accounts response.")))
-    }
-
-    pub async fn get_token_usage_profile(&self) -> Result<TokenUsageProfile> {
-        let url = self.route_url("profiles/me")?;
-        let url = url.as_str();
-        let req = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", url).await?;
-        self.decode_json(url, &ct, &body)
     }
 
     pub async fn send_add_credits_nudge_email(
@@ -641,95 +548,6 @@ impl Client {
             .json(&SendAddCreditsNudgeEmailRequest { credit_type });
         self.exec_request_detailed(req, "POST", url).await?;
         Ok(())
-    }
-
-    pub async fn list_tasks(
-        &self,
-        limit: Option<i32>,
-        task_filter: Option<&str>,
-        environment_id: Option<&str>,
-        cursor: Option<&str>,
-    ) -> Result<PaginatedListTaskListItem> {
-        let url = self.list_tasks_url(limit, task_filter, environment_id, cursor)?;
-        let url = url.as_str();
-        let req = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", url).await?;
-        self.decode_json::<PaginatedListTaskListItem>(url, &ct, &body)
-    }
-
-    pub async fn list_cloud_environments(
-        &self,
-        repo: Option<(&str, &str)>,
-    ) -> Result<Vec<crate::CloudEnvironment>> {
-        let mut url = self.route_url("environments")?;
-        if let Some((owner, repo)) = repo {
-            url.path_segments_mut().map_err(|_| anyhow::anyhow!("invalid environment base URL"))?
-                .extend(["by-repo", "github", owner, repo]);
-        }
-        let url = url.as_str();
-        let req = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, ct) = self.exec_request_detailed(req, "GET", url).await?;
-        self.decode_json(url, &ct, &body)
-    }
-
-    fn list_tasks_url(
-        &self,
-        limit: Option<i32>,
-        task_filter: Option<&str>,
-        environment_id: Option<&str>,
-        cursor: Option<&str>,
-    ) -> Result<url::Url> {
-        let mut url = self.route_url("tasks/list")?;
-        if limit.is_none() && task_filter.is_none() && environment_id.is_none() && cursor.is_none()
-        {
-            return Ok(url);
-        }
-        {
-            let mut query = url.query_pairs_mut();
-            if let Some(limit) = limit {
-                query.append_pair("limit", &limit.to_string());
-            }
-            if let Some(task_filter) = task_filter {
-                query.append_pair("task_filter", task_filter);
-            }
-            if let Some(cursor) = cursor {
-                query.append_pair("cursor", cursor);
-            }
-            if let Some(environment_id) = environment_id {
-                query.append_pair("environment_id", environment_id);
-            }
-        }
-        Ok(url)
-    }
-
-    pub async fn get_task_details(&self, task_id: &str) -> Result<CodeTaskDetailsResponse> {
-        let (parsed, _body, _ct) = self.get_task_details_with_body(task_id).await?;
-        Ok(parsed)
-    }
-
-    pub async fn get_task_details_with_body(
-        &self,
-        task_id: &str,
-    ) -> Result<(CodeTaskDetailsResponse, String, String)> {
-        let url = task_url(self.base_url()?, self.path_style, task_id, None)?;
-        let url = url.as_str();
-        let req = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", url).await?;
-        let parsed: CodeTaskDetailsResponse = self.decode_json(url, &ct, &body)?;
-        parsed.validate_task_id(task_id)?;
-        Ok((parsed, body, ct))
-    }
-
-    pub async fn list_sibling_turns(
-        &self,
-        task_id: &str,
-        turn_id: &str,
-    ) -> Result<TurnAttemptsSiblingTurnsResponse> {
-        let url = task_url(self.base_url()?, self.path_style, task_id, Some(turn_id))?;
-        let url = url.as_str();
-        let req = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", url).await?;
-        self.decode_json::<TurnAttemptsSiblingTurnsResponse>(url, &ct, &body)
     }
 
     /// Fetch the selected cloud-managed config bundle from codex-backend.
@@ -780,234 +598,6 @@ impl Client {
         let (body, ct) = self.exec_request_detailed(req, "GET", url).await?;
         self.decode_json::<CodexWorkspaceMessagesResponse>(url, &ct, &body)
             .map_err(RequestError::from)
-    }
-
-    /// Create a new task (user turn) by POSTing to the appropriate backend path
-    /// based on `path_style`. Returns the created task id.
-    pub async fn create_task(
-        &self,
-        request_body: serde_json::Value,
-    ) -> std::result::Result<String, CreateTaskError> {
-        let url = self
-            .route_url("tasks")
-            .map_err(|error| CreateTaskError::Request(error.into()))?;
-        let url = url.as_str();
-        let req = self
-            .request(Method::POST, url)
-            .headers(self.headers().map_err(CreateTaskError::Request)?)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .json(&request_body);
-        let (body, ct) = self.exec_request_detailed(req, "POST", url).await.map_err(|error| {
-            // A send error used here can occur after transmission. Neither a
-            // lost response nor a gateway error establishes that creation failed.
-            if matches!(error, RequestError::Other(_) | RequestError::IncompleteResponse { .. })
-                || error.status().is_some_and(|status| {
-                    status.is_server_error() || status.is_redirection()
-                        || status == StatusCode::REQUEST_TIMEOUT
-                })
-            {
-                CreateTaskError::OutcomeUnknown(error.into())
-            } else {
-                CreateTaskError::Request(error)
-            }
-        })?;
-        let value = self.decode_json::<serde_json::Value>(url, &ct, &body)
-            .map_err(CreateTaskError::OutcomeUnknown)?;
-        let id = value.get("task")
-            .and_then(|task| task.get("id"))
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| value.get("id").and_then(serde_json::Value::as_str));
-        match id {
-            Some(id) if valid_task_id(id) && !id.trim().is_empty() => Ok(id.to_owned()),
-            Some(_) => Err(CreateTaskError::OutcomeUnknown(anyhow::anyhow!(
-                "POST returned an unusable task ID"
-            ))),
-            None => Err(CreateTaskError::OutcomeUnknown(anyhow::anyhow!(
-                "POST succeeded but no task id found; content-type={ct}; body_bytes={}",
-                body.len()
-            ))),
-        }
-    }
-
-    // rate limit helpers
-    fn rate_limit_snapshots_from_payload(
-        payload: RateLimitStatusPayload,
-    ) -> Vec<RateLimitSnapshot> {
-        let plan_type = Some(Self::map_plan_type(payload.plan_type));
-        let rate_limit_reached_type = payload
-            .rate_limit_reached_type
-            .flatten()
-            .and_then(|details| Self::map_rate_limit_reached_type(details.kind));
-        let mut snapshots = vec![Self::make_rate_limit_snapshot(
-            Some("codex".to_string()),
-            /*limit_name*/ None,
-            payload.rate_limit.flatten().map(|details| *details),
-            payload.credits.flatten().map(|details| *details),
-            payload.spend_control.flatten().map(|details| *details),
-            plan_type,
-            rate_limit_reached_type,
-        )];
-        if let Some(additional) = payload.additional_rate_limits.flatten() {
-            snapshots.extend(
-                additional
-                    .into_iter()
-                    .map(|details| Self::make_additional_rate_limit_snapshot(details, plan_type)),
-            );
-        }
-        snapshots
-    }
-
-    fn make_additional_rate_limit_snapshot(
-        details: codex_backend_openapi_models::models::AdditionalRateLimitDetails,
-        plan_type: Option<AccountPlanType>,
-    ) -> RateLimitSnapshot {
-        Self::make_rate_limit_snapshot(
-            Some(details.metered_feature),
-            Some(details.limit_name),
-            details.rate_limit.flatten().map(|rate_limit| *rate_limit),
-            /*credits*/ None,
-            /*spend_control*/ None,
-            plan_type,
-            /*rate_limit_reached_type*/ None,
-        )
-    }
-
-    fn make_rate_limit_snapshot(
-        limit_id: Option<String>,
-        limit_name: Option<String>,
-        rate_limit: Option<crate::types::RateLimitStatusDetails>,
-        credits: Option<crate::types::CreditStatusDetails>,
-        spend_control: Option<codex_backend_openapi_models::models::SpendControlStatusDetails>,
-        plan_type: Option<AccountPlanType>,
-        rate_limit_reached_type: Option<RateLimitReachedType>,
-    ) -> RateLimitSnapshot {
-        let (primary, secondary) = match rate_limit {
-            Some(details) => (
-                Self::map_rate_limit_window(details.primary_window),
-                Self::map_rate_limit_window(details.secondary_window),
-            ),
-            None => (None, None),
-        };
-        let spend_control_reached = spend_control.as_ref().map(|details| details.reached);
-        let individual_limit = spend_control
-            .and_then(|details| details.individual_limit.flatten())
-            .map(|details| Self::map_individual_limit(*details));
-        RateLimitSnapshot {
-            limit_id,
-            limit_name,
-            primary,
-            secondary,
-            credits: Self::map_credits(credits),
-            individual_limit,
-            spend_control_reached,
-            plan_type,
-            rate_limit_reached_type,
-        }
-    }
-
-    fn map_rate_limit_reached_type(
-        kind: BackendRateLimitReachedKind,
-    ) -> Option<RateLimitReachedType> {
-        match kind {
-            BackendRateLimitReachedKind::RateLimitReached => {
-                Some(RateLimitReachedType::RateLimitReached)
-            }
-            BackendRateLimitReachedKind::WorkspaceOwnerCreditsDepleted => {
-                Some(RateLimitReachedType::WorkspaceOwnerCreditsDepleted)
-            }
-            BackendRateLimitReachedKind::WorkspaceMemberCreditsDepleted => {
-                Some(RateLimitReachedType::WorkspaceMemberCreditsDepleted)
-            }
-            BackendRateLimitReachedKind::WorkspaceOwnerUsageLimitReached => {
-                Some(RateLimitReachedType::WorkspaceOwnerUsageLimitReached)
-            }
-            BackendRateLimitReachedKind::WorkspaceMemberUsageLimitReached => {
-                Some(RateLimitReachedType::WorkspaceMemberUsageLimitReached)
-            }
-            BackendRateLimitReachedKind::Unknown => None,
-        }
-    }
-
-    fn map_rate_limit_window(
-        window: Option<Option<Box<crate::types::RateLimitWindowSnapshot>>>,
-    ) -> Option<RateLimitWindow> {
-        let snapshot = window.flatten().map(|details| *details)?;
-
-        let used_percent = f64::from(snapshot.used_percent);
-        let window_minutes = Self::window_minutes_from_seconds(snapshot.limit_window_seconds);
-        let resets_at = Some(snapshot.reset_at);
-        Some(RateLimitWindow {
-            used_percent,
-            window_minutes,
-            resets_at,
-        })
-    }
-
-    fn map_credits(credits: Option<crate::types::CreditStatusDetails>) -> Option<CreditsSnapshot> {
-        let details = credits?;
-
-        Some(CreditsSnapshot {
-            has_credits: details.has_credits,
-            unlimited: details.unlimited,
-            balance: details.balance.flatten(),
-        })
-    }
-
-    fn map_individual_limit(
-        details: crate::types::SpendControlLimitDetails,
-    ) -> SpendControlLimitSnapshot {
-        SpendControlLimitSnapshot {
-            limit: details.limit,
-            used: details.used,
-            remaining_percent: details.remaining_percent,
-            resets_at: details.reset_at,
-        }
-    }
-
-    fn map_plan_type(plan_type: crate::types::PlanType) -> AccountPlanType {
-        match plan_type {
-            crate::types::PlanType::Free => AccountPlanType::Free,
-            crate::types::PlanType::Go => AccountPlanType::Go,
-            crate::types::PlanType::Plus => AccountPlanType::Plus,
-            crate::types::PlanType::Pro => AccountPlanType::Pro,
-            crate::types::PlanType::ProMax => AccountPlanType::ProMax,
-            crate::types::PlanType::ProLite => AccountPlanType::ProLite,
-            crate::types::PlanType::Team => AccountPlanType::Team,
-            crate::types::PlanType::SelfServeBusinessProLite => {
-                AccountPlanType::SelfServeBusinessProLite
-            }
-            crate::types::PlanType::SelfServeBusinessUsageBased => {
-                AccountPlanType::SelfServeBusinessUsageBased
-            }
-            crate::types::PlanType::Business => AccountPlanType::Business,
-            crate::types::PlanType::Ent26 => AccountPlanType::Ent26,
-            crate::types::PlanType::EnterpriseCbpAutomation => {
-                AccountPlanType::EnterpriseCbpAutomation
-            }
-            crate::types::PlanType::EnterpriseCbpUsageBased => {
-                AccountPlanType::EnterpriseCbpUsageBased
-            }
-            crate::types::PlanType::Enterprise => AccountPlanType::Enterprise,
-            crate::types::PlanType::Edu | crate::types::PlanType::Education => AccountPlanType::Edu,
-            // The fork's account protocol does not yet expose these upstream tiers.
-            crate::types::PlanType::EduPlus | crate::types::PlanType::EduPro => {
-                AccountPlanType::Unknown
-            }
-            crate::types::PlanType::Guest
-            | crate::types::PlanType::FreeWorkspace
-            | crate::types::PlanType::Quorum
-            | crate::types::PlanType::K12
-            | crate::types::PlanType::Unknown => AccountPlanType::Unknown,
-        }
-    }
-
-    fn window_minutes_from_seconds(seconds: i32) -> Option<i64> {
-        if seconds <= 0 {
-            return None;
-        }
-
-        let seconds_i64 = i64::from(seconds);
-        Some((seconds_i64 + 59) / 60)
     }
 }
 

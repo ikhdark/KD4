@@ -12,7 +12,6 @@ use codex_protocol::protocol::CompactionTurnRange;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
-use std::io::Write;
 
 const PREFIX: &str = "<compaction_provenance>\n";
 const SUFFIX: &str = "\n</compaction_provenance>";
@@ -53,25 +52,11 @@ fn is_history_notice(item: &ResponseItem) -> bool {
 }
 
 // Hash in place without allocating a second serialized copy of a large history.
-#[derive(Default)]
-struct HashWriter(Sha256);
-
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn digest(value: &impl Serialize) -> Result<String> {
-    let mut writer = HashWriter::default();
-    serde_json::to_writer(&mut writer, value)
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(crate::digest_writer::DigestWriter(&mut hasher), value)
         .map_err(|error| CodexErr::Fatal(format!("failed to encode compaction source: {error}")))?;
-    Ok(hex::encode(writer.0.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub(crate) fn install(

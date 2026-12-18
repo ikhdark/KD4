@@ -1,3 +1,5 @@
+mod command;
+
 use crate::FunctionCallError;
 use crate::session::BackgroundCommandAppendReceipt;
 use crate::session::session::Session;
@@ -5,22 +7,16 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallSource;
 use crate::tools::sandboxing::ToolError;
-use crate::tools::tool_dispatch_trace::active_tool_dispatch_timing;
 use codex_apply_patch::AppliedPatchDelta;
-use codex_command_analysis::command_mutation::CommandMutation;
-use codex_command_analysis::command_mutation::command_mutation;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::error::SandboxErr;
 use codex_protocol::exec_output::ExecToolCallOutput;
-use codex_protocol::items::CommandExecutionItem;
-use codex_protocol::items::CommandExecutionStatus;
 use codex_protocol::items::FileChangeItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::parse_command::ParsedCommand;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
-use codex_protocol::protocol::ExecCommandStatus;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::PatchApplyStatus;
 use codex_protocol::protocol::TurnDiffEvent;
@@ -31,9 +27,10 @@ use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_with_token_budget;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
-use super::format_exec_output_str;
+use command::emit_exec_stage;
+use command::exec_command_begin_item;
+use command::ExecCommandInput;
 
 const REJECTION_OUTPUT_MAX_TOKENS: usize = 900;
 
@@ -159,42 +156,6 @@ pub(crate) async fn emit_exec_command_begin(
     ctx.session.emit_turn_item_started(ctx.turn, &item).await;
 }
 
-fn exec_command_begin_item(
-    ctx: ToolEventCtx<'_>,
-    command: &[String],
-    cwd: &PathUri,
-    parsed_cmd: &[ParsedCommand],
-    source: ExecCommandSource,
-    interaction_input: Option<String>,
-    process_id: Option<&str>,
-) -> TurnItem {
-    TurnItem::CommandExecution(CommandExecutionItem {
-        environment: ctx
-            .patch_environment
-            .map(super::super::session::turn_context::TurnEnvironment::provenance),
-        output_metadata: None,
-        id: ctx.call_id.to_string(),
-        process_id: process_id.map(str::to_owned),
-        parent_call_id: ctx.parent_call_id.map(str::to_owned),
-        parent_cell_id: ctx.parent_cell_id.map(str::to_owned),
-        runtime_tool_call_id: ctx.runtime_tool_call_id.map(str::to_owned),
-        execution_id: ctx.execution_id.map(str::to_owned).or_else(|| {
-            active_tool_dispatch_timing().map(|timing| timing.execution_id().0.clone())
-        }),
-        command: command.to_vec(),
-        cwd: cwd.clone(),
-        parsed_cmd: parsed_cmd.to_vec(),
-        source,
-        interaction_input,
-        status: CommandExecutionStatus::InProgress,
-        stdout: None,
-        stderr: None,
-        aggregated_output: None,
-        exit_code: None,
-        duration: None,
-        formatted_output: None,
-    })
-}
 // Concrete, allocation-free emitter: avoid trait objects and boxed futures.
 pub(crate) enum ToolEmitter {
     ApplyPatch {
@@ -659,217 +620,6 @@ impl ToolEmitter {
         }
     }
 }
-
-struct ExecCommandInput<'a> {
-    command: &'a [String],
-    cwd: &'a PathUri,
-    parsed_cmd: &'a [ParsedCommand],
-    source: ExecCommandSource,
-    interaction_input: Option<&'a str>,
-    process_id: Option<&'a str>,
-}
-
-impl<'a> ExecCommandInput<'a> {
-    fn new(
-        command: &'a [String],
-        cwd: &'a PathUri,
-        parsed_cmd: &'a [ParsedCommand],
-        source: ExecCommandSource,
-        interaction_input: Option<&'a str>,
-        process_id: Option<&'a str>,
-    ) -> Self {
-        Self {
-            command,
-            cwd,
-            parsed_cmd,
-            source,
-            interaction_input,
-            process_id,
-        }
-    }
-}
-
-struct ExecCommandResult {
-    stdout: String,
-    stderr: String,
-    aggregated_output: String,
-    exit_code: Option<i32>,
-    duration: Duration,
-    formatted_output: String,
-    status: ExecCommandStatus,
-}
-
-
-
-async fn emit_exec_stage(
-    ctx: ToolEventCtx<'_>,
-    exec_input: ExecCommandInput<'_>,
-    stage: ToolEventStage<'_>,
-) -> CodexResult<()> {
-    let failed = matches!(&stage, ToolEventStage::Failure(_))
-        || ctx
-            .output_metadata
-            .is_some_and(|metadata| metadata.failure_cause.is_some() || metadata.sandbox_denied == Some(true));
-    match stage {
-        ToolEventStage::Begin => {
-
-            emit_exec_command_begin(
-                ctx,
-                exec_input.command,
-                exec_input.cwd,
-                exec_input.parsed_cmd,
-                exec_input.source,
-                exec_input.interaction_input.map(str::to_owned),
-                exec_input.process_id,
-            )
-            .await;
-        }
-        ToolEventStage::Success {
-            output,
-            formatted_output,
-            ..
-        }
-        | ToolEventStage::Failure(ToolEventFailure::Output {
-            output,
-            formatted_output,
-        }) => {
-            let exit_code = ctx.observed_exit_code.unwrap_or(Some(output.exit_code));
-            let formatted_output = formatted_output.unwrap_or_else(|| {
-                format_exec_output_str(&output, ctx.turn.model_info.truncation_policy.into())
-            });
-            let exec_result = ExecCommandResult {
-                stdout: output.stdout.text,
-                stderr: output.stderr.text,
-                aggregated_output: output.aggregated_output.text,
-                exit_code,
-                duration: output.duration,
-                formatted_output,
-                status: if !failed
-                    && !output.timed_out
-                    && (exit_code == Some(0)
-                        || ctx
-                            .output_metadata
-                            .is_some_and(|metadata| metadata.search_no_match ||
-                                (exit_code == Some(1) && metadata.outcome.as_deref() == Some("differences_found"))))
-                {
-                    ExecCommandStatus::Completed
-                } else {
-                    ExecCommandStatus::Failed
-                },
-            };
-            emit_exec_end(ctx, exec_input, exec_result, true).await?;
-        }
-        ToolEventStage::Failure(
-            ToolEventFailure::Message(message) | ToolEventFailure::PatchExecution { message, .. }
-        ) => {
-            let text = message.to_string();
-            let exec_result = ExecCommandResult {
-                stdout: String::new(),
-                stderr: text.clone(),
-                aggregated_output: text.clone(),
-                exit_code: None,
-                duration: Duration::ZERO,
-                formatted_output: text,
-                status: ExecCommandStatus::Failed,
-            };
-            emit_exec_end(ctx, exec_input, exec_result, true).await?;
-        }
-        ToolEventStage::Failure(ToolEventFailure::Refused { message, permission_denied, before_execution, .. }) => {
-            let text = message.to_string();
-            let exec_result = ExecCommandResult {
-                stdout: String::new(),
-                stderr: text.clone(),
-                aggregated_output: text.clone(),
-                exit_code: None,
-                duration: Duration::ZERO,
-                formatted_output: text,
-                status: if permission_denied && before_execution {
-                    ExecCommandStatus::Declined
-                } else {
-                    ExecCommandStatus::Failed
-                },
-            };
-            emit_exec_end(ctx, exec_input, exec_result, !before_execution).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn emit_exec_end(
-    ctx: ToolEventCtx<'_>,
-    exec_input: ExecCommandInput<'_>,
-    exec_result: ExecCommandResult,
-    execution_possible: bool,
-) -> CodexResult<()> {
-    // Command outputs are not a file-change inventory. Keep caches conservative
-    // independently of the argv classification used only for request reporting.
-    if execution_possible {
-        let mutation = command_mutation(exec_input.command, None);
-        let classified_mutation = matches!(mutation, CommandMutation::KnownMutation { .. });
-        if classified_mutation {
-            // Shell effects are not a verified path/identity delta. Do not
-            // guess destinations from argv or attribute existing drift to
-            // this process. Keep stdout, exit codes and ownership unchanged.
-            ctx.session.send_event(
-                ctx.turn,
-                EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                    message: format!(
-                        "Dependency reconciliation for command {}: the command may have changed operational state, but it supplied no authoritative before/after endpoints. References and dependent state are not certified.",
-                        ctx.call_id,
-                    ),
-                }),
-            ).await;
-        }
-        if let Some(tracker) = ctx.turn_diff_tracker {
-            let (revision, may_have_mutated) = {
-                let mut tracker = tracker.lock().await;
-                let before = tracker.unproven_command_revision();
-                tracker.record_command_execution(ctx.call_id, classified_mutation);
-                (tracker.current_mutation_revision(), tracker.unproven_command_revision() != before)
-            };
-            if may_have_mutated {
-                ctx.session.invalidate_tool_history_sources(None, Some(ctx.call_id)).await;
-            }
-            ctx.session.services.command_execution
-                .invalidate_repository_revision(&ctx.turn.sub_id, revision).await;
-        }
-    }
-    let item = TurnItem::CommandExecution(CommandExecutionItem {
-        environment: ctx
-            .patch_environment
-            .map(super::super::session::turn_context::TurnEnvironment::provenance),
-        id: ctx.call_id.to_string(),
-        process_id: exec_input.process_id.map(str::to_owned),
-        output_metadata: ctx.output_metadata.cloned(),
-        parent_call_id: ctx.parent_call_id.map(str::to_owned),
-        parent_cell_id: ctx.parent_cell_id.map(str::to_owned),
-        runtime_tool_call_id: ctx.runtime_tool_call_id.map(str::to_owned),
-        execution_id: ctx.execution_id.map(str::to_owned).or_else(|| {
-            active_tool_dispatch_timing().map(|timing| timing.execution_id().0.clone())
-        }),
-        command: exec_input.command.to_vec(),
-        cwd: exec_input.cwd.clone(),
-        parsed_cmd: exec_input.parsed_cmd.to_vec(),
-        source: exec_input.source,
-        interaction_input: exec_input.interaction_input.map(str::to_owned),
-        status: exec_result.status.into(),
-        stdout: Some(exec_result.stdout),
-        stderr: Some(exec_result.stderr),
-        aggregated_output: Some(exec_result.aggregated_output),
-        exit_code: exec_result.exit_code,
-        duration: Some(exec_result.duration),
-        formatted_output: Some(exec_result.formatted_output),
-    });
-    if let Some(record_append) = ctx.record_background_append {
-        ctx.session
-            .emit_background_command_completed(ctx.turn, item, record_append)
-            .await;
-    } else {
-        ctx.session.emit_turn_item_completed(ctx.turn, item).await;
-    }
-    Ok(())
-}
-
 
 fn patch_effects(update: &TurnDiffTrackerUpdate<'_>) -> codex_protocol::items::FileChangeEffects {
     use codex_apply_patch::AppliedPatchFileChange;

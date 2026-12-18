@@ -2,7 +2,7 @@
 
 use crate::FunctionCallError;
 use crate::agent::AgentStatus;
-use crate::agent::agent_resolver::resolve_agent_target;
+use self::target::resolve_agent_target;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
@@ -52,6 +52,7 @@ mod message_tool;
 mod resource_lock;
 mod spawn;
 mod task;
+mod target;
 pub(crate) mod wait;
 
 /// The kind of a host-side storage failure, or `None` when the store rejected

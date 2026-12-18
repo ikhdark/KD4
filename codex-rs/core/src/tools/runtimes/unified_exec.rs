@@ -282,7 +282,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
         ).await?.unwrap_or(command);
 
         if let Some(cwd) = native_cwd.as_ref() {
-            crate::tools::handlers::command_preflight::check_managed_cargo_admission(
+            codex_command_analysis::command_preflight::check_managed_cargo_admission(
                 &req.command_for_approval,
                 cwd.as_path(),
                 &env,

@@ -21,10 +21,10 @@ use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::elicitation_timing::ElicitationPauseRegistry;
 use crate::logging_client_handler::LoggingClientHandler;
 use crate::logging_client_handler::ProgressRoutes;
 use crate::rmcp_client::Elicitation;
-use crate::rmcp_client::ElicitationPauseRegistry;
 use crate::rmcp_client::ElicitationResponse;
 use crate::rmcp_client::SendElicitation;
 use crate::rmcp_client::SendProgress;

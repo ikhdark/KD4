@@ -209,7 +209,7 @@ pub(crate) enum ExecApprovalRequirement {
     NeedsApproval {
         reason: Option<String>,
         /// Proposed execpolicy amendment to skip future approvals for similar commands
-        /// See core/src/exec_policy.rs for more details on how proposed_execpolicy_amendment is determined.
+        /// See core/src/exec_policy/amendments.rs for how proposed_execpolicy_amendment is derived.
         proposed_execpolicy_amendment: Option<ExecPolicyAmendment>,
     },
     /// Execution forbidden for this tool call.

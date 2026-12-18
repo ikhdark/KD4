@@ -29,7 +29,8 @@ use codex_tools::ToolSpec;
 
 use super::ExecContext;
 use super::WAIT_TOOL_NAME;
-use super::execute_handler::CellDispatchLease;
+use super::packet_observation::CellDispatchLease;
+use super::response_adapter::runtime_response_cell_id;
 use super::runtime_response::emit_failed_code_mode_cell_item;
 use super::runtime_response::handle_runtime_response;
 use super::wait_spec::create_wait_tool;
@@ -239,12 +240,7 @@ impl CodeModeWaitHandler {
                     // Only a live-cell wait can close a CodeCell. A missing
                     // cell is still an ordinary `wait` tool result, but there
                     // is no runtime object for the reducer to complete.
-                    let runtime_cell_id = match response {
-                        codex_code_mode::RuntimeResponse::Yielded { cell_id, .. }
-                        | codex_code_mode::RuntimeResponse::ExplicitYield { cell_id, .. }
-                        | codex_code_mode::RuntimeResponse::Terminated { cell_id, .. }
-                        | codex_code_mode::RuntimeResponse::Result { cell_id, .. } => cell_id,
-                    };
+                    let runtime_cell_id = runtime_response_cell_id(response);
                     terminal_parent_call_id = exec
                         .session
                         .services
@@ -285,8 +281,8 @@ impl CodeModeWaitHandler {
                 if let Some(signal) = authoritative_wait_signal {
                     output = super::response_projection::merge_code_mode_signal(output, signal);
                 }
-                super::execute_handler::attach_delivery_decision(&mut output, delivery);
-                super::execute_handler::attach_sealed_receipt_handoff(&mut output, &exec.turn);
+                super::delivery::attach_delivery_decision(&mut output, delivery);
+                super::delivery::attach_sealed_receipt_handoff(&mut output, &exec.turn);
                 exec.turn
                     .turn_timing_state
                     .record_code_mode_projection_delivery(&call_id, &delivered_call_ids);

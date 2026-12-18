@@ -6,6 +6,15 @@ mod plugin_fingerprint;
 #[cfg(windows)]
 mod plugin_snapshot;
 pub(crate) mod plugin_trust;
+mod scoped_runs;
+
+pub(crate) use scoped_runs::ClaimedHandler;
+pub(crate) use scoped_runs::HookExecution;
+pub(crate) use scoped_runs::OncePerLimit;
+use scoped_runs::RunScope;
+pub(crate) use scoped_runs::ScopedRunGate;
+pub(crate) use scoped_runs::ScopedRuns;
+pub use scoped_runs::observe_command_effects;
 
 use crate::events::common::ContextInjectingHookOutcome;
 use crate::events::common::StatelessHookOutcome;
@@ -26,7 +35,6 @@ use crate::events::stop::StopRequest;
 use crate::events::user_prompt_submit::UserPromptSubmitRequest;
 use crate::output_spill::HookOutputSpiller;
 use codex_config::ConfigLayerStack;
-use codex_config::HookRunScope;
 use codex_plugin::PluginHookSource;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookEventName;
@@ -51,7 +59,7 @@ pub(crate) struct CommandShell {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfiguredHandler {
     pub event_name: codex_protocol::protocol::HookEventName,
-    pub matcher: Option<crate::events::common::HookMatcher>,
+    pub matcher: Option<crate::matcher::HookMatcher>,
     pub command: String,
     pub mcp_tool: Option<crate::mcp::McpHookTarget>,
     pub timeout_sec: u64,
@@ -110,140 +118,6 @@ fn event_name_label(event_name: HookEventName) -> &'static str {
         HookEventName::SubagentStop => "subagent-stop",
         HookEventName::Stop => "stop",
         HookEventName::Interrupt => "interrupt",
-    }
-}
-
-/// A handler's `once_per` scope plus its persisted hook key.
-///
-/// Run ids shift when handlers are inserted or reordered; the content-based key
-/// does not, so recorded runs stay attached to the same handler across rebuilds.
-#[derive(Debug, Clone)]
-pub(crate) struct OncePerLimit {
-    pub scope: HookRunScope,
-    pub key: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum RunScope {
-    Turn(ThreadId, String),
-    Session(ThreadId),
-}
-
-pub(crate) type ScopedRuns = Mutex<HashMap<RunScope, HashSet<String>>>;
-
-/// Tracks whether this invocation can have effects, including launches whose
-/// result is no longer known to the caller.
-#[derive(Default)]
-pub(crate) struct HookExecution(std::sync::atomic::AtomicBool);
-
-impl HookExecution {
-    pub(crate) fn mark_effects_possible(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Owns an atomic claim through serialization, execution and cancellation.
-pub(crate) struct ClaimedHandler<'a> {
-    pub(crate) handler: &'a ConfiguredHandler,
-    pub(crate) execution: HookExecution,
-    claim: Option<(&'a ScopedRuns, RunScope, &'a str)>,
-}
-
-impl Drop for ClaimedHandler<'_> {
-    fn drop(&mut self) {
-        if *self.execution.0.get_mut() {
-            return;
-        }
-        if let Some((runs, scope, key)) = self.claim.take() {
-            let mut runs = runs.lock().unwrap_or_else(PoisonError::into_inner);
-            if let std::collections::hash_map::Entry::Occupied(mut entry) = runs.entry(scope) {
-                entry.get_mut().remove(key);
-                if entry.get().is_empty() {
-                    entry.remove_entry();
-                }
-            }
-        }
-    }
-}
-
-/// Preview only checks admission. Execution claims a handler under the same
-/// lock, so concurrent calls cannot both enter the same once-per scope.
-pub(crate) struct ScopedRunGate<'a> {
-    once_per: &'a HashMap<String, OncePerLimit>,
-    scoped_runs: &'a ScopedRuns,
-    terminal_mcp_servers: Option<&'a HashSet<String>>,
-    session_id: ThreadId,
-    turn_id: String,
-}
-
-impl<'a> ScopedRunGate<'a> {
-    pub(crate) fn new(
-        once_per: &'a HashMap<String, OncePerLimit>,
-        scoped_runs: &'a ScopedRuns,
-        session_id: ThreadId,
-        turn_id: &str,
-    ) -> Self {
-        Self {
-            once_per,
-            scoped_runs,
-            terminal_mcp_servers: None,
-            session_id,
-            turn_id: turn_id.to_owned(),
-        }
-    }
-
-    fn with_terminal_mcp_servers(mut self, servers: &'a HashSet<String>) -> Self {
-        self.terminal_mcp_servers = Some(servers);
-        self
-    }
-
-    fn applies(&self, handler: &ConfiguredHandler) -> bool {
-        self.terminal_mcp_servers
-            .is_none_or(|servers| handler.applies_to_terminal_event(servers))
-    }
-
-    fn scope_key(&self, handler: &ConfiguredHandler) -> Option<(RunScope, &'a str)> {
-        if self.once_per.is_empty() {
-            return None;
-        }
-        let limit = self.once_per.get(&handler.run_id())?;
-        let scope = match limit.scope {
-            HookRunScope::Turn => RunScope::Turn(self.session_id, self.turn_id.clone()),
-            HookRunScope::Session => RunScope::Session(self.session_id),
-        };
-        Some((scope, &limit.key))
-    }
-
-    pub(crate) fn admits(&self, handler: &ConfiguredHandler) -> bool {
-        self.applies(handler)
-            && self.scope_key(handler).is_none_or(|(scope, key)| {
-                !self.scoped_runs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&scope)
-                    .is_some_and(|keys| keys.contains(key))
-            })
-    }
-
-    pub(crate) fn claim<'b>(&'b self, handler: &'b ConfiguredHandler) -> Option<ClaimedHandler<'b>> {
-        if !self.applies(handler) {
-            return None;
-        }
-        let claim = if let Some((scope, key)) = self.scope_key(handler) {
-            let mut runs = self.scoped_runs.lock().unwrap_or_else(PoisonError::into_inner);
-            let keys = runs.entry(scope.clone()).or_default();
-            if !keys.insert(key.to_owned()) {
-                return None;
-            }
-            Some((self.scoped_runs, scope, key))
-        } else {
-            None
-        };
-        Some(ClaimedHandler {
-            handler,
-            execution: HookExecution::default(),
-            claim,
-        })
     }
 }
 

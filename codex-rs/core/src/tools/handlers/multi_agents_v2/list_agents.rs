@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent::control::{AgentReportIdentity, AgentReportSnapshot, ListedAgent};
-use crate::tools::handlers::multi_agents_spec::create_list_agents_tool;
+use codex_tools::builtin_specs::create_list_agents_tool;
 use codex_tools::ToolSpec;
 use serde_json::json;
 use std::sync::Arc;

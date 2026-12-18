@@ -1,13 +1,25 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use codex_app_server_client::InProcessAppServerRequestHandle;
+use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::SortDirection;
+use codex_app_server_protocol::Thread as AppServerThread;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadTurnsListParams;
+use codex_app_server_protocol::ThreadTurnsListResponse;
+use codex_app_server_protocol::TurnCompletedNotification;
+use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStatus;
+use uuid::Uuid;
 
 use crate::event_processor::authoritative_final_message;
 use crate::event_processor::final_message_candidate;
 use crate::event_processor::item_is_in_progress;
+use crate::server::RequestIdSequencer;
 
 const MAX_ITEMS: usize = 4096;
 const MAX_ITEM_ID_BYTES: usize = 512;
@@ -126,3 +138,111 @@ impl ExecRecoveryState {
     }
 }
 
+pub(super) async fn recover_completed_turn_items(
+    handle: &InProcessAppServerRequestHandle,
+    request_ids: &mut RequestIdSequencer,
+    completion: &TurnCompletedNotification,
+) -> Result<Vec<ThreadItem>, String> {
+    const MAX_TURN_PAGES: usize = 4;
+    let terminal = &completion.turn;
+    let timing = completion.timing.as_ref().or(terminal.timing.as_ref());
+    let surfaced_result = completion
+        .surfaced_result
+        .as_ref()
+        .or(terminal.surfaced_result.as_ref());
+
+    // thread/items/list has a turn ID filter, but item pages alone cannot
+    // prove terminal settlement or distinguish same-ID attempts. Use bounded
+    // full turn pages from the real history API and validate its turn receipt.
+    // The in-process turn/start reserves a fresh v7 ID (no caller-supplied
+    // turn ID or replay key). Older IDs retain the compatibility path.
+    if matches!(
+        terminal.status,
+        TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
+    ) && terminal.completed_at.is_some()
+        && Uuid::parse_str(&terminal.id).is_ok_and(|id| id.get_version_num() == 7)
+    {
+        let mut cursor = None;
+        for _ in 0..MAX_TURN_PAGES {
+            let Ok(page) = handle
+                .request_typed::<ThreadTurnsListResponse>(ClientRequest::ThreadTurnsList {
+                    request_id: request_ids.next(),
+                    params: ThreadTurnsListParams {
+                        thread_id: completion.thread_id.clone(),
+                        cursor: cursor.clone(),
+                        limit: Some(1),
+                        sort_direction: Some(SortDirection::Desc),
+                        items_view: Some(TurnItemsView::Full),
+                    },
+                })
+                .await
+            else {
+                break;
+            };
+            if page.data.len() > 1 {
+                break;
+            }
+            if let Some(turn) = page.data.into_iter().find(|turn| turn.id == terminal.id) {
+                if turn.items_view == TurnItemsView::Full
+                    && !turn.items.is_empty()
+                    && turn.status == terminal.status
+                    && turn.error == terminal.error
+                    && turn.started_at == terminal.started_at
+                    && turn.completed_at == terminal.completed_at
+                    && turn.duration_ms == terminal.duration_ms
+                    && turn.timing.as_ref() == timing
+                    && turn.surfaced_result.as_ref() == surfaced_result
+                    && timing
+                        .and_then(|timing| timing.final_answer.as_ref())
+                        .and_then(|answer| answer.message.as_ref())
+                        .is_none_or(|message| turn.items.iter().any(|item| {
+                            item.id() == message.item_id
+                                && final_message_candidate(item)
+                                    .is_some_and(|(text, _)| text == message.text)
+                        }))
+                {
+                    return Ok(turn.items);
+                }
+                // An older page cannot make a mismatched target authoritative.
+                break;
+            }
+            if page.next_cursor.is_none() || page.next_cursor == cursor {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+    }
+
+    // Keep the legacy compatibility read when the bounded API is unavailable,
+    // lacks matching terminal metadata, or did not reach the target in budget.
+    let response = handle
+        .request_typed::<ThreadReadResponse>(ClientRequest::ThreadRead {
+            request_id: request_ids.next(),
+            params: ThreadReadParams {
+                thread_id: completion.thread_id.clone(),
+                include_turns: true,
+            },
+        })
+        .await
+        .map_err(|error| format!("thread/read: {error}"))?;
+    turn_items_for_thread(response.thread, &terminal.id)
+        .ok_or_else(|| format!("thread/read did not contain completed turn {}", terminal.id))
+}
+
+/// Returns true only when `exec` can safely recover missing turn items from
+/// rollout-backed thread history.
+pub(super) fn should_backfill_turn_completed_items(notification: &ServerNotification) -> bool {
+    let ServerNotification::TurnCompleted(payload) = notification else {
+        return false;
+    };
+
+    payload.turn.items.is_empty()
+}
+
+fn turn_items_for_thread(thread: AppServerThread, turn_id: &str) -> Option<Vec<ThreadItem>> {
+    thread
+        .turns
+        .into_iter()
+        .find(|turn| turn.id == turn_id)
+        .map(|turn| turn.items)
+}

@@ -172,7 +172,7 @@ impl CommandExecRequestProcessor {
 
         let request = request_id.clone();
 
-        crate::command_exec::validate_command_argv(&params.command)?;
+        crate::admission::validate_command_argv(&params.command)?;
 
         let CommandExecParams {
             command,
@@ -195,7 +195,7 @@ impl CommandExecRequestProcessor {
         }
         let size = size
             .map(|size| {
-                crate::command_exec::terminal_size_from_protocol(size.into_inner(), "command/exec")
+                crate::native_process::terminal_size_from_protocol(size.into_inner(), "command/exec")
             })
             .transpose()?;
 
@@ -222,7 +222,7 @@ impl CommandExecRequestProcessor {
         let timeout_ms = timeout_ms.map(|timeout| u64::try_from(timeout)
             .map_err(|_| invalid_params(format!("command/exec timeoutMs must be non-negative, got {timeout}")))).transpose()?;
         let cwd = cwd.map_or_else(|| self.fallback_cwd.clone(), |cwd| self.fallback_cwd.join(cwd));
-        crate::command_exec::enforce_command_admission(&command, cwd.as_path()).await?;
+        crate::admission::enforce_command_admission(&command, cwd.as_path()).await?;
         // Resolve the profile and execution settings from the same current config snapshot.
         let has_explicit_permissions = permissions.is_some();
         let config = self
@@ -249,7 +249,7 @@ impl CommandExecRequestProcessor {
             /*thread_id*/ None,
         );
         if let Some(overrides) = env_overrides {
-            super::process_exec_processor::EnvironmentOverrides::new(overrides, "command/exec")?
+            crate::environment::EnvironmentOverrides::new(overrides, "command/exec")?
                 .apply(&mut env);
         }
         let output_bytes_cap = if disable_output_cap {

@@ -15,10 +15,6 @@ dylint_linting = "6.3.2"
 [workspace]
 
 [patch.crates-io]
-aho-corasick = { path = "../../third_party/aho-corasick" }
-anyhow = { path = "../../third_party/anyhow" }
-arrayvec = { path = "../../third_party/arrayvec" }
-rustix = { path = "../../third_party/rustix-1.1.6" }
 serde_json = { path = "../../third_party/serde_json" }
 
 [package.metadata.rust-analyzer]

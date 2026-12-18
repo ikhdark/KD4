@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::FileRevisionGuard;
 use crate::Hunk;
-use crate::parser::mutation_endpoint_identity;
+use crate::preflight::endpoints::mutation_endpoint_identity;
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CONTENTION_RETRY_BUDGET: Duration = Duration::from_millis(200);

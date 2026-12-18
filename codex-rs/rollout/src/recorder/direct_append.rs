@@ -22,11 +22,11 @@ use super::InlineRolloutLine;
 use super::RolloutAppendRecoveryError;
 use super::RolloutLineRef;
 use super::RolloutRecordDecoder;
-use crate::compression::RolloutWireFormat;
 use crate::windows_append_file::WindowsAppendCommit;
 use crate::windows_append_file::WindowsAppendError;
 use crate::windows_append_file::WindowsAppendFile;
 use crate::windows_append_file::WindowsAppendFileIdentity;
+use crate::wire::RolloutWireFormat;
 
 
 /// Bounded, process-local optimization only. Failed publication or validation

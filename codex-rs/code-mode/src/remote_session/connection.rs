@@ -7,15 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use codex_code_mode_protocol::CancellationCause;
-use codex_code_mode_protocol::CellId;
-use codex_code_mode_protocol::CodeModeSessionDelegate;
-use codex_code_mode_protocol::CodeModeSessionResultFuture;
-use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY;
-use codex_code_mode_protocol::StartedCell;
-use codex_code_mode_protocol::WaitOutcome;
-use codex_code_mode_protocol::WaitRequest;
 use codex_code_mode_protocol::host::CapabilitySet;
 use codex_code_mode_protocol::host::ClientHello;
 use codex_code_mode_protocol::host::ClientToHost;
@@ -35,7 +27,6 @@ use tokio::process::Child;
 use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -49,9 +40,12 @@ use self::driver::ExecuteClaims;
 pub(super) use self::driver::RemoteSession;
 pub(super) use self::driver::SessionCleanup;
 use self::reader::drive_reader;
+pub(super) use self::requests::ControlRequestError;
 
+mod backend_stall;
 mod driver;
 mod reader;
+mod requests;
 
 const IPC_CHANNEL_CAPACITY: usize = 128;
 // Frames the client can owe the host for work the host admits: a request and
@@ -64,13 +58,6 @@ const HOST_RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const OPEN_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 const TERMINATE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
-// Host-responsiveness budgets count time this backend could observe the host.
-// Scheduler lateness and the blocking pool (which Windows child pipes share)
-// reveal backend stalls; that much stall within a window re-arms it, a bounded
-// number of times, instead of retiring a host that may already have answered.
-const BACKEND_STALL_TICK: Duration = Duration::from_millis(250);
-const BACKEND_STALL_EVIDENCE: Duration = Duration::from_secs(1);
-const MAX_BACKEND_STALL_EXTENSIONS: u32 = 5;
 
 pub(super) struct Connection {
     observation: ObservedProcess,
@@ -80,33 +67,6 @@ pub(super) struct Connection {
     alive: Arc<AtomicBool>,
     failure: Arc<std::sync::Mutex<Option<String>>>,
     cancellation: CancellationToken,
-}
-
-struct CallerCancellation {
-    token: CancellationToken,
-    armed: bool,
-}
-
-struct AcceptedControlRequest<'a> {
-    connection: &'a Connection,
-    operation: &'a str,
-    armed: bool,
-}
-
-impl Drop for AcceptedControlRequest<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let reason = format!(
-                "stopped waiting for code-mode host to {}; effects are uncertain; closing the unobserved host connection",
-                self.operation,
-            );
-            // The existing supervisor owns process cleanup. An accepted
-            // destructive control must not outlive its observer on a reusable
-            // host, even when an outer deadline cancels our inner timeout.
-            mark_connection_dead(&self.connection.alive, &self.connection.failure, reason);
-            self.connection.cancellation.cancel();
-        }
-    }
 }
 
 struct OwnedHostProcess {
@@ -174,32 +134,6 @@ struct ConnectionSupervisor {
     driver_task: JoinHandle<()>,
     reader_task: JoinHandle<Result<(), String>>,
     writer_task: JoinHandle<Result<(), String>>,
-}
-
-impl CallerCancellation {
-    fn new() -> Self {
-        Self::with_token(CancellationToken::new())
-    }
-
-    fn with_token(token: CancellationToken) -> Self {
-        Self { token, armed: true }
-    }
-
-    fn token(&self) -> CancellationToken {
-        self.token.clone()
-    }
-
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CallerCancellation {
-    fn drop(&mut self) {
-        if self.armed {
-            self.token.cancel();
-        }
-    }
 }
 
 impl Connection {
@@ -459,201 +393,6 @@ impl Connection {
         }
         self.alive.load(Ordering::Acquire)
     }
-
-    pub(super) async fn open_session(
-        &self,
-        session: RemoteSession,
-        delegate: Arc<dyn CodeModeSessionDelegate>,
-    ) -> Result<SessionCleanup, String> {
-        let cleanup = SessionCleanup::new();
-        let cancellation = CallerCancellation::new();
-        let (response_tx, response_rx) = oneshot::channel();
-        let result = self
-            .control_request(
-                "open session",
-                OPEN_SESSION_TIMEOUT,
-                DriverCommand::OpenSession {
-                    session,
-                    delegate,
-                    cleanup: cleanup.clone(),
-                    caller_cancellation: cancellation.token(),
-                    response_tx,
-                },
-                response_rx,
-            )
-            .await;
-        cancellation.disarm();
-        result.map_err(ControlRequestError::into_message)?;
-        Ok(cleanup)
-    }
-
-    pub(super) async fn execute(
-        &self,
-        session: RemoteSession,
-        request: ExecuteRequest,
-        before_possible_execution: Box<dyn FnOnce() -> bool + Send>,
-        on_possible_execution: Box<dyn FnOnce() + Send>,
-    ) -> Result<StartedCell, String> {
-        let cancellation = CallerCancellation::new();
-        let (response_tx, response_rx) = oneshot::channel();
-        self.send(DriverCommand::Execute {
-            session,
-            request,
-            before_possible_execution,
-            on_possible_execution,
-            caller_cancellation: cancellation.token(),
-            response_tx,
-        })
-        .await?;
-        let delivered = match self.receive(response_rx).await {
-            Ok(delivered) => delivered,
-            Err(err) => {
-                cancellation.disarm();
-                return Err(err);
-            }
-        };
-        // Record the exact claim before exposing StartedCell, without an
-        // await that could let caller cancellation abandon the admitted cell.
-        if !self.execute_claims.submit(delivered.request_id) {
-            return Err(self.failure_message());
-        }
-        cancellation.disarm();
-        Ok(delivered.started)
-    }
-
-    pub(super) fn cell_is_current(session: &RemoteSession, cell_id: &CellId) -> bool {
-        driver::remote_cell_id(session, cell_id).is_ok()
-    }
-
-    /// Return only a post-submission response future for retained observation.
-    pub(super) async fn submit_wait(
-        self: &Arc<Self>,
-        session: RemoteSession,
-        request: WaitRequest,
-        release: CancellationToken,
-    ) -> Result<CodeModeSessionResultFuture<'static, WaitOutcome>, String> {
-        let cancellation = CallerCancellation::with_token(release.child_token());
-        let (response_tx, response_rx) = oneshot::channel();
-        self.send(DriverCommand::Wait {
-            session,
-            request,
-            caller_cancellation: cancellation.token(),
-            response_tx,
-        })
-        .await?;
-        let connection = Arc::clone(self);
-        Ok(Box::pin(async move {
-            let result = connection.receive(response_rx).await;
-            cancellation.disarm();
-            result
-        }))
-    }
-
-    pub(super) async fn terminate(
-        &self,
-        session: RemoteSession,
-        cell_id: CellId,
-        interrupt_cause: Option<CancellationCause>,
-    ) -> Result<WaitOutcome, String> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control_request(
-            "terminate cell",
-            TERMINATE_TIMEOUT,
-            DriverCommand::Terminate {
-                session,
-                cell_id,
-                interrupt_cause: interrupt_cause.filter(|_| self.interrupt_cause_supported),
-                response_tx,
-            },
-            response_rx,
-        )
-        .await
-        .map_err(ControlRequestError::into_message)
-    }
-
-    pub(super) async fn shutdown_session(&self, session: RemoteSession) -> Result<(), ControlRequestError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control_request(
-            "shutdown session",
-            SHUTDOWN_SESSION_TIMEOUT,
-            DriverCommand::ShutdownSession {
-                session,
-                response_tx,
-            },
-            response_rx,
-        )
-        .await
-    }
-
-    async fn control_request<T>(
-        &self,
-        operation: &str,
-        timeout: Duration,
-        command: DriverCommand,
-        response_rx: oneshot::Receiver<Result<T, String>>,
-    ) -> Result<T, ControlRequestError> {
-        let destructive = matches!(
-            &command,
-            DriverCommand::Terminate { .. } | DriverCommand::ShutdownSession { .. }
-        );
-        let mut accepted = AcceptedControlRequest {
-            connection: self,
-            operation,
-            armed: false,
-        };
-        let mut submitted = false;
-        let result = within_host_budget(operation, timeout, async {
-            self.send(command).await?;
-            submitted = true;
-            // No await separates command acceptance from cleanup ownership.
-            // OpenSession retains its existing abandoned-session cleanup.
-            accepted.armed = destructive;
-            self.receive(response_rx).await
-        })
-        .await;
-        accepted.armed = false;
-        match result {
-            Some(result) => result.map_err(ControlRequestError::Failed),
-            None if !submitted => Err(ControlRequestError::SubmissionTimeout(format!(
-                "timed out submitting code-mode request to {operation}; no command was accepted"
-            ))),
-            None => {
-                let reason = format!(
-                    "timed out waiting for code-mode host to {operation}; effects are uncertain; closing the unresponsive host connection"
-                );
-                // The supervisor retains process custody. Do not leave an
-                // unacknowledged control operation on a reusable connection.
-                mark_connection_dead(&self.alive, &self.failure, reason.clone());
-                self.cancellation.cancel();
-                Err(ControlRequestError::Failed(reason))
-            }
-        }
-    }
-
-    async fn send(&self, command: DriverCommand) -> Result<(), String> {
-        if !self.is_alive() {
-            return Err(self.failure_message());
-        }
-        self.command_tx
-            .send(command)
-            .await
-            .map_err(|_| self.failure_message())
-    }
-
-    async fn receive<T>(
-        &self,
-        response_rx: oneshot::Receiver<Result<T, String>>,
-    ) -> Result<T, String> {
-        response_rx.await.map_err(|_| self.failure_message())?
-    }
-
-    fn failure_message(&self) -> String {
-        self.failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .unwrap_or_else(|| "code-mode host connection closed".to_string())
-    }
 }
 
 impl Drop for Connection {
@@ -722,10 +461,9 @@ impl ConnectionSupervisor {
 }
 
 /// Runs `future` within a host-responsiveness `budget`, returning `None` when
-/// the budget expires. A window in which this backend itself stalled for at
-/// least `BACKEND_STALL_EVIDENCE` (late scheduler ticks, or a blocking-pool
-/// probe that cannot start) proves nothing about the host, so it is re-armed,
-/// at most `MAX_BACKEND_STALL_EXTENSIONS` times.
+/// the budget expires. Late scheduler ticks and blocking-pool delays are
+/// evidence of a backend stall, not an unresponsive host. [`backend_stall::can_extend`]
+/// checks the evidence threshold and caps how often the window can be re-armed.
 async fn within_host_budget<F: std::future::Future>(
     operation: &str,
     budget: Duration,
@@ -734,8 +472,7 @@ async fn within_host_budget<F: std::future::Future>(
     tokio::pin!(future);
     let deadline = tokio::time::sleep(budget);
     tokio::pin!(deadline);
-    let mut ticks = tokio::time::interval(BACKEND_STALL_TICK);
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticks = backend_stall::ticks();
     let mut observed = tokio::time::Instant::now();
     let mut stalled = Duration::ZERO;
     let mut extensions = 0;
@@ -743,26 +480,19 @@ async fn within_host_budget<F: std::future::Future>(
         tokio::select! {
             biased;
             output = &mut future => return Some(output),
-            _ = ticks.tick() => note_backend_gap(&mut observed, &mut stalled),
+            _ = ticks.tick() => backend_stall::note_gap(&mut observed, &mut stalled),
             () = &mut deadline => {
-                note_backend_gap(&mut observed, &mut stalled);
+                backend_stall::note_gap(&mut observed, &mut stalled);
                 // Windows child pipe reads and writes run on the blocking pool.
-                let probe_started = tokio::time::Instant::now();
-                let probe = tokio::time::timeout(
-                    BACKEND_STALL_EVIDENCE,
-                    tokio::task::spawn_blocking(|| ()),
-                );
+                let (probe_started, probe) = backend_stall::start_probe();
                 tokio::select! {
                     biased;
                     output = &mut future => return Some(output),
                     _ = probe => {}
                 }
-                let probe_wait = probe_started.elapsed();
-                if probe_wait > BACKEND_STALL_TICK {
-                    stalled += probe_wait;
-                }
+                stalled += backend_stall::probe_stall(probe_started.elapsed());
                 observed = tokio::time::Instant::now();
-                if stalled < BACKEND_STALL_EVIDENCE || extensions >= MAX_BACKEND_STALL_EXTENSIONS {
+                if !backend_stall::can_extend(stalled, extensions) {
                     return None;
                 }
                 extensions += 1;
@@ -777,16 +507,6 @@ async fn within_host_budget<F: std::future::Future>(
             }
         }
     }
-}
-
-/// Adds the part of a gap between observations that exceeds two ticks.
-fn note_backend_gap(observed: &mut tokio::time::Instant, stalled: &mut Duration) {
-    let now = tokio::time::Instant::now();
-    let gap = now.saturating_duration_since(*observed);
-    if gap > 2 * BACKEND_STALL_TICK {
-        *stalled += gap - BACKEND_STALL_TICK;
-    }
-    *observed = now;
 }
 
 async fn drain_host_responses(
@@ -848,19 +568,6 @@ fn mark_connection_dead(
     let reason = failure.get_or_insert(reason);
     alive.store(false, Ordering::Release);
     reason.clone()
-}
-
-pub(super) enum ControlRequestError {
-    SubmissionTimeout(String),
-    Failed(String),
-}
-
-impl ControlRequestError {
-    pub(super) fn into_message(self) -> String {
-        match self {
-            Self::SubmissionTimeout(message) | Self::Failed(message) => message,
-        }
-    }
 }
 
 async fn drain_host_stderr(stderr: tokio::process::ChildStderr, host_process_id: Option<u32>) {

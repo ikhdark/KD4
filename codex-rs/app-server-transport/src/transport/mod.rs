@@ -11,7 +11,6 @@ use codex_app_server_protocol_types::overloaded_error;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_home_dir::find_codex_home;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -137,31 +136,13 @@ pub use stdio::note_stdio_output_retirement;
 pub use stdio::start_stdio_connection;
 pub use unix_socket::AppServerStartupLock;
 pub use unix_socket::acquire_app_server_startup_lock;
+pub use unix_socket::app_server_control_socket_path;
+pub use unix_socket::app_server_startup_lock_path;
 pub use unix_socket::prepare_control_socket_path;
 pub use unix_socket::start_control_socket_acceptor;
 pub use websocket::start_websocket_acceptor;
 pub use websocket::start_websocket_acceptor_with_local_addr;
 pub use websocket::validate_websocket_listener;
-
-const APP_SERVER_CONTROL_SOCKET_DIR_NAME: &str = "app-server-control";
-const APP_SERVER_CONTROL_SOCKET_FILE_NAME: &str = "app-server-control.sock";
-const APP_SERVER_STARTUP_LOCK_FILE_NAME: &str = "app-server-startup.lock";
-
-pub fn app_server_control_socket_path(codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
-    AbsolutePathBuf::from_absolute_path(
-        codex_home
-            .join(APP_SERVER_CONTROL_SOCKET_DIR_NAME)
-            .join(APP_SERVER_CONTROL_SOCKET_FILE_NAME),
-    )
-}
-
-pub fn app_server_startup_lock_path(codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
-    AbsolutePathBuf::from_absolute_path(
-        codex_home
-            .join(APP_SERVER_CONTROL_SOCKET_DIR_NAME)
-            .join(APP_SERVER_STARTUP_LOCK_FILE_NAME),
-    )
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AppServerTransport {

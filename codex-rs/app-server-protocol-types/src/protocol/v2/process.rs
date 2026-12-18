@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use ts_rs::TS;
 
 use super::PtyTerminalSize;
-use super::command_exec::ExactOutputBase64;
+use super::base64_schema::ExactOutputBase64;
 
 /// PTY size in character cells for `process/spawn` PTY sessions.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -115,7 +115,7 @@ pub struct ProcessWriteStdinParams {
     /// Client-supplied, connection-scoped `processHandle` from `process/spawn`.
     pub process_handle: String,
     /// Optional stdin bytes encoded as standard padded base64.
-    #[schemars(with = "Option<super::command_exec::StdinDeltaBase64>")]
+    #[schemars(with = "Option<super::base64_schema::StdinDeltaBase64>")]
     #[ts(optional = nullable)]
     pub delta_base64: Option<String>,
     /// Close pipe stdin after queued bytes. PTYs reject this flag before accepting

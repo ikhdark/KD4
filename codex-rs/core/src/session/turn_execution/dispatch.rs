@@ -1,0 +1,218 @@
+//! Register deterministic dispatch and record suppressed calls and accepted continuations.
+
+use std::sync::atomic::Ordering;
+
+use codex_protocol::models::ResponseInputItem;
+use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
+use codex_tools::ToolName;
+use codex_tools::ToolPayload;
+use serde_json::Value;
+
+use super::SamplingRequestSignalCollector;
+use super::SamplingToolCallRegistration;
+use super::SamplingToolOutcome;
+use super::SamplingToolOutcomeKind;
+use super::StructuredActionClass;
+use super::SuppressedFailureGuard;
+use super::action_identity::canonical_tool_action;
+use super::action_identity::deterministic_action_identity;
+use super::action_identity::is_wait_tool;
+use super::action_identity::structured_action_identity_from_canonical;
+use super::action_identity::tool_name_matches;
+use super::tool_outcomes::response_evidence_identity;
+
+impl SamplingRequestSignalCollector {
+    pub(crate) fn register_deterministic_tool_call_with_reuse(
+        &self,
+        tool_name: &ToolName,
+        payload: &ToolPayload,
+        current_call_id: &str,
+        failure_reuse: crate::tools::registry::TerminalFailureReuse,
+    ) -> SamplingToolCallRegistration {
+        let ordinal = self.next_ordinal.fetch_add(1, Ordering::Relaxed);
+        let live_process_poll = tool_name_matches(tool_name, "write_stdin");
+        let direct_code_mode_exec = crate::tools::code_mode::is_exec_tool_name(tool_name);
+        let canonical = canonical_tool_action(payload);
+        let wait = is_wait_tool(tool_name)
+            || (live_process_poll
+                && canonical
+                    .value
+                    .get("chars")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty));
+        let action_identity = deterministic_action_identity(tool_name, &canonical);
+        let structured_action =
+            structured_action_identity_from_canonical(tool_name, payload, &canonical);
+        let validation = self.validation_semantics(tool_name, &canonical.value);
+        let semantics = self.runtime_semantics(tool_name);
+        let mutation = semantics.mutation;
+
+        let (blocked_wait_guard, suppressed_failure) = self
+            .dispatch_ledger
+            .as_ref()
+            .map(|ledger| {
+                let ledger = ledger
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let blocked_wait_guard = action_identity.as_ref().and_then(|action_identity| {
+                    ledger
+                        .blocked_wait_gate
+                        .as_ref()
+                        .filter(|gate| gate.action_identity == *action_identity)
+                        .map(|gate| gate.guard.clone())
+                });
+                let suppressed_failure = structured_action
+                    .as_ref()
+                    .filter(|_| failure_reuse != crate::tools::registry::TerminalFailureReuse::Never)
+                    .and_then(|action| {
+                        ledger
+                            .repeated_failure_gate
+                            .as_ref()
+                            .filter(|gate| gate.state_revision == self.request_state_revision)
+                            .filter(|gate| gate.action_identity == action.identity)
+                            .map(|gate| SuppressedFailureGuard {
+                                failure_fingerprint: gate.failure_fingerprint.clone(),
+                            })
+                            .or_else(|| {
+                                (failure_reuse == crate::tools::registry::TerminalFailureReuse::RequestRevisionAndJsonSyntax
+                                    && action.class == StructuredActionClass::InvalidArguments)
+                                    .then(|| ledger.argument_syntax_failures.get(&action.identity))
+                                    .flatten()
+                                    .map(|fingerprint| SuppressedFailureGuard {
+                                        failure_fingerprint: fingerprint.clone(),
+                                    })
+                            })
+                    });
+                (blocked_wait_guard, suppressed_failure)
+            })
+            .unwrap_or_default();
+
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.registered_count = state.registered_count.saturating_add(1);
+        state.register_call_ordinal(current_call_id, ordinal);
+
+        if wait {
+            state.wait_call_count = state.wait_call_count.saturating_add(1);
+        }
+        if live_process_poll {
+            state.process_monitor_ordinals.insert(ordinal);
+        }
+        if semantics.coordination && tool_name_matches(tool_name, "wait_agent") {
+            state.dependency_wait_ordinals.insert(ordinal);
+        }
+        if direct_code_mode_exec {
+            state.direct_code_mode_exec_count = state.direct_code_mode_exec_count.saturating_add(1);
+            state
+                .code_mode_call_ordinals
+                .insert(current_call_id.to_string(), ordinal);
+        } else if crate::tools::code_mode::is_orchestration_tool_name(tool_name)
+            && let Some(cell_id) = canonical.value.get("cell_id").and_then(Value::as_str)
+        {
+            state
+                .code_mode_cell_owners
+                .insert(cell_id.to_string(), ordinal);
+        }
+        state.saw_artifact_read |= tool_name_matches(tool_name, "read_tool_output");
+        state.saw_validation |= validation;
+        state.saw_mutation |= mutation;
+        state.saw_coordination |= semantics.coordination;
+        if semantics.native_command || live_process_poll {
+            state.record_validation_check(ordinal, tool_name, &canonical.value);
+        }
+        if validation {
+            state.validation_ordinals.insert(ordinal);
+        }
+        if let Some(structured_action) = structured_action {
+            state.structured_actions.insert(ordinal, structured_action);
+        }
+
+        SamplingToolCallRegistration {
+            ordinal,
+            blocked_wait_guard,
+            suppressed_failure,
+
+        }
+    }
+
+    pub(crate) fn clear_blocked_wait_guard(&self, owner: &str, state_revision: &str) {
+        let Some(ledger) = self.dispatch_ledger.as_ref() else {
+            return;
+        };
+        let mut ledger = ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ledger.blocked_wait_gate.as_ref().is_some_and(|gate| {
+            gate.guard.owner == owner && gate.guard.state_revision == state_revision
+        }) {
+            ledger.blocked_wait_gate = None;
+        }
+    }
+
+    pub(crate) fn record_suppressed_result(&self, ordinal: u64, response: &ResponseInputItem) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.outcomes.push(SamplingToolOutcome::plain(
+            ordinal,
+            SamplingToolOutcomeKind::Blocked,
+            None,
+        ));
+        if let Some(evidence_identity) = response_evidence_identity(response) {
+            state.evidence_items.insert(ordinal, evidence_identity);
+        }
+        state.suppressed_blocked_wait = true;
+    }
+
+    pub(crate) fn record_suppressed_failure(&self, ordinal: u64, failure_fingerprint: &str) {
+        let mut outcome =
+            SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure, None);
+        outcome.failure_fingerprint = Some(failure_fingerprint.to_string());
+        outcome.failure_is_terminal = true;
+        outcome.failure_diagnosis_reused = true;
+        outcome.failure_recovery = self.dispatch_ledger.as_ref().and_then(|ledger| {
+            ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .repeated_failure_gate.as_ref()
+                .filter(|gate| gate.failure_fingerprint == failure_fingerprint)
+                .and_then(|gate| gate.failure_recovery.clone())
+        });
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.outcomes.push(outcome);
+    }
+
+    pub(crate) fn record_accepted_deterministic_continuation_receipts(
+        &self,
+        receipts: &[TurnTimingDeterministicContinuationReceipt],
+    ) {
+        if receipts.is_empty() {
+            return;
+        }
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .deterministic_continuation_receipts
+                .extend(receipts.iter().filter_map(|receipt| {
+                    (receipt.suppressed_continuation_count > 0)
+                        .then(|| receipt.runtime_identity())
+                        .flatten()
+                }));
+        }
+        if let Some(ledger) = &self.dispatch_ledger {
+            let ledger = ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ledger
+                .timing
+                .record_accepted_deterministic_continuation_receipts(receipts);
+        }
+    }
+}

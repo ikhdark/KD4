@@ -1,0 +1,254 @@
+//! Reconcile retained validation evidence with the plan at settlement and stop boundaries.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::tools::context::RequiredToolTerminal;
+
+use super::super::SamplingRequestSignalCollector;
+use super::super::TurnExecutionControl;
+use super::ObligationPrerequisites;
+
+pub(crate) async fn load_plan_validation_receipt(
+    session: &crate::session::Session,
+    turn: &crate::session::turn_context::TurnContext,
+    artifact_id: &str,
+) -> Result<codex_agent_task_store::NativeCommandResult, crate::tools::command_output_artifact::DurableReceiptLoadError> {
+    let value = crate::tools::command_output_artifact::load_durable_receipt_checked(
+        turn.config.codex_home.as_path(),
+        &session.thread_id().to_string(),
+        artifact_id,
+    ).await?;
+    serde_json::from_value(value)
+        .map_err(|_| crate::tools::command_output_artifact::DurableReceiptLoadError::Incompatible)
+}
+
+pub(crate) async fn verify_plan_validation_receipt(
+    turn: &crate::session::turn_context::TurnContext,
+    proof: &codex_agent_task_store::NativeCommandResult,
+    argv: &[String],
+) -> Result<(), &'static str> {
+    let Some(environment) = turn.environments.primary() else {
+        return Err("local execution environment unavailable");
+    };
+    let sandbox = codex_file_system::FileSystemSandboxContext::default();
+    proof.verify_current(argv, environment.native_cwd().as_path(), turn.config.cwd.as_path(), Some(&sandbox)).await
+}
+
+pub(crate) async fn observe_plan_validation(
+    session: &crate::session::Session,
+    turn: &crate::session::turn_context::TurnContext,
+    plan: &mut crate::plan_store::PlanExecutionSnapshot,
+) {
+    if plan.validation_receipts.is_empty() {
+        return;
+    }
+    let receipts = Arc::clone(&plan.validation_receipts);
+    let mut observed = BTreeMap::new();
+    for receipt in receipts.iter() {
+        // One native observation per exact proof/workload at this decision. Do
+        // not carry a positive result across decisions: the local edit counter
+        // misses outside writers and the native file revision is not a checksum.
+        let key = (receipt.artifact_id.as_str(), receipt.argv.as_slice());
+        let observation = if let Some(observation) = observed.get(&key) {
+            *observation
+        } else {
+            let observation = match load_plan_validation_receipt(session, turn, &receipt.artifact_id).await {
+                Ok(proof) => verify_plan_validation_receipt(turn, &proof, &receipt.argv).await,
+                Err(error) => Err(error.model_reason()),
+            };
+            observed.insert(key, observation);
+            observation
+        };
+        if let Err(reason) = observation {
+            plan.reopen_stale_validation(receipt);
+            plan.stale_validation_reasons.insert(receipt.obligation_id.clone(), reason);
+            if reason == "source or binary revision no longer matches the retained receipt" {
+                plan.changed_validation_dependencies.insert(receipt.obligation_id.clone());
+            }
+        }
+    }
+}
+
+impl TurnExecutionControl {
+    pub(crate) fn with_active_plan(
+        mut self,
+        plan: Option<crate::plan_store::PlanExecutionSnapshot>,
+    ) -> Self {
+        self.refresh_plan(plan);
+        self.plan_updated_since_input = false;
+        self
+    }
+
+    /// Called at the settlement boundary, after publication tasks have settled.
+    /// Tool observation ordinals never choose the authoritative checklist.
+    pub(crate) fn refresh_plan(&mut self, plan: Option<crate::plan_store::PlanExecutionSnapshot>) {
+        if self.plan != plan {
+            self.plan_revision = self.plan_revision.saturating_add(1);
+            if self.plan.as_ref().map(|plan| &plan.revision) != plan.as_ref().map(|plan| &plan.revision) {
+                self.plan_updated_since_input = plan.is_some();
+            }
+        }
+        self.plan = plan;
+    }
+
+    pub(crate) async fn refresh_plan_for_settlement(
+        &mut self,
+        session: &crate::session::Session,
+        turn: &crate::session::turn_context::TurnContext,
+        mut plan: Option<crate::plan_store::PlanExecutionSnapshot>,
+        completion_possible: bool,
+    ) {
+        if let Some(current) = plan.as_mut() {
+            let reports_blocker = !current.validation_receipts.is_empty()
+                && turn.extension_data.get::<ObligationPrerequisites>().is_some_and(|owner| {
+                    owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).report.is_some()
+                });
+            if completion_possible || reports_blocker {
+                observe_plan_validation(session, turn, current).await;
+            } else if let Some(previous) = self.plan.as_ref()
+                && !previous.stale_validation_ids.is_empty()
+            {
+                // Nonterminal continuations need no new filesystem reads. Keep
+                // observed debt for the same claim until the next live decision.
+                let receipts = Arc::clone(&current.validation_receipts);
+                for receipt in receipts.iter().filter(|receipt| {
+                    previous.stale_validation_ids.contains(&receipt.obligation_id)
+                        && previous.validation_receipts.contains(receipt)
+                }) {
+                    current.reopen_stale_validation(receipt);
+                    if let Some(reason) = previous.stale_validation_reasons.get(&receipt.obligation_id) {
+                        current.stale_validation_reasons.insert(receipt.obligation_id.clone(), reason);
+                    }
+                }
+            }
+        }
+        self.refresh_plan(plan);
+    }
+
+    /// Retain known check failures and declared scope debt at the terminal boundary.
+    /// A completed checklist is not task-acceptance proof, but an unresolved
+    /// owner requirement must not disappear from warnings, resume or child handoffs.
+    pub(crate) fn completion_assessment(&self, mutation_revision: u64) -> codex_protocol::protocol::TurnCompletionAssessment {
+        let unmet = self.plan.as_ref().map(|plan| plan.obligations.unresolved.clone()).unwrap_or_default();
+        let mut evidence_refs = self.failed_validation_checks.iter()
+            .map(|check| format!("native:validation:{check}")).collect::<Vec<_>>();
+        if let Some(plan) = &self.plan {
+            evidence_refs.push(format!("native:plan:{}", plan.revision));
+        }
+        let failed_checks: Vec<String> = self.failed_validation_checks.iter().map(|check| {
+            self.validation_check_descriptions.get(check).cloned().unwrap_or_else(|| check.clone())
+        }).collect();
+        let validation_uncertainty =
+            (!failed_checks.is_empty() || !self.pending_validation_processes.is_empty()
+                || self.validation_log_capture_incomplete).then(|| {
+                codex_protocol::protocol::TurnValidationUncertainty {
+                    version: 1,
+                    failed_checks: failed_checks.iter().take(4)
+                        .map(|check| check.chars().take(192).collect())
+                        .collect(),
+                    // The launch identity describes which validation lacks a terminal
+                    // observation. A process ID would be stale across recovery.
+                    pending_checks: self.pending_validation_processes.values().take(4)
+                        .map(|pending| format!("Validation check {} had no terminal result at settlement.", pending.check))
+                        .collect(),
+                    capture_incomplete: self.validation_log_capture_incomplete,
+                }
+            });
+        let gaps = !unmet.is_empty() || validation_uncertainty.is_some();
+        codex_protocol::protocol::TurnCompletionAssessment {
+            task_disposition: Some(codex_protocol::protocol::TurnTaskDisposition {
+                schema_version: 1,
+                plan_revision: self.plan.as_ref().map(|plan| plan.revision.clone()),
+                input_revision: Some(self.input_revision.to_string()),
+                mutation_revision,
+                request_state: if gaps { "incomplete" } else { "acceptance_unproven" }.into(),
+                artifact_state: "semantic_acceptance_unverified".into(),
+                terminal_action: if gaps { "handoff_with_gaps" } else { "handoff_unverified" }.into(),
+                unmet_obligations: unmet, evidence_refs,
+                authority: "host_declared_plan_and_native_validation; not independent task acceptance".into(),
+            }),
+            validation_uncertainty,
+            failed_checks,
+            verification_gaps: self.plan.iter().flat_map(|plan| {
+                plan.obligations.unresolved.iter().map(|id| {
+                    let text = plan.requirement_texts.get(id).map(String::as_str)
+                        .unwrap_or("text unavailable in owner snapshot");
+                    let end = text.char_indices().nth(320).map_or(text.len(), |(offset, _)| offset);
+                    let suffix = if end == text.len() { "" } else { " (excerpt)" };
+                    let validation = plan.stale_validation_reasons.get(id)
+                        .map(|reason| format!(" Retained native validation receipt rejected: {reason}."))
+                        .unwrap_or_default();
+                    format!(
+                        "Declared plan requirement {id} is unresolved (plan revision {}); requirement: {:?}{suffix}.{validation}",
+                        plan.revision, &text[..end],
+                    )
+                })
+            }).collect(),
+            ..Default::default()
+        }
+    }
+
+
+    /// Owner-derived checklist accounting only, never proof of task completion.
+    pub(crate) fn plan_completed(&self) -> bool {
+        self.plan_updated_since_input
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.has_steps && plan.obligations.unresolved.is_empty())
+    }
+
+    pub(crate) fn unresolved_plan(&self) -> Option<&crate::plan_store::PlanExecutionSnapshot> {
+        // Task debt survives resume and steering even without a plan edit.
+        self.plan
+            .as_ref()
+            .filter(|plan| !plan.obligations.unresolved.is_empty())
+    }
+
+    pub(crate) fn plan_snapshot(&self) -> Option<&crate::plan_store::PlanExecutionSnapshot> {
+        self.plan.as_ref()
+    }
+
+    pub(crate) fn has_pending_validation_for_stop(&self) -> bool {
+        !self.pending_validation_processes.is_empty()
+    }
+
+    pub(crate) fn pending_validation_process_ids(&self) -> Vec<u32> {
+        self.pending_validation_processes
+            .keys()
+            .filter_map(|id| u32::try_from(*id).ok())
+            .collect()
+    }
+
+    pub(crate) fn settle_pre_capture_validation(
+        &mut self,
+        receipts: &[(u32, crate::tools::context::ExecCommandToolOutput)],
+    ) {
+        if !receipts.is_empty() {
+            // The new provider request has not run any tools. Settle only
+            // observations of the original launches tracked on this turn.
+            self.settle(&SamplingRequestSignalCollector::default(), receipts);
+        }
+    }
+
+    pub(crate) fn obligation_stop_assessment(
+        &self,
+        mutation_revision: u64,
+        blocked: Option<&RequiredToolTerminal>,
+    ) -> codex_protocol::protocol::TurnCompletionAssessment {
+        let mut assessment = self.completion_assessment(mutation_revision);
+        if let Some(disposition) = assessment.task_disposition.as_mut() {
+            // Keep all unresolved IDs, including siblings of a blocked operation.
+            // This receipt never claims every obligation was attempted or blocked.
+            disposition.terminal_action = if let Some(blocked) = blocked {
+                disposition.evidence_refs.push(format!("native:required_tool:{}", blocked.call_id));
+                assessment.verification_gaps.push(blocked.message.clone());
+                "blocked_required_operation"
+            } else {
+                "stopped_with_unresolved_obligations"
+            }.into();
+        }
+        assessment
+    }
+}

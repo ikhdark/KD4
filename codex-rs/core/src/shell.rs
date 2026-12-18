@@ -67,6 +67,20 @@ pub(crate) fn resolve_use_login_shell(
     Ok(login.unwrap_or(allow_login_shell))
 }
 
+impl codex_command_analysis::command_shape::CommandShell for Shell {
+    fn shell_path(&self) -> &std::path::Path {
+        &self.shell_path
+    }
+
+    fn derive_exec_args(
+        &self,
+        command: &str,
+        use_login_shell: bool,
+    ) -> anyhow::Result<Vec<String>> {
+        Shell::derive_exec_args(self, command, use_login_shell)
+    }
+}
+
 impl Shell {
     pub fn name(&self) -> &'static str {
         PWSH_NAME

@@ -32,18 +32,11 @@ use http::header::IF_NONE_MATCH;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
 
+use crate::auth::catalog_identity;
 use crate::auth::resolve_unscoped_provider_auth;
 
 const MODELS_NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
 const MODELS_ENDPOINT: &str = "/models";
-
-/// Base of the service whose catalog and requests this account authority uses.
-/// Catalog snapshots are scoped to it, so a loopback catalog never serves ChatGPT.
-pub(crate) fn service_base_url(auth_manager: Option<&AuthManager>) -> &str {
-    auth_manager
-        .and_then(AuthManager::openai_base_url)
-        .unwrap_or(codex_model_provider_info::CHATGPT_CODEX_BASE_URL)
-}
 
 /// ChatGPT Codex catalog endpoint.
 #[derive(Debug)]
@@ -61,31 +54,9 @@ impl OpenAiModelsEndpoint {
     }
 
     pub(crate) fn current_cache_identity(&self) -> String {
-        Self::cache_identity_for_auth_identity(
-            service_base_url(self.auth_manager.as_deref()),
-            crate::auth::provider_cache_auth_identity(self.auth_manager.as_deref()),
-        )
-    }
-
-    pub(crate) fn cache_identity_for_auth_identity(
-        service_base_url: &str,
-        auth_identity: crate::auth::ProviderCacheAuthIdentity,
-    ) -> String {
-        use sha2::Digest;
-        let mut hash = sha2::Sha256::new();
-        // Do not confer Lite capability on snapshots cached before discovery verified it.
-        hash.update(b"CODEX_MODELS_CACHE_CHATGPT_RESPONSES_LITE_V3\0");
-        hash.update(service_base_url.as_bytes());
-        hash.update([0]);
-        hash.update(auth_identity.account_scope_digest.as_bytes());
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let digest = hash.finalize();
-        let mut identity = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            identity.push(char::from(HEX[usize::from(byte >> 4)]));
-            identity.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-        identity
+        let manager = self.auth_manager.as_deref();
+        let auth = manager.and_then(AuthManager::auth_cached);
+        catalog_identity::for_auth(auth.as_ref(), manager)
     }
 
     async fn list_models_for_identity(
@@ -107,13 +78,8 @@ impl OpenAiModelsEndpoint {
             );
         }
         let (auth, api_auth) = resolve_unscoped_provider_auth(self.auth_manager.as_ref()).await?;
-        let request_identity = Self::cache_identity_for_auth_identity(
-            service_base_url(self.auth_manager.as_deref()),
-            crate::auth::provider_cache_auth_identity_for_auth(
-                auth.as_ref(),
-                self.auth_manager.as_deref(),
-            ),
-        );
+        let request_identity =
+            catalog_identity::for_auth(auth.as_ref(), self.auth_manager.as_deref());
         if expected_identity != request_identity {
             return Err(CodexErr::InvalidRequest(
                 "model catalog authentication changed before dispatch".into(),

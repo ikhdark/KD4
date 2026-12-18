@@ -125,7 +125,6 @@ pub(crate) async fn run_mcp_tool(
         );
         // This shares the existing effects ledger; timing out is not rollback.
         execution.mark_effects_possible();
-        crate::mark_command_effects_possible();
         let text = executor.execute(call).await?;
         if text.len() > MAX_OUTPUT_BYTES {
             return Err(HookMcpCall::output_limit_error(MAX_OUTPUT_BYTES));

@@ -6,7 +6,19 @@ use super::ToolOutputSelector;
 use super::ToolOutputSelectorResult;
 use super::capture;
 use super::SnapshotReadLimit;
-use super::load_authenticated_comparison_prefix;
+use super::LOGICAL_ARTIFACT_METADATA_VERSION;
+use super::ToolOutputArtifactId;
+use super::canonical_metadata::MAX_CANONICAL_LINE_OFFSETS;
+use super::canonical_retention::{observe_canonical_retention, read_with_canonical_retention_failure};
+#[cfg(windows)]
+use super::immutable_snapshot_cache;
+use super::snapshot_authentication::{
+    load_logical_metadata_with_observation, read_snapshot_payload,
+    validate_logical_snapshot_metadata, verify_logical_payload_digest, visit_logical_range,
+};
+use codex_tools::CanonicalByteRange;
+use sha2::Digest;
+use sha2::Sha256;
 use base64::Engine as _;
 use serde::Deserialize;
 use serde::Serialize;
@@ -179,6 +191,91 @@ async fn load_input(
             oversized_message: "comparison source exceeds addressable memory",
         },
     ).await
+}
+
+// A small comparison still authenticates the entire committed family before
+// yielding any verdict. On a cold logical read, stream that authentication
+// and retain only the requested prefix; do not fill the full snapshot cache.
+async fn load_authenticated_comparison_prefix(
+    home: &Path,
+    thread_id: &str,
+    artifact_id: &str,
+    prefix_bytes: usize,
+    limit: SnapshotReadLimit,
+) -> Result<Input, ReadToolOutputError> {
+    limit.check_cancelled()?;
+    let id = artifact_id.parse::<ToolOutputArtifactId>()
+        .map_err(|_| ReadToolOutputError::InvalidArtifactId)?;
+    if id.to_string() != artifact_id {
+        return Err(ReadToolOutputError::InvalidArtifactId);
+    }
+    let path = home.join("tool-output").join(thread_id).join(format!("{id}.log"));
+    tokio::task::spawn_blocking(move || {
+        let failure = observe_canonical_retention(&path)?;
+        #[cfg(windows)]
+        if let Some(snapshot) = immutable_snapshot_cache::shared().read_cached(&path, id) {
+            limit.check_cancelled()?;
+            return Ok(Input::from_logical(
+                &snapshot.metadata, snapshot.bytes[..snapshot.bytes.len().min(prefix_bytes)].to_vec(),
+            ));
+        }
+        let (metadata, stored_raw, _family_lease) = read_with_canonical_retention_failure(
+            load_logical_metadata_with_observation(&path, id, None, Some(&limit)), failure,
+            |(metadata, _, _)| metadata.version == LOGICAL_ARTIFACT_METADATA_VERSION,
+        )?;
+
+        if let Some(mut raw) = stored_raw {
+            raw.truncate(raw.len().min(prefix_bytes));
+            limit.check_cancelled()?;
+            return Ok(Input::from_logical(&metadata, raw));
+        }
+        validate_logical_snapshot_metadata(&metadata)?;
+        let prefix_capacity = metadata.retained_bytes.min(prefix_bytes as u64) as usize;
+        let mut prefix = Vec::new();
+        prefix.try_reserve_exact(prefix_capacity)
+            .map_err(|_| ReadToolOutputError::Io("comparison prefix allocation failed".into()))?;
+        let mut digest = Sha256::new();
+        let mut offset = 0_u64;
+        let line_starts = &metadata.line_starts;
+        let mut lines = line_starts.iter();
+        let mut valid_lines = line_starts.is_empty()
+            || (line_starts.len() <= MAX_CANONICAL_LINE_OFFSETS && lines.next() == Some(&0));
+        let mut buffer = vec![0_u8; 64 * 1024];
+        visit_logical_range(
+            &path, &metadata, CanonicalByteRange::new(0, metadata.retained_bytes), Some(&limit),
+            |file, length| {
+                let mut remaining = length;
+                while remaining > 0 {
+                    let count = remaining.min(buffer.len() as u64) as usize;
+                    let bytes = &mut buffer[..count];
+                    read_snapshot_payload(&mut *file, Some(&limit), |reader| reader.read_exact(bytes))?;
+                    digest.update(&*bytes);
+                    let copy = (prefix_capacity - prefix.len()).min(count);
+                    prefix.extend_from_slice(&bytes[..copy]);
+                    if valid_lines && !line_starts.is_empty() {
+                        for relative in memchr::memchr_iter(b'\n', bytes) {
+                            let next = offset + relative as u64 + 1;
+                            if next < metadata.retained_bytes && lines.next() != Some(&next) {
+                                valid_lines = false;
+                                break;
+                            }
+                        }
+                    }
+                    offset += count as u64;
+                    remaining -= count as u64;
+                }
+                Ok(())
+            },
+        )?;
+        limit.check_cancelled()?;
+        verify_logical_payload_digest(&metadata, &hex::encode(digest.finalize()))?;
+        if !valid_lines || lines.next().is_some() {
+            return Err(ReadToolOutputError::Corrupt(
+                "artifact line index does not match its validated snapshot".into(),
+            ));
+        }
+        Ok(Input::from_logical(&metadata, prefix))
+    }).await.map_err(|err| ReadToolOutputError::Io(format!("failed to read artifact: {err}")))?
 }
 
 pub async fn compare_artifacts(

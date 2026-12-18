@@ -124,10 +124,40 @@ fn render_skill_line(entry: &SkillCatalogEntry, description: &str, locator_kind:
     }
 }
 
+/// Preserve viable ordinary allocations first, then redistribute space from
+/// shares that could not carry a complete body or its recovery instructions.
+pub(crate) fn recovery_aware_budgets(
+    costs: &[usize],
+    minimums: &[usize],
+    cap: usize,
+) -> Vec<usize> {
+    let fair = selected_prompt_budgets(costs, cap);
+    let mut budgets = vec![0; costs.len()];
+    let mut remaining = cap;
+    for already_viable in [true, false] {
+        for (index, (&minimum, &share)) in minimums.iter().zip(&fair).enumerate() {
+            if minimum == 0 || (share >= minimum) != already_viable {
+                continue;
+            }
+            if let Some(rest) = remaining.checked_sub(minimum) {
+                budgets[index] = minimum;
+                remaining = rest;
+            }
+        }
+    }
+    let extra_costs = costs.iter().zip(&budgets).map(|(&cost, &minimum)| {
+        if minimum == 0 { 0 } else { cost - minimum }
+    }).collect::<Vec<_>>();
+    for (budget, extra) in budgets.iter_mut().zip(selected_prompt_budgets(&extra_costs, remaining)) {
+        *budget += extra;
+    }
+    budgets
+}
+
 /// Water-fill the shared rendered-byte cap after every complete cost is known.
 /// Small bodies keep their unused share available to large bodies, independent
 /// of catalog order. Recovery envelopes remain accounted by the renderer.
-pub(crate) fn selected_prompt_budgets(costs: &[usize], cap: usize) -> Vec<usize> {
+fn selected_prompt_budgets(costs: &[usize], cap: usize) -> Vec<usize> {
     let mut order = (0..costs.len()).collect::<Vec<_>>();
     order.sort_by_key(|index| (costs[*index], *index));
     let mut budgets = vec![0; costs.len()];

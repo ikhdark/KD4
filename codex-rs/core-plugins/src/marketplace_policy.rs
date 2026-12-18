@@ -336,15 +336,18 @@ pub(crate) fn configured_plugins_from_stack(
     codex_home: &Path,
 ) -> HashMap<String, PluginConfig> {
     let user_config = project_effective_user_config(config_layer_stack, codex_home);
-    let Some(plugins_value) = user_config.get("plugins") else {
-        return HashMap::new();
-    };
-    match plugins_value.clone().try_into() {
-        Ok(plugins) => plugins,
-        Err(err) => {
-            tracing::warn!("invalid plugins config: {err}");
-            HashMap::new()
-        }
+    decode_configured_plugins(&user_config).unwrap_or_else(|err| {
+        tracing::warn!("invalid plugins config: {err}");
+        HashMap::new()
+    })
+}
+
+pub(crate) fn decode_configured_plugins(
+    user_config: &toml::Value,
+) -> Result<HashMap<String, PluginConfig>, toml::de::Error> {
+    match user_config.get("plugins") {
+        Some(plugins) => plugins.clone().try_into(),
+        None => Ok(HashMap::new()),
     }
 }
 

@@ -324,8 +324,8 @@ impl PreparedConPtyCommand {
             OsStr::new(program),
             args,
             Some(cwd.as_os_str()),
-            |key| crate::pipe::windows_environment_value(env, key).map(OsStr::new),
-            || build_environment_block(crate::pipe::normalized_windows_environment(env)),
+            |key| crate::windows_environment::windows_environment_value(env, key).map(OsStr::new),
+            || build_environment_block(crate::windows_environment::normalized_windows_environment(env)),
         )
     }
 

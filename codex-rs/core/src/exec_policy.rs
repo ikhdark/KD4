@@ -1,5 +1,16 @@
+mod amendments;
+mod loading;
+
+pub use loading::check_execpolicy_for_warnings;
+pub use loading::format_exec_policy_error_with_source;
+pub use loading::load_exec_policy;
+
+use amendments::approval_prefix_is_broad;
+use amendments::derive_requested_execpolicy_amendment_from_prefix_rule;
+use amendments::try_derive_execpolicy_amendment_for_allow_rules;
+use amendments::try_derive_execpolicy_amendment_for_prompt_rules;
+
 use std::collections::HashMap;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,10 +26,8 @@ use codex_execpolicy::Error as ExecPolicyRuleError;
 use codex_execpolicy::Evaluation;
 use codex_execpolicy::MatchOptions;
 use codex_execpolicy::Policy;
-use codex_execpolicy::PolicyParser;
 use codex_execpolicy::RuleMatch;
 use codex_execpolicy::blocking_append_allow_prefix_rule;
-use codex_execpolicy::read_policy_file;
 use codex_protocol::approvals::ExecPolicyAmendment;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
@@ -29,7 +38,6 @@ use codex_shell_command::is_dangerous_command::direct_argv_might_be_dangerous;
 use codex_shell_command::is_safe_command::is_known_safe_command_in_state;
 use codex_shell_command::is_safe_command::is_known_safe_direct_argv_in_state;
 use thiserror::Error;
-use tokio::fs;
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tracing::instrument;
@@ -49,94 +57,6 @@ const REJECT_RULES_APPROVAL_REASON: &str =
 const RULES_DIR_NAME: &str = "rules";
 const RULE_EXTENSION: &str = "rules";
 const DEFAULT_POLICY_FILE: &str = "default.rules";
-static BANNED_PREFIX_SUGGESTIONS: &[&[&str]] = &[
-    &["python3"],
-    &["python3", "-"],
-    &["python3", "-c"],
-    &["python"],
-    &["python", "-"],
-    &["python", "-c"],
-    &["py"],
-    &["py", "-3"],
-    &["pythonw"],
-    &["pyw"],
-    &["pypy"],
-    &["pypy3"],
-    &["git"],
-    &["bash"],
-    &["bash", "-lc"],
-    &["sh"],
-    &["sh", "-c"],
-    &["sh", "-lc"],
-    &["zsh"],
-    &["zsh", "-lc"],
-    &["/bin/zsh"],
-    &["/bin/zsh", "-lc"],
-    &["/bin/bash"],
-    &["/bin/bash", "-lc"],
-    &["pwsh"],
-    &["pwsh", "-Command"],
-    &["pwsh", "-c"],
-    &["powershell"],
-    &["powershell", "-Command"],
-    &["powershell", "-c"],
-    &["powershell.exe"],
-    &["powershell.exe", "-Command"],
-    &["powershell.exe", "-c"],
-    &["env"],
-    &["sudo"],
-    &["node"],
-    &["node", "-e"],
-    &["perl"],
-    &["perl", "-e"],
-    &["ruby"],
-    &["ruby", "-e"],
-    &["php"],
-    &["php", "-r"],
-    &["lua"],
-    &["lua", "-e"],
-    &["osascript"],
-    &["deno"],
-    &["deno", "run"],
-    &["deno", "eval"],
-    &["bun"],
-    &["bun", "run"],
-    &["bun", "-e"],
-    &["bun", "--eval"],
-    &["uv"],
-    &["uv", "run"],
-    &["uv", "tool", "run"],
-    &["uvx"],
-    &["pipx"],
-    &["pipx", "run"],
-    &["julia"],
-    &["julia", "-e"],
-    &["Rscript"],
-    &["Rscript", "-e"],
-    &["go"],
-    &["go", "run"],
-    &["awk"],
-    &["gawk"],
-    &["mawk"],
-    &["tclsh"],
-    &["dotnet"],
-    &["dotnet", "run"],
-    &["dotnet", "exec"],
-    &["cmd"],
-    &["cmd", "/c"],
-    &["cmd", "/C"],
-    &["mshta"],
-    &["rundll32"],
-    &["regsvr32"],
-    &["wscript"],
-    &["cscript"],
-    &["msbuild"],
-    &["installutil"],
-    &["wsl"],
-    &["wsl", "-e"],
-    &["wsl", "--exec"],
-];
-
 /// Describes which unmatched-command heuristics should classify the command
 /// words being evaluated by exec-policy.
 ///
@@ -578,137 +498,6 @@ impl Default for ExecPolicyManager {
     }
 }
 
-pub async fn check_execpolicy_for_warnings(
-    config_stack: &ConfigLayerStack,
-) -> Result<Option<ExecPolicyError>, ExecPolicyError> {
-    match load_exec_policy(config_stack).await {
-        Ok(_) => Ok(None),
-        Err(error @ ExecPolicyError::ParsePolicy { .. }) => Ok(Some(error)),
-        Err(error) => Err(error),
-    }
-}
-
-fn exec_policy_message_for_display(source: &codex_execpolicy::Error) -> String {
-    let message = source.to_string();
-    if let Some(line) = message
-        .lines()
-        .find(|line| line.trim_start().starts_with("error: "))
-    {
-        return line.to_owned();
-    }
-    if let Some(first_line) = message.lines().next()
-        && let Some((_, detail)) = first_line.rsplit_once(": starlark error: ")
-    {
-        return detail.trim().to_string();
-    }
-
-    message
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn parse_starlark_line_from_message(message: &str) -> Option<(PathBuf, usize)> {
-    let first_line = message.lines().next()?.trim();
-    let (path_and_position, _) = first_line.rsplit_once(": starlark error:")?;
-
-    let mut parts = path_and_position.rsplitn(3, ':');
-    let _column = parts.next()?.parse::<usize>().ok()?;
-    let line = parts.next()?.parse::<usize>().ok()?;
-    let path = PathBuf::from(parts.next()?);
-
-    if line == 0 {
-        return None;
-    }
-
-    Some((path, line))
-}
-
-pub fn format_exec_policy_error_with_source(error: &ExecPolicyError) -> String {
-    match error {
-        ExecPolicyError::ParsePolicy { path, source } => {
-            let rendered_source = source.to_string();
-            let structured_location = source
-                .location()
-                .map(|location| (PathBuf::from(location.path), location.range.start.line));
-            let parsed_location = parse_starlark_line_from_message(&rendered_source);
-            let location = match (structured_location, parsed_location) {
-                (Some((_, 1)), Some((parsed_path, parsed_line))) if parsed_line > 1 => {
-                    Some((parsed_path, parsed_line))
-                }
-                (Some(structured), _) => Some(structured),
-                (None, parsed) => parsed,
-            };
-            let message = exec_policy_message_for_display(source);
-            match location {
-                Some((path, line)) => {
-                    format!(
-                        "{}:{}: {} (problem is on or around line {})",
-                        path.display(),
-                        line,
-                        message,
-                        line
-                    )
-                }
-                None => format!("{path}: {message}"),
-            }
-        }
-        _ => error.to_string(),
-    }
-}
-
-pub async fn load_exec_policy(config_stack: &ConfigLayerStack) -> Result<Policy, ExecPolicyError> {
-    // Disabled project layers already represent the trust decision, so hooks
-    // and exec-policy loading can reuse the normal trusted-layer view.
-    // Iterate the layers in increasing order of precedence, adding the *.rules
-    // from each layer, so that higher-precedence layers can override
-    // rules defined in lower-precedence ones.
-    let mut policy_paths = Vec::new();
-    for config_folder in exec_policy_config_folders(config_stack) {
-        let policy_dir = config_folder.join(RULES_DIR_NAME);
-        policy_paths.extend(collect_policy_files(&policy_dir).await?);
-    }
-    tracing::trace!(
-        policy_paths = ?policy_paths,
-        "loaded exec policies"
-    );
-
-    let mut parser = PolicyParser::new();
-    for policy_path in &policy_paths {
-        let path = policy_path.clone();
-        let contents = spawn_blocking(move || read_policy_file(&path))
-            .await
-            .map_err(std::io::Error::other)
-            .and_then(|result| result)
-            .map_err(|source| ExecPolicyError::ReadFile {
-                path: policy_path.clone(),
-                source,
-            })?;
-        let identifier = policy_path.to_string_lossy();
-        parser
-            .parse_owned(&identifier, contents)
-            .map_err(|source| ExecPolicyError::ParsePolicy {
-                path: identifier.into_owned(),
-                source,
-            })?;
-    }
-
-    let policy = parser.build();
-    tracing::debug!("loaded rules from {} files", policy_paths.len());
-    tracing::trace!(rules = ?policy, "exec policy rules loaded");
-
-    let policy = match config_stack.requirements().exec_policy.as_deref() {
-        Some(requirements_policy) => policy.merge_requirements(requirements_policy.as_ref()),
-        None => policy,
-    };
-    if !policy.network_rules().is_empty() {
-        return Err(ExecPolicyError::UnsupportedNetworkRules);
-    }
-    Ok(policy)
-}
-
 fn policy_command_might_be_dangerous(command: &[String], origin: ExecPolicyCommandOrigin) -> bool {
     match origin {
         ExecPolicyCommandOrigin::Generic => command_might_be_dangerous(command),
@@ -863,185 +652,6 @@ fn commands_for_exec_policy(command: &[String]) -> ExecPolicyCommands {
     }
 }
 
-/// Derive a proposed execpolicy amendment when a command requires user approval
-/// - If any execpolicy rule prompts, return None, because an amendment would not skip that policy requirement.
-/// - Otherwise return the first heuristics Prompt.
-/// - Examples:
-/// - execpolicy: empty. Command: `["python"]`. Heuristics prompt -> `Some(vec!["python"])`.
-/// - execpolicy: contains a `prompt for prefix ["prog2"]` rule. For the same command as above,
-///   we return `None` because an execpolicy prompt still applies even if we amend execpolicy to allow ["prog1", "--option1", "arg1"].
-fn try_derive_execpolicy_amendment_for_prompt_rules(
-    matched_rules: &[RuleMatch],
-) -> Option<ExecPolicyAmendment> {
-    if matched_rules
-        .iter()
-        .any(|rule_match| is_policy_match(rule_match) && rule_match.decision() == Decision::Prompt)
-    {
-        return None;
-    }
-
-    matched_rules
-        .iter()
-        .find_map(|rule_match| match rule_match {
-            RuleMatch::HeuristicsRuleMatch {
-                command,
-                decision: Decision::Prompt,
-            } => Some(ExecPolicyAmendment::from(command.clone())),
-            _ => None,
-        })
-}
-
-/// - Note: we only use this amendment when the command fails to run in sandbox and codex prompts the user to run outside the sandbox
-/// - The purpose of this amendment is to bypass sandbox for similar commands in the future
-/// - If any execpolicy rule matches, return None, because we would already be running command outside the sandbox
-fn try_derive_execpolicy_amendment_for_allow_rules(
-    matched_rules: &[RuleMatch],
-) -> Option<ExecPolicyAmendment> {
-    if matched_rules.iter().any(is_policy_match) {
-        return None;
-    }
-
-    matched_rules
-        .iter()
-        .find_map(|rule_match| match rule_match {
-            RuleMatch::HeuristicsRuleMatch {
-                command,
-                decision: Decision::Allow,
-            } => Some(ExecPolicyAmendment::from(command.clone())),
-            _ => None,
-        })
-}
-
-fn approval_prefix_is_broad(prefix: &[String]) -> bool {
-    let Some(program) = prefix.first() else {
-        return true;
-    };
-    // A runtime remains broad when addressed by an absolute path or its Windows
-    // executable spelling. Preserve argument matching for specific scripts.
-    let program = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let program = program.strip_suffix(".exe").unwrap_or(&program);
-    // A cmd prefix containing only switches still permits an arbitrary command
-    // body. Recognize combinations and casing without banning a fixed body.
-    if program == "cmd"
-        && prefix[1..].iter().all(|arg| {
-            matches!(
-                arg.to_ascii_lowercase().as_str(),
-                "/c" | "/k"
-                    | "/d"
-                    | "/q"
-                    | "/s"
-                    | "/a"
-                    | "/u"
-                    | "/e:on"
-                    | "/e:off"
-                    | "/f:on"
-                    | "/f:off"
-                    | "/v:on"
-                    | "/v:off"
-            )
-        })
-    {
-        return true;
-    }
-    let args = &prefix[1..];
-    let python = matches!(program, "python" | "python3" | "pythonw" | "py" | "pyw" | "pypy" | "pypy3")
-        || program.strip_prefix("python3.").is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit()));
-    let shell = matches!(program, "bash" | "sh" | "zsh");
-    let powershell = matches!(program, "powershell" | "pwsh");
-    let script_runtime = python || shell || powershell
-        || matches!(program, "node" | "perl" | "ruby" | "php" | "lua" | "julia" | "rscript" | "bun");
-    if script_runtime && args.iter().all(|arg| arg.starts_with('-')) {
-        return true;
-    }
-    // An interpreter prefix is not fixed when its last option introduces
-    // the script/command and the operand has not yet been bound.
-    if let Some(last) = args.last() {
-        let lower = last.to_ascii_lowercase();
-        if (python && matches!(last.as_str(), "-c" | "-m" | "-"))
-            || (shell && last.starts_with('-') && !last.starts_with("--") && last.contains('c'))
-            || (powershell && matches!(lower.as_str(), "-command" | "-c" | "-commandwithargs"
-                | "-encodedcommand" | "-e" | "-ec" | "-enc" | "-file" | "-f"))
-            || (script_runtime && matches!(last.as_str(), "-e" | "--eval" | "-r" | "--require"))
-        {
-            return true;
-        }
-    }
-    BANNED_PREFIX_SUGGESTIONS.iter().any(|banned| {
-        prefix.len() == banned.len()
-            && program.eq_ignore_ascii_case(banned[0])
-            && prefix[1..]
-                .iter()
-                .map(String::as_str)
-                .zip(banned[1..].iter().copied())
-                .all(|(actual, banned)| {
-                    if matches!(program, "pwsh" | "powershell") {
-                        actual.eq_ignore_ascii_case(banned)
-                    } else {
-                        actual == banned
-                    }
-                })
-    })
-}
-
-fn derive_requested_execpolicy_amendment_from_prefix_rule(
-    prefix_rule: Option<&Vec<String>>,
-    matched_rules: &[RuleMatch],
-    exec_policy: &Policy,
-    commands: &[Vec<String>],
-    exec_policy_fallback: &impl Fn(&[String]) -> Decision,
-    match_options: &MatchOptions,
-) -> Option<ExecPolicyAmendment> {
-    let prefix_rule = prefix_rule?;
-    if approval_prefix_is_broad(prefix_rule) {
-        return None;
-    }
-
-    // if any policy rule already matches, don't suggest an additional rule that might conflict or not apply
-    if matched_rules.iter().any(is_policy_match) {
-        return None;
-    }
-
-    let amendment = ExecPolicyAmendment::new(prefix_rule.clone());
-    if prefix_rule_would_approve_all_commands(
-        exec_policy,
-        &amendment.command,
-        commands,
-        exec_policy_fallback,
-        match_options,
-    ) {
-        Some(amendment)
-    } else {
-        None
-    }
-}
-
-fn prefix_rule_would_approve_all_commands(
-    exec_policy: &Policy,
-    prefix_rule: &[String],
-    commands: &[Vec<String>],
-    exec_policy_fallback: &impl Fn(&[String]) -> Decision,
-    match_options: &MatchOptions,
-) -> bool {
-    let mut policy_with_prefix_rule = exec_policy.clone();
-    if policy_with_prefix_rule
-        .add_prefix_rule(prefix_rule, Decision::Allow)
-        .is_err()
-    {
-        return false;
-    }
-
-    commands.iter().all(|command| {
-        policy_with_prefix_rule
-            .check_with_options(command, exec_policy_fallback, match_options)
-            .decision
-            == Decision::Allow
-    })
-}
-
 /// Only return a reason when a policy rule drove the prompt decision.
 fn derive_prompt_reason(command_args: &[String], evaluation: &Evaluation) -> Option<String> {
     let command = render_shlex_command(command_args);
@@ -1106,68 +716,4 @@ fn derive_forbidden_reason(command_args: &[String], evaluation: &Evaluation) -> 
         }
         None => format!("`{command}` rejected: blocked by policy"),
     }
-}
-
-async fn collect_policy_files(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, ExecPolicyError> {
-    let dir = dir.as_ref();
-    let mut read_dir = match fs::read_dir(dir).await {
-        Ok(read_dir) => read_dir,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(ExecPolicyError::ReadDir {
-                dir: dir.to_path_buf(),
-                source,
-            });
-        }
-    };
-
-    let mut policy_paths = Vec::new();
-    while let Some(entry) =
-        read_dir
-            .next_entry()
-            .await
-            .map_err(|source| ExecPolicyError::ReadDir {
-                dir: dir.to_path_buf(),
-                source,
-            })?
-    {
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext == RULE_EXTENSION)
-        {
-            continue;
-        }
-        let file_type = entry
-            .file_type()
-            .await
-            .map_err(|source| ExecPolicyError::ReadDir {
-                dir: dir.to_path_buf(),
-                source,
-            })?;
-        // Amendments are written through a symlinked policy file, so its target
-        // must be loaded too. A dangling link is equivalent to a missing file.
-        let is_file = if file_type.is_symlink() {
-            match fs::metadata(&path).await {
-                Ok(metadata) => metadata.is_file(),
-                Err(err) if err.kind() == ErrorKind::NotFound => false,
-                Err(source) => return Err(ExecPolicyError::ReadFile { path, source }),
-            }
-        } else {
-            file_type.is_file()
-        };
-        if is_file {
-            policy_paths.push(path);
-        }
-    }
-
-    policy_paths.sort();
-
-    tracing::debug!(
-        "loaded {} .rules files in {}",
-        policy_paths.len(),
-        dir.display()
-    );
-    Ok(policy_paths)
 }

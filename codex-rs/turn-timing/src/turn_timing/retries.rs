@@ -2,6 +2,11 @@
 use serde::Serialize;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use codex_protocol::protocol::TurnTimingAttemptKind;
+
+use super::{TurnTimingState, TurnTimingStateInner};
 
 static NEXT_DECISION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -267,5 +272,135 @@ impl RetryDecisionLedger {
             .collect::<Vec<_>>();
         serde_json::json!({"actualCount":self.actual_decisions, "dropped":self.dropped_decisions,
             "complete":self.dropped_decisions == 0 && rows.len() as u64 == self.actual_decisions, "rows":rows})
+    }
+}
+
+impl TurnTimingState {
+    pub fn record_sampling_retry(&self) {
+        let mut state = self.state();
+        let sample = self.clock.sample();
+        state.advance(sample.time.monotonic_ns);
+        state.legacy.record_sampling_retry();
+        state.record_model_retry();
+    }
+
+    pub fn record_model_retry(&self) {
+        let mut state = self.state();
+        let sample = self.clock.sample();
+        state.advance(sample.time.monotonic_ns);
+        state.record_model_retry();
+    }
+
+    /// A policy choice is resolved only by a physical transport-entry callback.
+    pub fn record_retry_decision(
+        &self,
+        trigger: RetryTrigger,
+        http_status: Option<u16>,
+        action: RetryAction,
+        backoff: Option<Duration>,
+    ) {
+        self.record_retry_decision_with_stream_failure(trigger, http_status, None, action, backoff);
+    }
+
+    /// Legacy attribution for callers without result-bound source plumbing.
+    pub fn record_retry_decision_with_stream_failure(
+        &self,
+        trigger: RetryTrigger,
+        http_status: Option<u16>,
+        stream_failure: Option<RetryStreamFailure>,
+        action: RetryAction,
+        backoff: Option<Duration>,
+    ) {
+        self.record_retry_decision_inner(
+            trigger, http_status, stream_failure, action, backoff,
+            |state| {
+                if matches!(trigger, RetryTrigger::MissingCredentials) {
+                    return None;
+                }
+                let request = state.model_requests.last()?;
+                let attempt = request.physical_attempt_ids.iter().rev()
+                    .find(|id| request.dispatched_attempt_ids.contains(*id))?;
+                Some(RetrySource {
+                    sampling_request_id: request.sampling_request_id.clone()?,
+                    physical_attempt_id: attempt.clone(),
+                    dispatch: None,
+                    acceptance: None,
+                })
+            },
+        );
+    }
+
+    /// Records an exact result-bound transport entry if this turn owns it.
+    /// None means unknown or pre-entry; never fall back to an older entry.
+    pub fn record_retry_decision_for_source(
+        &self,
+        source: Option<&codex_api::ResponseAttemptIdentity>,
+        trigger: RetryTrigger,
+        http_status: Option<u16>,
+        stream_failure: Option<RetryStreamFailure>,
+        action: RetryAction,
+        backoff: Option<Duration>,
+    ) {
+        self.record_retry_decision_inner(
+            trigger, http_status, stream_failure, action, backoff,
+            |state| {
+                let source = source?;
+                let request = state.model_requests.last()?;
+                (Some(request.generation_index) == state.current_generation_index
+                    && request.sampling_request_id.as_deref() == Some(source.sampling_request_id.as_str())
+                    && request.dispatched_attempt_ids.contains(&source.physical_attempt_id))
+                .then(|| RetrySource {
+                    sampling_request_id: source.sampling_request_id.clone(),
+                    physical_attempt_id: source.physical_attempt_id.clone(),
+                    dispatch: Some(RetrySourceDispatch::TransportEntered),
+                    acceptance: request.retry_source_response_created_ids
+                        .contains(&source.physical_attempt_id)
+                        .then_some(RetrySourceAcceptance::ResponseCreated),
+                })
+            },
+        );
+    }
+
+    fn record_retry_decision_inner(
+        &self,
+        trigger: RetryTrigger,
+        http_status: Option<u16>,
+        stream_failure: Option<RetryStreamFailure>,
+        action: RetryAction,
+        backoff: Option<Duration>,
+        resolve_source: impl FnOnce(&TurnTimingStateInner) -> Option<RetrySource>,
+    ) {
+        if self.runtime_async_observations_enabled() {
+            self.observe_runtime_queued("recovery_retry_decision", "", serde_json::json!({
+                "trigger":trigger, "http_status":http_status, "stream_failure":stream_failure,
+                "action":action,
+                "requested_backoff_ns":backoff.map(|delay| delay.as_nanos())}));
+        }
+        let mut state = self.state();
+        if state.completed_snapshot.is_some() {
+            return;
+        }
+        let source = resolve_source(&state);
+        let now_ns = self.clock.sample().time.monotonic_ns;
+        let generation_index = state.current_generation_index;
+        state.retry_decisions.plan(now_ns, RetryPlan {
+            generation_index,
+            clock_id: codex_protocol::timing::process_clock_domain_id(),
+            trigger,
+            http_status,
+            stream_failure,
+            action,
+            source: source.as_ref(),
+            backoff_ns: backoff.map(|duration| duration.as_nanos()),
+        });
+        if state.activity.retry > 0 {
+            state.retry_decisions.begin_wait(now_ns);
+        }
+    }
+}
+
+impl TurnTimingStateInner {
+    fn record_model_retry(&mut self) {
+        self.next_attempt_kind = TurnTimingAttemptKind::Retry;
     }
 }

@@ -6,6 +6,7 @@ mod dispatch;
 mod events;
 mod facts;
 mod reducer;
+mod skill_identity;
 
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;

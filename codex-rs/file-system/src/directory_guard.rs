@@ -150,7 +150,7 @@ fn remove_created_empty_directory(path: &Path, original: &File) -> io::Result<()
     check_pinned_directory(&current)?;
     // The open denies rename/delete and SetFileInformationByHandle acts on
     // the bound directory. Windows atomically refuses a nonempty directory.
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: current is live with DELETE access and info has the required layout.
     if unsafe {
         SetFileInformationByHandle(
@@ -480,7 +480,7 @@ fn open_pinned(
         Length: size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32,
         ImpersonationLevel: SecurityIdentification,
         ContextTrackingMode: 0, // Static tracking, as in SECURITY_IDENTIFICATION.
-        EffectiveOnly: false,
+        EffectiveOnly: 0,
     };
     let attributes = ObjectAttributes {
         length: size_of::<ObjectAttributes>() as u32,

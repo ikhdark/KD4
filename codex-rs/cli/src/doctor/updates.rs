@@ -18,10 +18,10 @@ use serde::Deserialize;
 
 use super::CheckStatus;
 use super::DoctorCheck;
-use super::NpmRootCheck;
-use super::doctor_install_context;
-use super::doctor_managed_by_npm;
-use super::npm_global_root_check;
+use super::installation::NpmRootCheck;
+use super::installation::doctor_install_context;
+use super::installation::doctor_managed_by_npm;
+use super::installation::npm_global_root_check;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_login::default_client::create_client_pool_without_request_logging;

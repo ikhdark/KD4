@@ -1,4 +1,4 @@
-//! Failure cleanup for direct exports into caller-selected output trees.
+//! Preflight and failure cleanup for direct exports into caller-selected output trees.
 
 use anyhow::Context;
 use anyhow::Result;
@@ -7,6 +7,31 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+
+/// Public exports own a fresh tree; refusing reused output avoids retired schemas
+/// and prevents postprocessing unrelated files supplied by the caller.
+pub(super) fn ensure_fresh_output_dir(out_dir: &Path, extension: &str) -> Result<()> {
+    if out_dir.exists() {
+        let mut directories = vec![out_dir.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                let path = entry.path();
+                anyhow::ensure!(!kind.is_symlink(), "linked schema output is not supported: {}", path.display());
+                if kind.is_dir() {
+                    directories.push(path);
+                } else {
+                    anyhow::ensure!(
+                        path.extension().and_then(|value| value.to_str()) != Some(extension),
+                        "schema output tree already contains {extension} files: {}", path.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn with_output_attempt(
     root: &Path,

@@ -14,6 +14,9 @@ pub mod pty;
 mod win;
 
 #[cfg(windows)]
+mod windows_environment;
+
+#[cfg(windows)]
 mod windows_input;
 
 pub const DEFAULT_OUTPUT_BYTES_CAP: usize = 1024 * 1024;

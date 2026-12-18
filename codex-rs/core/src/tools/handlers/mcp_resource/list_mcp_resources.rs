@@ -1,7 +1,7 @@
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
-use crate::tools::handlers::mcp_resource_spec::create_list_mcp_resources_tool;
+use codex_tools::builtin_specs::create_list_mcp_resources_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use codex_protocol::protocol::McpInvocation;

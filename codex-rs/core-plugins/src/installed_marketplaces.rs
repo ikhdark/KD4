@@ -1,3 +1,5 @@
+pub(crate) mod metadata;
+
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io;
@@ -226,7 +228,7 @@ pub(crate) fn configured_marketplace_source_identity(
     marketplace: &toml::Value,
 ) -> Result<String, String> {
     match marketplace.get("source_type").and_then(toml::Value::as_str) {
-        Some("git") => crate::marketplace_upgrade::configured_git_marketplace_source_identity(marketplace_name, marketplace),
+        Some("git") => metadata::configured_git_marketplace_source_identity(marketplace_name, marketplace),
         Some("local") => {
             let source = marketplace.get("source").and_then(toml::Value::as_str)
                 .filter(|source| !source.is_empty()).ok_or_else(|| "local marketplace is missing source".to_string())?;
@@ -243,7 +245,7 @@ fn local_marketplace_source_identity(root: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn marketplace_source_identity(root: &Path) -> Result<String, String> {
-    crate::marketplace_upgrade::installed_marketplace_source_identity(root)?
+    metadata::installed_marketplace_source_identity(root)?
         .map_or_else(|| local_marketplace_source_identity(root), Ok)
 }
 
@@ -258,7 +260,7 @@ pub fn resolve_configured_marketplace_root(
         Some("git") => {
             let root = default_install_root.join(marketplace_name);
             let expected = configured_marketplace_source_identity(marketplace_name, marketplace).ok()?;
-            (crate::marketplace_upgrade::installed_marketplace_source_identity(&root).ok().flatten().as_ref()
+            (metadata::installed_marketplace_source_identity(&root).ok().flatten().as_ref()
                 == Some(&expected)).then_some(root)
         }
         // Name-only legacy installs have no evidence of their configured source.

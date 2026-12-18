@@ -1,6 +1,7 @@
 //! Read-only observations of the existing process owner.
 use super::ManagedBuildWaitKey;
 use super::UnifiedExecProcessManager;
+use crate::codex_thread::BackgroundTerminalInfo;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::ExecCommandToolOutput;
 use codex_protocol::models::ContentItem;
@@ -56,6 +57,41 @@ fn finished_has_compaction_recovery(output: &ExecCommandToolOutput) -> bool {
 }
 
 impl UnifiedExecProcessManager {
+    pub(crate) async fn list_processes(&self) -> Vec<BackgroundTerminalInfo> {
+        let store = self.process_store.lock().await;
+        let mut entries = store
+            .processes
+            .values()
+            .filter(|entry| !entry.process.has_exited())
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.process_id);
+        entries
+            .into_iter()
+            .map(|entry| BackgroundTerminalInfo {
+                item_id: entry.call_id.clone(),
+                process_id: entry.process_id.to_string(),
+                command: entry.hook_command.clone(),
+                cwd: entry.cwd.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) async fn process_incarnation(&self, process_id: u32) -> Option<uuid::Uuid> {
+        let store = self.process_store.lock().await;
+        store
+            .processes
+            .get(&process_id)
+            .map(|entry| entry.process.session_capabilities(entry.tty).incarnation)
+            .or_else(|| {
+                store
+                    .finished
+                    .iter()
+                    .any(|(id, _, _)| *id == process_id)
+                    .then(|| store.issued_process_incarnation(process_id))
+                    .flatten()
+            })
+    }
+
     /// Arm only a handle issued to this request by its thread's process
     /// manager. A later cell can arm it without polling or draining it.
     pub(crate) async fn record_managed_build_wait_timeout(

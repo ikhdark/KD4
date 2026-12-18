@@ -77,7 +77,7 @@ pub fn prepared_environment_value<'a>(
 ) -> Option<&'a str> {
     #[cfg(windows)]
     {
-        crate::pipe::windows_environment_value(env, name)
+        crate::windows_environment::windows_environment_value(env, name)
     }
     #[cfg(not(windows))]
     {

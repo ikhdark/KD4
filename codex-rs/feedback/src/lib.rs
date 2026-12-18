@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
-use std::collections::btree_map::Entry;
 use std::fmt;
 use std::fmt::Write as _;
 use std::io::Read;
@@ -11,36 +10,17 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
 
-use anyhow::Result;
-use anyhow::anyhow;
-use codex_http_client::BlockingHttpClient;
-use codex_http_client::BlockingHttpClientBuilder;
-use codex_http_client::ClientRouteClass;
-use codex_http_client::HttpClientFactory;
 use codex_login::AuthEnvTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
-use sentry::types::Dsn;
-use tracing::Event;
-use tracing::Level;
-use tracing::field::Visit;
-use tracing::level_filters::LevelFilter;
-use tracing_subscriber::Layer;
-use tracing_subscriber::field::RecordFields;
-use tracing_subscriber::filter::Targets;
-use tracing_subscriber::fmt::FmtContext;
-use tracing_subscriber::fmt::FormattedFields;
-use tracing_subscriber::fmt::format::DefaultFields;
-use tracing_subscriber::fmt::format::FormatEvent;
-use tracing_subscriber::fmt::format::FormatFields;
-use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::writer::MakeWriter;
-use tracing_subscriber::registry::LookupSpan;
 
 pub(crate) mod feedback_diagnostics;
 mod auth_recovery;
+mod capture;
+mod sentry_upload;
+
 pub use auth_recovery::emit_feedback_auth_recovery_tags;
 pub use feedback_diagnostics::FEEDBACK_DIAGNOSTICS_ATTACHMENT_FILENAME;
 pub use feedback_diagnostics::FeedbackDiagnostic;
@@ -52,17 +32,6 @@ pub const DOCTOR_REPORT_ATTACHMENT_FILENAME: &str = "codex-doctor-report.json";
 pub const WINDOWS_SANDBOX_LOG_ATTACHMENT_FILENAME: &str = "windows-sandbox.log";
 const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 const TRUNCATION_MARKER_MAX_BYTES: usize = 96;
-const SENTRY_DSN: &str =
-    "https://ae32ed50620d7a7792c1ce5df38b3e3e@o33249.ingest.us.sentry.io/4510195390611458";
-/// Allowance for connecting and for Sentry to acknowledge the envelope.
-const UPLOAD_BASE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Conservative sustained upload rate that extends the deadline for large envelopes.
-const UPLOAD_MIN_BYTES_PER_SEC: u64 = 256 * 1024;
-/// Envelope headers and the event item, beyond the attachment payloads.
-const ENVELOPE_OVERHEAD_BYTES: usize = 64 * 1024;
-const MAX_ENVELOPE_BYTES: usize = MAX_TOTAL_ATTACHMENT_BYTES + 2 * 1024 * 1024;
-const MAX_FEEDBACK_TAG_KEY_BYTES: usize = 128;
-const MAX_FEEDBACK_REASON_BYTES: usize = 4096;
 const MAX_ATTACHMENT_FILENAME_BYTES: usize = 1024;
 const MAX_ATTACHMENT_CONTENT_TYPE_BYTES: usize = 256;
 const FEEDBACK_TAGS_TARGET: &str = "feedback_tags";
@@ -209,49 +178,6 @@ impl CodexFeedback {
         FeedbackMakeWriter {
             inner: self.inner.clone(),
         }
-    }
-
-    /// Returns a [`tracing_subscriber`] layer that captures logs in the feedback ring buffer,
-    /// bounding formatted records and stored span fields before they reach the ring.
-    pub fn logger_layer<S>(&self) -> impl Layer<S> + Send + Sync + 'static
-    where
-        S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-    {
-        tracing_subscriber::fmt::layer()
-            .with_writer(self.make_writer())
-            .event_format(BoundedFeedbackEvent(
-                tracing_subscriber::fmt::format()
-                    .with_timer(tracing_subscriber::fmt::time::SystemTime)
-                    .with_ansi(false)
-                    .with_target(false),
-            ))
-            .fmt_fields(BoundedFeedbackFields(DefaultFields::new()))
-            // Capture everything, regardless of the caller's `RUST_LOG`, so feedback includes the
-            // full trace when the user uploads a report. OTel export-only targets stay with their
-            // exporters, as in the SQLite log sink: accepting them here would keep telemetry
-            // builders enabled without an exporter and flood the buffer with per-event records.
-            .with_filter(
-                Targets::new()
-                    .with_default(Level::TRACE)
-                    .with_target("codex_http_client::transport", LevelFilter::OFF)
-                    .with_target("codex_core::post_sampling_token_estimate", LevelFilter::OFF)
-                    .with_target("codex_otel.log_only", LevelFilter::OFF)
-                    .with_target("codex_otel.trace_safe", LevelFilter::OFF),
-            )
-    }
-
-    /// Returns a [`tracing_subscriber`] layer that collects structured metadata for feedback.
-    ///
-    /// Events with `target: "feedback_tags"` are treated as key/value tags to attach to feedback
-    /// uploads later.
-    pub fn metadata_layer<S>(&self) -> impl Layer<S> + Send + Sync + 'static
-    where
-        S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-    {
-        FeedbackMetadataLayer {
-            inner: self.inner.clone(),
-        }
-        .with_filter(Targets::new().with_target(FEEDBACK_TAGS_TARGET, Level::TRACE))
     }
 
     pub fn snapshot(&self, session_id: Option<ThreadId>) -> FeedbackSnapshot {
@@ -447,27 +373,6 @@ struct FeedbackUploadAttachment<'a> {
     content_type: Option<Cow<'a, str>>,
 }
 
-impl FeedbackUploadAttachment<'_> {
-    fn to_writer(&self, mut writer: impl Write) -> io::Result<()> {
-        use sentry::protocol::Value;
-
-        // Match Sentry's attachment headers without requiring an owned payload copy.
-        writeln!(
-            writer,
-            r#"{{"type":"attachment","length":{},"filename":{},"attachment_type":"event.attachment","content_type":{}}}"#,
-            self.buffer.len(),
-            Value::from(self.filename.as_ref()),
-            Value::from(
-                self.content_type
-                    .as_deref()
-                    .unwrap_or("application/octet-stream")
-            ),
-        )?;
-        writer.write_all(self.buffer.as_ref())?;
-        writeln!(writer)
-    }
-}
-
 /// Inputs that control one feedback upload to Sentry.
 ///
 /// The caller is responsible for applying any user-consent gate before setting
@@ -537,239 +442,6 @@ impl FeedbackSnapshot {
         let (_, path) = file.keep().map_err(|error| error.error)?;
         Ok(path)
     }
-
-    /// Uploads feedback to Sentry and returns once Sentry has accepted it.
-    ///
-    /// Prepares attachments synchronously, then sends the envelope with a size-scaled HTTP
-    /// timeout. The timeout does not cover local filesystem operations. Async callers must
-    /// run this on a blocking thread. An error means acceptance was not confirmed.
-    pub fn upload_feedback(&self, options: FeedbackUploadOptions<'_>) -> Result<()> {
-        self.upload_feedback_with_unexamined_candidates(options, 0)
-    }
-
-    /// Includes the number of extra attachment inputs the caller did not examine because
-    /// of its own collection limit. These inputs are not necessarily distinct attachments.
-    pub fn upload_feedback_with_unexamined_candidates(
-        &self,
-        options: FeedbackUploadOptions<'_>,
-        unexamined_candidates: usize,
-    ) -> Result<()> {
-        self.upload_feedback_with_collection_omissions(
-            options,
-            unexamined_candidates,
-            FeedbackCollectionOmissions::default(),
-        )
-    }
-
-    pub fn upload_feedback_with_collection_omissions(
-        &self,
-        options: FeedbackUploadOptions<'_>,
-        unexamined_candidates: usize,
-        collection_omissions: FeedbackCollectionOmissions,
-    ) -> Result<()> {
-        let dsn: Dsn = SENTRY_DSN
-            .parse()
-            .map_err(|e| anyhow!("invalid DSN: {e}"))?;
-        let client = BlockingHttpClientBuilder::new()
-            .build(HttpClientFactory::new(), ClientRouteClass::Other)
-            .map_err(|err| anyhow!("failed to build feedback upload client: {err}"))?;
-        let body = self.encode_envelope(options, unexamined_candidates, collection_omissions)?;
-        let deadline = upload_deadline(body.len());
-        send_envelope(&client, &dsn, body, deadline)
-    }
-
-    fn encode_envelope(
-        &self,
-        options: FeedbackUploadOptions<'_>,
-        unexamined_candidates: usize,
-        collection_omissions: FeedbackCollectionOmissions,
-    ) -> Result<Vec<u8>> {
-        use sentry::protocol::Envelope;
-        use sentry::protocol::EnvelopeItem;
-        use sentry::protocol::Event;
-        use sentry::protocol::Level;
-        use sentry::protocol::Value;
-
-        let thread_id = bounded_str(&self.thread_id, MAX_FEEDBACK_TAG_VALUE_BYTES);
-        let tags = self.upload_tags(
-            thread_id,
-            options.classification,
-            options.reason,
-            options.tags,
-            options.session_source.as_ref(),
-        );
-
-        let level = match options.classification {
-            "bug" | "bad_result" | "safety_check" => Level::Error,
-            _ => Level::Info,
-        };
-
-        let mut envelope = Envelope::new();
-        let title = format!(
-            "[{}]: Codex session {}",
-            display_classification(options.classification),
-            thread_id
-        );
-
-        let mut event = Event {
-            level,
-            message: Some(title.clone()),
-            tags,
-            ..Default::default()
-        };
-        if let Some(r) = options.reason {
-            use sentry::protocol::Exception;
-            use sentry::protocol::Values;
-
-            event.exception = Values::from(vec![Exception {
-                ty: title,
-                value: Some(bounded_str(r, MAX_FEEDBACK_REASON_BYTES).to_owned()),
-                ..Default::default()
-            }]);
-        }
-        let FeedbackCollectionOmissions {
-            subtree_unavailable,
-            unselected_threads,
-            unresolved_rollouts,
-        } = collection_omissions;
-        if options.include_logs && (subtree_unavailable || unselected_threads != 0 || unresolved_rollouts != 0) {
-            event.extra.insert(
-                "feedback_collection_omissions".to_string(),
-                serde_json::json!({
-                    "subtree_unavailable": subtree_unavailable,
-                    "unselected_threads": unselected_threads,
-                    "unresolved_rollouts": unresolved_rollouts,
-                }),
-            );
-        }
-        let (attachments, omitted) = self.feedback_attachment_payloads(
-            options.include_logs,
-            options.extra_attachments,
-            options.extra_attachment_paths,
-            options.logs_override,
-        );
-        // Skips are otherwise only logged locally, after the uploaded logs were captured.
-        if !omitted.details.is_empty() {
-            event.extra.insert(
-                "omitted_attachments".to_string(),
-                Value::from(omitted.details),
-            );
-        }
-        if omitted.unrecorded_details != 0 {
-            event.extra.insert(
-                "omitted_attachment_details_unrecorded".to_string(),
-                Value::from(omitted.unrecorded_details as u64),
-            );
-        }
-        let unexamined_candidates =
-            unexamined_candidates.saturating_add(omitted.unexamined_candidates);
-        if unexamined_candidates != 0 {
-            event.extra.insert(
-                "unexamined_extra_attachment_candidates".to_string(),
-                Value::from(unexamined_candidates as u64),
-            );
-        }
-        envelope.add_item(EnvelopeItem::Event(Box::new(event)));
-
-        let body_capacity = ENVELOPE_OVERHEAD_BYTES
-            + attachments
-                .iter()
-                .map(|attachment| attachment.buffer.len())
-                .sum::<usize>();
-        let mut body = Vec::with_capacity(body_capacity);
-        let mut writer = BoundedEnvelopeWriter(&mut body);
-        envelope
-            .to_writer(&mut writer)
-            .map_err(|err| anyhow!("failed to encode feedback envelope: {err}"))?;
-        for attachment in attachments {
-            attachment
-                .to_writer(&mut writer)
-                .map_err(|err| anyhow!("failed to encode feedback envelope: {err}"))?;
-        }
-        Ok(body)
-    }
-
-    fn upload_tags(
-        &self,
-        thread_id: &str,
-        classification: &str,
-        reason: Option<&str>,
-        client_tags: Option<&BTreeMap<String, String>>,
-        session_source: Option<&SessionSource>,
-    ) -> BTreeMap<String, String> {
-        let cli_version = env!("CARGO_PKG_VERSION");
-        let mut tags = BTreeMap::from([
-            (String::from("thread_id"), thread_id.to_owned()),
-            (
-                String::from("classification"),
-                bounded_str(classification, MAX_FEEDBACK_TAG_VALUE_BYTES).to_owned(),
-            ),
-            (String::from("cli_version"), cli_version.to_string()),
-        ]);
-        if let Some(source) = session_source {
-            let mut value = BoundedText::new(MAX_FEEDBACK_TAG_VALUE_BYTES);
-            let _ = write!(value, "{source}");
-            tags.insert(String::from("session_source"), value.into_string());
-        }
-        if let Some(r) = reason {
-            tags.insert(
-                String::from("reason"),
-                bounded_str(r, MAX_FEEDBACK_TAG_VALUE_BYTES).to_owned(),
-            );
-        }
-
-        let reserved = [
-            "thread_id",
-            "classification",
-            "cli_version",
-            "session_source",
-            "reason",
-        ];
-        if let Some(client_tags) = client_tags {
-            for (key, value) in client_tags
-                .iter()
-                .filter(|(key, _)| !reserved.contains(&key.as_str()))
-                .take(MAX_FEEDBACK_TAGS)
-            {
-                // Do not truncate keys: two distinct keys could collide.
-                if key.len() <= MAX_FEEDBACK_TAG_KEY_BYTES {
-                    tags.insert(
-                        key.clone(),
-                        bounded_str(value, MAX_FEEDBACK_TAG_VALUE_BYTES).to_owned(),
-                    );
-                }
-            }
-        }
-        for (key, value) in &self.tags {
-            if reserved.contains(&key.as_str()) || key.len() > MAX_FEEDBACK_TAG_KEY_BYTES {
-                continue;
-            }
-            if let Entry::Vacant(entry) = tags.entry(key.clone()) {
-                entry.insert(value.clone());
-            }
-        }
-
-        // Apply Sentry's wire limits to every origin after resolving precedence.
-        // Omit invalid keys instead of rewriting them and risking collisions.
-        tags.retain(|key, value| {
-            if key.is_empty()
-                || key.len() > 32
-                || !key.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-')
-                })
-            {
-                return false;
-            }
-            let end = value.char_indices().nth(200).map_or(value.len(), |(index, _)| index);
-            value.truncate(end);
-            if value.contains(['\n', '\r']) {
-                *value = value.replace(['\n', '\r'], " ");
-            }
-            true
-        });
-        tags
-    }
-
 
     /// Borrows captured payloads and owns newly read ones, in upload order.
     fn feedback_attachment_payloads<'a>(
@@ -956,29 +628,6 @@ fn read_file_attachment(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>
     Ok(Some(data))
 }
 
-struct BoundedEnvelopeWriter<'a>(&'a mut Vec<u8>);
-
-impl Write for BoundedEnvelopeWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_ENVELOPE_BYTES - self.0.len() {
-            return Err(io::Error::other(
-                "feedback envelope exceeds its encoded byte limit",
-            ));
-        }
-        if bytes.len() > self.0.capacity() - self.0.len()
-            && self.0.capacity() > MAX_ENVELOPE_BYTES / 2
-        {
-            // Avoid doubling a nearly full envelope just to fit its headers.
-            self.0.reserve_exact(MAX_ENVELOPE_BYTES - self.0.len());
-        }
-        self.0.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[derive(Default)]
 struct AttachmentOmissions {
     details: Vec<String>,
@@ -1051,92 +700,6 @@ impl<W: fmt::Write> fmt::Write for BoundedTextWriter<W> {
     }
 }
 
-const FEEDBACK_EVENT_FORMAT_BYTES: usize = 4 * 1024 * 1024;
-const FEEDBACK_SPAN_FORMAT_BYTES: usize = 16 * 1024;
-const FORMAT_TRUNCATED: &str = " [truncated]";
-const FORMAT_INTERRUPTED: &str = " [formatting interrupted]";
-// Leave room for either marker without growing past the budget.
-const FORMAT_MARKER_BYTES: usize = FORMAT_INTERRUPTED.len();
-
-struct BoundedFeedbackEvent<F>(F);
-
-impl<S, N, F> FormatEvent<S, N> for BoundedFeedbackEvent<F>
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-    F: FormatEvent<S, N>,
-{
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        writer: Writer<'_>,
-        event: &Event<'_>,
-    ) -> fmt::Result {
-        let mut output = BoundedTextWriter::with_limit(
-            writer,
-            FEEDBACK_EVENT_FORMAT_BYTES - FORMAT_MARKER_BYTES - 1,
-        );
-        let result = self.0.format_event(ctx, Writer::new(&mut output), event);
-        if output.truncated {
-            writeln!(output.output, "{FORMAT_TRUNCATED}")
-        } else if result.is_err() {
-            writeln!(output.output, "{FORMAT_INTERRUPTED}")
-        } else {
-            Ok(())
-        }
-    }
-}
-
-struct BoundedFeedbackFields(DefaultFields);
-
-impl BoundedFeedbackFields {
-    fn write<'a>(
-        &self,
-        writer: Writer<'a>,
-        written: usize,
-        fields: impl RecordFields,
-    ) -> fmt::Result {
-        let Some(available) =
-            (FEEDBACK_SPAN_FORMAT_BYTES - FORMAT_MARKER_BYTES).checked_sub(written)
-        else {
-            return Ok(());
-        };
-        let mut output = BoundedTextWriter::with_limit(writer, available);
-        let result = (|| {
-            if written != 0 {
-                output.write_char(' ')?;
-            }
-            self.0.format_fields(Writer::new(&mut output), fields)
-        })();
-        if output.truncated {
-            output.output.write_str(FORMAT_TRUNCATED)
-        } else if result.is_err() {
-            // Returning a formatting error on a new span makes tracing-subscriber
-            // try to format the same fields again through an unbounded fallback.
-            output.output.write_str(FORMAT_INTERRUPTED)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl<'a> FormatFields<'a> for BoundedFeedbackFields {
-    fn format_fields<R: RecordFields>(&self, writer: Writer<'a>, fields: R) -> fmt::Result {
-        self.write(writer, 0, fields)
-    }
-
-    fn add_fields(
-        &self,
-        current: &'a mut FormattedFields<Self>,
-        fields: &tracing::span::Record<'_>,
-    ) -> fmt::Result {
-        // A truncated record plus its marker already exceeds the payload budget.
-        // Don't interpret identical text in an ordinary field as the marker.
-        let written = current.fields.len();
-        self.write(current.as_writer(), written, fields)
-    }
-}
-
 fn reserve_attachment_bytes(
     filename: &str,
     bytes: usize,
@@ -1163,143 +726,4 @@ fn reserve_attachment_bytes(
     }
     *remaining -= bytes;
     true
-}
-
-/// Deadline for one envelope POST, scaled so large attachments are not cut off on slow links.
-fn upload_deadline(body_bytes: usize) -> Duration {
-    UPLOAD_BASE_TIMEOUT + Duration::from_secs(body_bytes as u64 / UPLOAD_MIN_BYTES_PER_SEC)
-}
-
-/// Sends an encoded envelope and succeeds only when Sentry accepts it.
-///
-/// The timeout caps HTTP dispatch and response delivery; synchronous transport
-/// initialization can outlast it, in which case the envelope is not sent.
-fn send_envelope(
-    client: &BlockingHttpClient,
-    dsn: &Dsn,
-    body: Vec<u8>,
-    deadline: Duration,
-) -> Result<()> {
-    let user_agent = sentry::ClientOptions::default().user_agent;
-    let auth = dsn.to_auth(Some(&user_agent)).to_string();
-    let mut auth = http::HeaderValue::from_str(&auth)
-        .map_err(|err| anyhow!("invalid feedback upload auth header: {err}"))?;
-    auth.set_sensitive(true);
-    let mut headers = http::HeaderMap::new();
-    headers.insert(http::HeaderName::from_static("x-sentry-auth"), auth);
-    let response = client
-        .post(dsn.envelope_api_url())
-        .headers(headers)
-        .body(body)
-        .timeout(deadline)
-        .send()
-        .map_err(|err| {
-            if err.is_timeout() {
-                anyhow!("feedback upload did not finish within {deadline:?}")
-            } else {
-                anyhow!("feedback upload failed: {}", error_chain(&err))
-            }
-        })?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(anyhow!("feedback upload was rejected with HTTP {status}"));
-    }
-    Ok(())
-}
-
-/// Formats an error with its sources, which carry the connect/TLS/proxy cause.
-fn error_chain(err: &dyn std::error::Error) -> String {
-    let mut message = err.to_string();
-    let mut source = err.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
-}
-
-fn display_classification(classification: &str) -> String {
-    match classification {
-        "bug" => "Bug".to_string(),
-        "bad_result" => "Bad result".to_string(),
-        "good_result" => "Good result".to_string(),
-        "safety_check" => "Safety check".to_string(),
-        _ => "Other".to_string(),
-    }
-}
-
-#[derive(Clone)]
-struct FeedbackMetadataLayer {
-    inner: Arc<FeedbackInner>,
-}
-
-impl<S> Layer<S> for FeedbackMetadataLayer
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_event(&self, event: &Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-        // This layer is filtered by `Targets`, but keep the guard anyway in case it is used without
-        // the filter.
-        if event.metadata().target() != FEEDBACK_TAGS_TARGET {
-            return;
-        }
-
-        let mut visitor = FeedbackTagsVisitor::default();
-        event.record(&mut visitor);
-        if visitor.tags.is_empty() {
-            return;
-        }
-
-        #[allow(clippy::expect_used)]
-        let mut guard = self.inner.tags.lock().expect("mutex poisoned");
-        for (key, value) in visitor.tags {
-            if guard.len() >= MAX_FEEDBACK_TAGS && !guard.contains_key(&key) {
-                continue;
-            }
-            guard.insert(key, value);
-        }
-    }
-}
-
-#[derive(Default)]
-struct FeedbackTagsVisitor {
-    tags: BTreeMap<String, String>,
-}
-
-impl Visit for FeedbackTagsVisitor {
-    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.tags
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.tags
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        self.tags
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
-        self.tags
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.tags.insert(
-            field.name().to_string(),
-            bounded_str(value, MAX_FEEDBACK_TAG_VALUE_BYTES).to_owned(),
-        );
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write;
-        let mut formatted = BoundedText::new(MAX_FEEDBACK_TAG_VALUE_BYTES);
-        let _ = write!(formatted, "{value:?}");
-        self.tags
-            .insert(field.name().to_string(), formatted.into_string());
-    }
 }

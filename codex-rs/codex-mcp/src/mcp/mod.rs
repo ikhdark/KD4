@@ -20,10 +20,6 @@ use crate::ResolvedMcpCatalog;
 use crate::connection_manager::McpConnectionManager;
 use crate::connection_manager::McpServerCollectionError;
 use crate::runtime::McpRuntimeContext;
-/// Separator shared by model-name budgeting and legacy hook names.
-pub const MCP_TOOL_NAME_DELIMITER: &str = "__";
-/// Historical wire prefix retained for MCP hooks and prefixed model names.
-pub const LEGACY_MCP_TOOL_NAME_PREFIX: &str = "mcp__";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum McpSnapshotDetail {
@@ -36,12 +32,6 @@ impl McpSnapshotDetail {
     fn include_resources(self) -> bool {
         matches!(self, Self::Full)
     }
-}
-
-pub fn qualified_mcp_tool_name_prefix(server_name: &str) -> String {
-    sanitize_responses_api_tool_name(&format!(
-        "{LEGACY_MCP_TOOL_NAME_PREFIX}{server_name}{MCP_TOOL_NAME_DELIMITER}"
-    ))
 }
 
 /// Returns true when MCP permission prompts should resolve as approved instead
@@ -332,26 +322,6 @@ async fn collect_mcp_server_status_snapshot_impl(
 
     cancel_token.cancel();
     snapshot
-}
-
-/// The Responses API requires tool names to match `^[a-zA-Z0-9_-]+$`.
-/// MCP server/tool names are user-controlled, so sanitize the fully-qualified
-/// name we expose to the model by replacing any disallowed character with `_`.
-pub(crate) fn sanitize_responses_api_tool_name(name: &str) -> String {
-    let mut sanitized = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-            sanitized.push(c);
-        } else {
-            sanitized.push('_');
-        }
-    }
-
-    if sanitized.is_empty() {
-        "_".to_string()
-    } else {
-        sanitized
-    }
 }
 
 fn protocol_tool_from_rmcp_tool(

@@ -1,4 +1,5 @@
 pub(crate) mod cache;
+mod catalog;
 pub mod manager;
 pub mod model_info;
 mod prompt_resolver;

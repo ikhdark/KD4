@@ -1,0 +1,439 @@
+//! Decode tool options and operands shared by recognition and launch admission.
+
+pub(super) const LIBTEST_VALUE_OPTIONS: &[&str] = &["--skip", "--logfile", "--format", "--color", "--test-threads", "--shuffle-seed",
+];
+pub(super) const CARGO_VALUE_OPTIONS: &[&str] = &["-p", "--package", "--exclude", "--test", "--bin", "--bench", "--example", "--target", "--target-dir", "--manifest-path", "--features", "-F", "--profile", "--config", "--color", "--message-format", "-j", "--jobs", "-E", "--filterset", "--skip", "--run-ignored", "--retries", "--test-threads", "--partition", "--status-level", "--final-status-level", "--success-output", "--failure-output", "--no-tests", "--binaries-metadata", "--cargo-metadata",
+];
+
+pub(super) fn runner_flags<'a>(binary: &str, args: &'a [String]) -> Vec<&'a str> {
+    let mut flags = Vec::new();
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        if arg == "--" { break; }
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+        flags.push(flag);
+        index += 1 + if inline { 0 } else { runner_option_value_count(binary, flag) };
+    }
+    flags
+}
+
+pub(super) fn option_flags<'a>(args: &'a [String], value_options: &[&str]) -> Vec<&'a str> {
+    let mut flags = Vec::new();
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+        flags.push(flag);
+        index += if !inline && value_options.contains(&flag) { 2 } else { 1 };
+    }
+    flags
+}
+
+pub(super) fn pytest_args<'a>(binary: &str, args: &'a [String]) -> Option<&'a [String]> {
+    if binary == "pytest" {
+        Some(args)
+    } else if is_python_launcher(binary) {
+        let (module, tail) = python_module(args)?;
+        (module == "pytest").then_some(tail)
+    } else {
+        None
+    }
+}
+
+pub(super) fn pytest_options(args: &[String]) -> Vec<&str> {
+    let options = args.split(|arg| arg == "--").next().unwrap_or_default();
+    option_flags(options, &[
+        "-k", "-m", "-c", "-o", "-p", "-r", "-W", "--config-file", "--override-ini", "--confcutdir",
+        "--rootdir", "--basetemp", "--ignore", "--ignore-glob", "--deselect", "--import-mode",
+        "--tb", "--capture", "--color", "--code-highlight", "--junitxml", "--junit-xml",
+        "--junitprefix", "--junit-prefix", "--log-level", "--log-format", "--log-date-format",
+        "--log-cli-level", "--log-cli-format", "--log-cli-date-format", "--log-file",
+        "--log-file-mode", "--log-file-level", "--log-file-format", "--log-file-date-format",
+        "--log-auto-indent", "--assert", "--durations", "--durations-min", "--maxfail",
+    ])
+}
+
+pub(super) fn pytest_info_only(flags: &[&str]) -> bool {
+    flags.iter().any(|flag| matches!(*flag, "--help" | "-h" | "--version" | "-V"))
+}
+
+pub(super) fn unittest_info_only(args: &[String]) -> bool {
+    args.iter().take_while(|arg| arg.as_str() != "--")
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version"))
+}
+
+/// Resolve only an interpreter's actual script operand, never `-c` program data.
+pub fn python_script_index(args: &[String]) -> Option<usize> {
+    match decode_python_invocation(args)?.operand? {
+        PythonOperand::Script(index) => Some(index),
+        _ => None,
+    }
+}
+
+/// Decode the module and its own arguments using the same interpreter grammar
+/// as script, inline-code, interaction and compiler-input classification.
+pub fn python_module(args: &[String]) -> Option<(&str, &[String])> {
+    match decode_python_invocation(args)?.operand? {
+        PythonOperand::Module(name, tail) => Some((name, tail)),
+        _ => None,
+    }
+}
+
+enum PythonOperand<'a> {
+    Module(&'a str, &'a [String]),
+    Code(&'a str),
+    Script(usize),
+    Stdin,
+}
+
+struct PythonInvocation<'a> {
+    operand: Option<PythonOperand<'a>>,
+    interactive: bool,
+}
+
+fn decode_python_invocation(args: &[String]) -> Option<PythonInvocation<'_>> {
+    let mut index = 0;
+    let mut interactive = false;
+    while let Some(arg) = args.get(index) {
+        let operand = if arg == "--" {
+            args.get(index + 1).map(|value| {
+                if value == "-" {
+                PythonOperand::Stdin
+            } else {
+                PythonOperand::Script(index + 1)
+            }
+            })
+        } else if arg == "-" {
+            Some(PythonOperand::Stdin)
+        } else if !arg.starts_with('-') {
+            Some(PythonOperand::Script(index))
+        } else {
+            None
+        };
+        if operand.is_some() || arg == "--" {
+            return Some(PythonInvocation { operand, interactive,
+            });
+        }
+        // Windows py selectors precede the interpreter's options. Recognizing
+        // these conservatively cannot grant an opaque child compilation proof.
+        if arg.strip_prefix('-').is_some_and(|value| {
+            value.starts_with(|ch: char| ch.is_ascii_digit())
+                && value.chars().all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-'))
+        })
+            || arg.strip_prefix("-V:").is_some_and(|value| !value.is_empty())
+        {
+            index += 1;
+            continue;
+        }
+        if arg == "--check-hash-based-pycs" {
+            args.get(index + 1)?;
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--check-hash-based-pycs=") {
+            index += 1;
+            continue;
+        }
+        let flags = arg.strip_prefix('-').filter(|value| !value.is_empty())?;
+        let mut consumed_value = false;
+        for (offset, flag) in flags.char_indices() {
+            if matches!(flag, 'c' | 'm' | 'W' | 'X') {
+                let inline = &flags[offset + flag.len_utf8()..];
+                let (value, tail) = if inline.is_empty() {
+                    (args.get(index + 1)?.as_str(), index + 2)
+                } else {
+                    (inline, index + 1)
+                };
+                if matches!(flag, 'c' | 'm') {
+                    let operand = if flag == 'c' { PythonOperand::Code(value) }
+                        else { PythonOperand::Module(value, &args[tail..]) };
+                    return Some(PythonInvocation { operand: Some(operand), interactive,
+                    });
+                }
+                index = tail;
+                consumed_value = true;
+                break;
+            }
+            if !"bBdEiIOPqsSuvx".contains(flag) { return None; }
+            interactive |= flag == 'i';
+        }
+        if !consumed_value { index += 1; }
+    }
+    Some(PythonInvocation { operand: None, interactive,
+    })
+}
+
+pub(super) fn python_inline_code(args: &[String]) -> Option<&str> {
+    match decode_python_invocation(args)?.operand? {
+        PythonOperand::Code(code) => Some(code),
+        _ => None,
+    }
+}
+
+pub(super) fn python_interactive(args: &[String]) -> bool {
+    decode_python_invocation(args).is_some_and(|invocation| invocation.interactive)
+}
+
+pub fn is_python_launcher(binary: &str) -> bool {
+    if matches!(binary, "py" | "python") {
+        return true;
+    }
+
+    binary.strip_prefix("python").is_some_and(|version| {
+        !version.is_empty()
+            && version
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '.')
+            && version.chars().any(|character| character.is_ascii_digit())
+    })
+}
+
+pub(super) fn cargo_subcommand_index(args: &[String]) -> Result<Option<usize>, ()> {
+    // Cargo accepts help after the subcommand too. Arguments after `--`
+    // belong to the test binary or another delegated tool, not Cargo itself.
+    if args
+        .iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .any(|argument| matches!(argument.as_str(), "--help" | "-h"))
+    {
+        return Ok(None);
+    }
+    cargo_global_arguments(args).map(|(subcommand, _)| subcommand)
+}
+
+fn cargo_global_arguments(args: &[String]) -> Result<(Option<usize>, bool), ()> {
+    let mut index = 0;
+    let mut changes_directory = false;
+    while let Some(argument) = args.get(index) {
+        if matches!(argument.as_str(), "--version" | "-V" | "--list" | "--help" | "-h") {
+            return Ok((None, changes_directory));
+        }
+        if matches!(
+            argument.as_str(),
+            "--locked" | "--offline" | "--frozen" | "--quiet" | "-q" | "--verbose" | "-v"
+        ) || argument.starts_with('+') && argument.len() > 1
+            || argument.starts_with('-')
+                && argument.len() > 2
+                && argument[1..].chars().all(|flag| flag == 'v')
+        {
+            index += 1;
+            continue;
+        }
+        if matches!(argument.as_str(), "--color" | "--config" | "-Z" | "-C") {
+            if args.get(index + 1).is_none() {
+                return Err(());
+            }
+            changes_directory |= argument == "-C";
+            index += 2;
+            continue;
+        }
+        if argument.starts_with("--color=")
+            || argument.starts_with("--config=")
+            || argument.starts_with("-Z") && argument.len() > 2
+            || argument.starts_with("-C") && argument.len() > 2
+        {
+            changes_directory |= argument.starts_with("-C");
+            index += 1;
+            continue;
+        }
+        if argument.starts_with('-') {
+            return Err(());
+        }
+        return Ok((Some(index), changes_directory));
+    }
+    Ok((None, changes_directory))
+}
+
+pub(super) fn cargo_uses_caller_cwd(args: &[String]) -> bool {
+    matches!(cargo_global_arguments(args), Ok((_, false)))
+}
+
+pub(super) fn node_command_index(binary: &str, args: &[String]) -> Option<usize> {
+    let mut index = 0;
+    while let Some(argument) = args.get(index) {
+        if argument == "--" {
+            return args.get(index + 1).map(|_| index + 1);
+        }
+        let takes_value = node_project_option_takes_value(binary, argument);
+        if takes_value {
+            index += 2;
+        } else if argument.starts_with('-') {
+            index += 1;
+        } else {
+            return Some(index);
+        }
+    }
+    None
+}
+
+pub(super) fn node_project_option_takes_value(binary: &str, option: &str) -> bool {
+    matches!(
+        (binary, option),
+        ("npm" | "npx", "--prefix" | "--workspace" | "-w")
+            | ("pnpm", "--dir" | "-C" | "--filter" | "-F" | "--filter-prod")
+            | ("yarn", "--cwd")
+    )
+}
+
+pub(super) enum NodeExecChild<'a> {
+    Command(&'a str, &'a [String]),
+    Shell(&'a str),
+}
+
+/// npm recognizes package and workspace selectors and a literal shell call
+/// after `exec`. Do not interpret their option values as positional children.
+pub(super) fn node_exec_child<'a>(binary: &str, mut args: &'a [String]) -> Option<NodeExecChild<'a>> {
+    let mut call = None;
+    while let Some((head, tail)) = args.split_first() {
+        if head == "--" {
+            args = tail;
+            break;
+        }
+        if !head.starts_with('-') {
+            break;
+        }
+        if binary != "npm" {
+            return None;
+        }
+        let (option, inline_value) = head
+            .split_once('=')
+            .map_or((head.as_str(), None), |(option, value)| (option, Some(value)));
+        let is_call = matches!(option, "--call" | "-c");
+        if !(is_call || node_project_option_takes_value(binary, option) || option == "--package") {
+            return None;
+        }
+        let (value, remaining) = if let Some(value) = inline_value {
+            (value, tail)
+        } else {
+            let (value, remaining) = tail.split_first()?;
+            (value.as_str(), remaining)
+        };
+        if is_call {
+            call = Some(value);
+        }
+        args = remaining;
+    }
+    if let Some(script) = call {
+        // npm rejects --call together with positional arguments.
+        return args.is_empty().then_some(NodeExecChild::Shell(script));
+    }
+    let (program, args) = args.split_first()?;
+    (!program.starts_with('-')).then_some(NodeExecChild::Command(program.as_str(), args))
+}
+
+pub(super) fn runner_option_value_count(binary: &str, option: &str) -> usize {
+    match binary {
+        "just" => just_option_value_count(option),
+        "make" => match option {
+            "-C" | "-f" | "-I" | "-o" | "-W" | "--assume-new" | "--assume-old" | "--directory"
+            | "--eval" | "--file" | "--include-dir" | "--makefile" | "--new-file"
+            | "--old-file" | "--what-if" => 1,
+            _ => 0,
+        },
+        "task" => match option {
+            "-C"
+            | "-d"
+            | "-I"
+            | "-o"
+            | "-t"
+            | "--completion"
+            | "--concurrency"
+            | "--dir"
+            | "--interval"
+            | "--output"
+            | "--output-group-begin"
+            | "--output-group-end"
+            | "--sort"
+            | "--taskfile" => 1,
+            _ => 0,
+        },
+        "mvn" | "mvnw" => match option {
+            "-b"
+            | "-D"
+            | "-emp"
+            | "-ep"
+            | "-f"
+            | "-gs"
+            | "-l"
+            | "-P"
+            | "-pl"
+            | "-rf"
+            | "-s"
+            | "-t"
+            | "-T"
+            | "--activate-profiles"
+            | "--builder"
+            | "--define"
+            | "--encrypt-master-password"
+            | "--encrypt-password"
+            | "--file"
+            | "--global-settings"
+            | "--log-file"
+            | "--projects"
+            | "--resume-from"
+            | "--settings"
+            | "--threads"
+            | "--toolchains" => 1,
+            _ => 0,
+        },
+        "gradle" | "gradlew" => match option {
+            "-x"
+            | "--exclude-task"
+            | "-b"
+            | "-c"
+            | "-g"
+            | "-I"
+            | "-p"
+            | "--build-file"
+            | "--configuration-cache-problems"
+            | "--console"
+            | "--dependency-verification"
+            | "--gradle-user-home"
+            | "--init-script"
+            | "--priority"
+            | "--project-cache-dir"
+            | "--project-dir"
+            | "--settings-file"
+            | "--warning-mode"
+            | "--write-verification-metadata" => 1,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+pub(super) fn just_option_value_count(option: &str) -> usize {
+    match option {
+        "--set" => 2,
+        "-C"
+        | "-E"
+        | "-F"
+        | "-d"
+        | "-f"
+        | "--alias-style"
+        | "--ceiling"
+        | "--chooser"
+        | "--color"
+        | "--command-color"
+        | "--cygpath"
+        | "--directory"
+        | "--dotenv-command"
+        | "--dotenv-filename"
+        | "--dotenv-path"
+        | "--dump-format"
+        | "--evaluate-format"
+        | "--file"
+        | "--group"
+        | "--indentation"
+        | "--jobs"
+        | "--justfile"
+        | "--justfile-name"
+        | "--list-heading"
+        | "--list-prefix"
+        | "--shell"
+        | "--shell-arg"
+        | "--tempdir"
+        | "--timestamp-format"
+        | "--working-directory" => 1,
+        _ => 0,
+    }
+}

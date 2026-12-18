@@ -149,12 +149,9 @@ pub(super) fn resolve_tool_callback(
         return;
     };
     if let Some(operation) = required_operation
-        && !enabled_tools.as_deref().is_some_and(|catalog| {
-            catalog
-                .operation_semantics
-                .get(&index)
-                .is_some_and(|operations| operations.contains_key(operation))
-        })
+        && !enabled_tools
+            .as_deref()
+            .is_some_and(|catalog| catalog.supports_operation(index, operation))
     {
         if diagnostic {
             let value = serde_json::json!({

@@ -12,6 +12,7 @@ use codex_code_mode_protocol::host::WireCellId;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use super::super::backend_stall;
 use super::ExecuteClaims;
 use super::types::CancellableRequest;
 use super::types::DeferredWait;
@@ -313,7 +314,7 @@ impl RequestTracker {
     }
 
     /// Re-arms every control deadline expired at `now` for a full budget when
-    /// its own window saw at least `BACKEND_STALL_EVIDENCE` of backend stall.
+    /// its own window meets the shared [`backend_stall::can_extend`] criteria.
     /// Returns the largest re-armed stall (zero when none had expired, e.g.
     /// it was acknowledged meanwhile), or `None` when an expired window has no
     /// stall evidence or no re-arm left.
@@ -326,10 +327,10 @@ impl RequestTracker {
             .values_mut()
             .filter(|deadline| deadline.at <= now)
             .collect();
-        if expired.iter().any(|deadline| {
-            deadline.stalled < super::super::BACKEND_STALL_EVIDENCE
-                || deadline.extensions >= super::super::MAX_BACKEND_STALL_EXTENSIONS
-        }) {
+        if expired
+            .iter()
+            .any(|deadline| !backend_stall::can_extend(deadline.stalled, deadline.extensions))
+        {
             return None;
         }
         let mut largest = std::time::Duration::ZERO;

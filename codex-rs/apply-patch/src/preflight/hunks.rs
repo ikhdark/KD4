@@ -1,0 +1,361 @@
+//! Prepare hunk candidates in order and collect independent failures against the same snapshots.
+use std::io;
+use std::sync::Arc;
+
+use codex_exec_server::ExecutorFileSystem;
+use codex_exec_server::FileSystemSandboxContext;
+use codex_utils_path_uri::PathUri;
+use sha2::Digest;
+use sha2::Sha256;
+
+use super::PreflightConflicts;
+use super::finish_preflight;
+use super::text_worker::estimated_chunk_work;
+use super::text_worker::run_patch_text_work;
+use super::update_roots;
+use crate::AppliedPatch;
+use crate::ApplyPatchError;
+use crate::Hunk;
+use crate::IoError;
+use crate::PatchByteIdentity;
+use crate::PatchContextMismatchKind;
+use crate::PreflightEndpointFailure;
+use crate::check_patch_cancelled;
+use crate::counted_replace;
+use crate::edit::PreparedSource;
+use crate::edit::check_independent_chunk;
+use crate::edit::new_contents_from_prepared;
+use crate::json_edit;
+
+/// Prepare every update and report every independently invalid chunk in one
+/// response. A successful result is reusable only against these exact bytes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preflight carries endpoint and guard conflicts alongside the verified snapshot"
+)]
+pub(crate) async fn preflight_hunks_interruptible(
+    hunks: &[Hunk],
+    previous_updates: &[Option<usize>],
+    cwd: &PathUri,
+    fs: &dyn ExecutorFileSystem,
+    sandbox: Option<&FileSystemSandboxContext>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    verified: Option<&[Option<AppliedPatch>]>,
+    mut failures: PreflightConflicts,
+) -> Result<Vec<Option<AppliedPatch>>, ApplyPatchError> {
+    let mut prepared = Vec::with_capacity(hunks.len());
+    let final_updates = final_update_roots(hunks, previous_updates);
+    for (ordinal, hunk) in hunks.iter().enumerate() {
+        check_patch_cancelled(is_cancelled)?;
+        if failures.blocked_sources.contains(&ordinal) {
+            prepared.push(None);
+            continue;
+        }
+        let path = hunk.resolve_path(cwd)?;
+        match hunk {
+            Hunk::UpdateFile { chunks, .. } => {
+                let hunk_ordinal = Some(ordinal + 1);
+                let previous_update = previous_updates.get(ordinal).copied().flatten();
+                let original_contents = match previous_update {
+                    // A repeated update edits its predecessor's result. When the
+                    // predecessor failed, that failure is reported and no source
+                    // remains to check this hunk against.
+                    Some(previous) => match prepared.get(previous) {
+                        Some(Some(AppliedPatch { new_contents, .. })) => {
+                            Arc::clone(new_contents)
+                        }
+                        _ => {
+                            prepared.push(None);
+                            continue;
+                        }
+                    },
+                    // A read failure applies to every chunk alike; report it once.
+                    None => match read_update_source(&path, fs, sandbox).await {
+                        Ok(contents) => Arc::from(contents),
+                        Err(error) => {
+                            failures.rejected.push(rejected_read(ordinal, &error));
+                            failures.push(error, false);
+                            prepared.push(None);
+                            continue;
+                        }
+                    },
+                };
+                let hunk_path = hunk.path().to_path_buf();
+                let json_first = final_updates[ordinal];
+                let extra_source_bytes =
+                    prior_json_source(json_first, ordinal, &prepared).map_or(0, str::len);
+                // Only same-request candidates derived from byte-identical sources
+                // (including in-memory chain predecessors) can skip matching.
+                let reused = verified.and_then(|items| items.get(ordinal)?.as_ref())
+                    .filter(|candidate| candidate.original_contents == original_contents)
+                    .map(|candidate| candidate.new_contents.clone());
+                let rejected_source;
+                (prepared, failures, rejected_source) = run_patch_text_work(
+                    &path,
+                    original_contents,
+                    chunks,
+                    extra_source_bytes,
+                    is_cancelled,
+                    move |path, original_contents, chunks, worker_cancel| {
+                        let mut rejected_source = None;
+                        let source = PreparedSource::with_cancel(&original_contents, worker_cancel);
+                        let candidate = reused.map_or_else(
+                            || new_contents_from_prepared(path, &source, chunks, hunk_ordinal).map(Arc::from),
+                            Ok,
+                        );
+                        match candidate {
+                            Ok(new_contents) => {
+                                let update = AppliedPatch {
+                                    original_contents,
+                                    new_contents,
+                                };
+                                // Validate the complete candidate before any hunk is
+                                // published. Existing JSONC and malformed documents can
+                                // still be edited; only strict-JSON regressions fail.
+                                if let Some(error) = update_json_regression(
+                                    &hunk_path,
+                                    ordinal,
+                                    json_first,
+                                    &prepared,
+                                    &update,
+                                ) {
+                                    rejected_source = Some(observed_preimage(ordinal, previous_update, &update.original_contents));
+                                    failures.push(ApplyPatchError::ComputeReplacements(format!(
+                                        "{} was valid JSON before this patch; candidate is invalid: {}. No files were changed.",
+                                        hunk_path.display(), json_edit::bounded_json_error(&error)
+                                    )), false);
+                                    prepared.push(None);
+                                } else {
+                                    prepared.push(Some(update));
+                                }
+                            }
+                            Err(mut error) => {
+                                if !matches!(error, ApplyPatchError::PatchContextMismatch(_)) {
+                                    rejected_source = Some(observed_preimage(ordinal, previous_update, &original_contents));
+                                }
+                                mark_chained_mismatch(&mut error, previous_update);
+                                // Keep the ordered matching error, then enumerate later
+                                // independently broken chunks against this same snapshot.
+                                // Chunks through the failing one either matched in order
+                                // or are that failure, so alone they add nothing new.
+                                let failed_chunks = match &error {
+                                    ApplyPatchError::PatchContextMismatch(mismatch) => {
+                                        mismatch.chunk_ordinal
+                                    }
+                                    _ => 0,
+                                };
+                                failures.push(error, false);
+                                const MAX_EXTRA_MATCH_WORK: usize = 32 * 1024 * 1024;
+                                let mut remaining = MAX_EXTRA_MATCH_WORK.max(
+                                    original_contents.len().saturating_mul(4)
+                                );
+                                for (index, chunk) in chunks.iter().enumerate().skip(failed_chunks) {
+                                    check_patch_cancelled(worker_cancel)?;
+                                    let work = source.counted_work.borrow();
+                                    if work.already_reported_guard(chunk) {
+                                        continue;
+                                    }
+                                    let cost = estimated_chunk_work(original_contents.len(), chunk);
+                                    if work.exhausted() || cost > remaining {
+                                        failures.push(ApplyPatchError::ComputeReplacements(format!(
+                                            "Hunk {}: {} independent chunk checks not performed after the diagnostic work limit.",
+                                            ordinal + 1, chunks.len() - index
+                                        )), false);
+                                        break;
+                                    }
+                                    drop(work);
+                                    remaining -= cost;
+                                    if let Err(mut error) = check_independent_chunk(
+                                        path,
+                                        &source,
+                                        std::slice::from_ref(chunk),
+                                        hunk_ordinal,
+                                    ) {
+                                        if let ApplyPatchError::PatchContextMismatch(ref mut mismatch) =
+                                            error
+                                        {
+                                            // Alone, a later chunk loses the anchor its
+                                            // predecessors give it in sequence, so an
+                                            // ambiguity found here is not independent.
+                                            if index > 0
+                                                && mismatch.kind == PatchContextMismatchKind::AmbiguousMatch
+                                            {
+                                                continue;
+                                            }
+                                            mismatch.chunk_ordinal = index + 1;
+                                        }
+                                        mark_chained_mismatch(&mut error, previous_update);
+                                        failures.push(error, true);
+                                    }
+                                }
+                                // Do not label an in-memory predecessor as an observed file.
+                                // Spend only remaining diagnostic work after all normal checks.
+                                if previous_update.is_none() && let Some(hash) = source.hash.get() {
+                                    counted_replace::stale_sites(
+                                        &original_contents,
+                                        hash,
+                                        ordinal + 1,
+                                        chunks,
+                                        &mut source.counted_work.borrow_mut(),
+                                        &mut failures.stale_locations,
+                                    )?;
+                                }
+                                prepared.push(None);
+                            }
+                        }
+                        Ok((prepared, failures, rejected_source))
+                    },
+                )
+                .await?;
+                failures.rejected.extend(rejected_source);
+            }
+            Hunk::DeleteFile { .. } => match fs.read_file_text(&path, sandbox).await {
+                Ok(contents) => prepared.push(Some(AppliedPatch {
+                    original_contents: Arc::from(contents),
+                    new_contents: Arc::from(""),
+                })),
+                Err(source) => {
+                    let observed = (source.kind() == io::ErrorKind::NotFound)
+                        .then_some(PatchByteIdentity::Absent);
+                    failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed });
+                    failures.push(ApplyPatchError::IoError(IoError {
+                        context: format!(
+                            "Failed to delete file {}",
+                            path.inferred_native_path_string()
+                        ),
+                        source,
+                    }), false);
+                    prepared.push(None);
+                }
+            },
+            Hunk::AddFile { .. } => {
+                match fs.get_metadata(&path, sandbox).await {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
+                        failures.push(ApplyPatchError::ComputeReplacements(format!(
+                            "Add File is create-only; {} already exists. Use Update File with a current codex-range source hash. No files were changed.",
+                            path.inferred_native_path_string(),
+                        )), false);
+                    }
+                    Err(source) => {
+                        failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
+                        failures.push(ApplyPatchError::IoError(IoError {
+                            context: format!("Failed to inspect addition {}", path.inferred_native_path_string()),
+                            source,
+                        }), false);
+                    }
+                }
+                prepared.push(None);
+            }
+        }
+    }
+    finish_preflight(failures)?;
+    Ok(prepared)
+}
+
+fn rejected_read(hunk_index: usize, error: &ApplyPatchError) -> PreflightEndpointFailure {
+    let observed = match error {
+        ApplyPatchError::IoError(error) if error.source.kind() == io::ErrorKind::NotFound => {
+            Some(PatchByteIdentity::Absent)
+        }
+        _ => None,
+    };
+    PreflightEndpointFailure { hunk_index, destination: false, observed }
+}
+
+fn observed_preimage(hunk_index: usize, previous: Option<usize>, contents: &str) -> PreflightEndpointFailure {
+    // A predecessor's in-memory bytes are not an observation of the physical endpoint.
+    let observed = previous.is_none().then(|| PatchByteIdentity::Present {
+        sha256: hex::encode(Sha256::digest(contents.as_bytes())),
+        bytes: Some(contents.len()),
+    });
+    PreflightEndpointFailure { hunk_index, destination: false, observed }
+}
+
+fn final_update_roots(hunks: &[Hunk], previous_updates: &[Option<usize>]) -> Vec<Option<usize>> {
+    let roots = update_roots(previous_updates);
+    let mut final_updates = vec![None; hunks.len()];
+    for (index, hunk) in hunks.iter().enumerate() {
+        if hunk.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+            final_updates[index] = Some(roots[index]);
+        }
+    }
+    for previous in previous_updates.iter().flatten() {
+        final_updates[*previous] = None;
+    }
+    final_updates
+}
+
+/// Labels a mismatch in a hunk that edits an earlier hunk's result, which
+/// exists only in memory, so its lines and hash are not read as the file's.
+fn mark_chained_mismatch(error: &mut ApplyPatchError, previous_update: Option<usize>) {
+    if let (Some(previous), ApplyPatchError::PatchContextMismatch(mismatch)) =
+        (previous_update, error)
+    {
+        mismatch.edits_result_of_hunk = Some(previous + 1);
+        mismatch.message.push_str(&format!(
+            "\nThis hunk edits the result of hunk {} for the same file; the current lines and hash describe that result.",
+            previous + 1
+        ));
+    }
+}
+
+fn prior_json_source(
+    first: Option<usize>,
+    index: usize,
+    prepared: &[Option<AppliedPatch>],
+) -> Option<&str> {
+    let first = first.filter(|first| *first != index)?;
+    Some(&prepared.get(first)?.as_ref()?.original_contents)
+}
+
+/// The strict-JSON regression an update introduces. Repeated updates of one
+/// file are checked once, from the source the first read to the last result.
+fn update_json_regression(
+    path: &std::path::Path,
+    index: usize,
+    first: Option<usize>,
+    prepared: &[Option<AppliedPatch>],
+    update: &AppliedPatch,
+) -> Option<serde_json::Error> {
+    let source = if first? == index {
+        update.original_contents.as_ref()
+    } else {
+        prior_json_source(first, index, prepared)?
+    };
+    invalid_json_candidate(path, source, &update.new_contents)
+}
+
+fn invalid_json_candidate(
+    path: &std::path::Path,
+    original_contents: &str,
+    new_contents: &str,
+) -> Option<serde_json::Error> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        && serde_json::from_str::<serde::de::IgnoredAny>(original_contents).is_ok()
+    {
+        serde_json::from_str::<serde::de::IgnoredAny>(new_contents).err()
+    } else {
+        None
+    }
+}
+
+/// Read the file at `path` and derive its contents after applying the chunks.
+async fn read_update_source(
+    path: &PathUri,
+    fs: &dyn ExecutorFileSystem,
+    sandbox: Option<&FileSystemSandboxContext>,
+) -> std::result::Result<String, ApplyPatchError> {
+    fs.read_file_text(path, sandbox).await.map_err(|err| {
+        ApplyPatchError::IoError(IoError {
+            context: format!(
+                "Failed to read file to update {}",
+                path.inferred_native_path_string()
+            ),
+            source: err,
+        })
+    })
+}

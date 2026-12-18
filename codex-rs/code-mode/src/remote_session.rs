@@ -1,6 +1,3 @@
-use std::ffi::OsString;
-use std::io;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -23,22 +20,21 @@ use codex_code_mode_protocol::ReceiptRecovery;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
-use codex_code_mode_protocol::host::MAX_OPEN_SESSIONS;
-use codex_code_mode_protocol::host::SESSION_OPEN_CAPACITY;
-use codex_code_mode_protocol::host::SessionId;
 use futures::FutureExt;
-use tokio::sync::Semaphore;
 use tokio::sync::watch;
 
 use self::connection::Connection;
-use self::connection::ControlRequestError;
 use self::connection::RemoteSession;
 use self::connection::SessionCleanup;
+use self::host_pool::HostSessionLease;
+use self::host_pool::ProcessHosts;
+use self::host_pool::default_host_program;
 use crate::NoopCodeModeSessionDelegate;
 
 mod connection;
+mod host_pool;
+mod lifecycle;
 
-const CODE_MODE_HOST_PATH_ENV: &str = "CODEX_CODE_MODE_HOST_PATH";
 const LOST_CELL_WAIT_NOTICE: &str = "The Code Mode host process exited and was replaced. The requested cell belongs to the lost runtime, so a live-cell wait cannot establish its final outcome. It may have completed nested effects; do not replay the cell. Recover supported terminal receipts and reconcile uncertain effects. If durability was enabled, request `// @exec: {\"persist\":true}` in the first replacement cell before storing anything. Check notices and listKeys(); rebuild only missing state.";
 
 type ShutdownResultReceiver = watch::Receiver<Option<Result<(), String>>>;
@@ -73,8 +69,7 @@ impl Default for ProcessOwnedCodeModeSessionProvider {
 
 impl CodeModeSessionProvider for ProcessOwnedCodeModeSessionProvider {
     fn availability(&self) -> Result<(), String> {
-        let host_program = &self.hosts.lanes[0].host_program;
-        locate_host_program(host_program).map(|_| ())
+        self.hosts.availability()
     }
 
     fn create_session<'a>(
@@ -87,182 +82,6 @@ impl CodeModeSessionProvider for ProcessOwnedCodeModeSessionProvider {
             let session: Arc<dyn CodeModeSession> = Arc::new(session);
             Ok(session)
         })
-    }
-}
-
-struct ProcessHosts {
-    // The second host starts only on session pressure. Bound the total host
-    // count as well as each host's retained storage and execution capacity.
-    lanes: [Arc<OwnedProcessHost>; 2],
-    next_session_id: AtomicU64,
-}
-
-impl ProcessHosts {
-    fn new(host_program: PathBuf) -> Self {
-        Self {
-            lanes: [
-                Arc::new(OwnedProcessHost::new(host_program.clone())),
-                Arc::new(OwnedProcessHost::new(host_program)),
-            ],
-            next_session_id: AtomicU64::new(1),
-        }
-    }
-
-    fn in_preferred_order<'a>(
-        &'a self,
-        preferred: Option<&'a Arc<OwnedProcessHost>>,
-    ) -> impl Iterator<Item = &'a Arc<OwnedProcessHost>> {
-        preferred.into_iter().chain(
-            self.lanes
-                .iter()
-                .filter(move |host| !preferred.is_some_and(|preferred| Arc::ptr_eq(preferred, host))),
-        )
-    }
-
-    fn allocate_session_id(&self) -> SessionId {
-        let value = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        match SessionId::new(format!("session-{value}")) {
-            Ok(session_id) => session_id,
-            Err(_) => unreachable!("a generated code-mode session ID is nonempty"),
-        }
-    }
-}
-
-struct OwnedProcessHost {
-    host_program: PathBuf,
-    state: StdMutex<OwnedProcessHostState>,
-    spawn_permit: Semaphore,
-}
-
-#[derive(Default)]
-struct OwnedProcessHostState {
-    connection: Option<Arc<Connection>>,
-    active_sessions: usize,
-    /// Counts failed spawns so callers queued behind one share its error.
-    failed_spawns: u64,
-    last_spawn_error: Option<String>,
-}
-
-struct HostSessionLease {
-    process_host: Arc<OwnedProcessHost>,
-}
-
-impl OwnedProcessHost {
-    fn new(host_program: PathBuf) -> Self {
-        Self {
-            host_program,
-            state: StdMutex::new(OwnedProcessHostState::default()),
-            spawn_permit: Semaphore::new(/*permits*/ 1),
-        }
-    }
-
-    async fn connection(&self) -> Result<Arc<Connection>, String> {
-        if let Some(connection) = self.live_connection() {
-            connection.observe_reference();
-            return Ok(connection);
-        }
-        let observed_failures = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .failed_spawns;
-
-        let _spawn_permit = self
-            .spawn_permit
-            .acquire()
-            .await
-            .map_err(|_| "code-mode host spawn coordinator closed".to_string())?;
-        if let Some(connection) = self.live_connection() {
-            connection.observe_reference();
-            return Ok(connection);
-        }
-        {
-            // A spawn that failed while this caller waited is its answer too;
-            // retrying would make each queued caller wait out another
-            // handshake timeout. Later callers still retry.
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.failed_spawns != observed_failures
-                && let Some(error) = state.last_spawn_error.as_ref()
-            {
-                return Err(error.clone());
-            }
-        }
-        let spawned = match locate_host_program(&self.host_program) {
-            Ok(program) => Connection::spawn(&program).await,
-            Err(error) => Err(error),
-        };
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match spawned {
-            Ok(connection) => {
-                let connection = Arc::new(connection);
-                let displaced = state.connection.replace(Arc::clone(&connection));
-                state.last_spawn_error = None;
-                drop(state);
-                drop(displaced);
-                Ok(connection)
-            }
-            Err(error) => {
-                state.failed_spawns += 1;
-                state.last_spawn_error = Some(error.clone());
-                Err(error)
-            }
-        }
-    }
-
-    fn live_connection(&self) -> Option<Arc<Connection>> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .connection
-            .as_ref()
-            .filter(|connection| connection.is_alive())
-            .cloned()
-    }
-
-    fn try_acquire_session(self: &Arc<Self>) -> Option<HostSessionLease> {
-        // Reserve before sending OpenSession so concurrent callers do not
-        // all select the same remaining slot. The remote host still enforces
-        // its own cap, including abandoned opens it is still cleaning up.
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.active_sessions >= MAX_OPEN_SESSIONS {
-            return None;
-        }
-        state.active_sessions += 1;
-        Some(HostSessionLease {
-            process_host: Arc::clone(self),
-        })
-    }
-}
-
-impl Drop for HostSessionLease {
-    fn drop(&mut self) {
-        let connection = {
-            let mut state = self
-                .process_host
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            debug_assert!(
-                state.active_sessions > 0,
-                "code-mode host session lease count underflow"
-            );
-            state.active_sessions = state.active_sessions.saturating_sub(1);
-            if state.active_sessions == 0 {
-                state.connection.take()
-            } else {
-                None
-            }
-        };
-        drop(connection);
     }
 }
 
@@ -390,10 +209,6 @@ impl ProcessOwnedCodeModeSession {
                 pending_waits: StdMutex::new(std::collections::HashMap::new()),
             }),
         }
-    }
-
-    async fn connection(&self) -> Result<SessionBinding, String> {
-        self.inner.connection().await
     }
 
     pub async fn execute(&self, request: ExecuteRequest) -> Result<StartedCell, String> {
@@ -550,15 +365,6 @@ impl ProcessOwnedCodeModeSession {
         .await
         .unwrap_or_else(|error| Err(format!("code-mode cell termination task failed: {error}")))
     }
-
-    pub async fn shutdown(&self) -> Result<(), String> {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            wait_for_watch(self.inner.request_shutdown()),
-        )
-        .await
-        .map_err(|_| codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING.to_string())?
-    }
 }
 
 fn prune_pending_waits(
@@ -613,344 +419,6 @@ impl SessionInner {
             self.note_runtime_loss(generation);
         }
     }
-
-    async fn connection(self: &Arc<Self>) -> Result<SessionBinding, String> {
-        self.runtime.get_or_init(tokio::runtime::Handle::current);
-        loop {
-            if self.shutdown_requested.load(Ordering::Acquire) {
-                return Err("code mode session is shutting down".to_string());
-            }
-            let (result_rx, start) = {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &*state {
-                    SessionState::New => {
-                        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-                        let remote = RemoteSession {
-                            id: self.hosts.allocate_session_id(),
-                            generation,
-                        };
-                        let (result_tx, result_rx) = watch::channel(None);
-                        *state = SessionState::Opening {
-                            remote: remote.clone(),
-                            result_rx: result_rx.clone(),
-                        };
-                        (result_rx, Some((remote, result_tx)))
-                    }
-                    SessionState::Opening { result_rx, .. } => (result_rx.clone(), None),
-                    SessionState::Open(binding) if binding.connection.is_alive() => {
-                        return Ok(binding.clone());
-                    }
-                    SessionState::Open(binding) => {
-                        if self.executed_generation.load(Ordering::Acquire)
-                            == binding.remote.generation
-                            || self.pending_executions.lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .contains_key(&binding.remote.generation)
-                        {
-                            self.note_runtime_loss(binding.remote.generation);
-                        }
-                        self.retain_cleanup(binding);
-                        *state = SessionState::New;
-                        continue;
-                    }
-                    SessionState::Closing | SessionState::Closed => {
-                        return Err("code mode session is shutting down".to_string());
-                    }
-                }
-            };
-            if let Some((remote, result_tx)) = start {
-                let inner = Arc::clone(self);
-                tokio::spawn(async move {
-                    inner.open(remote, result_tx).await;
-                });
-            }
-            return wait_for_watch(result_rx).await;
-        }
-    }
-
-    async fn open(
-        self: Arc<Self>,
-        remote: RemoteSession,
-        result_tx: watch::Sender<Option<Result<SessionBinding, String>>>,
-    ) {
-        let result = self.open_on_available_host(&remote).await;
-        {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(
-                &*state,
-                SessionState::Opening {
-                    remote: opening_remote,
-                    ..
-                } if opening_remote == &remote
-            ) {
-                *state = match &result {
-                    Ok(binding) => SessionState::Open(binding.clone()),
-                    Err(_) => SessionState::New,
-                };
-            }
-        }
-        result_tx.send_replace(Some(result));
-    }
-
-    async fn open_on_available_host(&self, remote: &RemoteSession) -> Result<SessionBinding, String> {
-        let preferred = self
-            .host_lease
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|lease| Arc::clone(&lease.process_host));
-        for host in self.hosts.in_preferred_order(preferred.as_ref()) {
-            let lease = if preferred.as_ref().is_some_and(|current| Arc::ptr_eq(current, host)) {
-                None // Reuse the logical session's reservation during recovery.
-            } else if let Some(lease) = host.try_acquire_session() {
-                Some(lease)
-            } else {
-                continue;
-            };
-            let connection = host.connection().await?;
-            let cleanup = match connection
-                .open_session(remote.clone(), Arc::clone(&self.delegate))
-                .await
-            {
-                Ok(cleanup) => cleanup,
-                // A pre-admission rejection is the only remote failure that
-                // may route elsewhere. A timeout could still own a session.
-                Err(err) if err == SESSION_OPEN_CAPACITY => continue,
-                Err(err) => return Err(err),
-            };
-            if let Some(lease) = lease {
-                let released = self
-                    .host_lease
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .replace(lease);
-                drop(released);
-            }
-            return Ok(SessionBinding {
-                connection,
-                remote: remote.clone(),
-                cleanup,
-            });
-        }
-        Err(
-            "Code Mode session capacity is full. Close unused threads and retry. No new cell started."
-                .to_string(),
-        )
-    }
-
-    fn request_shutdown(self: &Arc<Self>) -> ShutdownResultReceiver {
-        self.shutdown_requested.store(true, Ordering::Release);
-        self.pending_waits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        let mut shutdown_result = self
-            .shutdown_result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(result_rx) = shutdown_result.as_ref() {
-            return result_rx.clone();
-        }
-        let (result_tx, result_rx) = watch::channel(None);
-        *shutdown_result = Some(result_rx.clone());
-        let inner = Arc::clone(self);
-        tokio::spawn(async move {
-            let result = inner.drive_shutdown().await;
-            result_tx.send_replace(Some(result));
-        });
-        result_rx
-    }
-
-    async fn drive_shutdown(self: &Arc<Self>) -> Result<(), String> {
-        let result = loop {
-            let action = {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &*state {
-                    SessionState::New => {
-                        *state = SessionState::Closing;
-                        ShutdownAction::Finish
-                    }
-                    SessionState::Opening { result_rx, .. } => {
-                        ShutdownAction::WaitForOpen(result_rx.clone())
-                    }
-                    SessionState::Open(binding) if !binding.connection.is_alive() => {
-                        // Another session can replace the shared connection while
-                        // this binding's accepted stdout is still draining.
-                        let action = ShutdownAction::WaitForSessionCleanup {
-                            cleanup: binding.cleanup.clone(),
-                            connection: Arc::clone(&binding.connection),
-                        };
-                        *state = SessionState::Closing;
-                        action
-                    }
-                    SessionState::Open(binding) => {
-                        let binding = binding.clone();
-                        *state = SessionState::Closing;
-                        ShutdownAction::Close(binding)
-                    }
-                    SessionState::Closing => {
-                        return Err("code-mode session shutdown driver entered twice".to_string());
-                    }
-                    SessionState::Closed => return Ok(()),
-                }
-            };
-            match action {
-                ShutdownAction::WaitForOpen(mut result_rx) => {
-                    if result_rx.wait_for(Option::is_some).await.is_err() {
-                        let mut state = self
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        // The opener publishes state before its result. Only
-                        // claim the opening whose sender closed without a result.
-                        if matches!(&*state, SessionState::Opening { result_rx: current, .. }
-                            if current.same_channel(&result_rx))
-                        {
-                            *state = SessionState::Closing;
-                            break Err(
-                                "code-mode session opening stopped before publishing a result"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-                ShutdownAction::Finish => break Ok(()),
-                ShutdownAction::WaitForSessionCleanup {
-                    cleanup,
-                    connection,
-                } => {
-                    cleanup.wait().await;
-                    drop(connection);
-                    self.wait_for_retired_cleanups().await;
-                    self.transition_to_closed();
-                    return Ok(());
-                }
-                ShutdownAction::Close(binding) => {
-                    let jitter = std::collections::hash_map::RandomState::new();
-                    let mut retry = 0u32;
-                    let result = loop {
-                        let result = binding
-                            .connection
-                            .shutdown_session(binding.remote.clone())
-                            .await;
-                        if matches!(&result, Err(ControlRequestError::SubmissionTimeout(_)))
-                            || matches!(&result, Err(ControlRequestError::Failed(error))
-                                if error == codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING)
-                        {
-                            // Only re-observe close, never execution. The owned
-                            // driver and host lease survive an observer timeout.
-                            let ceiling = 100u64.saturating_mul(1u64 << retry.min(5)).min(2_000);
-                            let delay = ceiling / 2 + std::hash::BuildHasher::hash_one(&jitter, retry)
-                                % (ceiling / 2 + 1);
-                            retry = retry.saturating_add(1);
-                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                            continue;
-                        }
-                        break result;
-                    };
-                    if result.is_err() {
-                        binding.cleanup.wait().await;
-                    }
-                    self.wait_for_retired_cleanups().await;
-                    self.transition_to_closed();
-                    return result.map_err(ControlRequestError::into_message);
-                }
-            }
-        };
-        self.wait_for_retired_cleanups().await;
-        self.transition_to_closed();
-        result
-    }
-
-    fn transition_to_closed(&self) {
-        let lease = self
-            .host_lease
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(lease);
-        *self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = SessionState::Closed;
-    }
-
-    fn retain_cleanup(&self, binding: &SessionBinding) {
-        let mut retired = self
-            .retired_cleanups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        retired.retain(|(cleanup, _)| !cleanup.is_complete());
-        if !binding.cleanup.is_complete() {
-            retired.push((binding.cleanup.clone(), Arc::clone(&binding.connection)));
-        }
-    }
-
-    async fn wait_for_retired_cleanups(&self) {
-        let retired = std::mem::take(
-            &mut *self
-                .retired_cleanups
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for (cleanup, connection) in retired {
-            cleanup.wait().await;
-            drop(connection);
-        }
-    }
-}
-
-enum ShutdownAction {
-    WaitForOpen(watch::Receiver<Option<Result<SessionBinding, String>>>),
-    Finish,
-    WaitForSessionCleanup {
-        cleanup: SessionCleanup,
-        connection: Arc<Connection>,
-    },
-    Close(SessionBinding),
-}
-
-async fn wait_for_watch<T>(
-    mut result_rx: watch::Receiver<Option<Result<T, String>>>,
-) -> Result<T, String>
-where
-    T: Clone,
-{
-    loop {
-        if let Some(result) = result_rx.borrow().clone() {
-            return result;
-        }
-        result_rx
-            .changed()
-            .await
-            .map_err(|_| "code-mode session transition stopped".to_string())?;
-    }
-}
-
-impl Drop for ProcessOwnedCodeModeSession {
-    fn drop(&mut self) {
-        // A Send session may be dropped on a thread that has not entered Tokio.
-        // Keep cleanup on the runtime that owns its connection and host tasks.
-        if let Some(runtime) = self
-            .inner
-            .runtime
-            .get()
-            .cloned()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-        {
-            let _entered = runtime.enter();
-            self.inner.request_shutdown();
-        }
-    }
 }
 
 impl Default for ProcessOwnedCodeModeSession {
@@ -988,33 +456,4 @@ impl CodeModeSession for ProcessOwnedCodeModeSession {
     fn shutdown<'a>(&'a self) -> CodeModeSessionResultFuture<'a, ()> {
         Box::pin(ProcessOwnedCodeModeSession::shutdown(self))
     }
-}
-
-fn default_host_program() -> PathBuf {
-    resolve_host_program(
-        std::env::var_os(CODE_MODE_HOST_PATH_ENV),
-        std::env::current_exe(),
-    )
-}
-
-fn resolve_host_program(
-    override_path: Option<OsString>,
-    current_exe: io::Result<PathBuf>,
-) -> PathBuf {
-    if let Some(path) = override_path {
-        return PathBuf::from(path);
-    }
-    let executable_name = format!("codex-code-mode-host{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(current_exe) = current_exe
-        && let Some(parent) = current_exe.parent()
-    {
-        return parent.join(&executable_name);
-    }
-    PathBuf::from(executable_name)
-}
-
-fn locate_host_program(program: &Path) -> Result<PathBuf, String> {
-    which::which(program).map_err(|error| {
-        format!("failed to locate code-mode host {}: {error}", program.display())
-    })
 }

@@ -367,7 +367,6 @@ mod account_processor;
 mod apps_processor;
 mod catalog_processor;
 mod config_processor;
-mod feedback_doctor_report;
 mod feedback_processor;
 mod fs_processor;
 mod git_processor;
@@ -435,7 +434,6 @@ fn resolve_runtime_workspace_roots(workspace_roots: Vec<AbsolutePathBuf>) -> Vec
 }
 
 mod config_errors;
-mod thread_delete;
 mod thread_lifecycle;
 mod thread_summary;
 

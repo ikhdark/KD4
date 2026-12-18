@@ -8,17 +8,17 @@ use std::sync::OnceLock;
 
 use super::RuntimeState;
 use super::callbacks::clear_timeout_callback;
-use super::callbacks::console_log_callback;
 use super::callbacks::exit_callback;
-use super::callbacks::format_tool_result_callback;
-use super::callbacks::generated_image_callback;
-use super::callbacks::image_callback;
-use super::callbacks::load_callback;
 use super::callbacks::notify_callback;
 use super::callbacks::set_timeout_callback;
-use super::callbacks::store_callback;
-use super::callbacks::text_callback;
 use super::callbacks::yield_control_callback;
+use super::output_callbacks::console_log_callback;
+use super::output_callbacks::format_tool_result_callback;
+use super::output_callbacks::generated_image_callback;
+use super::output_callbacks::image_callback;
+use super::output_callbacks::text_callback;
+use super::storage_callbacks::load_callback;
+use super::storage_callbacks::store_callback;
 
 use evidence::output_projections_callback;
 use tool_bindings::all_tools_callback;
@@ -71,54 +71,56 @@ impl BootstrapScript {
 }
 
 static TEXT_ENCODING: BootstrapScript =
-    BootstrapScript::new(include_str!("text_encoding.js"), "text encoding helpers");
+    BootstrapScript::new(include_str!("globals/text_encoding.js"), "text encoding helpers");
 static AGGREGATES: BootstrapScript =
-    BootstrapScript::new(include_str!("promise_aggregates.js"), "promise aggregate provenance");
+    BootstrapScript::new(include_str!("globals/promise_aggregates.js"), "promise aggregate provenance");
 static GRAPH: BootstrapScript = BootstrapScript::new(
-    concat!(include_str!("dependency_graph.js"), "\n", include_str!("decision_frontier.js")),
+    concat!(include_str!("globals/graph/dependency_graph.js"), "\n", include_str!("globals/graph/decision_frontier.js")),
     "dependency graph helper",
 );
+// The domain folders below share one closure. Keep the include order and
+// separators stable: installers share bindings and V8 caches the combined source.
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
         "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes) => {\n",
-        include_str!("search_pagination.js"), "\n",
-        include_str!("batch_workflows.js"), "\n",
-        include_str!("guarded_line.js"), "\n",
-        include_str!("output_recovery.js"), "\n",
-        include_str!("source_lines.js"), "\n",
-        include_str!("output_selection.js"), "\n",
-        include_str!("structured_reads.js"), "\n",
-        include_str!("file_reads.js"), "\n",
-        include_str!("source_batch.js"), "\n",
-        include_str!("source_focus.js"), "\n",
-        include_str!("source_window_display.js"), "\n",
-        include_str!("range_pins.js"), "\n",
-        include_str!("search_files.js"), "\n",
-        include_str!("search_literals.js"), "\n",
-        include_str!("search_hydration.js"), "\n",
-        include_str!("command_collection.js"), "\n",
-        include_str!("command_packets.js"), "\n",
-        include_str!("orchestration.js"), "\n",
-        include_str!("source_retrieval.js"), "\n",
-        include_str!("prototypes.js"), "\n",
-        include_str!("patch_plans.js"), "\n",
-        include_str!("patch_drafts.js"), "\n",
-        include_str!("file_bytes.js"), "\n",
-        include_str!("patch_preview.js"), "\n",
-        include_str!("diff_history.js"), "\n",
-        include_str!("patch_hunks.js"), "\n",
-        include_str!("scratch_files.js"), "\n",
-        include_str!("patch_review.js"), "\n",
-        include_str!("review_pagination.js"), "\n",
-        include_str!("verified_files.js"), "\n",
-        include_str!("compensated_replace.js"), "\n",
-        include_str!("json_files.js"), "\n",
-        include_str!("file_workflows.js"), "\n",
-        include_str!("context_evidence.js"), "\n",
-        include_str!("command_workflows.js"), "\n",
-        include_str!("engineering_diff.js"), "\n",
-        include_str!("diagnostic_inputs.js"), "\n",
-        include_str!("evidence_values.js"), "\n",
+        include_str!("globals/orchestration/search/search_pagination.js"), "\n",
+        include_str!("globals/orchestration/sources/batch_workflows.js"), "\n",
+        include_str!("globals/orchestration/files/guarded_line.js"), "\n",
+        include_str!("globals/orchestration/output/output_recovery.js"), "\n",
+        include_str!("globals/orchestration/sources/source_lines.js"), "\n",
+        include_str!("globals/orchestration/output/output_selection.js"), "\n",
+        include_str!("globals/orchestration/sources/structured_reads.js"), "\n",
+        include_str!("globals/orchestration/sources/file_reads.js"), "\n",
+        include_str!("globals/orchestration/sources/source_batch.js"), "\n",
+        include_str!("globals/orchestration/sources/source_focus.js"), "\n",
+        include_str!("globals/orchestration/sources/source_window_display.js"), "\n",
+        include_str!("globals/orchestration/sources/range_pins.js"), "\n",
+        include_str!("globals/orchestration/search/search_files.js"), "\n",
+        include_str!("globals/orchestration/search/search_literals.js"), "\n",
+        include_str!("globals/orchestration/search/search_hydration.js"), "\n",
+        include_str!("globals/orchestration/commands/command_collection.js"), "\n",
+        include_str!("globals/orchestration/commands/command_packets.js"), "\n",
+        include_str!("globals/orchestration/orchestration.js"), "\n",
+        include_str!("globals/orchestration/sources/source_retrieval.js"), "\n",
+        include_str!("globals/orchestration/prototypes.js"), "\n",
+        include_str!("globals/orchestration/files/patch_plans.js"), "\n",
+        include_str!("globals/orchestration/files/patch_drafts.js"), "\n",
+        include_str!("globals/orchestration/files/file_bytes.js"), "\n",
+        include_str!("globals/orchestration/files/patch_preview.js"), "\n",
+        include_str!("globals/orchestration/files/diff_history.js"), "\n",
+        include_str!("globals/orchestration/files/patch_hunks.js"), "\n",
+        include_str!("globals/orchestration/files/scratch_files.js"), "\n",
+        include_str!("globals/orchestration/files/patch_review.js"), "\n",
+        include_str!("globals/orchestration/files/review_pagination.js"), "\n",
+        include_str!("globals/orchestration/files/verified_files.js"), "\n",
+        include_str!("globals/orchestration/files/compensated_replace.js"), "\n",
+        include_str!("globals/orchestration/files/json_files.js"), "\n",
+        include_str!("globals/orchestration/files/file_workflows.js"), "\n",
+        include_str!("globals/orchestration/context_evidence.js"), "\n",
+        include_str!("globals/orchestration/commands/command_workflows.js"), "\n",
+        include_str!("globals/orchestration/engineering_diff.js"), "\n",
+        include_str!("globals/orchestration/diagnostic_inputs.js"), "\n",
+        include_str!("globals/orchestration/evidence_values.js"), "\n",
         "})",
     ),
     "orchestration helpers",
@@ -176,11 +178,11 @@ pub(super) fn install_globals<'s>(
     let generated_image = helper_function(scope, "generatedImage", generated_image_callback)?;
     let store = helper_function(scope, "store", store_callback)?;
     let load = helper_function(scope, "load", load_callback)?;
-    let list_keys = helper_function(scope, "listKeys", super::callbacks::list_keys_callback)?;
+    let list_keys = helper_function(scope, "listKeys", super::storage_callbacks::list_keys_callback)?;
     let delete_stored = helper_function(
         scope,
         "deleteStored",
-        super::callbacks::delete_stored_callback,
+        super::storage_callbacks::delete_stored_callback,
     )?;
     let notify = helper_function(scope, "notify", notify_callback)?;
     let yield_control = helper_function(scope, "yield_control", yield_control_callback)?;
@@ -242,7 +244,7 @@ pub(super) fn install_globals<'s>(
     )?;
     set_global(scope, global, "__codex_monotonic_now", monotonic_now.into())?;
     let observe_graph = helper_function(scope, "__codex_graph_observation",
-        super::callbacks::graph_observation_callback)?;
+        super::observation_callbacks::graph_observation_callback)?;
     set_global(scope, global, "__codex_graph_observation", observe_graph.into())?;
     let is_proxy = helper_function(
         scope,
@@ -255,7 +257,7 @@ pub(super) fn install_globals<'s>(
     prepared.text_encoding.run(scope)
         .ok_or_else(|| "failed to install text encoding helpers".to_string())?;
     let observe_aggregate = helper_function(scope, "__codex_aggregate_observation",
-        super::callbacks::aggregate_observation_callback)?;
+        super::observation_callbacks::aggregate_observation_callback)?;
     set_global(scope, global, "__codex_aggregate_observation", observe_aggregate.into())?;
     prepared.aggregates.run(scope)
         .ok_or_else(|| "failed to install promise aggregate provenance".to_string())?;
@@ -278,8 +280,8 @@ pub(super) fn install_globals<'s>(
     let callback_capacity = helper_function(scope, "canAdmitCallback",
         super::callbacks::callback_capacity_available)?;
     let expired_search_keys = helper_function(scope, "expiredSearchKeys",
-        super::callbacks::expired_search_keys_callback)?;
-    let snapshot_bytes = helper_function(scope, "snapshotBytes", super::callbacks::snapshot_bytes)?;
+        super::storage_callbacks::expired_search_keys_callback)?;
+    let snapshot_bytes = helper_function(scope, "snapshotBytes", super::storage_callbacks::snapshot_bytes)?;
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
         callback_capacity.into(), expired_search_keys.into(),

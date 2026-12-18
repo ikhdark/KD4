@@ -6,24 +6,188 @@ use codex_code_mode::CellId;
 use codex_code_mode::RuntimeResponse;
 use codex_tools::ToolName;
 use serde_json::Value as JsonValue;
-use sha2::Digest;
-use sha2::Sha256;
 
 use crate::session::turn_context::TurnContext;
+use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolPayload;
 
 use super::CodeModeService;
 use super::command_control::cancellation_confirmed;
-use super::delivery_recovery::DeliveryArtifactCoverage;
 use super::delivery_recovery::delivery_recovery_refusal;
-use super::delivery_recovery::recoverable_command_log_byte_omissions;
-use super::execute_handler;
+
+mod evidence;
+
+pub(super) struct ValidatedDelivery {
+    pub(super) text: String,
+    pub(super) text_tokens: usize,
+}
+
+fn direct_delivery_text(
+    response: &codex_code_mode::RuntimeResponse,
+    limit: usize,
+) -> Result<ValidatedDelivery, serde_json::Value> {
+    use codex_code_mode::FunctionCallOutputContentItem;
+    let codex_code_mode::RuntimeResponse::Result {
+        content_items,
+        error_text: None,
+        output_loss: None,
+        ..
+    } = response
+    else {
+        let category = match response {
+            codex_code_mode::RuntimeResponse::Result {
+                error_text: Some(_),
+                ..
+            } => "runtime_error",
+            codex_code_mode::RuntimeResponse::Result {
+                output_loss: Some(_),
+                ..
+            } => "output_loss",
+            codex_code_mode::RuntimeResponse::Terminated { .. } => "terminated",
+            _ => "cell_running",
+        };
+        return Err(serde_json::json!({"category":category}));
+    };
+    let mut parts = Vec::with_capacity(content_items.len());
+    let mut text_parts = Vec::new();
+    for item in content_items {
+        match item {
+            FunctionCallOutputContentItem::InputText { text }
+            | FunctionCallOutputContentItem::AttributedText { text, .. } => {
+                text_parts.push(text.as_str());
+                parts.push(text.clone());
+            }
+            FunctionCallOutputContentItem::InputImage { image_url, .. } => {
+                // Use the already-produced media; never fetch or re-encode it.
+                // Reject Markdown delimiters/control characters rather than
+                // allowing a media URL to introduce additional response text.
+                let supported = image_url.split_once(':').is_some_and(|(scheme, rest)| {
+                    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+                        && rest.starts_with("//"))
+                        || (scheme.eq_ignore_ascii_case("data")
+                            && rest
+                                .get(..6)
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/")))
+                }) || std::path::Path::new(image_url).is_absolute();
+                if image_url
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '<' | '>'))
+                    || !supported
+                {
+                    return Err(serde_json::json!({"category":"unsupported_media"}));
+                }
+                parts.push(format!("![image](<{image_url}>)"));
+            }
+        }
+    }
+    let message = parts.join("\n");
+    if message.trim().is_empty() {
+        return Err(serde_json::json!({"category":"empty_output"}));
+    }
+    // Native media already crossed runtime byte admission. Charge only its
+    // accompanying text, never base64 image bytes as model text tokens.
+    let text_tokens = codex_utils_output_truncation::model_token_count(&text_parts.join("\n"));
+    if text_tokens > limit {
+        return Err(serde_json::json!({"category":"output_budget", "limit":limit}));
+    }
+    Ok(ValidatedDelivery {
+        text: message,
+        text_tokens,
+    })
+}
+
+fn schema_validated_delivery(
+    response: &codex_code_mode::RuntimeResponse,
+    limit: usize,
+    schema: Option<&crate::session::turn_context::PreparedOutputSchema>,
+) -> Result<ValidatedDelivery, serde_json::Value> {
+    let delivery = direct_delivery_text(response, limit)?;
+    if let Some(schema) = schema {
+        schema.validate_text(Some(&delivery.text))?;
+    }
+    Ok(delivery)
+}
+
+pub(super) fn attach_delivery_decision(
+    output: &mut FunctionToolOutput,
+    decision: Result<Option<ValidatedDelivery>, serde_json::Value>,
+) {
+    let refusal = match decision {
+        Ok(None) => return,
+        Err(refusal) => refusal,
+        Ok(Some(delivery)) => {
+            if output.success != Some(true) {
+                serde_json::json!({"category":"failed_output"})
+            } else if output
+                .essential_inline
+                .contains_key(super::VISIBLE_OUTPUT_TRUNCATED_KEY)
+            {
+                serde_json::json!({"category":"output_truncated"})
+            } else if let Some(signal) = output
+                .sampling_request_signal
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                // Unlike a sealed-receipt handoff, this answer passed the cell owner's
+                // command and artifact settlement checks.
+                signal.insert("explicit_completion_delivery_verified".into(), true.into());
+                signal.insert("explicit_completion_message".into(), delivery.text.into());
+                signal.insert("explicit_completion_text_tokens".into(), delivery.text_tokens.into());
+                return;
+            } else {
+                serde_json::json!({"category":"completion_signal_unavailable"})
+            }
+        }
+    };
+    output
+        .essential_inline
+        .insert("delivery_refused".into(), refusal.clone());
+    let item = codex_protocol::models::FunctionCallOutputContentItem::InputText {
+        text: serde_json::json!({"delivery_refused":refusal}).to_string(),
+    };
+    output.body.push(item.clone());
+    if let Some(canonical) = &mut output.canonical_body {
+        canonical.push(item);
+    }
+}
+
+/// A cell that sealed the worker's typed receipt has produced the hand-off.
+/// Offer it as that turn's result so the settled cell ends the turn; the same
+/// completion proof as an explicit delivery still decides whether it is used,
+/// and a refused offer leaves the ordinary tool-free final generation.
+pub(super) fn attach_sealed_receipt_handoff(
+    output: &mut FunctionToolOutput,
+    turn: &crate::session::turn_context::TurnContext,
+) {
+    if output.success != Some(true) {
+        return;
+    }
+    let Some(sealed) = turn
+        .extension_data
+        .get::<crate::agent::task_coordinator::AuthoredReceiptSealed>()
+    else {
+        return;
+    };
+    let Some(signal) = output
+        .sampling_request_signal
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if signal.contains_key("explicit_completion_message") {
+        return;
+    }
+    let text_tokens = codex_utils_output_truncation::model_token_count(&sealed.handoff);
+    signal.insert("explicit_completion_message".into(), sealed.handoff.clone().into());
+    signal.insert("explicit_completion_text_tokens".into(), text_tokens.into());
+}
 
 /// A finished answer whose delivery waited only on evidence recovery. Once the
 /// evidence is recovered, a deliver cell that prints nothing delivers it
 /// unchanged, so the model does not compose the same answer twice.
 pub(super) struct RetainedDeliveryAnswer {
-    delivery: execute_handler::ValidatedDelivery,
+    delivery: ValidatedDelivery,
     schema: Option<Arc<crate::session::turn_context::PreparedOutputSchema>>,
     input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
 }
@@ -146,7 +310,7 @@ impl CodeModeService {
         turn: &TurnContext,
         response: &RuntimeResponse,
         command_states: &[JsonValue],
-    ) -> Result<Option<execute_handler::ValidatedDelivery>, JsonValue> {
+    ) -> Result<Option<ValidatedDelivery>, JsonValue> {
         let mut admission = self
             .packet_admission
             .lock()
@@ -231,7 +395,7 @@ impl CodeModeService {
         // validator. Recheck the live turn state under the admission lock
         // before using that result or saving it for a later empty retry.
         let delivery = command_refusal.is_none().then(|| {
-            execute_handler::schema_validated_delivery(response, limit, intent.schema.as_deref())
+            schema_validated_delivery(response, limit, intent.schema.as_deref())
         });
         let mut admission = self
             .packet_admission
@@ -339,227 +503,6 @@ impl CodeModeService {
                 "required_tokens":required_tokens, "retained_answer":"kept"}));
         }
         Ok(retained_answers.remove(&turn.sub_id).map(|retained| retained.delivery))
-    }
-
-    pub(super) fn record_delivery_evidence(
-        &self,
-        cell_id: &CellId,
-        tool_name: &ToolName,
-        (artifact_required, artifact): (bool, Option<(String, String, u64)>),
-        signal: Option<&JsonValue>,
-        value: &JsonValue,
-        recovery_only: bool,
-    ) -> Option<JsonValue> {
-        // Parse and hash before taking the admission guard: a result can be
-        // several MiB, and every packet transition in the session waits on it.
-        let exact = match (artifact_required, artifact.as_ref()) {
-            (true, Some((_, sha256, _))) => {
-                let text = value.as_str().or_else(|| value["output"].as_str());
-                text.is_some_and(|text| hex::encode(Sha256::digest(text.as_bytes())) == *sha256)
-                    || {
-                        let parsed =
-                            text.and_then(|text| serde_json::from_str::<JsonValue>(text).ok());
-                        codex_tools::CanonicalToolResult::json(
-                            parsed.as_ref().unwrap_or(value).clone(),
-                        )
-                        .sha256
-                            == *sha256
-                    }
-            }
-            _ => false,
-        };
-        let mut admission = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let metrics = admission.metrics_mut(cell_id.as_str())?;
-        // An originating producer obligation is explicitly full coverage.
-        // Only the bounded selector branch below records selector-scoped debt.
-        let originating_artifact_id = if artifact_required && !recovery_only {
-            if let Some((id, sha256, bytes)) = artifact {
-                let coverage = metrics
-                    .delivery_recovery
-                    .entry(id.clone())
-                    .or_insert_with(|| DeliveryArtifactCoverage {
-                        sha256: sha256.clone(),
-                        bytes,
-                        ranges: Vec::new(),
-                        required_ranges: Vec::new(),
-                    });
-                if coverage.sha256 == sha256 && coverage.bytes == bytes {
-                    coverage.required_ranges.clear();
-                    if exact {
-                        coverage.cover([(0, bytes)]);
-                    }
-                    Some(id)
-                } else {
-                    metrics.delivery_blocked = true;
-                    None
-                }
-            } else {
-                // Without authenticated identity, a later arbitrary read cannot
-                // prove this missing canonical output was recovered.
-                metrics.delivery_blocked = true;
-                None
-            }
-        } else {
-            None
-        };
-        if !recovery_only && value["complete"] == false
-            && let (Some(id), Some(sha256), Some(bytes), Some(results)) = (
-                value["artifact_id"].as_str(),
-                value["canonical_sha256"].as_str(),
-                value["canonical_bytes"].as_u64(),
-                value["results"].as_array(),
-            )
-        {
-            let range = |result: &JsonValue| {
-                let start = result["canonical_range"]["start"].as_u64()?;
-                let end = result["canonical_range"]["end"].as_u64()?;
-                (start <= end && end <= bytes).then_some((start, end))
-            };
-            // A selector error makes the whole read incomplete without hiding
-            // the selections that were delivered. Only unfinished results owe
-            // recovery; finished ones already delivered their exact ranges.
-            let omissions = (tool_name == &ToolName::plain("read_tool_output"))
-                .then(|| recoverable_command_log_byte_omissions(value))
-                .flatten();
-            let omission_bounds_known = omissions.is_some();
-            let mut required_ranges = omissions.unwrap_or_default();
-            let mut delivered_ranges = Vec::new();
-            let mut unauthenticated = false;
-            for result in results {
-                match (result["complete"] == true, range(result)) {
-                    (true, delivered) => delivered_ranges.extend(delivered),
-                    (false, Some((start, end)))
-                        if tool_name == &ToolName::plain("read_tool_output")
-                            && value["historical_authenticity"] == "unverified"
-                            && value["retained_artifact_complete"] == true
-                            && result["status"] == "ok"
-                            && result["selector"]["kind"] == "bytes"
-                            && result["selector"]["start"].as_u64() == Some(start)
-                            && result["continuation"]["kind"] == "bytes"
-                            && result["continuation"]["start"].as_u64() == Some(end)
-                            && result["exact_bytes"].as_u64() == Some(end - start)
-                            && (result["text"].is_string() || result["data_base64"].is_string())
-                            && let Some(limit) = result["selector"]["end"].as_u64()
-                            && end < limit && limit <= bytes
-                            && result["continuation"]["end"].as_u64() == Some(limit) =>
-                    {
-                        // A native command-log page names the delivered prefix,
-                        // not the debt, in canonical_range. Owe the full window
-                        // and credit only the prefix present in this receipt.
-                        required_ranges.push((start, limit));
-                        delivered_ranges.push((start, end));
-                    }
-                    (false, Some(required)) => required_ranges.push(required),
-                    (false, None)
-                        if omission_bounds_known && result["status"] == "aggregate_omitted" => {
-                        // The native continuation named the whole omitted window above.
-                    }
-                    (false, None) => unauthenticated = true,
-                }
-            }
-            if unauthenticated {
-                // A cursor without authenticated ranges is not proof of exact
-                // coverage. Do not make an incomplete search deliverable.
-                metrics.delivery_blocked = true;
-            } else if !required_ranges.is_empty() {
-                let coverage = match metrics.delivery_recovery.entry(id.to_string()) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let mut coverage = DeliveryArtifactCoverage {
-                            sha256: sha256.to_string(),
-                            bytes,
-                            ..Default::default()
-                        };
-                        coverage.add_required_ranges(required_ranges);
-                        entry.insert(coverage)
-                    }
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        let coverage = entry.into_mut();
-                        if coverage.sha256 != sha256 || coverage.bytes != bytes {
-                            // Never merge selections from inconsistent coordinate spaces.
-                            metrics.delivery_blocked = true;
-                        } else if !coverage.required_ranges.is_empty() {
-                            coverage.add_required_ranges(required_ranges);
-                        }
-                        coverage
-                    }
-                };
-                if coverage.sha256 == sha256 && coverage.bytes == bytes {
-                    coverage.cover(delivered_ranges);
-                }
-            }
-        }
-        if let Some(evidence) = signal.and_then(|signal| signal.get("semantic_evidence"))
-            && evidence["source"] == "artifact"
-            && let Some(id) = evidence["scope"].as_str()
-            && let Some(coverage) = metrics.delivery_recovery.get_mut(id)
-        {
-            coverage.observe(evidence);
-        }
-        // Reuse the scoped missing-range planner after crediting exact bytes.
-        // Even a whole-artifact obligation only needs its remaining gaps.
-        let recovery = originating_artifact_id.and_then(|id| {
-            let coverage = metrics.delivery_recovery.get(&id)?;
-            let refusal = delivery_recovery_refusal(std::iter::once((&id, coverage)));
-            refusal["recovery"].as_array()?.first().cloned()
-        });
-        // Keep only unresolved ownership. Exact data and resolved recovery stay
-        // in the existing evidence/history owners, not a growing cell ledger.
-        metrics
-            .delivery_recovery
-            .retain(|_, coverage| !coverage.recovered());
-        if let Some(evidence) = signal.and_then(|signal| signal.get("semantic_evidence"))
-            && evidence["source"] == "artifact"
-            && let Some(id) = evidence["scope"].as_str()
-        {
-            // Authenticated recovery is turn evidence, not a property of the
-            // cell that happened to perform the read. Reconcile live siblings
-            // under the same owner/lock as closed obligations.
-            let turn_id = admission
-                .metrics(cell_id.as_str())
-                .and_then(|cell| cell.turn_id.clone());
-            if let Some(turn_id) = turn_id {
-                for cell in admission
-                    .cells
-                    .values_mut()
-                    .filter(|cell| cell.turn_id.as_ref() == Some(&turn_id))
-                {
-                    if let Some(required) = cell.delivery_recovery.get_mut(id) {
-                        required.observe(evidence);
-                        if required.recovered() {
-                            cell.delivery_recovery.remove(id);
-                        }
-                    }
-                }
-                for cell in admission
-                    .terminal_cells
-                    .values_mut()
-                    .filter(|cell| cell.turn_id.as_ref() == Some(&turn_id))
-                {
-                    if let Some(required) = cell.delivery_recovery.get_mut(id) {
-                        required.observe(evidence);
-                        if required.recovered() {
-                            cell.delivery_recovery.remove(id);
-                        }
-                    }
-                }
-            }
-            admission.closed_recovery.retain(|_, cells| {
-                cells.retain_mut(|coverage| {
-                    if let Some(required) = coverage.get_mut(id) {
-                        required.observe(evidence);
-                        if required.recovered() {
-                            coverage.remove(id);
-                        }
-                    }
-                    !coverage.is_empty()
-                });
-                !cells.is_empty()
-            });
-        }
-        recovery
     }
 }
 

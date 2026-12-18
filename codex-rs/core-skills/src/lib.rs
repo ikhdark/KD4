@@ -8,6 +8,7 @@ pub mod render;
 mod root_loader;
 pub mod service;
 pub mod system;
+mod tool_mentions;
 
 pub(crate) use invocation_utils::build_implicit_skill_path_indexes;
 pub use invocation_utils::detect_implicit_skill_invocation_for_command;

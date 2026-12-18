@@ -1,0 +1,281 @@
+//! Reclaim consumed outputs under measured or projected context pressure.
+
+use codex_protocol::config_types::AutoCompactTokenLimitScope;
+use codex_protocol::models::ResponseItem;
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+use tracing::warn;
+
+use crate::session::context_window;
+use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
+
+use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
+use super::ProjectedPromptPressure;
+use super::RetirementAttemptObservation;
+
+/// Routine soft-limit retirement must reclaim at least this share of the band
+/// between the automatic-compaction limit and its two-thirds target (a
+/// twenty-fourth of the limit). In recorded sessions every smaller relief was
+/// back at the limit within sixteen requests, usually two, each re-read up to
+/// the whole history uncached, and the summary followed regardless.
+const ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR: i64 = 8;
+
+/// Retires consumed tool results to their recovery pins; read_tool_output
+/// still recovers their exact bytes. Returns true when that alone brings the
+/// context under both its automatic-compaction and physical window limits,
+/// so the LLM summary is unnecessary. An insufficient candidate, including
+/// routine soft relief below `ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR`'s
+/// floor, is left for remote compaction; if new history arrives during
+/// publication, valid pins remain and compaction follows.
+///
+/// `projected_pressure` is the next prompt's absolute projection when the
+/// caller triggered on it instead of on live usage. Retirement must clear the
+/// same pressure its caller measured: a pre-turn caller that triggered on the
+/// projected prompt would otherwise discount only live usage, report that the
+/// prompt fits, and send an overflowing request whose retry is a hard planning
+/// failure.
+pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
+    sess: &Session,
+    turn_context: &TurnContext,
+    kept_generations: usize,
+    projected_pressure: Option<ProjectedPromptPressure>,
+    cancellation_token: &CancellationToken,
+) -> bool {
+    if cancellation_token.is_cancelled() {
+        return false;
+    }
+    let mut observation = RetirementAttemptObservation::new(
+        sess,
+        turn_context,
+        "context_limit",
+        projected_pressure.is_some(),
+        kept_generations,
+    );
+    let status = match projected_pressure {
+        Some(pressure) => {
+            context_window::projected_context_window_token_status(
+                sess,
+                turn_context,
+                pressure.total_tokens,
+                pressure.auto_compact_scope_tokens,
+            )
+            .await
+        }
+        None => context_window::context_window_token_status(sess, turn_context).await,
+    };
+    let pressure_tokens = projected_pressure.map_or(status.active_context_tokens, |pressure| {
+        pressure.total_tokens
+    });
+    observation.observe_status(&status, pressure_tokens);
+    let Some(limit) = status.auto_compact_scope_limit.filter(|limit| *limit > 0) else {
+        observation.outcome = "no_limit";
+        return false;
+    };
+    // Aim well below the soft limit, but also select enough to put the same
+    // live or projected total strictly below the physical window.
+    let target = limit.saturating_mul(2) / 3;
+    let soft_reclaim = u64::try_from(status.auto_compact_scope_tokens.saturating_sub(target))
+        .unwrap_or(0);
+    let hard_reclaim = status
+        .full_context_window_limit
+        .filter(|full| pressure_tokens >= *full)
+        .map_or(0, |full| pressure_tokens.abs_diff(full).saturating_add(1));
+    let excess = soft_reclaim.max(hard_reclaim);
+    if excess == 0 {
+        observation.outcome = "below_target";
+        return false;
+    }
+    // Pins rewrite the prompt behind the provider's cached prefix, so the next
+    // request re-reads the remaining history uncached. Routine soft relief
+    // that only dips under the limit returns to it within a few requests and
+    // repeats that rewrite until the summary runs anyway. Physical-window
+    // relief and recovery after a failed summary keep any fitting reclaim.
+    let minimum_reclaim = if hard_reclaim == 0 && kept_generations == CONTEXT_PRESSURE_KEPT_GENERATIONS {
+        limit.saturating_sub(target) / ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR
+    } else {
+        0
+    };
+    let candidate = sess.clone_history().await;
+    let (mut call_ids, selection_saved, decisions) =
+        candidate.pressure_retirement_decision(kept_generations, excess);
+    observation.output_decisions = decisions;
+    observation.selected_outputs = call_ids.len();
+    if call_ids.is_empty() {
+        observation.outcome = "no_eligible_outputs";
+        return false;
+    }
+    observation.supporting_state = serde_json::json!({"target_tokens":target, "excess_tokens":excess});
+    let checkpoint_for = |ids: &[String], obs: &RetirementAttemptObservation<'_>| {
+        crate::tool_history::pressure_retirement_checkpoint(
+            ids,
+            crate::tool_history::PressureRetirementTrigger::ContextLimit,
+            candidate.reasoning_retirement_evidence(obs.checkpoint_evidence()),
+        )
+    };
+    let mut checkpoint = checkpoint_for(&call_ids, &observation);
+    let modalities = &turn_context.model_info.input_modalities;
+    let instructions = turn_context.base_instructions.as_ref();
+    let Some(before) = candidate.estimate_token_count(modalities, instructions) else {
+        observation.outcome = "estimate_unavailable";
+        return false;
+    };
+    let prepare = |checkpoint: &ResponseItem| {
+        let mut rewritten = candidate.clone();
+        rewritten.record_items(
+            std::iter::once(checkpoint),
+            turn_context.model_info.truncation_policy.into(),
+        );
+        let tokens = rewritten.estimate_token_count(modalities, instructions)?;
+        Some((rewritten, tokens))
+    };
+    let Some((baseline_rewrite, after)) = prepare(&checkpoint) else {
+        observation.outcome = "estimate_unavailable";
+        return false;
+    };
+    // Score the actual pin-and-checkpoint projection with the existing
+    // calibrated estimator and both of the triggering pressure limits.
+    let calibrated_before = sess.calibrated_prompt_tokens(turn_context, before).await;
+    let mut saved = calibrated_before
+        .saturating_sub(sess.calibrated_prompt_tokens(turn_context, after).await);
+    observation.estimate_available = true;
+    observation.estimated_saved_tokens = saved;
+    let fits = |saved: i64| {
+        saved > 0 && saved >= minimum_reclaim
+            && status.auto_compact_scope_tokens.saturating_sub(saved) < limit
+            && status.full_context_window_limit
+                .is_none_or(|full| pressure_tokens.saturating_sub(saved) < full)
+    };
+    if !fits(saved) {
+        // Published checkpoints keep their existing evidence; only a refused
+        // attempt records the floor it was measured against.
+        if minimum_reclaim > 0 {
+            observation.supporting_state["minimum_reclaim_tokens"] = minimum_reclaim.into();
+        }
+        observation.outcome = "insufficient_reclaim";
+        return false;
+    }
+    // A fitting physical-window batch may also have a later cut. Preserve
+    // its full reclaim, including overshoot, before comparing the prefix.
+    // Pending inputs are replanned after relief; never relax their admission.
+    let hard_limit = hard_reclaim > 0;
+    let trial_target = if hard_limit { excess.max(selection_saved) } else { excess };
+    let required_saving = if hard_limit { saved } else { saved.min(soft_reclaim as i64) };
+    let scope_has_baseline = match turn_context.config.model_auto_compact_token_limit_scope {
+        AutoCompactTokenLimitScope::Total => true,
+        AutoCompactTokenLimitScope::BodyAfterPrefix => {
+            status.auto_compact_window_prefill_tokens.is_some()
+        }
+    };
+    if (projected_pressure.is_none() || hard_limit)
+        && kept_generations == CONTEXT_PRESSURE_KEPT_GENERATIONS
+        && scope_has_baseline
+        && !cancellation_token.is_cancelled()
+    {
+        let (ids, estimate, decisions) = candidate.pressure_retirement_later_cut(
+            kept_generations, trial_target, &call_ids[0], call_ids.len(),
+        );
+        if !ids.is_empty() && ids.len() <= call_ids.len() && estimate >= trial_target {
+            let baseline_decisions = std::mem::replace(&mut observation.output_decisions, decisions);
+            observation.selected_outputs = ids.len();
+            let trial = checkpoint_for(&ids, &observation);
+            let mut preferred = false;
+            if let Some((rewritten, after_trial)) = prepare(&trial) {
+                let trial_saved = calibrated_before.saturating_sub(
+                    sess.calibrated_prompt_tokens(turn_context, after_trial).await,
+                );
+                // A later item boundary alone says nothing about the cost of
+                // the remaining suffix. Keep the target headroom (or the
+                // baseline's reclaim if already below target) as well.
+                if fits(trial_saved) && trial_saved >= required_saving {
+                    let (baseline_prefix, _, baseline_suffix) =
+                        candidate.retirement_sampling_rewrite(&baseline_rewrite, modalities);
+                    let (trial_prefix, _, trial_suffix) =
+                        candidate.retirement_sampling_rewrite(&rewritten, modalities);
+                    if trial_prefix > baseline_prefix && trial_suffix < baseline_suffix {
+                        observation.supporting_state["later_cut"] = serde_json::json!({
+                            "baseline_shared_prefix_items": baseline_prefix,
+                            "shared_prefix_items": trial_prefix,
+                            "baseline_rewritten_tokens_estimate": baseline_suffix,
+                            "rewritten_tokens_estimate": trial_suffix,
+                        });
+                        // The persisted evidence adds to the prompt too. Qualify
+                        // the exact checkpoint or leave the already-fitting baseline.
+                        let final_checkpoint = checkpoint_for(&ids, &observation);
+                        if let Some((_, final_after)) = prepare(&final_checkpoint) {
+                            let final_saved = calibrated_before.saturating_sub(
+                                sess.calibrated_prompt_tokens(turn_context, final_after).await,
+                            );
+                            if fits(final_saved) && final_saved >= required_saving {
+                                call_ids = ids;
+                                saved = final_saved;
+                                observation.estimated_saved_tokens = saved;
+                                checkpoint = final_checkpoint;
+                                preferred = true;
+                            }
+                        }
+                        if !preferred {
+                            observation.supporting_state.as_object_mut()
+                                .unwrap_or_else(|| unreachable!("retirement supporting state is an object"))
+                                .remove("later_cut");
+                        }
+                    }
+                }
+            }
+            if !preferred {
+                observation.output_decisions = baseline_decisions;
+                observation.selected_outputs = call_ids.len();
+            }
+        }
+    }
+    drop(baseline_rewrite);
+    match sess.record_retirement_checkpoint(
+        turn_context, checkpoint, candidate, saved, cancellation_token,
+    ).await {
+        Ok(true) => {}
+        Ok(false) => {
+            observation.outcome = "cancelled_or_stale";
+            return false;
+        }
+        Err(error) => {
+            warn!(target: "codex_core::session::turn", %error, "context-pressure retirement was not recorded; compacting instead");
+            observation.outcome = "publication_failed";
+            return false;
+        }
+    }
+    observation.published = true;
+    sess.send_token_count_event(turn_context).await;
+    // Publication can admit new history while persistence is awaited. Do not
+    // spend the caller's one relief opportunity on an overflowing committed
+    // projection. The existing compactor can use these exact pins as-is.
+    let Some(committed) = sess
+        .clone_history()
+        .await
+        .estimate_token_count(&turn_context.model_info.input_modalities, turn_context.base_instructions.as_ref())
+    else {
+        observation.outcome = "committed_estimate_unavailable";
+        return false;
+    };
+    let committed_saved = sess
+        .calibrated_prompt_tokens(turn_context, before)
+        .await
+        .saturating_sub(sess.calibrated_prompt_tokens(turn_context, committed).await);
+    if status
+        .auto_compact_scope_tokens
+        .saturating_sub(committed_saved)
+        >= limit
+        || status
+            .full_context_window_limit
+            .is_some_and(|full| pressure_tokens.saturating_sub(committed_saved) >= full)
+    {
+        observation.outcome = "committed_pressure_exceeded";
+        return false;
+    }
+    info!(target: "codex_core::session::turn",
+        retired_outputs = call_ids.len(),
+        estimated_saved_tokens = saved,
+        "retired consumed tool outputs instead of compacting"
+    );
+    observation.outcome = "retired";
+    true
+}

@@ -3,6 +3,7 @@
 
 use super::Client;
 use super::RequestError;
+use crate::TokenUsageProfile;
 use crate::TokenUsageProfileStats;
 use http::Method;
 use serde::Deserialize;
@@ -58,6 +59,14 @@ pub enum ProfileInvocationKind {
 }
 
 impl Client {
+    pub async fn get_token_usage_profile(&self) -> anyhow::Result<TokenUsageProfile> {
+        let url = self.route_url("profiles/me")?;
+        let url = url.as_str();
+        let req = self.request(Method::GET, url).headers(self.headers()?);
+        let (body, ct) = self.exec_request(req, "GET", url).await?;
+        self.decode_json(url, &ct, &body)
+    }
+
     /// Read the full profile using the same route as account token usage.
     pub async fn get_account_profile(&self) -> Result<AccountProfile, RequestError> {
         let url = self.route_url("profiles/me")?;

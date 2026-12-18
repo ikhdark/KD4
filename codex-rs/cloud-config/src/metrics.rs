@@ -1,8 +1,27 @@
 use codex_config::CloudConfigBundle;
+use codex_config::CloudConfigBundleLoadError;
+use codex_config::CloudConfigBundleLoadErrorCode;
 
 const CLOUD_CONFIG_BUNDLE_FETCH_ATTEMPT_METRIC: &str = "codex.cloud_config_bundle.fetch_attempt";
 const CLOUD_CONFIG_BUNDLE_FETCH_FINAL_METRIC: &str = "codex.cloud_config_bundle.fetch_final";
 const CLOUD_CONFIG_BUNDLE_LOAD_METRIC: &str = "codex.cloud_config_bundle.load";
+
+#[derive(Default)]
+pub(crate) struct FetchProgress {
+    attempt: usize,
+    request_count: usize,
+    pub(crate) last_status_code: Option<u16>,
+    pub(crate) phase: &'static str,
+    pub(crate) failure_reason: &'static str,
+}
+
+impl FetchProgress {
+    pub(crate) fn request_started(&mut self, attempt: usize) {
+        self.attempt = attempt;
+        self.request_count += 1;
+        self.phase = "request";
+    }
+}
 
 pub(crate) fn emit_fetch_attempt_metric(
     trigger: &str,
@@ -23,13 +42,24 @@ pub(crate) fn emit_fetch_attempt_metric(
 
 pub(crate) fn emit_fetch_final_metric(
     trigger: &str,
-    outcome: &str,
-    reason: &str,
-    (attempt_count, request_count): (usize, usize),
-    phase: &str,
-    status_code: Option<u16>,
-    bundle: Option<&CloudConfigBundle>,
+    progress: &FetchProgress,
+    load_result: &Result<Option<CloudConfigBundle>, CloudConfigBundleLoadError>,
 ) {
+    if progress.request_count == 0 {
+        return;
+    }
+    let (outcome, reason, bundle) = match load_result {
+        Ok(bundle) => ("success", "none", bundle.as_ref()),
+        Err(err) => (
+            "error",
+            if err.code() == CloudConfigBundleLoadErrorCode::Timeout {
+                "timeout"
+            } else {
+                progress.failure_reason
+            },
+            None,
+        ),
+    };
     emit_metric(
         CLOUD_CONFIG_BUNDLE_FETCH_FINAL_METRIC,
         || vec![
@@ -37,10 +67,10 @@ pub(crate) fn emit_fetch_final_metric(
             ("outcome", outcome.to_string()),
             ("reason", reason.to_string()),
             // Preserve the legacy budget ordinal; recovery can replay it.
-            ("attempt_count", attempt_count.to_string()),
-            ("request_count", request_count.to_string()),
-            ("phase", phase.to_string()),
-            ("status_code", status_code_tag(status_code)),
+            ("attempt_count", progress.attempt.to_string()),
+            ("request_count", progress.request_count.to_string()),
+            ("phase", progress.phase.to_string()),
+            ("status_code", status_code_tag(progress.last_status_code)),
             ("bundle_shape", bundle_shape_tag(bundle)),
         ],
     );

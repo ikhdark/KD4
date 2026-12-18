@@ -10,8 +10,7 @@ use crate::PluginCapabilitySummary;
 use crate::PluginHookSource;
 use crate::app_connector_ids_from_declarations;
 use crate::manifest::PluginToolExposure;
-
-const MAX_CAPABILITY_SUMMARY_DESCRIPTION_LEN: usize = 1024;
+use crate::prompt_safe_plugin_description;
 
 /// A plugin that was loaded from disk, including merged MCP server definitions.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,33 +68,6 @@ fn plugin_capability_summary_from_loaded<M>(
         || !summary.mcp_server_names.is_empty()
         || !summary.app_connector_ids.is_empty())
     .then_some(summary)
-}
-
-/// Normalizes plugin descriptions for inclusion in model-facing capability summaries.
-pub fn prompt_safe_plugin_description(description: Option<&str>) -> Option<String> {
-    let mut normalized = String::new();
-    let mut length = 0;
-    let mut pending_space = false;
-    for ch in description?.chars() {
-        if ch.is_whitespace() {
-            pending_space = !normalized.is_empty();
-            continue;
-        }
-        if pending_space {
-            normalized.push(' ');
-            length += 1;
-            if length == MAX_CAPABILITY_SUMMARY_DESCRIPTION_LEN {
-                break;
-            }
-            pending_space = false;
-        }
-        normalized.push(ch);
-        length += 1;
-        if length == MAX_CAPABILITY_SUMMARY_DESCRIPTION_LEN {
-            break;
-        }
-    }
-    (!normalized.is_empty()).then_some(normalized)
 }
 
 /// Runtime view of loaded plugins and their derived capability summaries.

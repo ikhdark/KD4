@@ -9,10 +9,8 @@ use std::time::Duration;
 
 use codex_http_client::RouteAwareClientPool;
 
-use super::manager::CLIENT_ID;
-use super::manager::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
-use super::manager::REVOKE_TOKEN_URL;
-use super::manager::REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR;
+use super::CLIENT_ID;
+use super::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
 use super::storage::AuthDotJson;
 use super::util::try_parse_error_message;
 use crate::auth_body::BoundedAuthBodyError;
@@ -22,6 +20,8 @@ use crate::default_client::AuthRequestDeadline;
 use crate::default_client::create_default_auth_client;
 use crate::outbound_proxy::AuthRouteConfig;
 
+const REVOKE_TOKEN_URL: &str = "https://auth.openai.com/oauth/revoke";
+pub const REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR: &str = "CODEX_REVOKE_TOKEN_URL_OVERRIDE";
 const REVOKE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

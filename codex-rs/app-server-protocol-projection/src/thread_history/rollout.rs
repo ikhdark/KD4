@@ -1,0 +1,157 @@
+use super::ItemLocation;
+use super::ThreadHistoryBuilder;
+use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_types::Turn;
+use codex_app_server_protocol_types::TurnItemsView;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::RolloutItem;
+use std::collections::HashMap;
+
+/// Convert persisted [`RolloutItem`] entries into a sequence of [`Turn`] values.
+pub fn build_turns_from_rollout_items(items: &[RolloutItem]) -> Vec<Turn> {
+    build_turns_from_rollout_items_with_items_view(items, TurnItemsView::Full)
+}
+
+/// Replay the same structural history while omitting tool payloads that this view cannot return.
+/// Item slots remain present until replay finishes: rollback and late scoped
+/// updates depend on their identities and positions.
+pub fn build_turns_from_rollout_items_with_items_view<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+    items_view: TurnItemsView,
+) -> Vec<Turn> {
+    build_turns_from_rollout_items_with_observer(items, items_view, |_, _, _| {})
+}
+
+/// Observe the structural replay before and after each item, while its exact
+/// rollback ownership and turn positions are still available.
+pub fn build_turns_from_rollout_items_with_observer<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+    items_view: TurnItemsView,
+    observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
+) -> Vec<Turn> {
+    build_rollout_turn_window(items, items_view, observe, |length| 0..length).0
+}
+
+/// Select the initial page before hydrating retained item payloads.
+pub fn build_first_turns_page_from_rollout_items<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+    items_view: TurnItemsView,
+    limit: usize,
+    descending: bool,
+) -> (Vec<Turn>, bool) {
+    let window = |length: usize| {
+        if descending {
+            length.saturating_sub(limit)..length
+        } else {
+            0..length.min(limit)
+        }
+    };
+    let (mut turns, total) = if items_view == TurnItemsView::Full {
+        build_full_rollout_page(items, window)
+    } else {
+        build_rollout_turn_window(items, items_view, |_, _, _| {}, window)
+    };
+    if descending {
+        turns.reverse();
+    }
+    (turns, total > limit)
+}
+
+fn build_full_rollout_page<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+    window: impl FnOnce(usize) -> std::ops::Range<usize>,
+) -> (Vec<Turn>, usize) {
+    // Late events and rollback can revise already-finished turns, so collect
+    // event sources by their actual projected owner before choosing the page.
+    let mut structure = ThreadHistoryBuilder::new();
+    structure.omit_tool_payloads = true;
+    structure.omit_page_payloads = true;
+    structure.page_sources = Some(Vec::new());
+    let mut rollout = Vec::new();
+    for item in items {
+        structure.handle_rollout_item(item);
+        rollout.push(item);
+    }
+    structure.finish_current_turn();
+    let total = structure.turns.len();
+    let range = window(total);
+    if range.is_empty() {
+        return (Vec::new(), total);
+    }
+    let mut hydrate = vec![false; rollout.len()];
+    let Some(sources) = structure.page_sources.take() else {
+        unreachable!("page source tracking");
+    };
+    for source in sources.into_iter().skip(range.start).take(range.len()).flatten() {
+        hydrate[source] = true;
+    }
+    drop(structure);
+
+    // Apply the same reducer so selected turns keep canonical item order and
+    // ownership, including late updates. Unselected events still participate in
+    // structural and ownership decisions.
+    let mut builder = ThreadHistoryBuilder::new();
+    for (item, hydrate) in rollout.into_iter().zip(hydrate) {
+        builder.omit_tool_payloads = !hydrate;
+        builder.omit_page_payloads = !hydrate;
+        builder.handle_rollout_item(item);
+    }
+    let turns = builder.finish();
+    debug_assert_eq!(turns.len(), total);
+    (turns.into_iter().skip(range.start).take(range.len()).collect(), total)
+}
+
+fn build_rollout_turn_window<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+    items_view: TurnItemsView,
+    mut observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
+    window: impl FnOnce(usize) -> std::ops::Range<usize>,
+) -> (Vec<Turn>, usize) {
+    let mut builder = ThreadHistoryBuilder::new();
+    builder.omit_tool_payloads = items_view != TurnItemsView::Full;
+    builder.capture_summary_sources = items_view == TurnItemsView::Summary;
+    let mut message_sources = HashMap::new();
+    for item in items {
+        observe(&builder, item, /*applied*/ false);
+        builder.handle_rollout_item(item);
+        observe(&builder, item, /*applied*/ true);
+        if let RolloutItem::EventMsg(event) = item {
+            if let EventMsg::ItemCompleted(completion) = event
+                && let Some(location) = builder.summary_source_location.take()
+            {
+                message_sources.insert(location, &completion.item);
+            }
+            if matches!(event, EventMsg::ThreadRolledBack(_)) {
+                message_sources.retain(|location, _| location.turn < builder.turns.len());
+            }
+        }
+    }
+    let projected = builder.finish();
+    let total = projected.len();
+    let range = window(total);
+    let mut turns = if range.start == 0 && range.end == total {
+        projected
+    } else {
+        projected.into_iter().skip(range.start).take(range.len()).collect()
+    };
+    for (position, turn) in (range.start..).zip(&mut turns) {
+        if items_view != TurnItemsView::Full {
+            turn.timing = None;
+        }
+        match items_view {
+            TurnItemsView::Full => {}
+            TurnItemsView::NotLoaded => turn.items = Vec::new(),
+            TurnItemsView::Summary => {
+                let user = turn.items.iter().position(|item| matches!(item, ThreadItem::UserMessage { .. }));
+                let agent = turn.items.iter().rposition(|item| matches!(item, ThreadItem::AgentMessage { interruption: None, .. }))
+                    .filter(|&index| user.is_none_or(|user| turn.items[user].id() != turn.items[index].id()));
+                turn.items = user.into_iter().chain(agent).map(|item| {
+                    let source = message_sources[&ItemLocation { turn: position, item }];
+                    ThreadItem::from((*source).clone())
+                }).collect();
+            }
+        }
+        turn.items_view = items_view;
+    }
+    (turns, total)
+}

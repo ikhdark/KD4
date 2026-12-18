@@ -167,11 +167,8 @@ version = "0.7.0"
 
 # This standalone build does not inherit codex-rs workspace patches.
 [patch.crates-io]
-aho-corasick = { path = "../aho-corasick" }
-anyhow = { path = "../anyhow" }
 globset = { path = "../globset" }
 serde_json = { path = "../serde_json" }
-walkdir = { path = "../walkdir" }
 
 [profile.deb]
 inherits = "release-lto"

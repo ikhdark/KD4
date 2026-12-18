@@ -122,7 +122,6 @@ version = "1"
 
 [dependencies.jsonschema-macros]
 version = "0.60.2"
-path = "../jsonschema-macros"
 optional = true
 
 [dependencies.jsonschema-regex]
@@ -278,3 +277,7 @@ priority = -2
 [lints.rust]
 unreachable_pub = "warn"
 unsafe_code = "warn"
+
+[patch.crates-io]
+# Keep standalone macro builds on the same reference resolver as the validator.
+referencing = { path = "../referencing" }

@@ -2,18 +2,14 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::SessionSource;
 use codex_rollout::PayloadDependencyVersion;
 use codex_rollout::RolloutRecorder;
 use codex_state::ThreadMetadata;
 
 use super::LocalThreadStore;
-use super::helpers::distinct_thread_metadata_title;
-use super::helpers::git_info_from_parts;
-use super::helpers::permission_profile_from_metadata_value;
 use super::helpers::resolve_rollout_path;
-use super::list_threads::require_thread_index;
+use super::thread_index::require_thread_index;
+use super::thread_index::stored_thread_from_index;
 use crate::ReadThreadParams;
 use crate::StoredThread;
 use crate::StoredThreadHistory;
@@ -294,77 +290,4 @@ pub(super) async fn load_history_at_known_path(
         *output = Some(versions);
     }
     Ok(StoredThreadHistory { thread_id, items, diagnostic_origins })
-}
-
-pub(super) fn stored_thread_from_index(metadata: ThreadMetadata) -> StoredThread {
-    let name = distinct_thread_metadata_title(&metadata);
-    let rollout_path = codex_rollout::plain_rollout_path(&metadata.rollout_path);
-    let mut source = parse_session_source(&metadata.source);
-    if let Some(current_parent) = metadata.current_parent_thread_id
-        && let SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn {
-            parent_thread_id,
-            ..
-        }) = &mut source
-    {
-        *parent_thread_id = current_parent;
-    }
-    let preview = metadata
-        .preview
-        .clone()
-        .or_else(|| metadata.first_user_message.clone())
-        .unwrap_or_default();
-    let permission_profile =
-        permission_profile_from_metadata_value(&metadata.sandbox_policy);
-    StoredThread {
-        project_id: metadata.project_id,
-        thread_id: metadata.id,
-        session_id: metadata.session_id,
-        extra_config: None,
-        rollout_path: Some(rollout_path),
-        forked_from_id: metadata.forked_from_id,
-        parent_thread_id: metadata
-            .current_parent_thread_id
-            .or(metadata.rollout_parent_thread_id),
-        preview,
-        name,
-        model_provider: metadata.model_provider,
-        model: metadata.model,
-        reasoning_effort: metadata.reasoning_effort,
-        created_at: metadata.created_at,
-        updated_at: metadata.updated_at,
-        recency_at: metadata.recency_at,
-        archived_at: metadata.archived_at,
-        cwd: metadata.cwd,
-        cli_version: metadata.cli_version,
-        source,
-        thread_source: metadata.thread_source,
-        agent_nickname: metadata.agent_nickname,
-        agent_role: metadata.agent_role,
-        agent_path: metadata.agent_path,
-        git_info: git_info_from_parts(
-            metadata.git_sha,
-            metadata.git_branch,
-            metadata.git_origin_url,
-        ),
-        approval_mode: parse_or_default(&metadata.approval_mode, AskForApproval::OnRequest),
-        permission_profile,
-        token_usage: None,
-        first_user_message: metadata.first_user_message,
-        history: None,
-    }
-}
-
-fn parse_session_source(source: &str) -> SessionSource {
-    serde_json::from_str(source)
-        .or_else(|_| serde_json::from_value(serde_json::Value::String(source.to_string())))
-        .unwrap_or(SessionSource::Unknown)
-}
-
-fn parse_or_default<T>(value: &str, default: T) -> T
-where
-    T: serde::de::DeserializeOwned,
-{
-    serde_json::from_str(value)
-        .or_else(|_| serde_json::from_value(serde_json::Value::String(value.to_string())))
-        .unwrap_or(default)
 }

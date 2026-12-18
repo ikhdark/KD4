@@ -15,9 +15,9 @@ use crate::auth_body::BoundedAuthBodyError;
 use crate::auth_body::DEVICE_AUTH_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;
 use crate::default_client::create_raw_auth_client_pool;
+use crate::oauth_login::ServerOptions;
+use crate::oauth_login::normalize_login_options;
 use crate::pkce::PkceCodes;
-use crate::server::ServerOptions;
-use crate::server::normalize_login_options;
 
 const ANSI_BLUE: &str = "\x1b[94m";
 const ANSI_GRAY: &str = "\x1b[90m";
@@ -335,13 +335,13 @@ pub async fn request_device_code(opts: &ServerOptions) -> std::io::Result<Device
 /// Exchanged credentials awaiting the caller's admission to persist them.
 pub struct PendingDeviceCodeLogin {
     opts: ServerOptions,
-    tokens: crate::server::ExchangedTokens,
+    tokens: crate::token_exchange::ExchangedTokens,
     prepared: std::sync::Arc<crate::auth::PreparedAuthCommit>,
 }
 
 impl PendingDeviceCodeLogin {
     pub async fn persist(self) -> std::io::Result<()> {
-        crate::server::persist_tokens_async(
+        crate::oauth_login::persist_tokens_async(
             &self.opts,
             self.tokens.id_token,
             self.tokens.access_token,
@@ -394,7 +394,7 @@ pub async fn prepare_device_code_login(
     };
     let redirect_uri = format!("{base_url}/deviceauth/callback");
 
-    let tokens = crate::server::exchange_code_for_tokens(
+    let tokens = crate::token_exchange::exchange_code_for_tokens(
         base_url,
         &opts.client_id,
         &redirect_uri,
@@ -405,7 +405,7 @@ pub async fn prepare_device_code_login(
     .await
     .map_err(|err| std::io::Error::other(format!("device code exchange failed: {err}")))?;
 
-    if let Err(message) = crate::server::ensure_workspace_allowed(
+    if let Err(message) = crate::oauth_login::ensure_workspace_allowed(
         opts.forced_chatgpt_workspace_id.as_deref(),
         &tokens.id_token,
     ) {

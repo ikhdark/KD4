@@ -1,0 +1,253 @@
+use super::*;
+use codex_model_provider::SharedModelProvider;
+use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
+use codex_protocol::config_types::ServiceTier;
+use codex_protocol::protocol::ThreadSource;
+use codex_protocol::protocol::ValidationAttempt;
+
+#[derive(Clone)]
+pub(crate) struct SessionConfiguration {
+    pub(in crate::session) provider: SharedModelProvider,
+
+    pub(in crate::session) model: String,
+    pub(in crate::session) model_reasoning_effort: Option<ReasoningEffortConfig>,
+    pub(in crate::session) model_reasoning_summary: Option<ReasoningSummaryConfig>,
+    /// Unset workers follow the root; a concrete value, including `default`,
+    /// is a persistent thread-local override.
+    pub(in crate::session) service_tier: Option<String>,
+    pub(in crate::session) validation_mode: codex_protocol::validation::ValidationMode,
+    pub(in crate::session) validation_root_turn: Option<(String, String)>,
+    pub(in crate::session) validation_attempts: Vec<ValidationAttempt>,
+
+    /// Developer instructions that supplement the base instructions.
+    pub(in crate::session) developer_instructions: Option<String>,
+
+    /// Personality preference for the model.
+    pub(in crate::session) personality: Option<Personality>,
+
+    /// Base instructions for the session.
+    pub(in crate::session) base_instructions: String,
+
+    /// Compact prompt override.
+
+    /// When to escalate for approval for execution
+    pub(in crate::session) approval_policy: Constrained<AskForApproval>,
+    /// Permission profile state for the session. Keep the constrained profile,
+    /// active profile id, and profile-defined workspace roots in sync by using
+    /// the methods below instead of mutating the fields independently.
+    pub(in crate::session) permission_profile_state: PermissionProfileState,
+    pub(in crate::session) windows_sandbox_level: WindowsSandboxLevel,
+
+    /// Sticky thread-level host-native working directory.
+    pub(in crate::session) cwd: AbsolutePathBuf,
+    /// Thread-scoped runtime workspace roots for materializing symbolic
+    /// workspace permissions at session runtime.
+    pub(in crate::session) workspace_roots: Vec<AbsolutePathBuf>,
+    /// Directory containing all Codex state for this session.
+    pub(in crate::session) codex_home: AbsolutePathBuf,
+    /// Optional user-facing name for the thread, updated during the session.
+    pub(in crate::session) thread_name: Option<String>,
+
+    // TODO(pakrym): Remove config from here
+    pub(in crate::session) original_config_do_not_use: Arc<Config>,
+    /// Optional service name tag for session metrics.
+    pub(in crate::session) metrics_service_name: Option<String>,
+    pub(in crate::session) app_server_client_name: Option<String>,
+    pub(in crate::session) app_server_client_version: Option<String>,
+    /// Source of the session (cli, vscode, exec, mcp, ...)
+    pub(in crate::session) session_source: SessionSource,
+    /// Immediate history source copied into this thread, when this thread was forked.
+    pub(in crate::session) forked_from_thread_id: Option<ThreadId>,
+    /// Immediate control/spawn parent for this thread, when it has one.
+    pub(in crate::session) parent_thread_id: Option<ThreadId>,
+    /// Optional analytics source classification for this thread.
+    pub(in crate::session) thread_source: Option<ThreadSource>,
+    /// Effective originator used for this thread's Responses requests and analytics events.
+    pub(in crate::session) originator: String,
+    pub(in crate::session) dynamic_tools: Vec<DynamicToolSpec>,
+}
+
+impl SessionConfiguration {
+    pub(in crate::session) fn cwd(&self) -> &AbsolutePathBuf {
+        &self.cwd
+    }
+
+    pub(crate) fn codex_home(&self) -> &AbsolutePathBuf {
+        &self.codex_home
+    }
+
+    pub(in crate::session) fn permission_profile(&self) -> PermissionProfile {
+        self.permission_profile_state.permission_profile().clone()
+    }
+
+    pub(in crate::session) fn active_permission_profile(&self) -> Option<ActivePermissionProfile> {
+        self.permission_profile_state.active_permission_profile()
+    }
+
+    pub(in crate::session) fn profile_workspace_roots(&self) -> &[AbsolutePathBuf] {
+        self.permission_profile_state.profile_workspace_roots()
+    }
+
+    pub(in crate::session) fn apply_permission_profile_to_permissions(
+        &self,
+        permissions: &mut crate::config::Permissions,
+    ) {
+        permissions.set_permission_profile_state(self.permission_profile_state.clone());
+    }
+
+    pub(in crate::session) fn thread_config_snapshot(&self) -> ThreadConfigSnapshot {
+        ThreadConfigSnapshot {
+            model: self.model.clone(),
+            service_tier: self.service_tier.clone(),
+            developer_instructions: self.developer_instructions.clone(),
+            approval_policy: self.approval_policy.value(),
+            permission_profile: self.permission_profile(),
+            active_permission_profile: self.active_permission_profile(),
+            windows_sandbox_level: self.windows_sandbox_level,
+            cwd: self.cwd.clone(),
+            workspace_roots: self.workspace_roots.clone(),
+            profile_workspace_roots: self.profile_workspace_roots().to_vec(),
+            reasoning_effort: self.model_reasoning_effort.clone(),
+            reasoning_summary: self.model_reasoning_summary,
+            personality: self.personality,
+            session_source: self.session_source.clone(),
+            forked_from_thread_id: self.forked_from_thread_id,
+            parent_thread_id: self.parent_thread_id,
+            thread_source: self.thread_source.clone(),
+            originator: self.originator.clone(),
+        }
+    }
+
+    pub(crate) async fn apply_async(
+        &self,
+        updates: &SessionSettingsUpdate,
+    ) -> ConstraintResult<Self> {
+        let configuration = self.clone();
+        let updates = updates.clone();
+        tokio::task::spawn_blocking(move || configuration.apply(&updates))
+            .await
+            .map_err(|error| codex_config::ConstraintError::UpdateRejected {
+                reason: format!("session settings projection worker failed: {error}"),
+            })?
+    }
+
+    pub(crate) fn apply(&self, updates: &SessionSettingsUpdate) -> ConstraintResult<Self> {
+        let mut next_configuration = self.clone();
+        if let Some(model) = &updates.model {
+            next_configuration.model.clone_from(model);
+        }
+        if let Some(effort) = &updates.reasoning_effort {
+            next_configuration.model_reasoning_effort.clone_from(effort);
+        }
+        if let Some(summary) = updates.reasoning_summary {
+            next_configuration.model_reasoning_summary = Some(summary);
+        }
+        if let Some(validation_mode) = updates.validation_mode {
+            next_configuration.validation_mode = validation_mode;
+        }
+        if let Some(service_tier) = updates.service_tier.clone() {
+            next_configuration.service_tier = match service_tier {
+                Some(service_tier) => Some(
+                    ServiceTier::from_request_value(&service_tier)
+                        .map_or(service_tier, |service_tier| {
+                            service_tier.request_value().to_string()
+                        }),
+                ),
+                None => Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()),
+            };
+        }
+        if let Some(personality) = updates.personality {
+            next_configuration.personality = Some(personality);
+        }
+        if let Some(approval_policy) = updates.approval_policy {
+            next_configuration.approval_policy.set(approval_policy)?;
+        }
+
+        next_configuration.windows_sandbox_level = WindowsSandboxLevel::Disabled;
+
+        let current_cwd = self.cwd().clone();
+        if let Some(cwd) = updates.cwd.as_ref() {
+            next_configuration.cwd = cwd.clone();
+        }
+        let cwd_changed = next_configuration.cwd() != &current_cwd;
+        if let Some(workspace_roots) = updates.workspace_roots.clone() {
+            next_configuration.workspace_roots = workspace_roots;
+        } else if cwd_changed && self.workspace_roots.contains(&current_cwd) {
+            let mut retargeted_workspace_roots =
+                Vec::with_capacity(next_configuration.workspace_roots.len());
+            for root in &self.workspace_roots {
+                let root = if root == &current_cwd {
+                    next_configuration.cwd().clone()
+                } else {
+                    root.clone()
+                };
+                if !retargeted_workspace_roots.contains(&root) {
+                    retargeted_workspace_roots.push(root);
+                }
+            }
+            next_configuration.workspace_roots = retargeted_workspace_roots;
+        }
+        if let Some(permission_profile) = updates.permission_profile.clone() {
+            let snapshot = match updates.active_permission_profile.clone() {
+                Some(active) => crate::config::PermissionProfileSnapshot::active_with_profile_workspace_roots(
+                    permission_profile,
+                    active,
+                    updates.profile_workspace_roots.clone().unwrap_or_default(),
+                ),
+                None => crate::config::PermissionProfileSnapshot::from_session_snapshot(
+                    permission_profile,
+                    None,
+                ),
+            };
+            next_configuration
+                .permission_profile_state
+                .set_permission_profile_snapshot(snapshot)?;
+        }
+        if let Some(app_server_client_name) = updates.app_server_client_name.clone() {
+            next_configuration.app_server_client_name = Some(app_server_client_name);
+        }
+        if let Some(app_server_client_version) = updates.app_server_client_version.clone() {
+            next_configuration.app_server_client_version = Some(app_server_client_version);
+        }
+        Ok(next_configuration)
+    }
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct SessionSettingsUpdate {
+    pub(crate) cwd: Option<AbsolutePathBuf>,
+    pub(crate) workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    pub(crate) profile_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    pub(crate) approval_policy: Option<AskForApproval>,
+    pub(crate) permission_profile: Option<PermissionProfile>,
+    pub(crate) active_permission_profile: Option<ActivePermissionProfile>,
+    pub(crate) windows_sandbox_level: Option<WindowsSandboxLevel>,
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<Option<ReasoningEffortConfig>>,
+    pub(crate) reasoning_summary: Option<ReasoningSummaryConfig>,
+    pub(crate) service_tier: Option<Option<String>>,
+    pub(crate) validation_mode: Option<codex_protocol::validation::ValidationMode>,
+    pub(crate) personality: Option<Personality>,
+    pub(crate) app_server_client_name: Option<String>,
+    pub(crate) app_server_client_version: Option<String>,
+}
+
+impl SessionSettingsUpdate {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cwd.is_none()
+            && self.workspace_roots.is_none()
+            && self.profile_workspace_roots.is_none()
+            && self.approval_policy.is_none()
+            && self.permission_profile.is_none()
+            && self.active_permission_profile.is_none()
+            && self.windows_sandbox_level.is_none()
+            && self.model.is_none()
+            && self.reasoning_effort.is_none()
+            && self.reasoning_summary.is_none()
+            && self.service_tier.is_none()
+            && self.validation_mode.is_none()
+            && self.personality.is_none()
+            && self.app_server_client_name.is_none()
+            && self.app_server_client_version.is_none()
+    }
+}

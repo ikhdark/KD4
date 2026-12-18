@@ -6,7 +6,7 @@ use super::Thread;
 use super::ThreadItem;
 use super::Turn;
 use super::TurnItemsView;
-use super::command_exec::ExactOutputBase64;
+use super::base64_schema::ExactOutputBase64;
 use codex_experimental_api_macros::ExperimentalApi;
 use schemars::JsonSchema;
 use serde::Deserialize;

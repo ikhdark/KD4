@@ -4,12 +4,19 @@
 //! request ID over one ordered connection. Optional capabilities are negotiated
 //! before sending extension fields; legacy peers retain the original V1 shape.
 
+mod catalog;
 mod codec;
 mod error;
 mod message;
 mod payload;
 mod types;
 
+pub use catalog::WireToolCatalog;
+pub use catalog::WireToolDefinition;
+pub use catalog::WireToolDefinitions;
+pub use catalog::WireToolKind;
+pub use catalog::WireToolName;
+pub use catalog::retained_tool_catalog_bytes;
 pub use codec::EncodedFrame;
 pub use codec::FramedReader;
 pub use codec::FramedWriter;
@@ -32,14 +39,8 @@ pub use payload::WireImageDetail;
 pub use payload::WireNestedParentJoin;
 pub use payload::WireNestedToolCall;
 pub use payload::WireRuntimeResponse;
-pub use payload::WireToolCatalog;
-pub use payload::WireToolDefinition;
-pub use payload::WireToolDefinitions;
-pub use payload::WireToolKind;
-pub use payload::WireToolName;
 pub use payload::WireWaitOutcome;
 pub use payload::WireWaitRequest;
-pub use payload::retained_tool_catalog_bytes;
 pub use types::Capability;
 pub use types::CapabilitySet;
 pub use types::DelegateRequestId;

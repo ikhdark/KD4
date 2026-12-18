@@ -2,54 +2,22 @@ mod config_rules;
 mod declarations;
 mod engine;
 pub(crate) mod events;
+mod matcher;
 mod mcp;
-pub use mcp::{HookMcpCall, HookMcpExecutor};
 mod output_spill;
 mod registry;
 mod schema;
 
 pub use codex_protocol::protocol::HookEventName;
-
-tokio::task_local! {
-    static COMMAND_EFFECTS: std::sync::Arc<std::sync::atomic::AtomicBool>;
-}
-
-/// Observe actual command entry without changing persisted hook/wire outcomes.
-pub async fn observe_command_effects<T>(
-    entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    work: impl std::future::Future<Output = T>,
-) -> T {
-    COMMAND_EFFECTS.scope(entered, work).await
-}
-
-pub(crate) fn mark_command_effects_possible() {
-    let _ = COMMAND_EFFECTS
-        .try_with(|entered| entered.store(true, std::sync::atomic::Ordering::Release));
-}
-
 pub use config_rules::hook_states_from_stack;
 pub use declarations::PluginHookDeclaration;
+pub use declarations::hook_event_key_label;
 pub use declarations::plugin_hook_declarations;
 pub use engine::HookListEntry;
-pub use events::common::SubagentHookContext;
-/// Whether this event dispatches against a matcher value.
-/// Keep this exhaustive so new events explicitly choose their matcher behavior.
-pub fn hook_event_supports_matcher(event: HookEventName) -> bool {
-    match event {
-        HookEventName::PreToolUse
-        | HookEventName::PermissionRequest
-        | HookEventName::PostToolUse
-        | HookEventName::PreCompact
-        | HookEventName::PostCompact
-        | HookEventName::SessionStart
-        | HookEventName::SubagentStart
-        | HookEventName::SubagentStop => true,
-        HookEventName::UserPromptSubmit | HookEventName::Stop | HookEventName::Interrupt => false,
-    }
-}
-
+pub use engine::observe_command_effects;
 pub use events::common::ContextInjectingHookOutcome;
 pub use events::common::StatelessHookOutcome;
+pub use events::common::SubagentHookContext;
 pub use events::compact::PostCompactRequest;
 pub use events::compact::PreCompactRequest;
 pub use events::interrupt::InterruptOutcome;
@@ -69,6 +37,8 @@ pub use events::stop::StopHookTarget;
 pub use events::stop::StopOutcome;
 pub use events::stop::StopRequest;
 pub use events::user_prompt_submit::UserPromptSubmitRequest;
+pub use matcher::hook_event_supports_matcher;
+pub use mcp::{HookMcpCall, HookMcpExecutor};
 pub use output_spill::retain_hook_completion_output;
 pub use registry::HookListOutcome;
 pub use registry::Hooks;
@@ -76,21 +46,3 @@ pub use registry::HooksConfig;
 pub use registry::list_hooks;
 pub use registry::list_hooks_cancellable;
 pub use schema::write_schema_fixtures;
-
-/// Returns the hook event label used in persisted hook-state keys.
-pub fn hook_event_key_label(event_name: HookEventName) -> &'static str {
-    match event_name {
-        HookEventName::PreToolUse => "pre_tool_use",
-        HookEventName::PermissionRequest => "permission_request",
-        HookEventName::PostToolUse => "post_tool_use",
-        HookEventName::PreCompact => "pre_compact",
-        HookEventName::PostCompact => "post_compact",
-        HookEventName::SessionStart => "session_start",
-        HookEventName::UserPromptSubmit => "user_prompt_submit",
-        HookEventName::SubagentStart => "subagent_start",
-        HookEventName::SubagentStop => "subagent_stop",
-        HookEventName::Stop => "stop",
-        HookEventName::Interrupt => "interrupt",
-    }
-}
-

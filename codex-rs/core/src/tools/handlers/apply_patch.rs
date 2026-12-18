@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,24 +8,21 @@ use crate::FunctionCallError;
 use crate::apply_patch;
 use crate::apply_patch::convert_apply_patch_to_protocol;
 use crate::session::session::Session;
-use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::context::ApplyPatchToolOutput;
-use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::events::ToolEmitter;
-use crate::tools::events::ToolEventCtx;
-use crate::tools::handlers::apply_granted_turn_permissions;
 use crate::tools::handlers::apply_patch_retries;
 use crate::tools::handlers::apply_patch_operations;
-use crate::tools::handlers::apply_patch_spec::create_apply_patch_freeform_tool;
+use crate::tools::handlers::apply_patch_policy::effective_patch_permissions;
+use crate::tools::handlers::apply_patch_execution::run_owned_patch;
+use crate::tools::handlers::apply_patch_policy::refuse_test_creation;
+use codex_tools::builtin_specs::create_apply_patch_freeform_tool;
 use crate::tools::handlers::resolve_tool_environment;
 use crate::tools::handlers::updated_hook_command;
 use crate::tools::hook_names::HookToolName;
-use crate::tools::orchestrator::OrchestratorRunResult;
-use crate::tools::orchestrator::ToolOrchestrator;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
@@ -34,165 +30,22 @@ use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
-use crate::tools::runtimes::apply_patch::ApplyPatchRuntimeOutput;
 use crate::tools::sandboxing::ToolCtx;
-use crate::tools::sandboxing::ToolError;
-use codex_apply_patch::ApplyPatchAction;
-use codex_apply_patch::ApplyPatchFileChange;
 use codex_apply_patch::Hunk;
-use codex_exec_server::ExecutorFileSystem;
-use codex_protocol::models::AdditionalPermissionProfile;
-use codex_protocol::models::FileSystemPermissions;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::PatchApplyUpdatedEvent;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
-use codex_sandboxing::policy_transforms::effective_file_system_sandbox_policy;
-use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
-use codex_sandboxing::policy_transforms::normalize_additional_permissions;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 
 /// Handles freeform `apply_patch` requests and routes verified patches to the
 /// selected environment filesystem.
 #[derive(Default)]
 pub struct ApplyPatchHandler;
-
-// A vendor directory, a caller's provenance claim, or a digest supplied in
-// the patch is not evidence. Match the final bytes to a regular member of an
-// independently pinned archive, and only for one create-only write. Updates,
-// moves, test launches, and all other permissions retain their normal rules.
-async fn preserves_pinned_upstream(
-    action: &ApplyPatchAction,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: &codex_file_system::FileSystemSandboxContext,
-) -> bool {
-    const COMMIT: &str = "3acc79c0c841844675bc53a605922dbfc441e750";
-    const ARCHIVE_SHA256: &str = "f2893d0562f9445fb2510f84ead290919f80b978e38432d91615b70f5033bf41";
-    const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
-
-    let Some((path, ApplyPatchFileChange::Add { content })) = action.changes().iter().next()
-    else {
-        return false;
-    };
-    if !action.is_single_creation(path, content) || content.len() > MAX_ARCHIVE_BYTES {
-        return false;
-    }
-    let Some((archive, member)) = action.cwd.ancestors().find_map(|root| {
-        let upstream = root.join("third_party/cargo").ok()?;
-        if !path.starts_with(&upstream) {
-            return None;
-        }
-        let mut components = Vec::new();
-        for part in path.ancestors().take_while(|part| part != &upstream) {
-            let name = part.basename()?;
-            if name.is_empty() || matches!(name.as_str(), "." | "..")
-                || name.contains(['/', '\\', ':'])
-            {
-                return None;
-            }
-            components.push(name);
-        }
-        components.reverse();
-        let member = format!("cargo-{COMMIT}/{}", components.join("/"));
-        let archive = root.join(&format!(".scratch/cargo-{COMMIT}.tar.gz")).ok()?;
-        Some((archive, member))
-    }) else {
-        return false;
-    };
-    let Ok(Some(bytes)) = fs.read_file_bounded(&archive, MAX_ARCHIVE_BYTES, Some(sandbox)).await
-    else {
-        return false;
-    };
-    let expected = content.as_bytes().to_vec();
-    tokio::task::spawn_blocking(move || {
-        use sha2::{Digest, Sha256};
-        use std::io::Read;
-
-        if hex::encode(Sha256::digest(&bytes)) != ARCHIVE_SHA256 {
-            return false;
-        }
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
-        let Ok(entries) = archive.entries() else {
-            return false;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return false;
-            };
-            if entry.path_bytes().as_ref() != member.as_bytes() {
-                continue;
-            }
-            if !entry.header().entry_type().is_file() || entry.size() != expected.len() as u64 {
-                return false;
-            }
-            let mut source = Vec::new();
-            return entry
-                .take(expected.len() as u64)
-                .read_to_end(&mut source)
-                .is_ok()
-                && source == expected;
-        }
-        false
-    }).await.unwrap_or(false)
-}
-
-async fn refuse_test_creation(
-    action: &ApplyPatchAction,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: &codex_file_system::FileSystemSandboxContext,
-) -> Result<(), FunctionCallError> {
-    use codex_shell_command::validation::source_declares_test;
-
-    let creates_test = action.changes().iter().any(|(path, change)| match change {
-        ApplyPatchFileChange::Add { content } => source_declares_test(&path.to_string(), content),
-        ApplyPatchFileChange::Update { unified_diff, move_path, new_content } => {
-            let name = move_path.as_ref().unwrap_or(path).to_string();
-            if move_path.is_some()
-                && !source_declares_test(&path.to_string(), new_content)
-                && source_declares_test(&name, new_content)
-            {
-                return true;
-            }
-            let mut removed = Vec::new();
-            let mut added = Vec::new();
-            for line in unified_diff.lines() {
-                if line.starts_with("+++") || line.starts_with("---") {
-                    continue;
-                }
-                if let Some(line) = line.strip_prefix('-')
-                    && source_declares_test(&name, line)
-                {
-                    removed.push(line.trim());
-                } else if let Some(line) = line.strip_prefix('+')
-                    && source_declares_test(&name, line)
-                {
-                    added.push(line.trim());
-                }
-            }
-            added.into_iter().any(|line| {
-                if let Some(index) = removed.iter().position(|prior| *prior == line) {
-                    removed.swap_remove(index);
-                    false
-                } else {
-                    true
-                }
-            })
-        }
-        ApplyPatchFileChange::Delete { .. } => false,
-    });
-    if creates_test && !preserves_pinned_upstream(action, fs, sandbox).await {
-        return Err(FunctionCallError::RespondToModel(
-            "Full .5 prohibits creating test-framework code.".into(),
-        ));
-    }
-    Ok(())
-}
 
 fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, FileChange> {
     let mut changes = HashMap::new();
@@ -275,52 +128,6 @@ fn format_update_chunks_for_progress(chunks: &[codex_apply_patch::UpdateFileChun
         }
     }
     unified_diff
-}
-
-fn file_paths_for_action(action: &ApplyPatchAction) -> Vec<PathUri> {
-    let mut keys = Vec::new();
-    for (path, change) in action.changes() {
-        keys.push(path.clone());
-
-        if let ApplyPatchFileChange::Update { move_path, .. } = change
-            && let Some(dest) = move_path
-        {
-            keys.push(dest.clone());
-        }
-    }
-
-    keys
-}
-
-fn write_permissions_for_paths(
-    file_paths: &[AbsolutePathBuf],
-    file_system_sandbox_policy: &codex_protocol::permissions::FileSystemSandboxPolicy,
-    cwd: &AbsolutePathBuf,
-) -> Option<AdditionalPermissionProfile> {
-    let write_access = file_system_sandbox_policy.prepare_access_with_cwd(cwd.as_path());
-    let write_paths = file_paths
-        .iter()
-        .map(|path| {
-            path.parent()
-                .unwrap_or_else(|| path.clone())
-                .into_path_buf()
-        })
-        .filter(|path| !write_access.can_write_path(path.as_path()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(AbsolutePathBuf::from_absolute_path)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-
-    let permissions = (!write_paths.is_empty()).then_some(AdditionalPermissionProfile {
-        file_system: Some(FileSystemPermissions::from_read_write_roots(
-            Some(vec![]),
-            Some(write_paths),
-        )),
-        ..Default::default()
-    })?;
-
-    normalize_additional_permissions(permissions).ok()
 }
 
 /// Extracts the raw patch text used as the command-shaped hook input for apply_patch.
@@ -407,94 +214,6 @@ async fn read_snapshot_note(
         note.push_str(&format!("\n{} {finding}.", path.display()));
     }
     note
-}
-
-
-async fn effective_patch_permissions(
-    session: &Session,
-    turn: &TurnContext,
-    approval_scope_id: &str,
-    action: &ApplyPatchAction,
-    cwd: &PathUri,
-) -> std::io::Result<(
-    Vec<PathUri>,
-    crate::tools::handlers::EffectiveAdditionalPermissions,
-    codex_protocol::permissions::FileSystemSandboxPolicy,
-)> {
-    let file_paths = file_paths_for_action(action);
-    let native_cwd = match cwd.to_abs_path() {
-        Ok(native_cwd) => native_cwd,
-        Err(error) => {
-            return external_patch_permissions(turn, file_paths).ok_or(error);
-        }
-    };
-    let granted_permissions = merge_uri_permission_profiles(
-        session
-            .granted_session_permissions(approval_scope_id)
-            .await
-            .as_ref(),
-        session
-            .granted_turn_permissions(approval_scope_id)
-            .await
-            .as_ref(),
-    );
-    let granted_permissions = granted_permissions
-        .map(AdditionalPermissionProfile::try_from)
-        .transpose()?;
-    let base_file_system_sandbox_policy = turn.file_system_sandbox_policy();
-    let file_system_sandbox_policy = effective_file_system_sandbox_policy(
-        &base_file_system_sandbox_policy,
-        granted_permissions.as_ref(),
-    );
-    let native_file_paths = match file_paths
-        .iter()
-        .map(PathUri::to_abs_path)
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(native_file_paths) => native_file_paths,
-        Err(error) => {
-            return external_patch_permissions(turn, file_paths).ok_or(error);
-        }
-    };
-    let effective_additional_permissions = apply_granted_turn_permissions(
-        session,
-        approval_scope_id,
-        native_cwd.as_path(),
-        crate::sandboxing::SandboxPermissions::UseDefault,
-        write_permissions_for_paths(&native_file_paths, &file_system_sandbox_policy, &native_cwd),
-    )
-    .await;
-
-    Ok((
-        file_paths,
-        effective_additional_permissions,
-        file_system_sandbox_policy,
-    ))
-}
-
-fn external_patch_permissions(
-    turn: &TurnContext,
-    file_paths: Vec<PathUri>,
-) -> Option<(
-    Vec<PathUri>,
-    crate::tools::handlers::EffectiveAdditionalPermissions,
-    codex_protocol::permissions::FileSystemSandboxPolicy,
-)> {
-    matches!(
-        turn.permission_profile(),
-        PermissionProfile::External { .. }
-    )
-    .then(|| {
-        (
-            file_paths,
-            crate::tools::handlers::EffectiveAdditionalPermissions {
-                sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
-                additional_permissions_uri: None,
-                permissions_preapproved: false,
-            },
-            codex_protocol::permissions::FileSystemSandboxPolicy::external_sandbox(),
-        )
-    })
 }
 
 impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
@@ -736,7 +455,7 @@ impl ApplyPatchHandler {
             let sandbox = codex_file_system::FileSystemSandboxContext::default();
             // Dependency tracking is advisory. A patch that no single checkout
             // owns is still an ordinary patch under the normal permission checks.
-            let (checkout, untracked) = match super::source_path_repair::checkout_for_admission(
+            let (checkout, untracked) = match crate::tools::source_path_repair::checkout_for_admission(
                 &args.hunks, turn_environment.cwd(), &refusal_ctx, &cancellation_token,
             ).await {
                 Ok(checkout) => (checkout, false),
@@ -821,7 +540,7 @@ impl ApplyPatchHandler {
             };
             match verified {
                 Ok(changes) => {
-                    let (changes, reconciliation) = super::source_path_repair::prepare(
+                    let (changes, reconciliation) = crate::tools::source_path_repair::prepare(
                         changes, &refusal_ctx, turn_environment, &cancellation_token, checkout, untracked,
                     ).await;
                     refuse_test_creation(&changes, fs.as_ref(), &sandbox).await?;
@@ -1220,343 +939,5 @@ fn native_addition_paths(hunks: &[Hunk]) -> Option<Vec<PathBuf>> {
             _ => None,
         })
         .collect()
-}
-
-// Keep the Send contract at the concrete approval/runtime boundary, before
-// the returned future is captured by the terminal task's cancellation poller.
-fn orchestrate_patch<'a>(
-    orchestrator: &'a mut ToolOrchestrator,
-    runtime: &'a mut ApplyPatchRuntime,
-    req: &'a ApplyPatchRequest,
-    tool_ctx: &'a ToolCtx,
-) -> impl Future<Output = Result<OrchestratorRunResult<ApplyPatchRuntimeOutput>, ToolError>> + Send + 'a {
-    orchestrator.run(
-        runtime,
-        req,
-        tool_ctx,
-        tool_ctx.turn.as_ref(),
-        tool_ctx.turn.approval_policy.value(),
-    )
-}
-
-// Counted edits can target a few bytes inside multi-megabyte bundles. Inspect
-// the verified literals, not a truncated display diff or a later filesystem read.
-fn javascript_literal_note(
-    action: &ApplyPatchAction,
-    delta: &codex_apply_patch::AppliedPatchDelta,
-) -> Option<serde_json::Value> {
-    let [change] = delta.changes() else {
-        return None;
-    };
-    let extension = change.path.extension()?.to_str()?;
-    if !delta.is_exact()
-        || change.write_receipt.is_none()
-        || !["js", "mjs", "cjs"]
-            .iter()
-            .any(|ext| extension.eq_ignore_ascii_case(ext))
-    {
-        return None;
-    }
-    let chunks = action.single_site_literals(change.path_uri())?;
-    let (chunk, offset) = review_literals(chunks)?;
-    Some(serde_json::json!({
-        "kind": "javascript_fragment_syntax", "advisory": true,
-        "path": change.path, "chunk": chunk, "replacement_byte": offset,
-        "message": format!("Check a possible extra closing delimiter in codex-replace chunk {chunk} at UTF-8 byte {offset} (zero-based). Only the isolated replacement was parsed as a JavaScript expression, not the file."),
-    }))
-}
-
-fn review_literals<'a>(
-    chunks: impl Iterator<Item = (usize, &'a str, &'a str)>,
-) -> Option<(usize, usize)> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(8);
-    let mut budget = 65536usize;
-    for (index, removed, added) in chunks.take(64) {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        budget = budget.checked_sub(removed.len() + added.len())?;
-        if removed.len().max(added.len()) > 8192 {
-            continue;
-        }
-        let old: String = serde_json::from_str(removed).ok()?;
-        let new: String = serde_json::from_str(added).ok()?;
-        if let Some(pos) = codex_tool_artifacts::source::code_sections::javascript_extra_closer(
-            &old, &new, deadline,
-        ) {
-            return Some((index, pos));
-        }
-    }
-    None
-}
-
-// An admitted patch owns its filesystem operations, mutation evidence and diff
-// publication until they settle, even if the dispatch waiter is force-aborted.
-async fn run_owned_patch(
-    req: ApplyPatchRequest,
-    tool_ctx: ToolCtx,
-    tracker: Option<SharedTurnDiffTracker>,
-    emitter: ToolEmitter,
-    mut reconciliation: super::source_path_repair::Reconciliation,
-) -> Result<ApplyPatchToolOutput, FunctionCallError> {
-    let terminal_tasks = tool_ctx.session.terminal_tasks.clone();
-    let timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();
-    let operation = async move {
-        let started = std::time::Instant::now();
-        let event_ctx = ToolEventCtx::new(
-            tool_ctx.session.as_ref(),
-            tool_ctx.turn.as_ref(),
-            &tool_ctx.call_id,
-            tracker.as_ref(),
-        );
-        // Register reconciliation evidence before native mutation, including
-        // additions-only. A patch whose evidence cannot be registered is applied
-        // untracked; tracking never decides whether a patch may run.
-        let admission = match reconciliation.register(&req.action, &tool_ctx).await {
-            Ok(admission) => admission,
-            Err(error) => {
-                tracing::debug!(%error, "managed-patch evidence not registered; applying untracked");
-                None
-            }
-        };
-        if let Err(error) = emitter.begin(event_ctx).await {
-            if let Some(admission) = admission
-                && let Err(evidence_error) = admission.finish(
-                    tool_ctx.session.as_ref(), &codex_apply_patch::AppliedPatchDelta::default(),
-                    false, &[],
-                ).await
-            {
-                tracing::warn!(%evidence_error, "no-effect managed-patch evidence could not be settled");
-            }
-            return Err(FunctionCallError::Fatal(error.to_string()));
-        }
-        let mut orchestrator = ToolOrchestrator::new();
-        let mut runtime = ApplyPatchRuntime::new();
-        let admission = admission.map(Arc::new);
-        if let Some(admission) = &admission {
-            runtime.set_reconciliation(Arc::clone(admission), reconciliation.native_diagnostics());
-        }
-        let mutation_in_progress = runtime.mutation_in_progress();
-        let out = {
-            let execution = orchestrate_patch(&mut orchestrator, &mut runtime, &req, &tool_ctx);
-            tokio::pin!(execution);
-            let cancelled = req.cancellation_token.cancelled();
-            tokio::pin!(cancelled);
-            // Approval/hook waits remain cancellable. Once run() enters
-            // mutation evidence or filesystem work, drive it through finalization.
-            // Check again after polling: an attempt can finish and enter a retry
-            // approval in the same poll, which must not strand a cancelled task.
-            let mut cancellation_seen = false;
-            std::future::poll_fn(|cx| {
-                cancellation_seen = cancellation_seen
-                    || std::future::Future::poll(cancelled.as_mut(), cx).is_ready();
-                let cancelled = cancellation_seen;
-                if cancelled && !mutation_in_progress.load(std::sync::atomic::Ordering::Acquire) {
-                    return std::task::Poll::Ready(Err(
-                        crate::tools::sandboxing::ToolError::Denied(
-                            "apply_patch cancelled before mutation".to_string(),
-                        ),
-                    ));
-                }
-                let result = std::future::Future::poll(execution.as_mut(), cx);
-                if result.is_pending()
-                    && cancelled
-                    && !mutation_in_progress.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    std::task::Poll::Ready(Err(crate::tools::sandboxing::ToolError::Denied(
-                        "apply_patch cancelled before mutation".to_string(),
-                    )))
-                } else {
-                    result
-                }
-            })
-            .await
-            .map(|result| result.output)
-        };
-        let (mut out, delta) = match out {
-            Ok(output) => (Ok(output.exec_output), Some(output.delta)),
-            Err(_)
-                if req.cancellation_token.is_cancelled()
-                    && (!runtime.committed_delta().is_empty()
-                        || !runtime.committed_delta().is_exact()) =>
-            {
-                // Declined means no mutation to the event consumer. A cancelled
-                // retry can follow real writes, so publish a failed output and
-                // retain the delta for invalidation and the visible turn diff.
-                let message = format!(
-                    "apply_patch cancelled after mutation\n{}",
-                    runtime.committed_delta().failure_summary(),
-                );
-                let output = codex_protocol::exec_output::ExecToolCallOutput {
-                    exit_code: 1,
-                    stdout: codex_protocol::exec_output::StreamOutput::new(String::new()),
-                    stderr: codex_protocol::exec_output::StreamOutput::new(message.clone()),
-                    aggregated_output: codex_protocol::exec_output::StreamOutput::new(message),
-                    duration: started.elapsed(),
-                    timed_out: false,
-                };
-                (Ok(output), Some(runtime.committed_delta().clone()))
-            }
-            Err(error) => (Err(error), Some(runtime.committed_delta().clone())),
-        };
-        let event_ctx = ToolEventCtx::new(
-            tool_ctx.session.as_ref(),
-            tool_ctx.turn.as_ref(),
-            &tool_ctx.call_id,
-            tracker.as_ref(),
-        );
-        use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
-        let terminal_failure = if req.cancellation_token.is_cancelled() {
-            Some(ToolFailure::new(ToolFailureCode::Cancelled, "Patch operation was cancelled; cancellation is not rollback."))
-        } else if let Err(crate::tools::sandboxing::ToolError::ApprovalRefused(failure)) = &out {
-            Some(failure.as_ref().clone())
-        } else if matches!(&out,
-            Err(crate::tools::sandboxing::ToolError::Denied(_)) |
-            Err(crate::tools::sandboxing::ToolError::Codex(codex_protocol::error::CodexErr::Sandbox(
-                codex_protocol::error::SandboxErr::Denied { .. }
-            )))
-        ) {
-            Some(ToolFailure::new(ToolFailureCode::PermissionDenied, "Patch execution was denied by the active permission policy."))
-        } else { runtime.failure().cloned() };
-        runtime.release_reconciliation();
-        let admission = admission.map(|admission| Arc::try_unwrap(admission)
-            .unwrap_or_else(|_| unreachable!("native patch attempt retained a completed admission")));
-        let mut reconciliation_note = reconciliation.finish(
-            &tool_ctx,
-            admission,
-            out.as_ref().is_ok_and(|output| output.exit_code == 0),
-            runtime.committed_delta(),
-        ).await;
-        if let Ok(output) = &mut out
-            && let Some(note) = reconciliation_note.take()
-        {
-            output.stdout.text.push('\n');
-            output.stdout.text.push_str(&note);
-            output.aggregated_output.text.push('\n');
-            output.aggregated_output.text.push_str(&note);
-        }
-        let local_ledger = req.turn_environment.environment_id == "local"
-            && tool_ctx.turn.file_system_sandbox_policy().has_full_disk_read_access()
-            && tool_ctx.turn.file_system_sandbox_policy().has_full_disk_write_access()
-            && codex_sandboxing::retrieval_fixture().is_none();
-        let home = tool_ctx.turn.config.codex_home.as_path();
-        let owner = tool_ctx.session.thread_id.to_string();
-        if local_ledger {
-            let parent = tool_ctx.turn.session_source.parent_thread_id().map(|id| id.to_string())
-                .or_else(|| {
-                    std::env::var("CODEX_THREAD_ID").ok()
-                        .and_then(|value| codex_protocol::ThreadId::from_string(&value).ok())
-                        .map(|id| id.to_string())
-                        .filter(|id| id != &owner)
-                });
-            match super::workspace::record(home, &owner, parent, &tool_ctx.turn.sub_id, runtime.committed_delta()).await {
-                Ok(bridges) => if let Some(tracker) = &tracker {
-                    tracker.lock().await.workspace_bridges = bridges;
-                },
-                Err(error) => tracing::warn!(%error, "workspace journal unavailable; no ownership inferred"),
-            }
-        }
-        let mut result = emitter.finish(event_ctx, out, delta.as_ref()).await;
-        if let Err(FunctionCallError::RespondToModel(text)) = &mut result
-            && let Some(note) = reconciliation_note
-        {
-            text.push('\n');
-            text.push_str(&note);
-        }
-        let parsed = (runtime.committed_delta().manifest().is_empty()
-            || matches!(&result, Err(FunctionCallError::RespondToModel(_))))
-            .then(|| codex_apply_patch::parse_patch(&req.action.patch).ok())
-            .flatten();
-        let unattempted;
-        let receipt_delta = if runtime.committed_delta().manifest().is_empty() {
-            unattempted = parsed.as_ref().map(|args|
-                codex_apply_patch::AppliedPatchDelta::unattempted(&args.hunks, &req.action.cwd))
-                .unwrap_or_default();
-            &unattempted
-        } else { runtime.committed_delta() };
-        match result {
-            Ok(text) => {
-                let mut output = ApplyPatchToolOutput::from_delta(
-                    text,
-                    true,
-                    receipt_delta,
-                    tool_ctx.call_id.clone(),
-                    Some(req.turn_environment.environment_id.clone()),
-                );
-                if !req.cancellation_token.is_cancelled()
-                    && let Some(note) = javascript_literal_note(&req.action, receipt_delta)
-                {
-                    output.diagnostics.push(note);
-                }
-                Ok(output)
-            }
-            Err(FunctionCallError::RespondToModel(text)) => {
-                let exact_anchor = parsed.as_ref().is_none_or(|args|
-                    args.hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor));
-                // A receipt replays its revision guards, so a stale guard
-                // needs a fresh reconciled patch instead.
-                let retry = (!runtime.revision_guard_mismatch()
-                    && !exact_anchor
-                    && !terminal_failure.as_ref().is_some_and(|failure|
-                        matches!(failure.code, ToolFailureCode::PermissionDenied | ToolFailureCode::Cancelled)))
-                    .then(|| {
-                        tool_ctx
-                            .session
-                            .services
-                            .retained_patches
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .retain(
-                                &req.action.patch,
-                                &req.turn_environment.environment_id,
-                                &req.turn_environment.owner_id(),
-                                &req.action.cwd,
-                                runtime.committed_delta(),
-                                None,
-                            )
-                    })
-                    .flatten();
-                let failure = terminal_failure.unwrap_or_else(||
-                    codex_protocol::tool_failure::ToolFailure::new(
-                        codex_protocol::tool_failure::ToolFailureCode::Failed,
-                        "Patch failed; inspect the retained diagnostic and committed receipt.",
-                    ));
-                let mut text = text;
-                if local_ledger {
-                    for path in file_paths_for_action(&req.action).iter().take(8) {
-                        if let Ok(path) = path.to_abs_path()
-                            && let Some(activity) = super::workspace::read_activity(home,path.as_path(),&owner).await {
-                            text.push_str(&format!("\nworkspace_activity {}: {activity}",path.as_path().display()));
-                        }
-                    }
-                }
-                Ok(ApplyPatchToolOutput::from_delta(
-                    text,
-                    false,
-                    receipt_delta,
-                    tool_ctx.call_id.clone(),
-                    Some(req.turn_environment.environment_id.clone()),
-                )
-                .with_retry(retry)
-                .with_patch_mismatch(runtime.patch_mismatch())
-                .with_failure(failure))
-            }
-            Err(error) => Err(error),
-        }
-    };
-    terminal_tasks
-        .spawn(async move {
-            match timing {
-                Some(timing) => {
-                    crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing(timing, operation)
-                        .await
-                }
-                None => operation.await,
-            }
-        })
-        .await
-        .map_err(|error| {
-            FunctionCallError::Fatal(format!("apply_patch completion task failed: {error}"))
-        })?
 }
 

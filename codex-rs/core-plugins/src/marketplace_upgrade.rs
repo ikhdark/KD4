@@ -1,30 +1,26 @@
 mod activation;
-pub(crate) mod git;
 
-use self::activation::InstalledMarketplaceMetadata;
 use self::activation::activate_marketplace_root;
-pub(crate) use self::activation::check_git_marketplace_metadata_size;
 use self::activation::installed_marketplace_metadata_matches;
-pub(crate) use self::activation::installed_marketplace_source_identity;
-use self::activation::read_installed_marketplace_metadata;
-pub(crate) use self::activation::recorded_git_marketplace_source_matches;
-pub(crate) use self::activation::write_installed_marketplace_metadata;
-use self::git::acquire_git_revision;
-use self::git::resolve_git_revision;
+use crate::installed_marketplaces::metadata::ConfiguredGitMarketplace;
+use crate::installed_marketplaces::metadata::InstalledMarketplaceMetadata;
+use crate::installed_marketplaces::metadata::check_git_marketplace_metadata_size;
+use crate::installed_marketplaces::metadata::git_marketplace_source_identity;
+use crate::installed_marketplaces::metadata::installed_marketplace_source_identity;
+use crate::installed_marketplaces::metadata::parse_configured_git_marketplace;
+use crate::installed_marketplaces::metadata::read_installed_marketplace_metadata;
+use crate::installed_marketplaces::metadata::write_installed_marketplace_metadata;
+use crate::marketplace_git::acquire_git_revision;
+use crate::marketplace_git::resolve_git_revision;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::try_lock_marketplace_operation;
 use crate::marketplace::validate_marketplace_root;
-use crate::marketplace_add::MarketplaceSource;
-use crate::marketplace_add::canonicalize_configured_git_source;
-use crate::marketplace_add::canonicalize_git_sparse_paths;
 use crate::marketplace_policy::MarketplacePolicy;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
 use codex_config::MarketplaceConfigUpdate;
 use codex_config::record_user_marketplace;
-use codex_config::types::MarketplaceConfig;
-use codex_config::types::MarketplaceSourceType;
 use codex_plugin::validate_plugin_segment;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
@@ -49,14 +45,6 @@ pub struct ConfiguredMarketplaceUpgradeOutcome {
     pub selected_marketplaces: Vec<String>,
     pub upgraded_roots: Vec<AbsolutePathBuf>,
     pub errors: Vec<ConfiguredMarketplaceUpgradeError>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConfiguredGitMarketplace {
-    name: String,
-    source: MarketplaceSource,
-    sparse_paths: Vec<String>,
-    last_revision: Option<String>,
 }
 
 struct PreparedMarketplaceUpgrade {
@@ -244,60 +232,6 @@ fn load_configured_git_marketplaces(
     outcome
 }
 
-pub(crate) fn configured_git_marketplace_source_identity(
-    name: &str,
-    marketplace: &toml::Value,
-) -> Result<String, String> {
-    let marketplace = parse_configured_git_marketplace(name, marketplace)?
-        .ok_or_else(|| "marketplace is not configured as a Git source".to_string())?;
-    let (source, ref_name) = marketplace.git_source();
-    git_marketplace_source_identity(source, ref_name, &marketplace.sparse_paths)
-}
-
-pub(crate) fn git_marketplace_source_identity(
-    source: &str,
-    ref_name: Option<&str>,
-    sparse_paths: &[String],
-) -> Result<String, String> {
-    activation::git_source_identity(source, ref_name, sparse_paths)
-}
-
-fn parse_configured_git_marketplace(
-    name: &str,
-    marketplace: &toml::Value,
-) -> Result<Option<ConfiguredGitMarketplace>, String> {
-    if marketplace.get("source_type").and_then(toml::Value::as_str) != Some("git") {
-        return Ok(None);
-    }
-    let marketplace = marketplace
-        .clone()
-        .try_into::<MarketplaceConfig>()
-        .map_err(|err| format!("invalid configured Git marketplace: {err}"))?;
-    let MarketplaceConfig {
-        last_updated: _,
-        last_revision,
-        source_type,
-        source,
-        ref_name,
-        sparse_paths,
-    } = marketplace;
-    if source_type != Some(MarketplaceSourceType::Git) {
-        return Ok(None);
-    }
-    let raw_source =
-        source.ok_or_else(|| "configured Git marketplace is missing source".to_string())?;
-    let source = canonicalize_configured_git_source(&raw_source, ref_name)
-        .map_err(|err| format!("invalid configured Git marketplace source: {err}"))?;
-    let mut sparse_paths = sparse_paths.unwrap_or_default();
-    canonicalize_git_sparse_paths(&mut sparse_paths);
-    Ok(Some(ConfiguredGitMarketplace {
-        name: name.to_string(),
-        source,
-        sparse_paths,
-        last_revision,
-    }))
-}
-
 fn prepare_marketplace_upgrade(
     codex_home: &Path,
     install_root: &Path,
@@ -398,7 +332,7 @@ fn ensure_installed_marketplace_source(
     let (source, ref_name) = marketplace.git_source();
     if let Some(installed_source) = installed_marketplace_source_identity(destination)?
         && installed_source
-            != activation::git_source_identity(source, ref_name, &marketplace.sparse_paths)?
+            != git_marketplace_source_identity(source, ref_name, &marketplace.sparse_paths)?
     {
         return Err(format!(
             "marketplace `{}` is installed from a different source/ref; remove it before changing its source",
@@ -483,16 +417,6 @@ fn publish_marketplace_upgrade(
         .map_err(|err| format!("upgraded marketplace path is not absolute: {err}"))
 }
 
-impl ConfiguredGitMarketplace {
-    fn git_source(&self) -> (&str, Option<&str>) {
-        match &self.source {
-            MarketplaceSource::Git { url, ref_name } => (url, ref_name.as_deref()),
-            MarketplaceSource::Local { .. } => {
-                unreachable!("configured Git marketplace must contain a canonical Git source")
-            }
-        }
-    }
-}
 fn ensure_configured_git_marketplace_unchanged(
     reload_config: &ConfigLayerReload,
     expected: &ConfiguredGitMarketplace,

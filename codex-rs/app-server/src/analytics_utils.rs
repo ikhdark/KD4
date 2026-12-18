@@ -1,8 +1,19 @@
 use std::sync::Arc;
 
+use crate::AppServerTransport;
+use codex_analytics::AppServerRpcTransport;
 use codex_analytics::AnalyticsEventsClient;
 use codex_core::config::Config;
 use codex_login::AuthManager;
+
+pub(super) fn analytics_rpc_transport(transport: &AppServerTransport) -> AppServerRpcTransport {
+    match transport {
+        AppServerTransport::Stdio => AppServerRpcTransport::Stdio,
+        AppServerTransport::UnixSocket { .. }
+        | AppServerTransport::WebSocket { .. }
+        | AppServerTransport::Off => AppServerRpcTransport::Websocket,
+    }
+}
 
 pub(crate) fn analytics_events_client_from_config(
     auth_manager: Arc<AuthManager>,

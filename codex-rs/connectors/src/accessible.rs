@@ -3,7 +3,8 @@ use std::collections::HashMap;
 
 use crate::AppInfo;
 use crate::metadata::connector_install_url;
-use crate::normalize_connector_value;
+use crate::metadata::normalize_connector_value;
+use crate::metadata::sort_connectors_by_accessibility_and_name;
 
 pub struct AccessibleConnectorTool {
     pub connector_id: String,
@@ -74,12 +75,6 @@ where
             connector
         })
         .collect();
-    accessible.sort_by(|left, right| {
-        right
-            .is_accessible
-            .cmp(&left.is_accessible)
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_connectors_by_accessibility_and_name(&mut accessible);
     accessible
 }

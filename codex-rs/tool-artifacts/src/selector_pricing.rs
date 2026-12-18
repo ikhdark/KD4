@@ -1,0 +1,280 @@
+//! Incremental selector response pricing and maximum fitting byte prefixes.
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use codex_tools::CanonicalByteRange;
+use codex_utils_string::TokenCountEstimate;
+use codex_utils_string::approx_token_count_exceeds;
+use serde::Serialize;
+
+use crate::{
+    LogicalArtifactMetadata, RECOVERY_RETRY_AVOIDANCE_TOKEN_MARGIN, ReadToolOutputResult,
+    ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus,
+};
+
+pub(super) fn response_fits_recovery_token_ceiling(value: &impl Serialize, token_ceiling: usize) -> bool {
+    serde_json::to_string(value)
+        .is_ok_and(|rendered| !approx_token_count_exceeds(&rendered, token_ceiling))
+}
+
+pub(super) fn response_fits_recovery_retry_avoidance_ceiling(
+    value: &impl Serialize,
+    token_ceiling: usize,
+) -> bool {
+    response_fits_recovery_token_ceiling(
+        value,
+        token_ceiling.saturating_add(RECOVERY_RETRY_AVOIDANCE_TOKEN_MARGIN),
+    )
+}
+
+// Like recovery continuation accounting, combine serialized, independently
+// delimited fragments before rounding. This state belongs only to one selection.
+pub(super) struct SelectorResponseCost {
+    envelopes: [TokenCountEstimate; 2],
+    results: TokenCountEstimate,
+    pub(super) parts: Vec<SelectorPartCost>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SelectorPartCost {
+    pub(super) serialized: TokenCountEstimate,
+    pub(super) successful: bool,
+    pub(super) complete: bool,
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "typed selector values have infallible JSON serialization"
+)]
+pub(super) fn selector_serialized_cost(value: &ToolOutputSelectorResult) -> SelectorPartCost {
+    // These typed JSON values contain no fallible map keys or custom payloads.
+    SelectorPartCost {
+        serialized: TokenCountEstimate::new(
+            &serde_json::to_string(value).expect("selector value serializes"),
+        ),
+        successful: value.status == ToolOutputSelectorStatus::Ok,
+        complete: value.complete,
+    }
+}
+
+impl SelectorResponseCost {
+    #[expect(
+        clippy::expect_used,
+        reason = "empty-result envelopes serialize only strings, integer ranges, booleans and a fixed status enum to an in-memory string; fallback costs could admit oversized output"
+    )]
+    pub(super) fn new(metadata: &LogicalArtifactMetadata, previous: &[ToolOutputSelectorResult]) -> Self {
+        let mut envelope = ReadToolOutputResult {
+            artifact_id: metadata.artifact_id.clone(),
+            canonical_sha256: metadata.canonical_sha256.clone(),
+            canonical_bytes: metadata.canonical_bytes,
+            retained_bytes: metadata.retained_bytes,
+            capture_complete: metadata.capture_complete,
+            complete: false,
+            unavailable_ranges: metadata.unavailable_ranges.clone(),
+            results: Vec::new(),
+        };
+        let incomplete = TokenCountEstimate::new(
+            &serde_json::to_string(&envelope).expect("envelope serializes"),
+        );
+        envelope.complete = true;
+        let mut cost = Self {
+            envelopes: [
+                incomplete,
+                TokenCountEstimate::new(
+                    &serde_json::to_string(&envelope).expect("envelope serializes"),
+                ),
+            ],
+            results: TokenCountEstimate::default(),
+            parts: Vec::with_capacity(previous.len()),
+        };
+        for result in previous {
+            cost.push(selector_serialized_cost(result));
+        }
+        cost
+    }
+
+    pub(super) fn size(&self, complete: bool) -> TokenCountEstimate {
+        self.envelope(complete, None).add_delimited(self.results)
+    }
+
+    fn envelope(&self, complete: bool, next: Option<SelectorPartCost>) -> TokenCountEstimate {
+        let mut parts = self.parts.iter().copied().chain(next);
+        let any_success = parts.clone().any(|part| part.successful);
+        let all_complete = parts.all(|part| part.successful && part.complete);
+        let status = if complete && any_success && all_complete {
+            "\"complete\""
+        } else if any_success {
+            "\"partial\""
+        } else {
+            "\"failed\""
+        };
+        // Empty-result envelopes serialize selection_status as "failed".
+        self.envelopes[usize::from(complete)]
+            .subtract_delimited(TokenCountEstimate::new("\"failed\""))
+            .add_delimited(TokenCountEstimate::new(status))
+    }
+
+    pub(super) fn with_next(&self, next: SelectorPartCost, complete: bool) -> TokenCountEstimate {
+        self.envelope(complete, Some(next))
+            .add_delimited(self.results)
+            .add_delimited(next.serialized)
+            .add_delimited(TokenCountEstimate::new(if self.parts.is_empty() {
+                ""
+            } else {
+                ","
+            }))
+    }
+
+    pub(super) fn push(&mut self, next: SelectorPartCost) {
+        if !self.parts.is_empty() {
+            self.results = self.results.add_delimited(TokenCountEstimate::new(","));
+        }
+        self.results = self.results.add_delimited(next.serialized);
+        self.parts.push(next);
+    }
+
+    pub(super) fn replace(&mut self, index: usize, next: SelectorPartCost) {
+        self.results = self
+            .results
+            .subtract_delimited(self.parts[index].serialized)
+            .add_delimited(next.serialized);
+        self.parts[index] = next;
+    }
+}
+
+pub(super) fn successful_byte_selector_result(
+    range: CanonicalByteRange,
+    bytes: &[u8],
+) -> ToolOutputSelectorResult {
+    let (text, data_base64) = match std::str::from_utf8(bytes) {
+        Ok(text) => (Some(text.to_string()), None),
+        Err(_) => (None, Some(BASE64_STANDARD.encode(bytes))),
+    };
+    ToolOutputSelectorResult {
+        selector: ToolOutputSelector::Bytes {
+            start: range.start,
+            end: range.end,
+        },
+        status: ToolOutputSelectorStatus::Ok,
+        complete: true,
+        exact_bytes: Some(range.len()),
+        canonical_range: Some(range),
+        text,
+        value: None,
+        data_base64,
+        subdivision_plan: None,
+        child_selectors: Vec::new(),
+        continuation: None,
+        message: None,
+    }
+}
+
+/// Largest prefix of `range` whose own response fits, measured on the bytes
+/// that would actually be returned.
+///
+/// Sizing against a synthetic buffer cannot work: NUL renders as `\u0000`, so a
+/// zero-filled probe overstates the cost about sixfold and advertises chunks a
+/// fraction of the size that fits, while representative letters would
+/// understate escape-heavy content and advertise chunks that do not. Only the
+/// real prefix answers the question being asked.
+///
+/// The returned length is char-boundary aligned so the advertised continuation
+/// is a readable fragment rather than a split code point.
+pub(super) fn largest_fitting_byte_prefix(
+    artifact_id: &str,
+    canonical_bytes: u64,
+    range: CanonicalByteRange,
+    snapshot: &[u8],
+    token_ceiling: usize,
+) -> u64 {
+    if range.is_empty() {
+        return 0;
+    }
+    // Binary snapshots may consist entirely of UTF-8 continuation-byte values.
+    // Validate once, not once per sizing probe, before imposing text boundaries.
+    let text = snapshot
+        .get(range.start as usize..range.end as usize)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok());
+    largest_fitting_byte_prefix_with_text(artifact_id, canonical_bytes, range, snapshot, token_ceiling, text)
+}
+
+pub(super) fn largest_fitting_byte_prefix_with_text(
+    artifact_id: &str,
+    canonical_bytes: u64,
+    range: CanonicalByteRange,
+    snapshot: &[u8],
+    token_ceiling: usize,
+    text: Option<&str>,
+) -> u64 {
+    let align = |length: u64| match text {
+        Some(text) => align_to_char_boundary(text, length),
+        None => length,
+    };
+    let prefix_bytes = |candidate_bytes: u64| -> &[u8] {
+        let start = range.start as usize;
+        let end = start
+            .saturating_add(candidate_bytes as usize)
+            .min(snapshot.len());
+        snapshot.get(start..end).unwrap_or_default()
+    };
+    let fits = |candidate_bytes: u64| {
+        // Measure the same readable bytes we will deliver. A probe ending
+        // inside a code point is serialized as base64, whose token cost can
+        // differ from the text produced after boundary alignment.
+        let candidate_bytes = align(candidate_bytes);
+        let candidate_range = CanonicalByteRange::new(range.start, range.start + candidate_bytes);
+        let result = ReadToolOutputResult {
+            artifact_id: artifact_id.to_string(),
+            canonical_sha256: "0".repeat(64),
+            canonical_bytes,
+            retained_bytes: canonical_bytes,
+            capture_complete: true,
+            complete: true,
+            unavailable_ranges: Vec::new(),
+            results: vec![successful_byte_selector_result(
+                candidate_range,
+                prefix_bytes(candidate_bytes),
+            )],
+        };
+        response_fits_recovery_token_ceiling(&result, token_ceiling)
+    };
+    let mut best = text
+        .and_then(|value| value.chars().next())
+        .map_or(1, |ch| ch.len_utf8() as u64);
+    if best > range.len() || !fits(best) {
+        return 0;
+    }
+    let mut first_failure = range.len();
+    while best < range.len() {
+        let candidate = best.saturating_mul(2).min(range.len());
+        if fits(candidate) {
+            best = candidate;
+            if candidate == range.len() {
+                return align(candidate);
+            }
+        } else {
+            first_failure = candidate;
+            break;
+        }
+    }
+    let mut low = best.saturating_add(1);
+    let mut high = first_failure.saturating_sub(1);
+    while low <= high {
+        let middle = low + (high - low) / 2;
+        if fits(middle) {
+            best = middle;
+            low = middle.saturating_add(1);
+        } else {
+            high = middle.saturating_sub(1);
+        }
+    }
+    align(best)
+}
+
+/// Shrinks a validated text prefix until it ends on a UTF-8 char boundary.
+fn align_to_char_boundary(text: &str, length: u64) -> u64 {
+    let mut length = (length as usize).min(text.len());
+    while length > 0 && !text.is_char_boundary(length) {
+        length -= 1;
+    }
+    length as u64
+}

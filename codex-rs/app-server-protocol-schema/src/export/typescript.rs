@@ -1,12 +1,9 @@
 //! TypeScript filtering, declaration scanning, and generated-file post-processing.
 
 use super::EXPERIMENTAL_LOGIN_ACCOUNT_TAGS;
-use super::GENERATED_TS_HEADER;
 use super::LOGIN_ACCOUNT_PARAMS;
 use super::LOGIN_ACCOUNT_TAG;
 use super::experimental_method_types;
-use super::remove_generated_type_files;
-use super::trim_trailing_line_whitespace;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
@@ -25,86 +22,48 @@ use types::schema_support::EXPERIMENTAL_CLIENT_METHODS;
 use types::schema_support::EXPERIMENTAL_SERVER_METHODS;
 use types::schema_support::EXPERIMENTAL_SERVER_NOTIFICATION_METHODS;
 
+const GENERATED_TS_HEADER: &str = "// GENERATED CODE! DO NOT MODIFY BY HAND!\n\n";
+
 // Support up to 64 MiB per TypeScript file without an unbounded allocation.
 const MAX_TYPESCRIPT_HEADER_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
-pub(super) fn prettier_file_arguments(files: &[PathBuf], current_dir: &Path) -> Vec<PathBuf> {
-    files
-        .iter()
-        .map(|file| {
-            // Keep the process cwd unchanged: executable, config, and ignore-file
-            // resolution must not change merely to shorten repeated prefixes.
-            let Ok(relative) = file.strip_prefix(current_dir) else {
-                return file.clone();
-            };
-            let relative = Path::new(".").join(relative);
-            if relative.as_os_str().as_encoded_bytes().len()
-                < file.as_os_str().as_encoded_bytes().len()
-            {
-                relative
+fn remove_generated_type_files(
+    out_dir: &Path,
+    type_names: &HashSet<String>,
+    extension: &str,
+) -> Result<()> {
+    for type_name in type_names {
+        for subdir in ["", "v1", "v2"] {
+            let path = if subdir.is_empty() {
+                out_dir.join(format!("{type_name}.{extension}"))
             } else {
-                file.clone()
+                out_dir
+                    .join(subdir)
+                    .join(format!("{type_name}.{extension}"))
+            };
+            if path.exists() {
+                fs::remove_file(&path)
+                    .with_context(|| format!("Failed to remove {}", path.display()))?;
             }
-        })
-        .collect()
+        }
+    }
+    Ok(())
 }
 
-pub(super) fn prettier_file_batches<'a>(
-    prettier: &Path,
-    files: &'a [PathBuf],
-) -> Result<Vec<&'a [PathBuf]>> {
-    #[cfg(not(unix))]
-    let (limit, argument_size) = {
-        // Windows quoting/escaping and cmd.exe's lower batch-wrapper ceiling.
-        let is_batch = prettier
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-            });
-        let limit = if is_batch { 7_000 } else { 30_000 };
-        (limit, |path: &Path| path.as_os_str().as_encoded_bytes().len() * 2 + 3)
-    };
-    #[cfg(unix)]
-    let (limit, argument_size) = {
-        // Conservative initial budget, including environment, NUL terminators,
-        // and pointer tables. E2BIG at exec time splits the unstarted batch.
-        const EXEC_BYTES: usize = 128 * 1024;
-        const POINTER_BYTES: usize = std::mem::size_of::<*const ()>();
-        let environment_bytes = std::env::vars_os().fold(0usize, |bytes, (key, value)| {
-            bytes.saturating_add(
-                key.as_encoded_bytes().len() + value.as_encoded_bytes().len() + 2 + POINTER_BYTES,
-            )
-        });
-        (
-            EXEC_BYTES.saturating_sub(environment_bytes),
-            |path: &Path| path.as_os_str().as_encoded_bytes().len() + 1 + POINTER_BYTES,
-        )
-    };
-    let base = argument_size(prettier) + 64;
-    let mut batches = Vec::new();
-    let mut start = 0;
-    let mut size = base;
-    for (index, file) in files.iter().enumerate() {
-        let next = argument_size(file);
-        #[cfg(not(unix))]
-        anyhow::ensure!(
-            base + next <= limit,
-            "Prettier file argument is too long: {}",
-            file.display()
-        );
-        // On Unix the budget is an estimate, not a hard single-file limit.
-        if index > start && size + next > limit {
-            batches.push(&files[start..index]);
-            start = index;
-            size = base;
-        }
-        size += next;
+fn trim_trailing_line_whitespace(content: &str) -> String {
+    let mut trimmed = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = line.strip_suffix('\n') {
+            (body, "\n")
+        } else {
+            (line, "")
+        };
+        trimmed.push_str(body.trim_end_matches([' ', '\t']));
+        trimmed.push_str(ending);
     }
-    if start < files.len() {
-        batches.push(&files[start..]);
-    }
-    Ok(batches)
+    trimmed
 }
 
 // ts-rs emits the shared payload shapes. Narrow only the messages whose wire

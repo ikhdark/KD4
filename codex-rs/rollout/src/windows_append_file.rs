@@ -270,7 +270,7 @@ fn identify(file: &File, require_fixed_ntfs: bool) -> io::Result<WindowsAppendFi
     }
     // Aliases can bypass the recorder's path-based byte lock. Keep their
     // existing behavior rather than excluding an alias writer unexpectedly.
-    if standard.NumberOfLinks != 1 || standard.DeletePending {
+    if standard.NumberOfLinks != 1 || standard.DeletePending != 0 {
         return Err(unsupported());
     }
     let mut id = FILE_ID_INFO::default();

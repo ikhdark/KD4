@@ -1,5 +1,7 @@
 //! Per-turn validation mode policy.
 
+mod compilation_inputs;
+
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::sandboxing::ToolCtx;
@@ -219,7 +221,7 @@ pub(crate) async fn reserve_policy(
         let mut paths = explicit_inputs.clone().unwrap_or_default();
         let mut fingerprints = if !paths.is_empty() {
             let paths = paths.clone();
-            tokio::task::spawn_blocking(move || crate::git_workspace::compilation_input_fingerprints(paths))
+            tokio::task::spawn_blocking(move || compilation_inputs::compilation_input_fingerprints(paths))
                 .await.unwrap_or_default()
         } else { Default::default() };
         if explicit_inputs.is_none() && unambiguous {
@@ -234,7 +236,7 @@ pub(crate) async fn reserve_policy(
                     tracing::debug!(errors = sources.target_enumeration_errors,
                         "Cargo repair input enumeration incomplete; retaining only observed source evidence");
                 }
-                crate::git_workspace::compilation_rust_inputs(sources.manifests, sources.roots)
+                compilation_inputs::compilation_rust_inputs(sources.manifests, sources.roots)
             }).await {
                 paths = named;
                 fingerprints = current;

@@ -7,7 +7,7 @@ use super::BootstrapScript;
 
 // Compiled only in a cell that reads `output_projections`, after admission.
 static OUTPUT_PROJECTIONS: BootstrapScript =
-    BootstrapScript::new(include_str!("../output_projections.js"), "output projection helpers");
+    BootstrapScript::new(include_str!("output_projections.js"), "output projection helpers");
 
 pub(super) fn output_projections_callback(
     scope: &mut v8::PinScope<'_, '_>,

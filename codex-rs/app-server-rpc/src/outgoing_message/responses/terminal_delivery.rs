@@ -1,0 +1,320 @@
+use super::ResponseEnqueueDeadlineExpired;
+use super::TerminalRequestDelivery;
+use std::sync::Arc;
+
+use codex_app_server_protocol_types::ClientResponsePayload;
+use codex_app_server_protocol_types::JSONRPCErrorError;
+use tracing::Instrument;
+use tracing::warn;
+
+use crate::outgoing_message::ConnectionId;
+use crate::outgoing_message::ConnectionRequestId;
+use crate::outgoing_message::DeliveryRoute;
+use crate::outgoing_message::OutgoingEnvelope;
+use crate::outgoing_message::OutgoingError;
+use crate::outgoing_message::OutgoingMessage;
+use crate::outgoing_message::OutgoingMessageSender;
+use crate::outgoing_message::OutgoingWriteReceipt;
+use crate::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
+use crate::outgoing_message::RequestContext;
+use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
+
+/// A request answered slower than this is logged with its outcome. Refusals
+/// are logged at any latency: a client only shows them as a failure, and the
+/// log otherwise holds nothing about a request after its receipt.
+const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl ThreadScopedOutgoingMessageSender {
+    /// Bound the terminal acknowledgement even when pause persistence failed.
+    pub async fn send_error_before(
+        &self,
+        request_id: ConnectionRequestId,
+        error: JSONRPCErrorError,
+        deadline: tokio::time::Instant,
+    ) {
+        let mut context = None;
+        let mut route = None;
+        let result = tokio::time::timeout_at(deadline, async {
+            context = self.outgoing.request_context(&request_id);
+            route = self.outgoing.request_delivery_route(&request_id, context.as_ref()).await;
+            let Some(route) = route.clone() else {
+                self.outgoing.finish_request_context(context.as_ref());
+                return Ok(false);
+            };
+            self.outgoing
+                .send_error_on_route(
+                    context.clone(),
+                    request_id.clone(),
+                    error,
+                    Some(deadline),
+                    route,
+                )
+                .await
+        })
+        .await;
+        if !matches!(result, Ok(Ok(_))) {
+            if let Some(route) = &route {
+                self.outgoing.fail_captured_delivery(request_id.connection_id, route).await;
+            } else {
+                self.outgoing.fail_connection_delivery(request_id.connection_id).await;
+            }
+            self.outgoing.finish_request_context(context.as_ref());
+        }
+    }
+
+    pub async fn send_error(
+        &self,
+        request_id: ConnectionRequestId,
+        error: impl Into<JSONRPCErrorError>,
+    ) {
+        self.outgoing.send_error(request_id, error).await;
+    }
+}
+
+impl OutgoingMessageSender {
+    pub async fn send_error(
+        &self,
+        request_id: ConnectionRequestId,
+        error: impl Into<JSONRPCErrorError>,
+    ) {
+        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        let request_context = self.request_context(&request_id);
+        let Some(route) = self.request_delivery_route(&request_id, request_context.as_ref()).await else {
+            self.finish_request_context(request_context.as_ref());
+            return;
+        };
+        let _ = self
+            .send_error_on_route(request_context, request_id, error.into(), Some(deadline), route)
+            .await;
+    }
+
+    /// Rejections retain their ID and lease without occupying shared ingress.
+    /// Exhaustion fails the route instead of creating unbounded delivery tasks.
+    pub async fn queue_error(
+        self: &Arc<Self>,
+        request_id: ConnectionRequestId,
+        error: JSONRPCErrorError,
+    ) {
+        let context = self.request_context(&request_id);
+        let Some(route) = self.request_delivery_route(&request_id, context.as_ref()).await else {
+            self.finish_request_context(context.as_ref());
+            return;
+        };
+        let delivery = TerminalRequestDelivery {
+            outgoing: self,
+            context: context.as_ref(),
+            route: &route,
+        };
+        let Ok(slot) = Arc::clone(&self.rejection_slots).try_acquire_owned() else {
+            self.fail_captured_delivery(request_id.connection_id, &route).await;
+            delivery.finish();
+            return;
+        };
+        {
+            // Spawn under the admission lock so settlement cannot miss this task.
+            let accepting = self.delivery_accepting.lock().await;
+            if *accepting {
+                let outgoing = Arc::clone(self);
+                let context = context.clone();
+                let route = route.clone();
+                self.delivery_tasks.spawn(async move {
+                    let _slot = slot;
+                    // Keep registration until terminal admission/failure, so a second
+                    // envelope cannot claim this ID while delivery is still pending.
+                    tokio::select! {
+                        biased;
+                        _ = route.failed.cancelled() => {}
+                        _ = outgoing.send_error_on_route(context.clone(), request_id, error, None, route.clone()) => {}
+                    }
+                    outgoing.finish_request_context(context.as_ref());
+                });
+                delivery.transfer();
+                return;
+            }
+        }
+        self.fail_captured_delivery(request_id.connection_id, &route).await;
+        delivery.finish();
+    }
+
+    /// Claim a rejected envelope too: otherwise an oversized duplicate could
+    /// publish a same-ID error while the original request still owns that ID.
+    pub async fn send_unregistered_error(
+        self: &Arc<Self>,
+        request_id: ConnectionRequestId,
+        error: JSONRPCErrorError,
+    ) {
+        let context = RequestContext::new(request_id.clone(), tracing::Span::none(), None);
+        if self.register_request_context(context).await {
+            self.queue_error(request_id, error).await;
+        } else {
+            self.fail_connection_delivery(request_id.connection_id)
+                .await;
+        }
+    }
+
+    pub async fn send_result<T, E>(
+        &self,
+        request_id: ConnectionRequestId,
+        result: std::result::Result<T, E>,
+    ) where
+        T: Into<ClientResponsePayload>,
+        E: Into<JSONRPCErrorError>,
+    {
+        match result {
+            Ok(response) => {
+                self.send_response(request_id, response).await;
+            }
+            Err(error) => self.send_error(request_id, error).await,
+        }
+    }
+
+    pub(super) async fn send_error_on_route(
+        &self,
+        request_context: Option<RequestContext>,
+        request_id: ConnectionRequestId,
+        error: JSONRPCErrorError,
+        enqueue_deadline: Option<tokio::time::Instant>,
+        route: DeliveryRoute,
+    ) -> std::result::Result<bool, ResponseEnqueueDeadlineExpired> {
+        let resource_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        let outgoing_message = OutgoingMessage::Error(OutgoingError {
+            id: request_id.request_id,
+            error,
+        });
+        self.send_outgoing_message_to_connection(
+            request_context,
+            request_id.connection_id,
+            outgoing_message,
+            None,
+            enqueue_deadline.map_or(resource_deadline, |deadline| deadline.min(resource_deadline)),
+            route,
+        )
+        .await
+    }
+
+    pub(super) async fn send_outgoing_message_to_connection(
+        &self,
+        request_context: Option<RequestContext>,
+        connection_id: ConnectionId,
+        message: OutgoingMessage,
+        receipt: Option<OutgoingWriteReceipt>,
+        enqueue_deadline: tokio::time::Instant,
+        route: DeliveryRoute,
+    ) -> std::result::Result<bool, ResponseEnqueueDeadlineExpired> {
+        let delivery = TerminalRequestDelivery {
+            outgoing: self,
+            context: request_context.as_ref(),
+            route: &route,
+        };
+        if route.failed.is_cancelled() || self.delivery_shutdown.is_cancelled() {
+            delivery.finish();
+            return Ok(false);
+        }
+        let message = match message {
+            OutgoingMessage::Response(mut response) if route.remote_control => {
+                match codex_app_server_transport::remote_control_response_size_error(&mut response) {
+                    Some(error) => OutgoingMessage::Error(OutgoingError { id: response.id, error }),
+                    None => OutgoingMessage::Response(response),
+                }
+            }
+            message => message,
+        };
+        let message_kind = if let OutgoingMessage::Error(error) = &message {
+            if let Some(context) = request_context.as_ref() {
+                let reason: String = error.error.message.chars().take(200).collect();
+                tracing::info!(target: "codex_request_outcome", parent: &context.span,
+                    outcome = "error", code = error.error.code, elapsed_ms = context.elapsed_ms(), %reason,
+                    "app-server request settled");
+            }
+            "error"
+        } else {
+            "response"
+        };
+        let request_span = request_context.as_ref().map(RequestContext::span);
+        if let Some(span) = request_span.as_ref() {
+            match &message {
+                OutgoingMessage::Response(_) => {
+                    span.record("app_server.outcome", "success");
+                }
+                OutgoingMessage::Error(error) => {
+                    span.record("app_server.outcome", "error");
+                    span.record("rpc.jsonrpc.error_code", error.error.code);
+                    span.record("error.type", "jsonrpc");
+                    span.record("otel.status_code", "ERROR");
+                }
+                _ => {}
+            }
+        }
+        let envelope = OutgoingEnvelope::ToConnection {
+            connection_id,
+            message,
+            write_complete_tx: receipt,
+        };
+        let send = async {
+            if tokio::time::Instant::now() >= enqueue_deadline {
+                return Err(ResponseEnqueueDeadlineExpired);
+            }
+            let Ok(permit) = self.sender.reserve().await else {
+                return Ok(Some(false));
+            };
+            let active = self.active_connections.lock().await;
+            if !route.is_current(active.get(&connection_id)) || self.delivery_shutdown.is_cancelled() {
+                return Ok(None);
+            }
+            // Tokio can poll a ready inner future after expiry. Recheck at
+            // the queue commit, even when there is no caller-provided deadline.
+            if tokio::time::Instant::now() >= enqueue_deadline {
+                return Err(ResponseEnqueueDeadlineExpired);
+            }
+            permit.send(envelope);
+            Ok(Some(true))
+        };
+        let send = async {
+            tokio::select! {
+                biased;
+                _ = route.failed.cancelled() => Ok(None),
+                _ = self.delivery_shutdown.cancelled() => Ok(None),
+                result = tokio::time::timeout_at(enqueue_deadline, send) => {
+                    result.unwrap_or(Err(ResponseEnqueueDeadlineExpired))
+                }
+            }
+        };
+        let send_result = if let Some(span) = request_span.as_ref() {
+            send.instrument(span.clone()).await
+        } else {
+            send.await
+        };
+        if let Some(span) = request_span.as_ref() {
+            span.record(
+                "app_server.delivery_outcome",
+                match send_result {
+                    Ok(Some(true)) => "enqueued",
+                    Ok(Some(false)) => "closed",
+                    Err(_) => "timeout",
+                    Ok(None) => "cancelled",
+                },
+            );
+        }
+
+        let enqueued = matches!(send_result, Ok(Some(true)));
+        if matches!(send_result, Ok(Some(false)) | Err(_)) {
+            self.fail_captured_delivery(connection_id, &route).await;
+        }
+        if message_kind == "response"
+            && let Some(context) = request_context.as_ref()
+            && context.received.elapsed() >= SLOW_REQUEST
+        {
+            tracing::info!(target: "codex_request_outcome", parent: &context.span,
+                outcome = "ok", elapsed_ms = context.elapsed_ms(), enqueued,
+                "app-server request settled");
+        }
+        // Keep the exact claim through either admission or route failure.
+        delivery.finish();
+        match send_result {
+            Ok(Some(false)) => warn!(target: "codex_app_server_rpc::outgoing_message", ?connection_id, "output lane closed while enqueueing {message_kind}"),
+            Err(_) => warn!(target: "codex_app_server_rpc::outgoing_message", ?connection_id, "timed out enqueueing {message_kind}"),
+            _ => {}
+        }
+        send_result.map(|result| result == Some(true))
+    }
+}

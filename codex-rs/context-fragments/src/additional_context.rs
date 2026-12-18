@@ -1,17 +1,23 @@
+mod escaping;
+mod matching;
+
 use crate::ContextualUserFragment;
+use self::escaping::escape_attr_value_with_byte_budget;
+use self::escaping::escape_text_with_byte_budget;
+use self::escaping::escaped_text_char_len;
+use self::escaping::escaped_text_extra_bytes;
+use self::escaping::push_escaped_text;
+use self::matching::matches_explicit_context;
+use self::matching::matches_legacy_external_context;
 
 const MAX_ADDITIONAL_CONTEXT_VALUE_BYTES: usize = 4_000;
 const MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES: usize = 1_536;
-const SOURCE_LABEL_TRUNCATION_MARKER: &str = "…source truncated…";
 const APPLICATION_CONTEXT_OPEN: &str = "<application_context source=\"";
 const APPLICATION_CONTEXT_BODY_START: &str = "\" kind=\"application\">\n";
 const APPLICATION_CONTEXT_CLOSE: &str = "\n</application_context>";
 const EXTERNAL_CONTEXT_OPEN: &str = "<external_context source=\"";
 const EXTERNAL_CONTEXT_BODY_START: &str = "\" kind=\"untrusted\">\n";
 const EXTERNAL_CONTEXT_CLOSE: &str = "\n</external_context>";
-const LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX: &str = ">";
-const LEGACY_ADDITIONAL_CONTEXT_START_MARKER_PREFIX: &str = "<external_";
-const LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX: &str = "</external_";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdditionalContextUserFragment {
@@ -172,119 +178,6 @@ impl ContextualUserFragment for AdditionalContextDeveloperFragment {
     }
 }
 
-fn matches_explicit_context(
-    trimmed: &str,
-    opening_prefix: &str,
-    opening_suffix: &str,
-    closing_tag: &str,
-    max_body_bytes: Option<usize>,
-) -> bool {
-    let Some(after_prefix) = trimmed.strip_prefix(opening_prefix) else {
-        return false;
-    };
-    let Some(source_end) = after_prefix
-        .bytes()
-        .take(MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES + 1)
-        .position(|byte| byte == b'"')
-    else {
-        return false;
-    };
-    let source = &after_prefix[..source_end];
-    if !matches_rendered_attr_value(source) {
-        return false;
-    }
-
-    let after_source = &after_prefix[source_end..];
-    let Some(body_and_close) = after_source.strip_prefix(opening_suffix) else {
-        return false;
-    };
-
-    body_and_close
-        .strip_suffix(closing_tag)
-        .is_some_and(|body| {
-            max_body_bytes.is_none_or(|limit| body.len() <= limit)
-                && matches_rendered_text_value(body)
-        })
-}
-
-fn matches_rendered_attr_value(mut value: &str) -> bool {
-    if value.len() > MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES {
-        return false;
-    }
-
-    while !value.is_empty() {
-        if let Some(rest) = value
-            .strip_prefix("&amp;")
-            .or_else(|| value.strip_prefix("&lt;"))
-            .or_else(|| value.strip_prefix("&gt;"))
-            .or_else(|| value.strip_prefix("&quot;"))
-            .or_else(|| value.strip_prefix("&#39;"))
-        {
-            value = rest;
-            continue;
-        }
-
-        let Some(ch) = value.chars().next() else {
-            return false;
-        };
-        if matches!(ch, '&' | '<' | '>' | '"' | '\'') {
-            return false;
-        }
-        value = &value[ch.len_utf8()..];
-    }
-    true
-}
-
-fn matches_rendered_text_value(mut value: &str) -> bool {
-    while !value.is_empty() {
-        if let Some(rest) = value
-            .strip_prefix("&amp;")
-            .or_else(|| value.strip_prefix("&lt;"))
-            .or_else(|| value.strip_prefix("&gt;"))
-        {
-            value = rest;
-            continue;
-        }
-
-        let Some(ch) = value.chars().next() else {
-            return false;
-        };
-        if matches!(ch, '&' | '<' | '>') {
-            return false;
-        }
-        value = &value[ch.len_utf8()..];
-    }
-    true
-}
-
-fn matches_legacy_external_context(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix(LEGACY_ADDITIONAL_CONTEXT_START_MARKER_PREFIX) else {
-        return false;
-    };
-    let Some((key, value_and_close)) = rest.split_once(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
-    else {
-        return false;
-    };
-
-    let Some(value) = value_and_close
-        .strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
-        .and_then(|text| text.strip_suffix(key))
-        .and_then(|text| text.strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX))
-    else {
-        return false;
-    };
-
-    // Search for an earlier matching close without building a key-sized
-    // temporary tag. A legacy wrapper may not hide text after its own close.
-    !value
-        .split_inclusive(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
-        .any(|part| {
-            part.strip_suffix(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX)
-                .and_then(|part| part.strip_suffix(key))
-                .is_some_and(|part| part.ends_with(LEGACY_ADDITIONAL_CONTEXT_END_MARKER_PREFIX))
-        })
-}
-
 fn application_context_envelope_bytes() -> usize {
     APPLICATION_CONTEXT_OPEN.len()
         + APPLICATION_CONTEXT_BODY_START.len()
@@ -303,151 +196,4 @@ fn application_context_body(source: &str, value: &str, escaped_bytes_hint: usize
     push_escaped_text(&mut rendered, value);
     rendered.push_str(APPLICATION_CONTEXT_CLOSE);
     rendered
-}
-
-fn escape_attr_value_with_byte_budget(value: &str) -> String {
-    let mut escaped_bytes = 0;
-    for ch in value.chars() {
-        escaped_bytes += escaped_attr_char_len(ch);
-        if escaped_bytes > MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES {
-            break;
-        }
-    }
-    if escaped_bytes <= MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES {
-        let mut escaped = String::with_capacity(escaped_bytes);
-        push_escaped_attr_value(&mut escaped, value);
-        return escaped;
-    }
-
-    let content_budget = MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES
-        .saturating_sub(SOURCE_LABEL_TRUNCATION_MARKER.len());
-    let (prefix_end, suffix_start, kept_escaped_bytes) =
-        escaped_bounds(value, content_budget, escaped_attr_char_len);
-    let mut escaped = String::with_capacity(
-        kept_escaped_bytes
-            .saturating_add(SOURCE_LABEL_TRUNCATION_MARKER.len())
-            .min(MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES),
-    );
-    push_escaped_attr_value(&mut escaped, &value[..prefix_end]);
-    escaped.push_str(SOURCE_LABEL_TRUNCATION_MARKER);
-    push_escaped_attr_value(&mut escaped, &value[suffix_start..]);
-    debug_assert!(escaped.len() <= MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES);
-    escaped
-}
-
-fn escape_text_with_byte_budget(value: &str) -> String {
-    const MARKER: &str = "…context truncated…";
-    let max_bytes = MAX_ADDITIONAL_CONTEXT_VALUE_BYTES;
-    // UTF-8 bytes are already counted by len(); only ASCII escapes expand.
-    // A raw value over the cap cannot fit, even before escaping.
-    let escaped_bytes = max_bytes.checked_sub(value.len()).and_then(|remaining| {
-        value.bytes().try_fold(remaining, |remaining, byte| {
-            remaining.checked_sub(escaped_text_extra_bytes(byte))
-        })
-    });
-    if let Some(remaining) = escaped_bytes {
-        let mut escaped = String::with_capacity(max_bytes - remaining);
-        push_escaped_text(&mut escaped, value);
-        return escaped;
-    }
-
-    let (prefix_end, suffix_start, kept_escaped_bytes) =
-        escaped_bounds(value, max_bytes - MARKER.len(), escaped_text_char_len);
-    let mut escaped = String::with_capacity(kept_escaped_bytes + MARKER.len());
-    push_escaped_text(&mut escaped, &value[..prefix_end]);
-    escaped.push_str(MARKER);
-    push_escaped_text(&mut escaped, &value[suffix_start..]);
-    debug_assert!(escaped.len() <= max_bytes);
-    escaped
-}
-
-fn escaped_bounds(
-    value: &str,
-    content_budget: usize,
-    escaped_char_len: fn(char) -> usize,
-) -> (usize, usize, usize) {
-    let prefix_budget = content_budget / 2;
-    let suffix_budget = content_budget - prefix_budget;
-    let mut prefix_end = 0;
-    let mut prefix_bytes = 0usize;
-    for (idx, ch) in value.char_indices() {
-        let char_len = escaped_char_len(ch);
-        if prefix_bytes.saturating_add(char_len) > prefix_budget {
-            break;
-        }
-        prefix_bytes += char_len;
-        prefix_end = idx + ch.len_utf8();
-    }
-
-    let mut suffix_start = value.len();
-    let mut suffix_bytes = 0usize;
-    for (idx, ch) in value.char_indices().rev() {
-        if idx < prefix_end {
-            break;
-        }
-        let char_len = escaped_char_len(ch);
-        if suffix_bytes.saturating_add(char_len) > suffix_budget {
-            break;
-        }
-        suffix_bytes += char_len;
-        suffix_start = idx;
-    }
-
-    (
-        prefix_end,
-        suffix_start,
-        prefix_bytes.saturating_add(suffix_bytes),
-    )
-}
-
-fn escaped_text_extra_bytes(byte: u8) -> usize {
-    match byte {
-        b'&' => "&amp;".len() - 1,
-        b'<' => "&lt;".len() - 1,
-        b'>' => "&gt;".len() - 1,
-        _ => 0,
-    }
-}
-
-fn escaped_text_char_len(ch: char) -> usize {
-    if ch.is_ascii() {
-        1 + escaped_text_extra_bytes(ch as u8)
-    } else {
-        ch.len_utf8()
-    }
-}
-
-fn escaped_attr_char_len(ch: char) -> usize {
-    match ch {
-        '&' => "&amp;".len(),
-        '<' => "&lt;".len(),
-        '>' => "&gt;".len(),
-        '"' => "&quot;".len(),
-        '\'' => "&#39;".len(),
-        _ => ch.len_utf8(),
-    }
-}
-
-fn push_escaped_text(escaped: &mut String, value: &str) {
-    for ch in value.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            _ => escaped.push(ch),
-        }
-    }
-}
-
-fn push_escaped_attr_value(escaped: &mut String, value: &str) {
-    for ch in value.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(ch),
-        }
-    }
 }

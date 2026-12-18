@@ -1,24 +1,23 @@
 //! Git roots and ordinary display metadata.
 //! Historical evidence types remain deserializable, but no filesystem
 //! generations, tree hashes, source watches, or freshness attestations are captured.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime};
 use codex_config::ProjectDiscoveryContext;
 use codex_file_system::ExecutorFileSystem;
 use codex_git_utils::{get_git_remote_urls_result, get_git_repo_root_with_fs, get_has_changes, get_head_commit_hash_result};
 use codex_otel::MetricsClient;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
-use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tracing::warn;
 use crate::environment_selection::TurnEnvironmentSnapshot;
+use crate::file_dependency::DependencyState;
+use crate::file_dependency::file_dependency_state;
 const RETAINED_REPOSITORY_CAPACITY: usize = 64;
-const PROJECT_DISCOVERY_REUSE_METRIC: &str = "codex.project_discovery_reuse";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct EnvironmentWorkspaceKey {
@@ -383,17 +382,8 @@ fn record_project_discovery_reuse(
     result: &'static str,
     reason: &'static str,
 ) {
-    let Some(metrics) = metrics else {
-        return;
-    };
-    if let Err(err) = metrics.counter(
-        PROJECT_DISCOVERY_REUSE_METRIC,
-        /*inc*/ 1,
-        &[
-            ("consumer", consumer),
-            ("result", result),
-            ("reason", reason),
-        ],
+    if let Err(err) = crate::project_discovery::record_project_discovery_reuse(
+        metrics, consumer, result, reason,
     ) {
         warn!("project discovery reuse metric failed: {err}");
     }
@@ -425,27 +415,6 @@ struct DependencyFingerprint {
     state: DependencyState,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum StableFileIdentity {
-    Windows { volume: u64, index: [u8; 16] },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum DependencyState {
-    Missing,
-    Directory {
-        modified: Option<SystemTime>,
-        created: Option<SystemTime>,
-    },
-    File {
-        len: u64,
-        modified: Option<SystemTime>,
-        created: Option<SystemTime>,
-        stable_id: Option<StableFileIdentity>,
-        digest: [u8; 32],
-    },
-}
-
 fn dependency_fingerprint(path: PathBuf) -> Option<DependencyFingerprint> {
     match std::fs::metadata(&path) {
         Ok(metadata) if metadata.is_dir() => Some(DependencyFingerprint {
@@ -469,244 +438,4 @@ fn dependency_fingerprint(path: PathBuf) -> Option<DependencyFingerprint> {
         }),
         Err(_) => None,
     }
-}
-
-fn file_dependency_state(
-    mut file: File, max_bytes: Option<u64>, mut read_budget: Option<&mut u64>,
-) -> Option<DependencyState> {
-    let metadata = file.metadata().ok()?;
-    if max_bytes.is_some_and(|limit| metadata.len() > limit) { return None; }
-    let stable_id = stable_file_identity(&file);
-    let digest = {
-        let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 8192];
-        let mut read_bytes = 0u64;
-        loop {
-            let capacity = max_bytes.map_or(buffer.len(), |limit|
-                limit.saturating_sub(read_bytes).saturating_add(1).min(buffer.len() as u64) as usize);
-            match file.read(&mut buffer[..capacity]) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if let Some(remaining) = read_budget.as_deref_mut() {
-                        *remaining = remaining.saturating_sub(count as u64);
-                    }
-                    read_bytes = read_bytes.saturating_add(count as u64);
-                    if max_bytes.is_some_and(|limit| read_bytes > limit) { return None; }
-                    hasher.update(&buffer[..count]);
-                }
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-        }
-        if max_bytes.is_some() {
-            let after = file.metadata().ok()?;
-            if after.len() != metadata.len() || after.modified().ok() != metadata.modified().ok()
-                || stable_file_identity(&file) != stable_id { return None; }
-        }
-        hasher.finalize().into()
-    };
-    Some(DependencyState::File {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
-        created: metadata.created().ok(),
-        stable_id,
-        digest,
-    })
-}
-
-/// Reobserve only named compilation inputs; never enumerate the repository.
-/// Unavailable/oversized/concurrently changed files provide no change proof.
-pub(crate) fn compilation_input_fingerprints(paths: Vec<PathBuf>) -> BTreeMap<PathBuf, String> {
-    let mut result = BTreeMap::new();
-    let mut remaining = 16 * 1024 * 1024u64;
-    for path in paths.into_iter().take(256) {
-        let limit = remaining.min(8 * 1024 * 1024);
-        let state = match File::open(&path) {
-            Ok(file) => file_dependency_state(file, Some(limit), Some(&mut remaining)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Some(DependencyState::Missing),
-            Err(_) => None,
-        };
-        let fingerprint = match state {
-            Some(DependencyState::Missing) => "missing".to_owned(),
-            Some(DependencyState::File { digest, .. }) => hex::encode(digest),
-            _ => continue,
-        };
-        result.insert(path, fingerprint);
-    }
-    result
-}
-
-/// Follow only selected Cargo manifests and declared Rust module links. This
-/// names inputs before the first compilation, including missing generated
-/// modules, so external repairs need neither an apply_patch receipt nor a
-/// repository-wide traversal. The existing source parser owns module syntax.
-pub(crate) fn compilation_rust_inputs(
-    manifests: Vec<PathBuf>, roots: Vec<PathBuf>,
-) -> Option<(Vec<PathBuf>, BTreeMap<PathBuf, String>)> {
-    const MAX_INPUTS: usize = 16_384;
-    const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
-    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-    const MAX_DISCOVERY_TIME: Duration = Duration::from_secs(10);
-    let deadline = Instant::now() + MAX_DISCOVERY_TIME;
-    let mut paths_left = MAX_INPUTS;
-    let mut path_bytes_left = MAX_PATH_BYTES;
-    let mut read_bytes_left = 128 * 1024 * 1024u64;
-    let mut enqueue = |pending: &mut std::collections::VecDeque<_>, path: PathBuf, crate_root| {
-        paths_left = paths_left.checked_sub(1)?;
-        path_bytes_left = path_bytes_left.checked_sub(path.as_os_str().len())?;
-        pending.push_back((path, crate_root));
-        Some(())
-    };
-    let mut pending = std::collections::VecDeque::new();
-    for path in roots {
-        enqueue(&mut pending, path, true)?;
-    }
-    for path in manifests {
-        enqueue(&mut pending, path, false)?;
-    }
-    let mut named = BTreeSet::new();
-    let mut expanded = BTreeSet::new();
-    let mut fingerprints = BTreeMap::new();
-    while let Some((path, crate_root)) = pending.pop_front() {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        let Ok(path) = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(path) else { continue; };
-        let path = path.to_path_buf();
-        if !named.insert(path.clone()) { continue; }
-        let bytes = match File::open(&path) {
-            Ok(mut file) => {
-                let before = file.metadata().ok();
-                let mut bytes = Vec::new();
-                let allowance = (MAX_FILE_BYTES + 1).min(read_bytes_left);
-                if allowance == 0 {
-                    return None;
-                }
-                let mut limited = (&mut file).take(allowance);
-                let read = limited.read_to_end(&mut bytes);
-                read_bytes_left -= allowance - limited.limit();
-                if read_bytes_left == 0 {
-                    return None;
-                }
-                if read.is_err() || bytes.len() as u64 > MAX_FILE_BYTES { continue; }
-                let after = file.metadata().ok();
-                if before.as_ref().map(|value| (value.len(), value.modified().ok()))
-                    != after.as_ref().map(|value| (value.len(), value.modified().ok())) { continue; }
-                bytes
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                fingerprints.insert(path, "missing".into());
-                continue;
-            }
-            Err(_) => continue,
-        };
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        fingerprints.insert(path.clone(), hex::encode(digest));
-        if path.extension().is_some_and(|extension| extension == "rs")
-            && expanded.insert(dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()))
-            && let Ok(source) = std::str::from_utf8(&bytes) {
-            for dependency in cached_compilation_module_paths(&path, source, digest, crate_root, deadline)? {
-                enqueue(&mut pending, dependency, false)?;
-            }
-        }
-    }
-    // An expired traversal cannot publish partial fingerprints as repair or
-    // reuse proof; only a returned observation reaches the validation owner.
-    (Instant::now() < deadline).then(|| (named.into_iter().collect(), fingerprints))
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct CompilationModuleKey {
-    path: PathBuf,
-    digest: [u8; 32],
-    crate_root: bool,
-}
-
-struct CompilationModuleEntry {
-    paths: Vec<PathBuf>,
-    bytes: usize,
-}
-
-struct CompilationModuleCache {
-    entries: lru::LruCache<CompilationModuleKey, CompilationModuleEntry>,
-    bytes: usize,
-}
-
-// Only compact derived module links are retained, never source bytes, input
-// fingerprints or compilation results. Binary-local lifetime versions the parser.
-const COMPILATION_MODULE_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const COMPILATION_MODULE_CACHE_ENTRIES: usize = 4096;
-static COMPILATION_MODULES: std::sync::LazyLock<StdMutex<CompilationModuleCache>> =
-    std::sync::LazyLock::new(|| StdMutex::new(CompilationModuleCache {
-        entries: lru::LruCache::unbounded(), bytes: 0,
-    }));
-
-fn cached_compilation_module_paths(
-    path: &Path, source: &str, digest: [u8; 32], crate_root: bool, deadline: Instant,
-) -> Option<Vec<PathBuf>> {
-    let key = CompilationModuleKey { path: path.to_owned(), digest, crate_root };
-    if let Some(paths) = COMPILATION_MODULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entries.get(&key).map(|entry| entry.paths.clone())
-    {
-        return Some(paths);
-    }
-    // Fresh reads/hashes remain with the graph owner. Neither parsing nor graph
-    // traversal holds the cache lock; concurrent cold misses may parse twice.
-    let parsed = crate::tools::handlers::compilation_module_paths(
-        path, source, crate_root, deadline.min(Instant::now() + Duration::from_secs(2)),
-    )?;
-    let complete = parsed.syntax_complete && parsed.discovery_complete;
-    let paths = parsed.paths;
-    let bytes = std::mem::size_of::<CompilationModuleKey>()
-        .saturating_add(std::mem::size_of::<CompilationModuleEntry>())
-        .saturating_add(key.path.capacity().saturating_mul(2))
-        .saturating_add(paths.capacity().saturating_mul(std::mem::size_of::<PathBuf>()))
-        .saturating_add(paths.iter().map(|path| path.capacity().saturating_mul(2)).sum::<usize>());
-    // Failed, timed-out and recovered parses never become complete warm hits.
-    if complete && bytes <= COMPILATION_MODULE_CACHE_BYTES {
-        let mut cache = COMPILATION_MODULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cache.entries.contains(&key) {
-            while cache.entries.len() >= COMPILATION_MODULE_CACHE_ENTRIES
-                || cache.bytes.saturating_add(bytes) > COMPILATION_MODULE_CACHE_BYTES
-            {
-                let Some((_, entry)) = cache.entries.pop_lru() else { break; };
-                cache.bytes = cache.bytes.saturating_sub(entry.bytes);
-            }
-            cache.bytes += bytes;
-            cache.entries.put(key, CompilationModuleEntry { paths: paths.clone(), bytes });
-        }
-    }
-    Some(paths)
-}
-
-fn stable_file_identity(file: &File) -> Option<StableFileIdentity> {
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
-    use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
-
-    let mut info = MaybeUninit::<FILE_ID_INFO>::zeroed();
-    // SAFETY: `file` owns a live handle for this call, and `info` is an aligned
-    // FILE_ID_INFO buffer whose exact size is supplied to the matching query class.
-    let success = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            info.as_mut_ptr().cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    if success == 0 {
-        return None;
-    }
-    // SAFETY: the successful FileIdInfo query initialized the complete buffer above.
-    let info = unsafe { info.assume_init() };
-    let index = info.FileId.Identifier;
-    (info.VolumeSerialNumber != 0 || index.iter().any(|byte| *byte != 0)).then_some(
-        StableFileIdentity::Windows {
-            volume: info.VolumeSerialNumber,
-            index,
-        },
-    )
 }

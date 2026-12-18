@@ -1,9 +1,40 @@
-//! Validate the whole frame while retaining only telemetry's fixed field set.
+//! Validate whole frames and report only the fixed set of provider timing fields.
+use std::time::Duration;
+
+use super::session_telemetry::SessionTelemetry;
+use super::shared::log_and_trace_event;
+use super::shared::log_event;
+use super::shared::trace_event;
+use crate::metrics::RESPONSES_API_ENGINE_IAPI_TBT_DURATION_METRIC;
+use crate::metrics::RESPONSES_API_ENGINE_IAPI_TTFT_DURATION_METRIC;
+use crate::metrics::RESPONSES_API_ENGINE_SERVICE_TBT_DURATION_METRIC;
+use crate::metrics::RESPONSES_API_ENGINE_SERVICE_TTFT_DURATION_METRIC;
+use crate::metrics::RESPONSES_API_INFERENCE_TIME_DURATION_METRIC;
+use crate::metrics::RESPONSES_API_OVERHEAD_DURATION_METRIC;
 use serde::de::DeserializeSeed;
 use serde::de::MapAccess;
 use serde::de::SeqAccess;
 use serde::de::Visitor;
 use serde_json::Value;
+
+const RESPONSES_API_OVERHEAD_FIELD: &str =
+    "responses_duration_excl_engine_and_client_tool_time_ms";
+const RESPONSES_API_INFERENCE_FIELD: &str = "engine_service_total_ms";
+const RESPONSES_API_ENGINE_IAPI_TTFT_FIELD: &str = "engine_iapi_ttft_total_ms";
+const RESPONSES_API_ENGINE_SERVICE_TTFT_FIELD: &str = "engine_service_ttft_total_ms";
+const RESPONSES_API_ENGINE_IAPI_TBT_FIELD: &str =
+    "engine_iapi_tbt_across_engine_calls_ms";
+const RESPONSES_API_ENGINE_SERVICE_TBT_FIELD: &str =
+    "engine_service_tbt_across_engine_calls_ms";
+
+const RESPONSES_API_TIMING_METRICS: [(&str, &str); 6] = [
+    (RESPONSES_API_OVERHEAD_FIELD, RESPONSES_API_OVERHEAD_DURATION_METRIC),
+    (RESPONSES_API_INFERENCE_FIELD, RESPONSES_API_INFERENCE_TIME_DURATION_METRIC),
+    (RESPONSES_API_ENGINE_IAPI_TTFT_FIELD, RESPONSES_API_ENGINE_IAPI_TTFT_DURATION_METRIC),
+    (RESPONSES_API_ENGINE_SERVICE_TTFT_FIELD, RESPONSES_API_ENGINE_SERVICE_TTFT_DURATION_METRIC),
+    (RESPONSES_API_ENGINE_IAPI_TBT_FIELD, RESPONSES_API_ENGINE_IAPI_TBT_DURATION_METRIC),
+    (RESPONSES_API_ENGINE_SERVICE_TBT_FIELD, RESPONSES_API_ENGINE_SERVICE_TBT_DURATION_METRIC),
+];
 
 #[derive(Clone, Copy)]
 pub(super) enum EventKind {
@@ -255,7 +286,7 @@ impl<'de> Visitor<'de> for FieldSelector {
         Ok(match (self.projection, key) {
             (Projection::Root, "type") => Field::EventType,
             (Projection::Root, "timing_metrics") => Field::Timing,
-            (Projection::Timing, key) => super::session_telemetry::RESPONSES_API_TIMING_METRICS
+            (Projection::Timing, key) => RESPONSES_API_TIMING_METRICS
                 .iter()
                 .find(|(field, _)| *field == key)
                 .map_or(Field::Ignored, |(field, _)| Field::TimingMetric(field)),
@@ -351,4 +382,61 @@ impl<'de> Visitor<'de> for NumberToken {
             Ok(Projected::Ignored)
         }
     }
+}
+
+impl SessionTelemetry {
+    pub(super) fn record_responses_websocket_timing_receipt(
+        &self,
+        timing: Option<&serde_json::Map<String, serde_json::Value>>,
+        logical_request_id: Option<&str>,
+    ) {
+        let field = |name: &str| {
+            let raw = timing.and_then(|value| value.get(name));
+            duration_from_ms_value(raw)?;
+            raw?.as_f64()
+        };
+        // Preserve provider definitions and fractional milliseconds. IDs are
+        // structured receipt fields, never high-cardinality histogram tags.
+        log_and_trace_event!(self,
+            common: {
+                event.name = "codex.provider_websocket_timing",
+                logical_request_id = logical_request_id,
+                attempt_correlation = "unknown_provider_frame_has_no_attempt_identity",
+                provenance = "provider_reported",
+                responses_duration_excl_engine_and_client_tool_time_ms = field(RESPONSES_API_OVERHEAD_FIELD),
+                engine_service_total_ms = field(RESPONSES_API_INFERENCE_FIELD),
+                engine_iapi_ttft_total_ms = field(RESPONSES_API_ENGINE_IAPI_TTFT_FIELD),
+                engine_service_ttft_total_ms = field(RESPONSES_API_ENGINE_SERVICE_TTFT_FIELD),
+                engine_iapi_tbt_across_engine_calls_ms = field(RESPONSES_API_ENGINE_IAPI_TBT_FIELD),
+                engine_service_tbt_across_engine_calls_ms = field(RESPONSES_API_ENGINE_SERVICE_TBT_FIELD),
+            },
+            log: {}, trace: {},
+        );
+    }
+
+    pub(super) fn record_responses_websocket_timing_metrics(
+        &self,
+        timing_metrics: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) {
+        for &(field, metric) in &RESPONSES_API_TIMING_METRICS {
+            let value = timing_metrics.and_then(|timing| timing.get(field));
+            if let Some(duration) = duration_from_ms_value(value) {
+                self.record_duration(metric, duration, &[]);
+            }
+        }
+    }
+}
+
+fn duration_from_ms_value(value: Option<&serde_json::Value>) -> Option<Duration> {
+    let value = value?;
+    let ms = value
+        .as_f64()
+        .or_else(|| value.as_i64().map(|v| v as f64))
+        .or_else(|| value.as_u64().map(|v| v as f64))?;
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    // Keep fractional milliseconds; the runtime summary rounds only after summing a window.
+    let clamped = ms.min(u64::MAX as f64);
+    Some(Duration::from_secs_f64(clamped / 1000.0))
 }

@@ -6,6 +6,7 @@ mod thread_metadata;
 
 pub use backfill_state::BackfillState;
 pub use backfill_state::BackfillClaim;
+pub use backfill_state::BackfillStats;
 pub use backfill_state::BackfillStatus;
 pub use graph::DirectionalThreadSpawnEdgeStatus;
 pub use log::LogEntry;
@@ -17,7 +18,6 @@ pub use project::ProjectRoot;
 pub use project::ProjectSortKey;
 pub use project::ProjectsPage;
 pub use thread_metadata::Anchor;
-pub use thread_metadata::BackfillStats;
 pub use thread_metadata::ExtractionOutcome;
 pub use thread_metadata::SortDirection;
 pub use thread_metadata::SortKey;

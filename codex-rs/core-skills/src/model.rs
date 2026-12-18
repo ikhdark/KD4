@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::io;
 use std::sync::Arc;
 
@@ -59,7 +61,42 @@ pub struct SkillMetadata {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SkillSource {
     pub(crate) root: AbsolutePathBuf,
-    pub(crate) file_system: crate::service::FileSystemIdentity,
+    pub(crate) file_system: FileSystemIdentity,
+}
+
+// Keep the allocation alive while its address is used as a cache identity.
+// Otherwise a later executor can reuse the address and inherit stale skills.
+#[derive(Clone)]
+pub(crate) struct FileSystemIdentity(pub(crate) Arc<dyn ExecutorFileSystem>);
+
+impl std::fmt::Debug for FileSystemIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FileSystemIdentity")
+            .field(&Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for FileSystemIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FileSystemIdentity {}
+
+impl Hash for FileSystemIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0).cast::<()>() as usize).hash(state);
+    }
+}
+
+pub(crate) fn is_skill_enabled(
+    skill: &SkillMetadata,
+    disabled_paths: &HashSet<AbsolutePathBuf>,
+) -> bool {
+    // Native configuration cannot disable a same-path skill owned by another provider.
+    skill.source.is_some() || !disabled_paths.contains(&skill.path_to_skills_md)
 }
 
 impl SkillMetadata {
@@ -132,8 +169,7 @@ impl SkillLoadOutcome {
     }
 
     pub fn is_skill_enabled(&self, skill: &SkillMetadata) -> bool {
-        // Configured disabled native paths are host-owned, not remote aliases.
-        skill.source.is_some() || !self.disabled_paths.contains(&skill.path_to_skills_md)
+        is_skill_enabled(skill, &self.disabled_paths)
     }
 
     pub fn is_skill_allowed_for_implicit_invocation(&self, skill: &SkillMetadata) -> bool {

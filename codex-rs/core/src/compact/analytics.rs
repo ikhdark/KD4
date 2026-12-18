@@ -1,4 +1,4 @@
-//! Shared attempt timing and outcome reporting for local and remote compaction.
+//! Attempt timing and outcome reporting for remote compaction.
 
 use std::time::Instant;
 

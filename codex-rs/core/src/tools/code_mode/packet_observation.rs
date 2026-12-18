@@ -1,9 +1,54 @@
 //! Packet observation custody, output budgeting, and terminal settlement.
 
+use std::sync::Arc;
+
 use codex_code_mode::CellId;
 
 use super::CodeModePacketReceipt;
 use super::CodeModeService;
+
+#[derive(Clone)]
+pub(super) struct CellDispatchLease {
+    state: Arc<CellDispatchLeaseState>,
+}
+
+struct CellDispatchLeaseState {
+    session: Arc<crate::session::session::Session>,
+    cell_id: CellId,
+    keep_open: std::sync::atomic::AtomicBool,
+}
+
+impl CellDispatchLease {
+    pub(super) fn new(
+        session: Arc<crate::session::session::Session>,
+        cell_id: CellId,
+    ) -> Self {
+        Self {
+            state: Arc::new(CellDispatchLeaseState {
+                session,
+                cell_id,
+                keep_open: std::sync::atomic::AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub(super) fn keep_open(&self) {
+        self.state
+            .keep_open
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for CellDispatchLeaseState {
+    fn drop(&mut self) {
+        if !self.keep_open.load(std::sync::atomic::Ordering::Acquire) {
+            self.session
+                .services
+                .code_mode_service
+                .finish_cell_dispatch(&self.cell_id);
+        }
+    }
+}
 
 impl CodeModeService {
     pub(crate) fn record_cell_parent_call_id(&self, cell_id: &CellId, call_id: &str, source: Option<&str>) {

@@ -1,3 +1,4 @@
+use codex_protocol::error::Result as CoreResult;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelInstructionsVariables;
 use codex_protocol::openai_models::ModelMessages;
@@ -111,3 +112,21 @@ pub(crate) fn apply_local_personality_messages(model: &mut ModelInfo) {
     model.model_messages = Some(local_messages);
 }
 
+
+pub(crate) async fn construct_model_info_from_selected(
+    mut model: ModelInfo,
+    config: &ModelsManagerConfig,
+) -> CoreResult<ModelInfo> {
+    if config.base_instructions.is_none() {
+        // Local prompt policy may read the live default file and cannot add
+        // capabilities. Apply it to the selected copy, never to persisted rows.
+        model = tokio::task::spawn_blocking(move || {
+            crate::prompt_resolver::apply_prompt_policy(std::slice::from_mut(&mut model));
+            apply_local_personality_messages(&mut model);
+            model
+        })
+        .await
+        .map_err(|error| std::io::Error::other(format!("model prompt worker failed: {error}")))?;
+    }
+    Ok(with_config_overrides(model, config))
+}

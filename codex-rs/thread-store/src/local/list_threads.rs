@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use chrono::Duration as ChronoDuration;
 use chrono::SecondsFormat;
 use codex_rollout::Cursor;
-use codex_rollout::StateDbHandle;
 use codex_rollout::parse_cursor;
 
 use super::LocalThreadStore;
-use super::read_thread::stored_thread_from_index;
+use super::thread_index::require_thread_index;
+use super::thread_index::stored_thread_from_index;
 use crate::ListThreadsParams;
 use crate::SortDirection;
 use crate::ThreadPage;
@@ -16,37 +16,6 @@ use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
 const THREAD_LIST_CURSOR_PREFIX: &str = "thread-list-v2:";
-
-pub(super) async fn require_thread_index(
-    store: &LocalThreadStore,
-) -> ThreadStoreResult<StateDbHandle> {
-    let db = store
-        .state_db()
-        .await
-        .ok_or_else(|| ThreadStoreError::Internal {
-            message: "state DB unavailable for thread queries".to_string(),
-        })?;
-    // A writer that died after publishing rollout bytes leaves its witness behind in
-    // any process, not only at startup. Withdraw coverage before answering so the
-    // maintenance owner reconciles it rather than this answer missing the prefix.
-    // A failed inspection established nothing, so it cannot authorize an answer.
-    codex_rollout::state_integration::flag_abandoned_rollout_publications(
-        &db,
-        &store.config.codex_home,
-    )
-    .await
-    .map_err(|error| ThreadStoreError::Internal {
-        message: format!(
-            "thread index coverage is unavailable: could not inspect unsettled rollout publications: {error}"
-        ),
-    })?;
-    if !db.await_thread_index().await {
-        return Err(ThreadStoreError::Internal {
-            message: "thread index coverage is incomplete or unavailable".to_string(),
-        });
-    }
-    Ok(db)
-}
 
 pub(super) async fn list_threads(
     store: &LocalThreadStore,

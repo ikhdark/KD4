@@ -1,0 +1,62 @@
+use serde_json::Value as JsonValue;
+use toml::Value as TomlValue;
+
+/// Replaces OTEL exporter header values (for example `Authorization`) in a public
+/// config projection; names, endpoints, protocol and TLS fields are kept.
+pub(super) fn redact_otel_exporter_headers(otel: &mut JsonValue) {
+    for field in ["exporter", "trace_exporter", "metrics_exporter"] {
+        let Some(exporter) = otel.get_mut(field).and_then(JsonValue::as_object_mut) else {
+            continue;
+        };
+        for settings in exporter.values_mut() {
+            let Some(headers) = settings.get_mut("headers").and_then(JsonValue::as_object_mut)
+            else {
+                continue;
+            };
+            for value in headers.values_mut() {
+                *value = JsonValue::String(OTEL_HEADER_PLACEHOLDER.to_string());
+            }
+        }
+    }
+}
+
+const OTEL_HEADER_PLACEHOLDER: &str = "[REDACTED]";
+
+/// A client that writes back a redacted read projection must not replace a
+/// stored exporter credential with the placeholder: keep the stored user value,
+/// and reject a placeholder that has no stored value to stand for.
+pub(super) fn restore_redacted_otel_headers(config: &mut TomlValue, stored: &TomlValue) -> Result<(), String> {
+    let Some(otel) = config.get_mut("otel").and_then(TomlValue::as_table_mut) else {
+        return Ok(());
+    };
+    for field in ["exporter", "trace_exporter", "metrics_exporter"] {
+        let Some(exporter) = otel.get_mut(field).and_then(TomlValue::as_table_mut) else {
+            continue;
+        };
+        for (kind, settings) in exporter.iter_mut() {
+            let Some(headers) = settings.get_mut("headers").and_then(TomlValue::as_table_mut)
+            else {
+                continue;
+            };
+            for (name, value) in headers.iter_mut() {
+                if value.as_str() != Some(OTEL_HEADER_PLACEHOLDER) {
+                    continue;
+                }
+                let stored_value = stored
+                    .get("otel")
+                    .and_then(|otel| otel.get(field))
+                    .and_then(|exporter| exporter.get(kind.as_str()))
+                    .and_then(|settings| settings.get("headers"))
+                    .and_then(|headers| headers.get(name.as_str()));
+                let Some(stored_value) = stored_value else {
+                    return Err(format!(
+                        "otel.{field}.{kind}.headers.{name} is the redaction placeholder \
+                         {OTEL_HEADER_PLACEHOLDER}; send the header value or omit the header"
+                    ));
+                };
+                *value = stored_value.clone();
+            }
+        }
+    }
+    Ok(())
+}

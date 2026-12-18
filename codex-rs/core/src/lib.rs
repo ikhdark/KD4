@@ -6,12 +6,15 @@
 //!
 //! | Responsibility | Start here (paths relative to `src/`) |
 //! | --- | --- |
-//! | Session state and usage | `session/mod.rs`, `state/`, `session/model_usage.rs` |
+//! | Session state and usage | `session/mod.rs`, `session/settings.rs`, `state/`, `session/model_usage.rs` |
 //! | Sampling, retries, and tool results | `session/turn.rs`, `session/turn/` |
 //! | Execution control and stopping decisions | `session/turn_execution.rs`, `session/turn_execution/` |
 //! | Provider-native remote compaction | `compact/remote.rs` |
-//! | Tool dispatch and Code Mode | `tools/router.rs`, `tools/registry.rs`, `tools/code_mode/` |
+//! | Tool dispatch and Code Mode | `tools/router.rs`, `tools/registry.rs`, `tools/registry/`, `tools/code_mode/` |
 //! | Process lifecycle | `unified_exec/` |
+//! | Managed patch reconciliation and Cargo proof | `tools/source_path_repair.rs`, `tools/source_path_repair/` |
+//! | Agent completion delivery | `agent_communication/completion.rs` |
+//! | Rollout truncation and user-turn boundaries | `rollout/truncation.rs` |
 //!
 //! Re-exports can point to sibling crates. For example, the model transport
 //! implementation lives in `codex-model-client`, not in this crate.
@@ -54,6 +57,7 @@ mod context_manager;
 mod digest_writer;
 mod elicitation;
 mod environment_selection;
+mod file_dependency;
 pub mod exec;
 pub mod exec_env;
 mod exec_policy;
@@ -72,13 +76,13 @@ mod mcp_tool_call;
 pub use codex_plugin::mention_syntax::PLUGIN_TEXT_MENTION_SIGIL;
 pub use codex_plugin::mention_syntax::TOOL_MENTION_SIGIL;
 pub(crate) mod plugins;
+mod project_discovery;
 #[doc(hidden)]
 pub(crate) mod prompt_debug;
 #[doc(hidden)]
 pub use prompt_debug::build_prompt_input;
 mod sandbox_tags;
 pub mod sandboxing;
-mod session_prefix;
 mod session_startup_prewarm;
 pub mod skills;
 pub(crate) use skills::SkillMetadata;
@@ -121,18 +125,15 @@ pub use agents_md::LoadedAgentsMd;
 pub use agents_md::project_doc_candidate_filenames;
 mod rollout;
 pub(crate) mod safety;
-mod session_rollout_init_error;
 pub mod shell;
 pub mod spawn;
-mod thread_rollout_truncation;
-pub use thread_rollout_truncation::truncate_rollout_after_turn_id;
+pub use rollout::truncation::truncate_rollout_after_turn_id;
 mod scoped_workspace_gate;
 pub(crate) use codex_conversation::tool_history;
 pub(crate) use codex_conversation::tool_occurrence;
 mod tools;
 pub(crate) mod turn_diff_tracker;
 mod turn_metadata;
-#[path = "turn_timing_metrics.rs"]
 mod turn_timing;
 use codex_command_analysis::validation;
 pub use codex_command_analysis::validation::full_dot_five_argv_refusal;

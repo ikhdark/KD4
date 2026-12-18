@@ -1,3 +1,5 @@
+pub(crate) mod completion;
+
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::InterAgentCommunication;
 

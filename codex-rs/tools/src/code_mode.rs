@@ -3,6 +3,38 @@ use crate::ToolName;
 use crate::ToolSpec;
 use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::ToolDefinition as CodeModeToolDefinition;
+use serde_json::Value as JsonValue;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodeModeToolSearchStatus {
+    Completed,
+    Incomplete,
+    Aborted,
+}
+
+impl CodeModeToolSearchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Incomplete => "incomplete",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+pub fn code_mode_tool_search_result(
+    status: CodeModeToolSearchStatus,
+    tools: Vec<JsonValue>,
+    omitted_result_count: Option<usize>,
+) -> JsonValue {
+    serde_json::json!({
+        "status": status.as_str(),
+        "execution": "client",
+        "search_complete": matches!(status, CodeModeToolSearchStatus::Completed),
+        "tools": tools,
+        "omitted_result_count": omitted_result_count,
+    })
+}
 
 const CODE_MODE_TOOL_SEARCH_RESULT_GUIDANCE: &str = "In code mode, inspect `status` and `search_complete` before reusing a discovery result. `completed` is complete; `incomplete` remains retryable, including bounded matches or an unavailable catalog even with zero omitted contracts. `omitted_result_count` counts omitted contracts when known; `aborted` has a null count. Reuse complete results only for the same catalog version, query, limit, scope, and permissions. Resolve returned or `activated_omitted_tools` names with `resolve_tool(name)`; repeat or refine discovery when enumeration is incomplete. A returned namespace tool is callable as `resolve_tool(\"<namespace>.<name>\")`.";
 
