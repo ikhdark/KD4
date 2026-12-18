@@ -6,6 +6,7 @@ use base64::Engine as _;
 use tokio_util::sync::CancellationToken;
 
 use super::{ToolOutputArtifactId, ToolOutputSelector};
+use crate::selector::exact::{tail_selector_result, tail_window_limit};
 
 mod line_index;
 
@@ -161,7 +162,7 @@ pub async fn read_command_log_cancellable(
         for selector in &selectors {
             check_cancelled()?;
             if matches!(selector, ToolOutputSelector::Tail { .. }) {
-                let mut selected = match super::tail_window_limit(selector, remaining) {
+                let mut selected = match tail_window_limit(selector, remaining) {
                     Err(message) => super::invalid_selector_result(selector.clone(), message),
                     Ok(_) if remaining == 0 => super::ToolOutputSelectorResult::state(
                         selector.clone(), super::ToolOutputSelectorStatus::AggregateOmitted,
@@ -179,7 +180,7 @@ pub async fn read_command_log_cancellable(
                             .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
                         let mut window = vec![0; count];
                         CommandLogReader { file, cancellation }.read_exact(&mut window).map_err(io_error)?;
-                        super::tail_selector_result(selector.clone(), &window, length, remaining)
+                        tail_selector_result(selector.clone(), &window, length, remaining)
                     }
                 };
                 if let Some((_, note, _)) = &ceiling

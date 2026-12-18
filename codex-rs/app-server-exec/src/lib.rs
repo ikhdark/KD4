@@ -1,3 +1,6 @@
+//! `command/exec` and `process/spawn` share session limits and native I/O helpers.
+//! Their control paths detach on disconnect; the run tasks retain the reservations.
+
 #![recursion_limit = "256"]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 

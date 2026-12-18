@@ -6,20 +6,18 @@ mod config_requirements;
 pub mod config_toml;
 mod constraint;
 mod diagnostics;
+mod edit;
 mod fingerprint;
 pub use fingerprint::config_origin_key;
 mod hook_config;
 mod host_name;
 mod json_to_toml;
 pub mod loader;
-mod marketplace_edit;
-mod mcp_edit;
 mod mcp_requirements;
 mod mcp_types;
 mod merge;
 mod overrides;
 pub mod permissions_toml;
-mod plugin_edit;
 mod project_root_markers;
 mod requirements_exec_policy;
 mod requirements_layers;
@@ -32,21 +30,6 @@ mod tui_keymap;
 pub mod types;
 
 pub const CONFIG_TOML_FILE: &str = "config.toml";
-
-pub(crate) fn read_or_create_config_document(
-    config_path: Option<&std::path::Path>,
-) -> std::io::Result<toml_edit::DocumentMut> {
-    let Some(config_path) = config_path else {
-        return Ok(toml_edit::DocumentMut::new());
-    };
-    match std::fs::read_to_string(config_path) {
-        Ok(raw) => raw
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(toml_edit::DocumentMut::new()),
-        Err(err) => Err(err),
-    }
-}
 
 pub use auth_policy::ManagedAuthPolicy;
 pub use cloud_config_bundle::CloudConfigBundle;
@@ -128,19 +111,19 @@ pub use hook_config::ManagedHooksRequirementsToml;
 pub use hook_config::MatcherGroup;
 pub use host_name::host_name;
 pub use json_to_toml::json_to_toml;
-pub use marketplace_edit::MarketplaceConfigUpdate;
-pub use marketplace_edit::RemoveMarketplaceConfigOutcome;
-pub use marketplace_edit::record_user_marketplace;
-pub use marketplace_edit::remove_user_marketplace;
-pub use marketplace_edit::remove_user_marketplace_config;
-pub use mcp_edit::ConfigEditsBuilder;
-pub use mcp_edit::load_global_mcp_server_names;
-pub use mcp_edit::load_global_mcp_servers;
-pub use mcp_edit::replace_mcp_servers;
-pub use mcp_edit::serialize_mcp_server;
-pub use mcp_edit::serialize_mcp_server_inline;
-pub use mcp_edit::serialize_mcp_server_for_edit;
-pub use mcp_edit::validate_mcp_replacement;
+pub use edit::marketplace::MarketplaceConfigUpdate;
+pub use edit::marketplace::RemoveMarketplaceConfigOutcome;
+pub use edit::marketplace::record_user_marketplace;
+pub use edit::marketplace::remove_user_marketplace;
+pub use edit::marketplace::remove_user_marketplace_config;
+pub use edit::mcp::ConfigEditsBuilder;
+pub use edit::mcp::load_global_mcp_server_names;
+pub use edit::mcp::load_global_mcp_servers;
+pub use edit::mcp::replace_mcp_servers;
+pub use edit::mcp::serialize_mcp_server;
+pub use edit::mcp::serialize_mcp_server_inline;
+pub use edit::mcp::serialize_mcp_server_for_edit;
+pub use edit::mcp::validate_mcp_replacement;
 pub use mcp_requirements::McpServerCommandMatcher;
 pub use mcp_requirements::McpServerIdentity;
 pub use mcp_requirements::McpServerRegex;
@@ -157,14 +140,14 @@ pub use merge::merge_owned_config_values;
 pub use merge::merge_toml_values;
 pub use overrides::build_cli_overrides_layer;
 pub use overrides::parse_override_key;
-pub use plugin_edit::PluginConfigEdit;
-pub use plugin_edit::PluginEnabledRestore;
-pub use plugin_edit::apply_user_plugin_config_edits;
-pub use plugin_edit::apply_user_plugin_config_edits_blocking;
-pub use plugin_edit::clear_user_plugin;
-pub use plugin_edit::restore_user_plugin_enabled_blocking;
-pub use plugin_edit::set_user_plugin_enabled;
-pub use plugin_edit::set_user_plugin_enabled_blocking_with_restore;
+pub use edit::plugin::PluginConfigEdit;
+pub use edit::plugin::PluginEnabledRestore;
+pub use edit::plugin::apply_user_plugin_config_edits;
+pub use edit::plugin::apply_user_plugin_config_edits_blocking;
+pub use edit::plugin::clear_user_plugin;
+pub use edit::plugin::restore_user_plugin_enabled_blocking;
+pub use edit::plugin::set_user_plugin_enabled;
+pub use edit::plugin::set_user_plugin_enabled_blocking_with_restore;
 pub use project_root_markers::default_project_root_markers;
 pub use project_root_markers::project_root_markers_from_config;
 pub use requirements_exec_policy::RequirementsExecPolicy;

@@ -1,5 +1,9 @@
 //! Bounded directory traversal through the selected executor's primitives.
 
+pub(super) mod filters;
+pub(super) mod gitignore;
+pub(super) mod response;
+
 use crate::ExecutorFileSystem;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
@@ -12,13 +16,12 @@ use crate::WalkEntryMetadata;
 use crate::WalkOptions;
 use crate::WalkOutcome;
 use crate::WalkSummary;
-use crate::walk_filters::PreparedWalkFilters;
-use crate::walk_gitignore;
-use crate::walk_response::WalkResponseBudget;
-use crate::walk_response::push_walk_diagnostic;
-use crate::walk_response::push_walk_error;
-use crate::walk_response::record_walk_skip;
-use crate::walk_response::record_walk_stop;
+use filters::PreparedWalkFilters;
+use response::WalkResponseBudget;
+use response::push_walk_diagnostic;
+use response::push_walk_error;
+use response::record_walk_skip;
+use response::record_walk_stop;
 use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
 use std::collections::HashSet;
@@ -169,7 +172,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
         };
         // Do not inspect ignore files beneath an unvalidated root link.
         if options.apply_gitignore && gitignore.is_none() {
-            gitignore = Some(walk_gitignore::WalkGitignore::new(file_system, root, sandbox).await?);
+            gitignore = Some(gitignore::WalkGitignore::new(file_system, root, sandbox).await?);
         }
         entry_count += batch.entries_examined;
         if let Some(summary) = &mut outcome.summary {
@@ -189,7 +192,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 let repository_root = if marker == Some(".git") {
                     Ok(true)
                 } else if marker.is_some() || incomplete_listing {
-                    walk_gitignore::WalkGitignore::is_repository_root(
+                    gitignore::WalkGitignore::is_repository_root(
                         file_system, &directory, sandbox,
                     ).await
                 } else {

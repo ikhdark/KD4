@@ -26,11 +26,11 @@ const MAX_IMAGE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
 mod container;
 pub mod error;
-mod processing;
+mod prompt_encoding;
 
 use container::PNG_SIGNATURE;
 use container::validated_png_profile;
-use processing::load_selected_for_prompt_bytes;
+use prompt_encoding::load_selected_for_prompt_bytes;
 
 pub use crate::error::ImageProcessingError;
 

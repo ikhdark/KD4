@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
+use tracing::info;
 use tracing::trace;
 
 use crate::client_common::Prompt;
@@ -13,6 +16,7 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::registry::ProviderReadOffer;
 use crate::turn_timing::TurnTimingState;
 
+use super::AdmissionRefusedProjection;
 use super::context_maintenance::ProjectedPromptPressure;
 use super::context_maintenance::can_defer_compaction_once;
 
@@ -489,4 +493,59 @@ pub(super) async fn prepared_prompt_admission(
         local: ProjectedPromptPressure { total_tokens: local_tokens, auto_compact_scope_tokens: local_scope },
         calibrated: ProjectedPromptPressure { total_tokens: total, auto_compact_scope_tokens: scope },
     }
+}
+
+/// Admit immutable prepared inputs, including their eligible full-reseed representations.
+pub(super) async fn admit_prepared_prompt(
+    sess: &Session,
+    turn: &TurnContext,
+    prompt: &Prompt,
+    computed_admission: Option<PreparedPromptAdmission>,
+    terminal_read_projection: bool,
+) -> CodexResult<()> {
+    if !turn.model_info
+        .input_modalities
+        .contains(&codex_protocol::openai_models::InputModality::Image)
+    {
+        let image_count = crate::image_preparation::image_input_count(&prompt.input);
+        if image_count != 0 {
+            return Err(CodexErr::Fatal(format!(
+                "Model {} cannot receive the {image_count} required image attachment(s). Select an image-capable model before continuing.",
+                turn.model_info.slug,
+            )));
+        }
+    }
+    let admission = match computed_admission {
+        Some(admission) => admission,
+        None => prepared_prompt_admission(sess, turn, prompt).await,
+    };
+    if !admission.fits {
+        // The turn relieves this projection instead of treating the refusal as
+        // a provider overflow.
+        if terminal_read_projection {
+            info!(target: "codex_core::session::turn",
+                cause = "projected_prompt_exceeds_window",
+                prompt_budget_verdict = "exceeded",
+                recovery_route = "context_relief",
+                "terminal read prompt refused by full-window admission",
+            );
+        }
+        let requires_compaction = terminal_read_projection || (prompt.tool_calls_disabled
+            && turn.extension_data.get::<ProviderReadOffers>().is_some_and(|offers| {
+                [
+                    &prompt.input,
+                    &prompt.stable_context_fallback_input,
+                    &prompt.tool_history_fallback_input,
+                    &prompt.stable_context_tool_history_fallback_input,
+                ]
+                .into_iter()
+                .any(|input| offers.applies_to(input))
+            }));
+        turn.extension_data.insert(AdmissionRefusedProjection {
+            pressure: admission.local,
+            requires_compaction,
+        });
+        return Err(CodexErr::ContextWindowExceeded);
+    }
+    Ok(())
 }

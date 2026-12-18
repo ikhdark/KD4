@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use crate::executor_process_transport::ExecutorProcessTransport;
 use crate::program_resolver;
-use crate::utils::create_env_for_mcp_server;
+use crate::server_environment::create_env_for_mcp_server;
 
 /// The only MCP process launcher. The local executor owns the child from
 /// process creation through termination; MCP owns only protocol and diagnostics.

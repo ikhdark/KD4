@@ -1,10 +1,10 @@
 use crate::APP_SERVER_LOG_TARGET;
 use crate::AppServerTransport;
+use crate::connection::ConnectionCleanupTasks;
 use crate::connection::OutboundControlEvent;
 use crate::connection::prepare_connection;
 use crate::connection::process_connection_request;
 use crate::connection::retire_standalone_connection;
-use crate::connection_cleanup::ConnectionCleanupTasks;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
 use crate::outgoing_message::OutgoingMessageSender;

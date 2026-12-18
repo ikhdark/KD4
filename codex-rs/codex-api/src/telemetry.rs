@@ -1,4 +1,4 @@
-use crate::endpoint::responses_websocket_silence::ResponseSilence;
+use crate::endpoint::ResponseSilence;
 use crate::error::ApiError;
 use codex_client::Request;
 use codex_client::RequestTelemetry;

@@ -1,3 +1,6 @@
+//! Working-tree observations are advisory. Use `status` for index and worktree views,
+//! `inspection` for read-only comparisons and `review` to bind a review to its source.
+
 mod apply;
 mod blame;
 mod branch;

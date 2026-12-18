@@ -1,7 +1,3 @@
-use crate::types::AccountsCheckResponse;
-use crate::types::CodexUserSettingsResponse;
-use crate::types::CodexWorkspaceMessagesResponse;
-use crate::types::ConfigBundleResponse;
 use anyhow::Result;
 use codex_api::SharedAuthProvider;
 use codex_http_client::ClientRouteClass;
@@ -12,16 +8,15 @@ use codex_login::CodexAuth;
 use codex_login::default_client::get_codex_user_agent;
 use http::Method;
 use http::StatusCode;
-use http::header::CACHE_CONTROL;
 use http::header::CONTENT_TYPE;
 use http::header::HeaderMap;
 use http::header::HeaderName;
 use http::header::HeaderValue;
 use http::header::USER_AGENT;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
 
+mod accounts;
 pub(crate) mod analytics;
 mod chatgpt_turn_cost;
 mod cloud_tasks;
@@ -29,17 +24,26 @@ pub(crate) mod plan_history;
 pub(crate) mod profile;
 mod rate_limit_resets;
 mod rate_limits;
+mod settings;
 pub(crate) mod task_usage;
 mod thread_usage;
 pub(crate) mod turn_usage;
 pub(crate) mod usage_capture;
+mod workspace_messages;
 
+pub use accounts::AccountEntry;
+pub use accounts::AccountsCheckResponse;
+pub use accounts::AddCreditsNudgeCreditType;
 pub use chatgpt_turn_cost::ChatgptThreadTurnCosts;
 pub use chatgpt_turn_cost::ChatgptTurnCost;
 pub use cloud_tasks::CreateTaskError;
 pub use cloud_tasks::task_details_url;
+pub use settings::CodexUserSettingsResponse;
 pub use thread_usage::ThreadUsage;
 pub use thread_usage::ThreadUsageBreakdownGroup;
+pub use workspace_messages::CodexWorkspaceMessage;
+pub use workspace_messages::CodexWorkspaceMessageType;
+pub use workspace_messages::CodexWorkspaceMessagesResponse;
 
 pub enum RequestError {
     LocalAuth(anyhow::Error),
@@ -164,18 +168,6 @@ impl From<anyhow::Error> for RequestError {
     fn from(err: anyhow::Error) -> Self {
         Self::Other(err)
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AddCreditsNudgeCreditType {
-    Credits,
-    UsageLimit,
-}
-
-#[derive(Serialize)]
-struct SendAddCreditsNudgeEmailRequest {
-    credit_type: AddCreditsNudgeCreditType,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,82 +514,6 @@ impl Client {
                 );
             }
         }
-    }
-
-    pub async fn get_accounts_check(
-        &self,
-    ) -> std::result::Result<AccountsCheckResponse, RequestError> {
-        let url = self.route_url("accounts/check")?;
-        let url = url.as_str();
-        let req = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, _) = self.exec_request_detailed(req, "GET", url).await?;
-        serde_json::from_str(&body)
-            .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid accounts response.")))
-    }
-
-    pub async fn send_add_credits_nudge_email(
-        &self,
-        credit_type: AddCreditsNudgeCreditType,
-    ) -> std::result::Result<(), RequestError> {
-        let url = self.route_url("accounts/send_add_credits_nudge_email")?;
-        let url = url.as_str();
-        let req = self
-            .request(Method::POST, url)
-            .headers(self.headers()?)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .json(&SendAddCreditsNudgeEmailRequest { credit_type });
-        self.exec_request_detailed(req, "POST", url).await?;
-        Ok(())
-    }
-
-    /// Fetch the selected cloud-managed config bundle from codex-backend.
-    ///
-    /// `GET /api/codex/config/bundle` (Codex API style) or
-    /// `GET /wham/config/bundle` (ChatGPT backend-api style).
-    pub async fn get_config_bundle(
-        &self,
-    ) -> std::result::Result<ConfigBundleResponse, RequestError> {
-        let url = self.route_url("config/bundle")?;
-        let url = url.as_str();
-        let req = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, ct) = self.exec_request_detailed(req, "GET", url).await?;
-        self.decode_json::<ConfigBundleResponse>(url, &ct, &body)
-            .map_err(RequestError::InvalidResponse)
-    }
-
-    /// Fetch authenticated Codex user settings from the active backend route.
-    ///
-    /// Uses `GET /api/codex/settings/user` for Codex API hosts and
-    /// `GET /wham/settings/user` for ChatGPT `backend-api` hosts.
-    pub async fn get_user_settings(
-        &self,
-    ) -> std::result::Result<CodexUserSettingsResponse, RequestError> {
-        let url = self.route_url("settings/user")?;
-        let url = url.as_str();
-        let req = self
-            .request(Method::GET, url)
-            .headers(self.headers()?)
-            .header(
-                CACHE_CONTROL,
-                HeaderValue::from_static("no-cache, no-store"),
-            );
-        let (body, ct) = self.exec_request_detailed(req, "GET", url).await?;
-        self.decode_json::<CodexUserSettingsResponse>(url, &ct, &body)
-            .map_err(RequestError::from)
-    }
-
-    pub async fn list_workspace_messages(
-        &self,
-    ) -> std::result::Result<CodexWorkspaceMessagesResponse, RequestError> {
-        let url = self.route_url("workspace-messages")?;
-        let url = url.as_str();
-        let req = self
-            .request(Method::GET, url)
-            .headers(self.headers()?)
-            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        let (body, ct) = self.exec_request_detailed(req, "GET", url).await?;
-        self.decode_json::<CodexWorkspaceMessagesResponse>(url, &ct, &body)
-            .map_err(RequestError::from)
     }
 }
 

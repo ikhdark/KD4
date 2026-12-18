@@ -27,7 +27,7 @@ use super::oversized_json_selection;
 use super::response_fits_recovery_token_ceiling;
 use super::search_logical_artifact;
 use super::select_tool_output_snapshot;
-use super::snapshot_tail_result;
+use crate::selector::exact::snapshot_tail_result;
 use super::structured;
 use super::successful_byte_selector_result;
 use super::too_large_result;

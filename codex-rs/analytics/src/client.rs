@@ -1,3 +1,5 @@
+#[cfg(debug_assertions)]
+pub(crate) mod capture;
 mod rpc;
 
 use crate::dispatch::DISPATCH_QUEUE_BATCHES;
@@ -40,7 +42,6 @@ use codex_plugin::PluginId;
 use codex_plugin::PluginTelemetryMetadata;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -48,6 +49,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[cfg(debug_assertions)]
+const CLIENT_TARGET: &str = module_path!();
 const ANALYTICS_EVENTS_QUEUE_SIZE: usize = 256;
 const ANALYTICS_EVENTS_TIMEOUT: Duration = Duration::from_secs(10);
 const ANALYTICS_EVENT_DEDUPE_MAX_KEYS: usize = 4096;
@@ -120,15 +123,14 @@ enum AnalyticsEventsDestination {
     },
     #[cfg(debug_assertions)]
     CaptureFile {
-        path: PathBuf,
+        path: std::path::PathBuf,
     },
 }
 
 impl AnalyticsEventsDestination {
     fn from_base_url(base_url: String) -> Self {
-        let capture_file = analytics_capture_file_from_env();
         #[cfg(debug_assertions)]
-        if let Some(path) = capture_file {
+        if let Some(path) = capture::path_from_env() {
             tracing::warn!(
                 path = %path.display(),
                 "analytics event capture enabled; network delivery is disabled"
@@ -136,26 +138,11 @@ impl AnalyticsEventsDestination {
             return Self::CaptureFile { path };
         }
 
-        #[cfg(not(debug_assertions))]
-        let _ = capture_file;
-
         let base_url = base_url.trim_end_matches('/');
         Self::Http {
             url: format!("{base_url}/codex/analytics-events/events"),
         }
     }
-}
-
-fn analytics_capture_file_from_env() -> Option<PathBuf> {
-    #[cfg(debug_assertions)]
-    {
-        std::env::var_os(crate::analytics_capture::ANALYTICS_EVENTS_CAPTURE_FILE_ENV_VAR)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    }
-
-    #[cfg(not(debug_assertions))]
-    None
 }
 
 impl AnalyticsEventsQueue {
@@ -177,8 +164,7 @@ impl AnalyticsEventsQueue {
         tokio::spawn(async move {
             #[cfg(debug_assertions)]
             if let AnalyticsEventsDestination::CaptureFile { path } = &destination {
-                let path = path.clone();
-                run_capture_io(path, "initialize", |path| crate::analytics_capture::initialize(path)).await;
+                capture::run_io(path.clone(), "initialize", capture::initialize).await;
             }
             let enricher = RepositoryEnricher::default();
             while let Some((epoch, events)) = dispatches.recv().await {
@@ -609,10 +595,10 @@ async fn send_track_events(
         #[cfg(debug_assertions)]
         AnalyticsEventsDestination::CaptureFile { path } => {
             let auth_manager = Arc::clone(auth_manager);
-            run_capture_io(path.clone(), "append", move |path| {
+            capture::run_io(path.clone(), "append", move |path| {
                 // Recheck inside the worker; never hold the auth lock over IO.
                 if auth_manager.policy_auth_snapshot()?.0 == epoch {
-                    crate::analytics_capture::append_payload(path, payload)?;
+                    capture::append_payload(path, payload)?;
                 }
                 Ok(())
             }).await;
@@ -648,27 +634,5 @@ async fn send_track_events_request(
         Err(err) => {
             tracing::warn!("failed to send events request: {err}");
         }
-    }
-}
-
-#[cfg(debug_assertions)]
-async fn run_capture_io(
-    path: PathBuf,
-    operation: &'static str,
-    run: impl FnOnce(&std::path::Path) -> std::io::Result<()> + Send + 'static,
-) {
-    let display_path = path.clone();
-    // The ordered dispatch owner awaits one write at a time. Open per append
-    // as before so replacing/rotating the capture path is still supported.
-    match tokio::task::spawn_blocking(move || run(&path)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => tracing::error!(
-            path = %display_path.display(), operation,
-            "analytics event capture failed; network delivery remains disabled: {err}"
-        ),
-        Err(err) => tracing::error!(
-            path = %display_path.display(), operation,
-            "analytics event capture worker failed; network delivery remains disabled: {err}"
-        ),
     }
 }

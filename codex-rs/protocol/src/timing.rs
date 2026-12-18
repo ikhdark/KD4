@@ -2,6 +2,10 @@
 //!
 //! Offsets are comparable only when clock-domain IDs match. They are not Unix
 //! timestamps, provider clocks, or evidence of task acceptance/client rendering.
+//!
+//! `profile` defines [`crate::protocol::TurnTiming`] and its supporting wire types.
+//! `codex-turn-timing` captures per-turn state. The `observations` and
+//! `client_probe` journals here use the shared process clock.
 
 pub mod client_probe;
 pub mod observations;

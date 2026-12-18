@@ -1,3 +1,6 @@
+//! Connection-scoped RPC dispatch and thread-scoped event delivery.
+//! A thread listener can outlive the connection that started its turn.
+
 #![recursion_limit = "256"]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 

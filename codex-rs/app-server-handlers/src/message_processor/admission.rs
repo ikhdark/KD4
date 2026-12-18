@@ -1,5 +1,6 @@
 use super::MAX_CONTROL_REQUEST_BYTES;
 use super::MAX_ORDINARY_REQUEST_BYTES;
+use super::MessageProcessor;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::FsReadFileParams;
 use codex_app_server_protocol_types::JSONRPCErrorError;

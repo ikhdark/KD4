@@ -1,3 +1,6 @@
+//! Standalone startup owns the router and processor until both have drained.
+//! Embedded clients use `in_process` and share the same request handlers.
+
 #![recursion_limit = "256"]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
@@ -16,8 +19,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crate::analytics_utils::analytics_rpc_transport;
-use crate::analytics_utils::analytics_events_client_from_config;
+use crate::analytics::analytics_rpc_transport;
+use crate::analytics::analytics_events_client_from_config;
 use crate::config_manager::ConfigManager;
 use crate::connection::OutboundControlEvent;
 use crate::connection::spawn_outbound_router;
@@ -72,9 +75,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 // Keep the original crate-root tracing target when moving the standalone tasks.
 const APP_SERVER_LOG_TARGET: &str = module_path!();
 
-mod analytics_utils;
+mod analytics;
 mod connection;
-mod connection_cleanup;
 pub mod in_process;
 mod shutdown;
 #[cfg(debug_assertions)]

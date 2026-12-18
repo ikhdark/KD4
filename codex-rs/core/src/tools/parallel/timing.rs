@@ -1,12 +1,53 @@
 use std::sync::Arc;
 use tokio::time::Instant as TokioInstant;
 use tracing::info;
+use crate::FunctionCallError;
+use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 use crate::turn_timing::ToolCallTimingLineage;
 use crate::turn_timing::TurnTimingState;
 use codex_protocol::protocol::TurnTimingToolCallSource;
+
+use super::ToolCallRuntime;
+
+impl ToolCallRuntime {
+    pub(crate) fn create_tool_dispatch_timing(
+        &self,
+        item_accepted_at: TokioInstant,
+        eager: bool,
+    ) -> Arc<ToolDispatchTiming> {
+        Arc::new(ToolDispatchTiming::new_with_turn_clock(
+            Arc::clone(&self.step_context.turn.turn_timing_state),
+            item_accepted_at,
+            eager,
+        ))
+    }
+}
+
+pub(super) fn tool_dispatch_outcome_label(result: &Result<AnyToolResult, FunctionCallError>) -> &'static str {
+    match result {
+        Ok(result) => match result.outcome_for_logging() {
+            codex_tools::ToolOutputOutcome::Success => "success",
+            codex_tools::ToolOutputOutcome::Failure => "failure",
+            codex_tools::ToolOutputOutcome::TimedOut => "timed_out",
+            codex_tools::ToolOutputOutcome::Yielded => "yielded",
+            codex_tools::ToolOutputOutcome::Skipped => "skipped",
+        },
+        Err(
+            FunctionCallError::DeniedToModel(_) | FunctionCallError::RequiredOperationBlocked(_),
+        ) => "blocked",
+        Err(FunctionCallError::Structured(failure)) => match failure.code {
+            codex_protocol::tool_failure::ToolFailureCode::PermissionDenied
+            | codex_protocol::tool_failure::ToolFailureCode::RequiredOperationBlocked => "blocked",
+            codex_protocol::tool_failure::ToolFailureCode::Cancelled => "cancelled",
+            _ => "failure",
+        },
+        Err(FunctionCallError::RespondToModel(_)) => "failure",
+        Err(FunctionCallError::Fatal(_)) => "fatal",
+    }
+}
 
 pub(super) struct ToolCallTimingGuard {
     timing: Arc<ToolDispatchTiming>,

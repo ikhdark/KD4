@@ -1,3 +1,6 @@
+//! `config_manager` loads effective configuration under the current policy generation.
+//! `config_manager_service` implements the RPC views, redaction and persisted edits.
+
 #![recursion_limit = "256"]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 

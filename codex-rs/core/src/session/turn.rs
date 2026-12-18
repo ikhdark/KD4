@@ -1,7 +1,11 @@
+//! Coordinate turn startup, sampling, pressure recovery and final publication.
+//! A candidate from continuation still has to pass completion hooks and input admission.
+
 mod answer_delivery;
 mod assistant_stream;
 mod completion;
 mod context_maintenance;
+mod continuation;
 mod generation_budget;
 mod input;
 mod ordered_tool_delivery;
@@ -10,6 +14,7 @@ mod plan_blocker;
 mod prepared_prompt;
 mod request_context;
 mod request_scaffold;
+mod sampling_admission;
 mod sampling_attempt;
 mod sampling_retry;
 pub(crate) mod terminal_read_delivery;
@@ -18,8 +23,16 @@ mod tool_surface;
 use completion::assess_completion_state;
 use completion::completion_stop_hook_event;
 use completion::run_completion_stop_hook;
+use continuation::SettledContinuation;
+use continuation::generation_needs_follow_up;
+use continuation::ordinary_continuation_cause;
+use continuation::rebase_generation_request_after_compaction;
+use continuation::record_convergence_decision;
+use continuation::settle_continuation;
 use input::RecordedInputOutcome;
 use input::drain_and_record_pending_inputs;
+use input::finish_opened_remote_project;
+use input::finish_stopped_session_start;
 use input::inspect_inputs;
 use input::record_inspected_inputs;
 use input::track_turn_resolved_config_analytics;
@@ -38,6 +51,8 @@ pub(crate) use generation_budget::LogicalGenerationBudget;
 use generation_budget::CompletionPendingInputDisposition;
 use generation_budget::ForcedTerminalReason;
 use generation_budget::LogicalGenerationAdmission;
+use generation_budget::admit_regular_follow_up;
+use generation_budget::report_logical_generation_budget_exhausted;
 use generation_budget::completion_pending_input_disposition;
 use generation_budget::generation_budget_blocks_follow_up;
 use generation_budget::observe_context_pressure_event;
@@ -64,6 +79,7 @@ use ordered_tool_delivery::BackgroundCommandCompletion;
 use ordered_tool_delivery::collect_ready_validation_before_history;
 use pending_plan::PendingTurnPlan;
 use pending_plan::commit_pending_turn_plan_effects;
+use pending_plan::finish_pending_turn_planning_failure;
 use pending_plan::stabilize_pending_turn_plan;
 use pending_plan::take_stabilized_context_update;
 use pending_plan::time_planning_step;
@@ -74,7 +90,6 @@ use sampling_retry::run_sampling_request;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
@@ -94,7 +109,6 @@ use codex_protocol::protocol::WarningEvent;
 use futures::FutureExt;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
-use tracing::error;
 use tracing::info;
 use tracing::instrument;
 use tracing::trace;
@@ -115,15 +129,12 @@ use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::AuthoritativeWaitOwnerResult;
 use crate::session::turn_execution::AuthoritativeWaitResolution;
 use crate::session::turn_execution::ContinuationDisposition;
-use crate::session::turn_execution::ConvergenceGuardKind;
 use crate::session::turn_execution::GenerationRequestDisposition;
 use crate::session::turn_execution::SamplingConvergenceDecision;
 use crate::session::turn_execution::SamplingRequestBaselines;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::stream_events_utils::FinalizedAssistantOutput;
-use crate::stream_events_utils::TurnItemContributorPolicy;
-use crate::stream_events_utils::handle_non_tool_response_item;
 use crate::tasks::TurnTaskResult;
 use crate::tool_history::ModelGenerationId;
 use crate::tools::context::RequiredToolTerminal;
@@ -134,22 +145,6 @@ use crate::turn_timing::TurnLocalPhase;
 
 const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
 
-fn ordinary_continuation_cause(
-    tool_result: bool,
-    server_end_turn_false: bool,
-    pending_input: bool,
-) -> Option<ContinuationCause> {
-    if tool_result {
-        Some(ContinuationCause::ToolResult)
-    } else if server_end_turn_false {
-        Some(ContinuationCause::ServerEndTurnFalse)
-    } else if pending_input {
-        Some(ContinuationCause::PendingInput)
-    } else {
-        None
-    }
-}
-
 pub(crate) fn prepare_sampling_prompt_for_client(
     history: ContextManager,
     turn_context: &TurnContext,
@@ -158,40 +153,6 @@ pub(crate) fn prepare_sampling_prompt_for_client(
 }
 
 pub(super) struct OpenedRemoteProject;
-
-async fn finish_stopped_session_start(
-    sess: &Session,
-    turn_context: &TurnContext,
-    input: Vec<TurnInput>,
-) -> TurnTaskResult {
-    // Retained input is not permission to bypass a supported startup-hook stop.
-    // Only a new explicit submission may release this session-level fence.
-    sess.session_start_suspended.store(true, Ordering::Release);
-    let owned = if let Some(state) = sess
-        .input_queue
-        .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
-        .await
-    {
-        !state.lock().await.input_in_flight.is_empty()
-    } else {
-        false
-    };
-    // Installed startup already has a recovery copy. Direct/test callers do
-    // not, so preserve their prior transfer behavior without duplicating it.
-    if !owned {
-        sess.input_queue
-            .restore_transferred_startup_input(input)
-            .await;
-    }
-    sess.send_event(turn_context, EventMsg::Error(codex_protocol::protocol::ErrorEvent {
-        message: "SessionStart hook suspended this turn. Accepted input is retained; a new explicit submission is required to resume it.".to_string(),
-        codex_error_info: Some(codex_protocol::protocol::CodexErrorInfo::Other),
-    })).await;
-    TurnTaskResult {
-        defer_pending_input: true,
-        ..TurnTaskResult::default()
-    }
-}
 
 /// Takes initial turn input and runs a loop where, at each sampling request,
 /// the model replies with either:
@@ -282,34 +243,7 @@ pub(crate) fn run_turn<'a>(
             return Ok(TurnTaskResult::default());
         }
         if turn_context.extension_data.remove::<OpenedRemoteProject>().is_some() {
-            record_inspected_inputs(&sess, &turn_context, &input).await?;
-            let text = format!(
-                "Opened {}. Continue here. The phone's Projects list groups recent chats by folder, so older folders can drop off. To reopen one, send /project followed by its path in a new chat.",
-                turn_context.cwd().display()
-            );
-            let message = ResponseItem::Message {
-                id: None,
-                role: "assistant".into(),
-                content: vec![ContentItem::OutputText { text: text.clone() }],
-                phase: Some(codex_protocol::models::MessagePhase::FinalAnswer),
-                internal_chat_message_metadata_passthrough: None,
-            };
-            let item = handle_non_tool_response_item(
-                &sess,
-                TurnItemContributorPolicy::Run(turn_context.extension_data.as_ref()),
-                &message,
-            )
-            .await
-            .ok_or_else(|| CodexErr::Fatal("Could not display the opened project".into()))?;
-            sess.record_conversation_items(&turn_context, &[message]).await?;
-            sess.emit_turn_item_started(&turn_context, &item).await;
-            crate::stream_events_utils::emit_finalized_assistant_text_replay(&sess, &turn_context, &item).await;
-            sess.emit_turn_item_completed(&turn_context, item).await;
-            return Ok(TurnTaskResult {
-                last_agent_message: Some(text),
-                defer_pending_input: true,
-                ..TurnTaskResult::default()
-            });
+            return finish_opened_remote_project(&sess, &turn_context, &input).await;
         }
         let turn_diff_tracker = Arc::new(tokio::sync::Mutex::new(
             TurnDiffTracker::with_environment_display_roots([]),
@@ -1230,65 +1164,22 @@ pub(crate) fn run_turn<'a>(
                             })
                         })
                         .flatten();
-                    let request_analysis = request_signals.analyze_settled_request();
-                    let used_carried_delivery = carried_delivery.is_some();
-                    let mut convergence_decision =
-                        if used_carried_delivery {
-                            carried_delivery
-                        } else if needs_follow_up && !has_pending_input {
-                            Some(turn_execution.evaluate_convergence_with_analysis(
-                                &request_baselines,
-                                &request_analysis,
-                                &settled_state,
-                            ))
-                        } else {
-                            None
-                        };
-                    let authoritative_wait_terminal_surface =
-                        convergence_decision.as_ref().and_then(|decision| {
-                            authoritative_wait_terminal_surface(
-                                decision,
-                                turn_context.final_output_json_schema.as_deref(),
-                                // Same ceiling chain as the exec cell budget: a message
-                                // that survived cell projection must not bounce to a
-                                // model re-emission turn here.
-                                turn_context
-                                    .config
-                                    .tool_output_token_limit
-                                    .unwrap_or(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
-                                    .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL),
-                            )
-                        });
-                    if authoritative_wait_terminal_surface.is_none()
-                        && convergence_decision.as_ref().is_some_and(|decision| {
-                            decision.continuation == ContinuationDisposition::SurfaceExistingResult
-                        })
-                    {
-                        // The proposed receipt did not satisfy the final-output
-                        // contract. Continue normally; do not record it as delivered.
-                        convergence_decision = None;
-                    }
-                    let terminal_completion_required =
-                        convergence_decision.as_ref().is_some_and(|decision| {
-                            decision.continuation
-                                == ContinuationDisposition::TerminalCompletionRequired
-                        });
-                    if authoritative_wait_terminal_surface.is_some() {
-                        needs_follow_up = false;
-                    }
-                    let mut next_generation_request = needs_follow_up.then(|| {
-                        turn_execution.continuation_generation_request_with_analysis(
-                            &request_baselines,
-                            &request_analysis,
-                            &settled_state,
-                            has_pending_input,
-                        )
-                    });
-                    drop(request_analysis);
-                    if terminal_completion_required {
-                        next_generation_request = next_generation_request
-                            .map(GenerationRequestDisposition::require_terminal_completion);
-                    }
+                    let SettledContinuation {
+                        mut needs_follow_up,
+                        used_carried_delivery,
+                        mut convergence_decision,
+                        authoritative_wait_terminal_surface,
+                        mut next_generation_request,
+                    } = settle_continuation(
+                        &turn_context,
+                        &mut turn_execution,
+                        &request_baselines,
+                        &request_signals,
+                        &settled_state,
+                        carried_delivery,
+                        needs_follow_up,
+                        has_pending_input,
+                    );
                     if needs_follow_up
                         && generation_budget_blocks_follow_up(
                             *logical_generation_budget,
@@ -2127,19 +2018,6 @@ pub(crate) fn run_turn<'a>(
     })
 }
 
-fn rebase_generation_request_after_compaction(
-    mut request: GenerationRequestDisposition,
-    relevant_state_fingerprint: String,
-) -> GenerationRequestDisposition {
-    request.purpose = Some(if request.terminal_completion_only {
-        TurnTimingGenerationPurpose::TerminalCompletionReasoning
-    } else {
-        TurnTimingGenerationPurpose::CompactionRecovery
-    });
-    request.relevant_state_fingerprint = relevant_state_fingerprint;
-    request
-}
-
 fn rejected_completion_result(defer_pending_input: bool) -> TurnTaskResult {
     TurnTaskResult {
         stop_cause: None,
@@ -2166,35 +2044,6 @@ fn planning_failure_with_timing(
     planning_failure(message)
 }
 
-async fn finish_pending_turn_planning_failure(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    input: &[TurnInput],
-    err: CodexErr,
-) -> CodexResult<TurnTaskResult> {
-    record_inspected_inputs(sess, turn_context, input).await?;
-    if matches!(err, CodexErr::TurnAborted) {
-        return Err(err);
-    }
-
-    let error = err.to_codex_protocol_error();
-    sess.track_turn_codex_error(turn_context.as_ref(), &err);
-    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
-        .await;
-    sess.send_event(
-        turn_context.as_ref(),
-        EventMsg::Error(err.to_error_event(/*message_prefix*/ None)),
-    )
-    .await;
-    error!("Pending-turn planning failed before persistence or model send: {err}");
-    // Planning never drained the queue, so input that is still pending would
-    // re-enter this task and repeat the same failure without bound.
-    Ok(TurnTaskResult {
-        defer_pending_input: true,
-        ..TurnTaskResult::default()
-    })
-}
-
 async fn collect_post_sampling_state<A, B>(
     pending_input: impl Future<Output = A> + Send,
     token_status: impl Future<Output = B> + Send,
@@ -2209,44 +2058,6 @@ struct BlockedNativeDelivery {
     scope: SamplingRequestBaselines,
     plan_revision: String,
     superseded: usize,
-}
-
-fn authoritative_wait_terminal_surface(
-    decision: &SamplingConvergenceDecision,
-    schema: Option<&super::turn_context::PreparedOutputSchema>,
-    token_limit: usize,
-) -> Option<SurfacedToolResult> {
-    if decision.continuation != ContinuationDisposition::SurfaceExistingResult {
-        return None;
-    }
-    match &decision.authoritative_wait {
-        Some(AuthoritativeWaitResolution::Terminal(result)) => {
-            if let Some(message) = result.surfaceable_message.as_deref() {
-                // A Code Mode result carries the native text charge. Counting
-                // its rendered Markdown would charge admitted image URLs as text.
-                let text_tokens = result.surfaceable_text_tokens.unwrap_or_else(|| {
-                    codex_utils_output_truncation::model_token_count(message)
-                });
-                if message.trim().is_empty() || text_tokens > token_limit {
-                    return None;
-                }
-                if let Some(schema) = schema
-                    && !schema.is_valid_text(message)
-                {
-                    return None;
-                }
-            } else if schema.is_some() {
-                return None;
-            }
-            Some(SurfacedToolResult {
-                adapter: result.adapter.clone(),
-                value: result.value.clone(),
-                source_call_id: result.source_call_id.clone(),
-                canonical_message: result.surfaceable_message.clone(),
-            })
-        }
-        Some(AuthoritativeWaitResolution::Blocked(_)) | None => None,
-    }
 }
 
 pub(crate) async fn emit_status_affecting_turn_error(
@@ -2267,127 +2078,6 @@ pub(crate) async fn emit_status_affecting_turn_error(
     )
     .await;
     sess.note_steering(turn_context, "error", kind).await;
-}
-
-async fn report_logical_generation_budget_exhausted(
-    sess: &Session,
-    turn_context: &TurnContext,
-    reported: &mut bool,
-) {
-    if std::mem::replace(reported, true) {
-        return;
-    }
-    emit_status_affecting_turn_error(
-        sess,
-        turn_context,
-        "terminal_response_used",
-        "This turn already used its required terminal response. Work is suspended before all requested work completed. Send another message to resume.",
-    )
-    .await;
-}
-
-async fn admit_regular_follow_up(
-    sess: &Session,
-    turn_context: &TurnContext,
-    budget: &LogicalGenerationBudget,
-    exhaustion_reported: &mut bool,
-) -> bool {
-    if *exhaustion_reported || !budget.can_admit(/*terminal_requested*/ false) {
-        report_logical_generation_budget_exhausted(sess, turn_context, exhaustion_reported).await;
-        false
-    } else {
-        true
-    }
-}
-
-
-fn generation_needs_follow_up(
-    generation_request: &GenerationRequestDisposition,
-    model_needs_follow_up: bool,
-    has_pending_input: bool,
-) -> bool {
-    if generation_request.terminal_completion_only {
-        has_pending_input
-    } else {
-        model_needs_follow_up || has_pending_input
-    }
-}
-
-fn take_convergence_observation(
-    decision: Option<&mut SamplingConvergenceDecision>,
-) -> (bool, Option<String>, Option<ConvergenceGuardKind>) {
-    decision
-        .map(|decision| {
-            (
-                std::mem::take(&mut decision.proven_loop_activated),
-                decision.directive.take(),
-                decision.guard.take(),
-            )
-        })
-        .unwrap_or_default()
-}
-
-
-
-async fn record_convergence_decision(
-    sess: &Session,
-    turn_context: &TurnContext,
-    turn_execution: &mut TurnExecutionControl,
-    decision: Option<&mut SamplingConvergenceDecision>,
-) -> std::io::Result<()> {
-    let (proven_loop_activated, directive, guard) = take_convergence_observation(decision);
-    if proven_loop_activated {
-        turn_context
-            .turn_timing_state
-            .record_proven_loop_activation();
-    }
-    // Guard notices carry their own cadence (re-armed assessment, one-shot
-    // advice); exact-text deduplication would drop a due repeat assessment.
-    // A proven-loop notice is already limited to one per relevant-state
-    // epoch by the repeated-cycle owner; an authoritative wait starts a new
-    // epoch, so its re-proven notice is delivered rather than deduplicated.
-    if let Some(text) = directive
-        && (guard.is_some() || proven_loop_activated || turn_execution.admit_directive(&text))
-    {
-        sess.record_conversation_items(
-            turn_context,
-            &[ResponseItem::Message {
-                id: None,
-                role: "developer".into(),
-                content: vec![ContentItem::InputText { text }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            }],
-        )
-        .await?;
-        sess.note_steering(turn_context, "developer_message", match guard {
-            Some(ConvergenceGuardKind::ProgressAssessment) => "progress_assessment",
-            Some(ConvergenceGuardKind::BatchingAdvice) => "batching_advice",
-            Some(ConvergenceGuardKind::WaitAdvice) => "wait_advice",
-            None if proven_loop_activated => "loop_recovery",
-            None => "owner_notice",
-        }).await;
-        turn_context
-            .turn_timing_state
-            .record_no_progress_directive();
-        if let Some(guard) = guard {
-            turn_execution.guard_notice_delivered(guard);
-            turn_context
-                .turn_timing_state
-                .record_convergence_guard_notice(match guard {
-                    ConvergenceGuardKind::ProgressAssessment => {
-                        codex_turn_timing::ConvergenceGuardNotice::ProgressAssessment
-                    }
-                    ConvergenceGuardKind::BatchingAdvice => {
-                        codex_turn_timing::ConvergenceGuardNotice::BatchingAdvice
-                    }
-                    ConvergenceGuardKind::WaitAdvice => {
-                        codex_turn_timing::ConvergenceGuardNotice::WaitAdvice
-                    }
-                });
-        }
-    }
-    Ok(())
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -2444,21 +2134,6 @@ pub(super) async fn persist_sampling_prefix_before_dispatch(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(manifest_hash);
     }
     Ok(())
-}
-
-fn enforce_terminal_prompt_contract(
-    prompt: &mut Prompt,
-    terminal_completion_only: bool,
-    provider_enforced: bool,
-) {
-    // Dispatch also rejects unexpected calls; do not rewrite the cached schema
-    // prefix or parallel-call setting just to request a final answer.
-    prompt.tool_calls_disabled = terminal_completion_only;
-    // `tool_choice: none` makes the provider rebuild the prompt without earlier
-    // reasoning, which leaves everything after the first reasoning item
-    // uncached. Ask with `auto` first; the provider enforces the ban only on
-    // the retry after the model still emitted a call.
-    prompt.tool_ban_local_only = terminal_completion_only && !provider_enforced;
 }
 
 #[derive(Debug)]

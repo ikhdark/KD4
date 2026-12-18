@@ -1,24 +1,26 @@
+//! Durable queue state is shared across connections. `storage` owns committed bytes,
+//! `recovery` settles pending transfers, and `publication` orders revision notifications.
+
 mod editing;
 mod execution;
 mod model;
 mod origins;
+mod publication;
 mod recovery;
+mod steer;
 mod storage;
 
 use self::storage::QueueAdmission;
 
 use super::Arc;
-use super::ClientResponsePayload;
 use super::ConnectionId;
 use super::ConnectionRequestId;
-use super::Duration;
 use super::HashMap;
 use super::JSONRPCErrorError;
 use super::Mutex;
 use super::OutgoingMessageSender;
 use super::PathBuf;
 use super::Result;
-use super::ServerNotification;
 use super::StateDbHandle;
 use super::TaskTracker;
 use super::ThreadId;
@@ -28,7 +30,6 @@ use super::ThreadStateManager;
 use super::ThreadStore;
 use codex_thread_store::LocalThreadStore;
 use super::TurnRequestProcessor;
-use super::TurnSteerParams;
 use super::V2UserInput;
 use super::internal_error;
 use super::invalid_params;
@@ -41,7 +42,6 @@ fn parse_thread_id_for_request(thread_id: &str) -> Result<ThreadId, JSONRPCError
 }
 
 use codex_app_server_protocol_types::QueuedSubmission;
-use codex_app_server_protocol_types::ThreadQueueChangedNotification;
 use codex_app_server_protocol_types::ThreadQueueListParams;
 use codex_app_server_protocol_types::ThreadQueueListResponse;
 use codex_app_server_protocol_types::ThreadQueueReplaceReceipt;
@@ -58,6 +58,7 @@ use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+const QUEUE_LOG_TARGET: &str = module_path!();
 const LEGACY_QUEUE_VERSION: u32 = 1;
 const QUEUE_VERSION: u32 = 2;
 const MAX_QUEUE_ENTRIES: usize = 100;
@@ -523,62 +524,6 @@ impl ThreadQueueRequestProcessor {
         }
     }
 
-    // SQLite is the committed source of truth both after a successful write
-    // and if the writer exits before it can publish. The first observation
-    // deliberately publishes the current revision; a concurrent edit between
-    // subscribing and reading the baseline is never silently skipped.
-    pub(crate) fn start_shared_revision_observer(&self) {
-        let Some(db) = self.state_db.clone() else {
-            return;
-        };
-        let processor = self.clone();
-        self.background_tasks.spawn(async move {
-            let mut timer = tokio::time::interval(Duration::from_secs(1));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut gates = HashMap::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = processor.kick_shutdown.cancelled() => return,
-                    _ = timer.tick() => {}
-                }
-                let subscribed = processor.thread_state_manager.subscribed_thread_ids().await;
-                gates.retain(|id, _| subscribed.contains(id));
-                for id in subscribed {
-                    gates.entry(id).or_insert_with(|| processor.publication(id));
-                }
-                if gates.is_empty() {
-                    continue;
-                }
-                let ids: Vec<_> = gates.keys().copied().collect();
-                let poll = async {
-                    let revisions = match db.read_thread_queue_revisions(&ids).await {
-                        Ok(revisions) => revisions,
-                        Err(error) => {
-                            tracing::debug!(%error, "failed to observe shared thread queue revisions");
-                            return;
-                        }
-                    };
-                    for (id, revision) in revisions {
-                        if let Some(gate) = gates.get(&id) {
-                            // Local mutations may commit before their response is queued.
-                            // Do not publish ahead of the local admission owner.
-                            let Ok(_admission) = gate.admission.try_acquire() else {
-                                continue;
-                            };
-                            processor.changed(id, revision, Arc::clone(gate)).await;
-                        }
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    _ = processor.kick_shutdown.cancelled() => return,
-                    _ = poll => {}
-                }
-            }
-        });
-    }
-
     /// Fence capabilities immediately, then join any admitted publisher once.
     /// Storage failure leaves a fail-closed marker for the next lock owner,
     /// rather than retaining global lifecycle admission in an infinite retry.
@@ -640,120 +585,6 @@ impl ThreadQueueRequestProcessor {
             .get_or_insert_with(id, QueueGate::default)
     }
 
-    async fn changed(&self, id: ThreadId, revision: u64, publication: Arc<QueueGate>) {
-        publish_queue_change(
-            &self.thread_state_manager,
-            &self.outgoing,
-            id,
-            revision,
-            publication,
-        )
-        .await;
-    }
-
-    pub(crate) async fn steer(
-        &self,
-        request_id: &ConnectionRequestId,
-        params: TurnSteerParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let (Some(db), Ok(id), Some(client_id)) = (
-            self.state_db.as_ref(),
-            parse_thread_id_for_request(&params.thread_id),
-            params.client_user_message_id.as_deref(),
-        ) else {
-            return self.turn_processor.turn_steer(request_id, params).await;
-        };
-        // The Desktop references the queued submission by its stable client
-        // message ID. Its active-turn projection can carry different context
-        // bytes from the next-turn projection, so text is not the identity.
-        let Some(payload) = db.read_thread_queue(id).await.map_err(queue_error)? else {
-            return self.turn_processor.turn_steer(request_id, params).await;
-        };
-        let snapshot = self.decode_queue(id, payload, None).await?;
-        let Some(item) = snapshot
-            .submissions
-            .iter()
-            .find(|item| item.client_user_message_id.as_deref() == Some(client_id))
-        else {
-            // A response retry after transfer is owned by core's steer receipt.
-            // A queued start, however, already owns the input on that turn.
-            if snapshot.accepted.iter().any(|receipt| {
-                !receipt.0.steered
-                    && receipt.0.client_user_message_id.as_deref() == Some(client_id)
-                    && receipt.0.turn_id == params.expected_turn_id
-            }) {
-                return Err(invalid_request("the queued submission already started on this turn"));
-            }
-            return self.turn_processor.turn_steer(request_id, params).await;
-        };
-        let item = item.clone();
-        drop(snapshot);
-        let admission = self.lock_for_queue(id).await?;
-        let processor = self.clone();
-        let request_id = request_id.clone();
-        self.background_tasks
-            .spawn(async move {
-                processor.steer_owned(&request_id, params, id, item, admission).await
-            })
-            .await
-            .map_err(queue_error)?
-    }
-
-    async fn steer_owned(
-        &self,
-        request_id: &ConnectionRequestId,
-        params: TurnSteerParams,
-        id: ThreadId,
-        item: QueueContent<QueuedSubmission>,
-        (_guard, _publication): QueueAdmission,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let mut queue = self.load(id).await?;
-        self.recover(id, &mut queue).await?;
-        if queue.accepted.iter().any(|receipt| {
-            receipt.0.queued_submission_id == item.id
-                && receipt.0.steered
-                && receipt.0.turn_id == params.expected_turn_id
-        }) {
-            return self.turn_processor.turn_steer(request_id, params).await;
-        }
-        if !queue.submissions.iter().any(|current| **current == *item)
-            || queue.pending_start.as_ref().is_some_and(|pending| pending.submission_id == item.id)
-        {
-            return Err(invalid_request("the queued submission changed or already started; reload the queue"));
-        }
-        let client_id = item.client_user_message_id.clone().ok_or_else(|| {
-            internal_error("queued steer is missing its client message ID")
-        })?;
-        let previous = self
-            .db()?
-            .input_receipt(id, "steer", &params.expected_turn_id, &client_id)
-            .await
-            .map_err(queue_error)?;
-        if let Some(previous) = previous {
-            // Let core check the fingerprint before permitting an existing
-            // receipt to consume this queue entry.
-            let result = self.turn_processor.turn_steer(request_id, params).await?;
-            queue.pending_steer = Some(PendingSteer {
-                submission_id: item.id.clone(),
-                client_user_message_id: client_id,
-                turn_id: previous.turn_id,
-            });
-            self.settle_steer(id, &mut queue, true).await?;
-            return Ok(result);
-        }
-        queue.pending_steer = Some(PendingSteer {
-            submission_id: item.id.clone(),
-            client_user_message_id: client_id,
-            turn_id: params.expected_turn_id.clone(),
-        });
-        self.save(id, &mut queue).await?;
-        let result = self.turn_processor.turn_steer(request_id, params).await;
-        // Even if transport delivery fails, the independent queue owner must
-        // resolve the claim using the core receipt, not submit the prompt again.
-        self.recover_steer(id, &mut queue).await?;
-        result
-    }
-
     pub(crate) async fn list(
         &self,
         params: ThreadQueueListParams,
@@ -789,38 +620,6 @@ impl ThreadQueueRequestProcessor {
         self.recover(id, &mut queue).await?;
         queue.page(&params)
     }
-}
-
-#[expect(
-    clippy::await_holding_invalid_type,
-    reason = "Serialize queue-change publication so revisions are delivered in increasing order"
-)]
-async fn publish_queue_change(
-    thread_state_manager: &ThreadStateManager,
-    outgoing: &OutgoingMessageSender,
-    id: ThreadId,
-    revision: u64,
-    publication: Arc<QueueGate>,
-) {
-    let mut published_revision = publication.revision.lock().await;
-    if revision <= *published_revision {
-        return;
-    }
-    let connections = thread_state_manager.subscribed_connection_ids(id).await;
-    // Recovery publication outlives its RPC and may run after the last
-    // subscriber disconnects. An empty target list means broadcast to outgoing.
-    if !connections.is_empty() {
-        outgoing
-            .send_server_notification_to_connections(
-                &connections,
-                ServerNotification::ThreadQueueChanged(ThreadQueueChangedNotification {
-                    thread_id: id.to_string(),
-                    revision: Some(revision),
-                }),
-            )
-            .await;
-    }
-    *published_revision = revision;
 }
 
 fn require_queue_revision(

@@ -24,7 +24,7 @@ use super::finish_in_process_task;
 use super::forward_server_notification;
 use super::forward_server_request;
 use super::in_process_request_is_control;
-use crate::analytics_utils::analytics_events_client_from_config;
+use crate::analytics::analytics_events_client_from_config;
 use crate::config_manager::ConfigManager;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;

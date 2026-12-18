@@ -1,3 +1,6 @@
+//! Combine host and executor catalogs for prompt and turn-input contributions.
+//! Provider selection belongs to the host; mention resolution uses the settled catalog.
+
 pub mod catalog;
 mod config;
 mod extension;

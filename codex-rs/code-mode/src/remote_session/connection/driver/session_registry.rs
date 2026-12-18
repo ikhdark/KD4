@@ -8,7 +8,7 @@ use codex_code_mode_protocol::host::WireCellId;
 
 use super::cell_ids::public_cell_id;
 use super::cleanup::SessionCleanup;
-use super::types::RemoteSession;
+use super::messages::RemoteSession;
 
 pub(super) struct CellOwner {
     pub(super) session_id: SessionId,

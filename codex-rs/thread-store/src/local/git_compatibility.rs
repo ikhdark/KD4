@@ -17,7 +17,7 @@ use codex_state::ThreadGitCompatibilityPrepare;
 use tracing::warn;
 
 use super::LocalThreadStore;
-use super::helpers::resolve_git_compatibility_rollout_path;
+use super::rollout_path::resolve_git_compatibility_rollout_path;
 use crate::ThreadMetadataPatch;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;

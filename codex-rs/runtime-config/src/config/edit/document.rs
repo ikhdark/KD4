@@ -14,7 +14,7 @@ use toml_edit::value;
 
 use super::ConfigEdit;
 use super::config_base_dir;
-use super::document_helpers;
+use super::toml_values;
 
 const NOTICE_TABLE_KEY: &str = "notice";
 
@@ -120,7 +120,7 @@ impl<'a> ConfigDocument<'a> {
             ConfigEdit::SetPath { segments, value } => Ok(self.insert(segments, value.clone())),
             ConfigEdit::ClearPath { segments } => Ok(self.remove(segments)),
             ConfigEdit::SetProjectTrustLevel { path, level } => {
-                document_helpers::set_project_trust_level(&mut self.doc, path.as_path(), *level)?;
+                toml_values::set_project_trust_level(&mut self.doc, path.as_path(), *level)?;
                 Ok(true)
             }
         }
@@ -156,11 +156,11 @@ impl<'a> ConfigDocument<'a> {
                 .and_then(|table| table.get("disabled_tools"));
             let entries = match item {
                 Some(TomlItem::Value(toml_edit::Value::Array(array))) => array.iter()
-                    .filter_map(document_helpers::parse_tool_suggest_disabled_tool)
+                    .filter_map(toml_values::parse_tool_suggest_disabled_tool)
                     .filter_map(|entry| entry.normalized())
                     .collect(),
                 Some(TomlItem::ArrayOfTables(tables)) => tables.iter()
-                    .filter_map(document_helpers::parse_tool_suggest_disabled_tool_table)
+                    .filter_map(toml_values::parse_tool_suggest_disabled_tool_table)
                     .filter_map(|entry| entry.normalized())
                     .collect(),
                 _ => HashSet::new(),
@@ -178,7 +178,7 @@ impl<'a> ConfigDocument<'a> {
             return false;
         }
 
-        let mut new_items = document_helpers::tool_suggest_disabled_tools_value(
+        let mut new_items = toml_values::tool_suggest_disabled_tools_value(
             std::slice::from_ref(&disabled_tool),
         );
         let Some(parent) = self
@@ -249,7 +249,7 @@ impl<'a> ConfigDocument<'a> {
                 None => {
                     root.insert(
                         "skills",
-                        TomlItem::Table(document_helpers::new_implicit_table()),
+                        TomlItem::Table(toml_values::new_implicit_table()),
                     );
                     let Some(item) = root.get_mut("skills") else {
                         return Ok(false);
@@ -258,8 +258,8 @@ impl<'a> ConfigDocument<'a> {
                 }
             };
 
-            if document_helpers::ensure_table_for_write(skills_item).is_none() {
-                *skills_item = TomlItem::Table(document_helpers::new_implicit_table());
+            if toml_values::ensure_table_for_write(skills_item).is_none() {
+                *skills_item = TomlItem::Table(toml_values::new_implicit_table());
             }
             let Some(skills_table) = skills_item.as_table_mut() else {
                 return Ok(false);
@@ -370,16 +370,16 @@ impl<'a> ConfigDocument<'a> {
                     if !current.contains_key(segment.as_str()) {
                         current.insert(
                             segment.as_str(),
-                            TomlItem::Table(document_helpers::new_implicit_table()),
+                            TomlItem::Table(toml_values::new_implicit_table()),
                         );
                     }
 
                     let item = current.get_mut(segment.as_str())?;
-                    current = document_helpers::ensure_table_for_write(item)?;
+                    current = toml_values::ensure_table_for_write(item)?;
                 }
                 TraversalMode::Existing => {
                     let item = current.get_mut(segment.as_str())?;
-                    current = document_helpers::ensure_table_for_read(item)?;
+                    current = toml_values::ensure_table_for_read(item)?;
                 }
             }
         }

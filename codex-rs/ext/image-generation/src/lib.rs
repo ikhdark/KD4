@@ -1,3 +1,6 @@
+//! Thread and configuration callbacks select the image tool settings. The tool owns
+//! request execution and cancellation; the backend owns the Images API transport.
+
 // The route-aware Images API future exceeds rustc's default layout query depth.
 #![recursion_limit = "256"]
 

@@ -22,7 +22,7 @@ use toml_edit::value;
 use document::ConfigDocument;
 
 mod document;
-mod document_helpers;
+mod toml_values;
 
 /// Discrete config mutations supported by the persistence engine.
 #[derive(Clone, Debug)]

@@ -1,4 +1,5 @@
 use super::InitializedClientMetadata;
+use super::MessageProcessor;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::JSONRPCErrorError;

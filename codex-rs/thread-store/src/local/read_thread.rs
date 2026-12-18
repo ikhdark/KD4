@@ -7,7 +7,7 @@ use codex_rollout::RolloutRecorder;
 use codex_state::ThreadMetadata;
 
 use super::LocalThreadStore;
-use super::helpers::resolve_rollout_path;
+use super::rollout_path::resolve_rollout_path;
 use super::thread_index::require_thread_index;
 use super::thread_index::stored_thread_from_index;
 use crate::ReadThreadParams;

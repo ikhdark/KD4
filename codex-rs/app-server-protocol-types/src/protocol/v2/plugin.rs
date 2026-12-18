@@ -1,12 +1,10 @@
+//! Plugin and marketplace requests use the catalog and sharing records defined here.
+
+mod catalog;
+
+pub use catalog::*;
+
 use super::AppSummary;
-use super::PluginAuthPolicy;
-use super::PluginDetail;
-use super::PluginMarketplaceEntry;
-use super::PluginShareDiscoverability;
-use super::PluginShareListItem;
-use super::PluginSharePrincipal;
-use super::PluginShareTarget;
-use super::PluginShareUpdateDiscoverability;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;

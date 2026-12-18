@@ -6,13 +6,84 @@ use tracing::warn;
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::registry::AnyToolResult;
+use crate::tools::router::ToolCall;
+use crate::tools::router::ToolRouter;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 
+/// Freeze handler capabilities before admission. The same policy reserves
+/// the commit guard and determines which cleanup the abort owner must join.
+#[derive(Clone, Copy)]
 pub(super) struct CancelledDispatchCleanupPolicy {
     pub(super) wait_for_runtime_cancellation: bool,
     pub(super) owns_unified_exec_processes: bool,
     pub(super) requires_commit_barrier: bool,
     pub(super) cleanup_deadline: Duration,
+    pub(super) observational_call: bool,
+    retains_cancelled_cell_output: bool,
+}
+
+impl CancelledDispatchCleanupPolicy {
+    pub(super) fn for_call(router: &ToolRouter, call: &ToolCall) -> Self {
+        let wait_for_runtime_cancellation = router.tool_waits_for_runtime_cancellation(call);
+        let cleanup_deadline = router.tool_cancellation_cleanup_deadline(call);
+        let owns_unified_exec_processes = router.tool_owns_unified_exec_processes(call);
+        let requires_commit_barrier = router.tool_cancellation_requires_commit_barrier(call);
+        // A runtime that guarantees this payload observational leaves nothing to
+        // roll back when cancelled. Process owners and state commits keep their
+        // own recovery facts.
+        let observational_call = router.permits_shared_workspace_observation(call)
+            && !owns_unified_exec_processes
+            && !requires_commit_barrier;
+        // Native command sinks must finalize before publishing cancellation,
+        // just like resumable exec and cells. Reuse the registered identity and
+        // existing bounded cleanup owner; do not start another waiter/process.
+        let retains_cancelled_cell_output =
+            crate::tools::code_mode::is_orchestration_tool_name(&call.tool_name)
+                || (wait_for_runtime_cancellation
+                    && matches!(router.semantic_tool_name(&call.tool_name).name.as_str(),
+                        "exec_command" | "write_stdin" | "file_search"));
+        Self {
+            wait_for_runtime_cancellation,
+            owns_unified_exec_processes,
+            requires_commit_barrier,
+            cleanup_deadline,
+            observational_call,
+            retains_cancelled_cell_output,
+        }
+    }
+
+    pub(super) fn requires_terminal_cleanup(&self) -> bool {
+        self.owns_unified_exec_processes
+            || self.requires_commit_barrier
+            || self.retains_cancelled_cell_output
+    }
+
+    pub(super) fn reconcile_effects(
+        &self,
+        cancellation_recovery: &mut Option<serde_json::Value>,
+        hook_entered: bool,
+        cancelled_before_admission: bool,
+    ) {
+        // A hook can have effects even before admission. Without one, an
+        // admitted observational call with no live handles can report its
+        // read-only guarantee instead of generic cleanup uncertainty.
+        if hook_entered {
+            let recovery = cancellation_recovery.get_or_insert_with(|| serde_json::json!({}));
+            recovery["effects_state"] = "unknown".into();
+            recovery["retry_safe"] = false.into();
+            recovery["required_action"] = "A tool hook entered and its effects are not proven absent; inspect owned completion before considering a retry.".into();
+        } else if !cancelled_before_admission
+            && self.observational_call
+            && let Some(recovery) = cancellation_recovery.as_mut()
+            && recovery["live_operations"].as_array().is_none_or(Vec::is_empty)
+        {
+            recovery["effects_state"] = "none".into();
+            recovery["retry_safe"] = true.into();
+            recovery["effects"] = serde_json::json!({"safe_next_actions": [
+                "Reissue this read if its result is still needed."]});
+            recovery["required_action"] = "This read-only call was cancelled before it returned and changed nothing. Reissue it if its result is still needed.".into();
+        }
+    }
 }
 
 // Handler settlement and external-effect certainty are independent facts.
@@ -48,6 +119,7 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
         owns_unified_exec_processes,
         requires_commit_barrier,
         cleanup_deadline,
+        ..
     } = policy;
     let ToolInvocation {
         session,

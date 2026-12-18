@@ -16,6 +16,7 @@ use super::enroll::RemoteControlEnrollment;
 use super::enroll::load_persisted_remote_control_enrollment;
 use super::enroll::persist_remote_control_enrollment;
 use super::server_api::enroll_remote_control_server_with_client;
+use super::server_api::needs_account_auth_recovery;
 use super::server_api::refresh_remote_control_server_with_client;
 use super::protocol::RemoteControlPairingStatusCode;
 use super::protocol::normalize_remote_control_url;
@@ -576,7 +577,7 @@ async fn enroll_pairing_server(
         .await
         {
             Ok(enrollment) => return Ok(enrollment),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            Err(err) if needs_account_auth_recovery(&err) => {
                 if attempt + 1 == auth::REMOTE_CONTROL_AUTH_ATTEMPTS
                     || !recover_remote_control_auth(&mut auth_recovery, &mut auth_change_rx, auth).await
                 {
@@ -635,7 +636,7 @@ async fn refresh_pairing_enrollment(
     for _ in 1..auth::REMOTE_CONTROL_AUTH_ATTEMPTS {
         if !refresh_result
             .as_ref()
-            .is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+            .is_err_and(needs_account_auth_recovery)
         {
             break;
         }

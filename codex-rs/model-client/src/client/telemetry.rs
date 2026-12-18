@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use codex_api::ApiError;
 use codex_api::ResponsesApiRequest;
@@ -23,7 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::client_common::ResponseAttemptIdentity;
 use super::attempt::ModelAttemptClock;
 use super::auth_recovery::AuthRequestTelemetryContext;
-use super::{ModelClientSession, RESPONSES_ENDPOINT, new_sampling_request_id};
+use super::{ModelClientSession, RESPONSES_ENDPOINT, WebsocketSession, new_sampling_request_id};
 
 pub(super) fn session_telemetry_for_request(
     session_telemetry: &SessionTelemetry,
@@ -84,7 +85,86 @@ impl PreconnectedWebsocketTiming {
     }
 }
 
+impl WebsocketSession {
+    pub(super) fn record_foreground_connection(
+        &mut self,
+        timing: &TurnTimingState,
+        identity: &ResponseAttemptIdentity,
+        connection_started: Instant,
+        had_connection: bool,
+        connected: bool,
+    ) {
+        let kind = if connected {
+            if self.connection_reused() { "reuse" }
+            else if had_connection { "reconnect" } else { "websocketEstablish" }
+        } else { "connectFailure" };
+        let connection = self.diagnostic_connection_id.clone()
+            .unwrap_or_else(|| format!("setup:{}", identity.physical_attempt_id));
+        let preconnect = if connected {
+            self.preconnected_timing.take()
+                .map(PreconnectedWebsocketTiming::into_diagnostics)
+        } else {
+            None
+        };
+        timing.record_connection_observation(&identity.sampling_request_id,
+            &identity.physical_attempt_id, &connection, kind, connection_started, preconnect);
+    }
+}
+
 impl ModelClientSession {
+    pub(super) fn foreground_dial_observers(
+        &self,
+        attempt_identity: Option<&ResponseAttemptIdentity>,
+    ) -> (
+        Option<codex_http_client::TransportIntervalObserver>,
+        Option<Arc<codex_http_client::TransportObserverHealth>>,
+    ) {
+        // This scope only observes the foreground dial. Inherited, prewarmed
+        // and speculative transports must not be charged to this request.
+        let dial_observer = self
+            .turn_timing
+            .as_ref()
+            .map(Arc::downgrade)
+            .zip(attempt_identity.cloned())
+            .map(|(timing, identity)| {
+                Arc::new(move |observation: codex_http_client::TransportIntervalObservation| {
+                    if let Some(timing) = timing.upgrade() {
+                        if observation.phase == "websocket_warm_transport_acquire" {
+                            // Acquiring an established lower transport is not a DNS,
+                            // TCP, or TLS interval. The WebSocket upgrade still follows.
+                            timing.record_transport_phase(
+                                (&identity.sampling_request_id, &identity.physical_attempt_id),
+                                observation.phase,
+                                observation.completed_at.checked_duration_since(observation.started_at),
+                                None,
+                                observation.provenance,
+                                None,
+                            );
+                            return;
+                        }
+                        timing.record_transport_interval(
+                            (&identity.sampling_request_id, &identity.physical_attempt_id),
+                            observation.phase,
+                            (observation.started_at, observation.completed_at),
+                            observation.wire_bytes,
+                            (observation.provenance, observation.outcome),
+                            (observation.connection_id, observation.connection_scoped),
+                        );
+                    }
+                }) as codex_http_client::TransportIntervalObserver
+            });
+        let dial_health = self.turn_timing.as_ref().zip(attempt_identity)
+            .map(|(timing, identity)| {
+                let health = Arc::new(codex_http_client::TransportObserverHealth::default());
+                timing.record_transport_observer_health(
+                    (&identity.sampling_request_id, &identity.physical_attempt_id),
+                    Arc::clone(&health),
+                );
+                health
+            });
+        (dial_observer, dial_health)
+    }
+
     /// Builds telemetry for the Responses API WebSocket transport.
     pub(super) fn build_websocket_telemetry(
         session_telemetry: &SessionTelemetry,

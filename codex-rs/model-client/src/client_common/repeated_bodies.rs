@@ -1,7 +1,6 @@
 //! Request-local sharing. Only content still included in this projection may
 //! own a reference; canonical history and native tool values are never edited.
 
-#[path = "exec_layout.rs"]
 mod exec_layout;
 mod receipt;
 

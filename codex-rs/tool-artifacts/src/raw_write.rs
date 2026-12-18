@@ -22,7 +22,7 @@ use crate::{
 use crate::retention::{
     enforce_retention, enforce_retention_after_observation, enforce_retention_after_upsert,
 };
-use crate::retention_index::{
+use crate::retention::index::{
     RetentionIndexToken, capture_retention_token_async, reject_stale_delta,
 };
 

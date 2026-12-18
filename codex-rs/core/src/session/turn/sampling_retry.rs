@@ -15,6 +15,7 @@ use tracing::Instrument;
 use tracing::trace_span;
 
 use crate::client::ModelClientSession;
+use crate::client_common::Prompt;
 use crate::context::world_state::WorldState;
 use crate::context_manager::PreparedPromptInput;
 use crate::responses_metadata::CodexResponsesMetadata;
@@ -38,7 +39,6 @@ use crate::turn_timing::TurnTimingGuard;
 
 use super::ContextNoticeUpdate;
 use super::SamplingRequestResult;
-use super::enforce_terminal_prompt_contract;
 use super::prepare_sampling_prompt_for_client;
 use super::record_context_notice_if_changed;
 use super::request_scaffold::build_projected_prompt_from_scaffold;
@@ -46,6 +46,21 @@ use super::sampling_attempt::SamplingAttemptProgress;
 use super::sampling_attempt::try_run_sampling_request;
 use super::tool_surface::built_tools;
 use super::tool_surface::finalized_router_matches_current_exposure;
+
+fn enforce_terminal_prompt_contract(
+    prompt: &mut Prompt,
+    terminal_completion_only: bool,
+    provider_enforced: bool,
+) {
+    // Dispatch also rejects unexpected calls; do not rewrite the cached schema
+    // prefix or parallel-call setting just to request a final answer.
+    prompt.tool_calls_disabled = terminal_completion_only;
+    // `tool_choice: none` makes the provider rebuild the prompt without earlier
+    // reasoning, which leaves everything after the first reasoning item
+    // uncached. Ask with `auto` first; the provider enforces the ban only on
+    // the retry after the model still emitted a call.
+    prompt.tool_ban_local_only = terminal_completion_only && !provider_enforced;
+}
 
 /// One new logical generation from a confirmed tool checkpoint per turn.
 #[derive(Default)]

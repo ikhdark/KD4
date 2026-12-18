@@ -57,8 +57,8 @@ use super::post_unified_exec_tool_use_payload;
 mod diagnostics;
 
 use diagnostics::exec_command_error_output;
-pub(super) use diagnostics::attach_hidden_rg_directory_advisory;
-pub(super) use diagnostics::attach_missing_rg_path_advisory;
+pub(super) use super::search_diagnostics::attach_hidden_rg_directory_advisory;
+pub(super) use super::search_diagnostics::attach_missing_rg_path_advisory;
 pub(super) use diagnostics::attach_powershell_failure_advisory;
 pub(super) use diagnostics::finalize_sandbox_denial_artifact;
 

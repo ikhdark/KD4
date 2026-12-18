@@ -12,7 +12,7 @@ use super::{
     Inputs, Operations, intersect, length, merged, ns, ratio, reasons, span, status, summary,
     tool_inventory_complete, unavailable,
 };
-use crate::turn_timing::{ToolActionClass, tool_action_class};
+use crate::turn_timing::tools::{ToolActionClass, tool_action_class};
 
 const MAX_CLASS_ROWS: usize = 32;
 const MAX_DELEGATION_ROWS: usize = 64;

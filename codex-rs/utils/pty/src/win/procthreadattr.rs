@@ -16,7 +16,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use super::psuedocon::HPCON;
+use super::pseudo_console::HPCON;
 use anyhow::Error;
 use anyhow::ensure;
 use std::io::Error as IoError;

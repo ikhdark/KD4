@@ -284,6 +284,37 @@ impl Session {
         Ok(())
     }
 
+    /// Install before preconnect. The client holds only a weak session until
+    /// it hands off a capture; a dispatched capture outlives its receipt waiter.
+    pub(super) fn install_retained_request_capture(self: &Arc<Self>) {
+        let capture_session = Arc::downgrade(self);
+        self.services.model_client.set_retained_request_capture(Arc::new(move |capture| {
+            use codex_model_client::client::RetainedRequestEvidence;
+
+            let session = capture_session.upgrade();
+            if matches!(&capture, RetainedRequestEvidence::Full(capture) if capture.dispatch_overlapped)
+                && let Some(session) = session.as_ref()
+            {
+                // Register synchronously before the model client can dispatch or drop
+                // its receipt. Only the publication gate authorizes the prepared
+                // body; shutdown waits for these owners before retiring the writer.
+                let owner = Arc::clone(session);
+                let task = session.request_capture_tasks.spawn(async move {
+                    owner.retain_context_replay_capture(capture).await
+                });
+                return Box::pin(async move {
+                    task.await.map_err(|error| {
+                        CodexErr::Fatal(format!("context replay capture task failed: {error}"))
+                    })?
+                });
+            }
+            Box::pin(async move {
+                let session = session.ok_or(CodexErr::TurnAborted)?;
+                session.retain_context_replay_capture(capture).await
+            })
+        }));
+    }
+
     pub(super) async fn retain_context_replay_capture(
         &self,
         evidence: codex_model_client::client::RetainedRequestEvidence,

@@ -10,7 +10,7 @@ pub(super) fn clone_git_source(
     sparse_paths: &[String],
     destination: &Path,
 ) -> Result<String, MarketplaceAddError> {
-    crate::marketplace_git::clone_git_source(
+    crate::marketplace::git::clone_git_source(
         url,
         ref_name,
         sparse_paths,

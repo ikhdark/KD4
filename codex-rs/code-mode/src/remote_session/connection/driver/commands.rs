@@ -16,12 +16,12 @@ use tokio_util::sync::CancellationToken;
 use super::ConnectionDriver;
 use super::cell_ids::remote_cell_id;
 use super::cell_ids::remote_wait_request;
-use super::types::CancellableRequest;
-use super::types::DeferredWait;
-use super::types::DeliveredExecute;
-use super::types::DriverCommand;
-use super::types::PendingRequest;
-use super::types::RemoteSession;
+use super::messages::CancellableRequest;
+use super::messages::DeferredWait;
+use super::messages::DeliveredExecute;
+use super::messages::DriverCommand;
+use super::messages::PendingRequest;
+use super::messages::RemoteSession;
 
 impl ConnectionDriver {
     pub(super) fn handle_command(&mut self, command: DriverCommand) -> bool {

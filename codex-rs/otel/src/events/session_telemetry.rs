@@ -1,9 +1,9 @@
 mod tools;
 mod transport;
 
-use crate::events::shared::log_and_trace_event;
-use crate::events::shared::log_event;
-use crate::events::shared::trace_event;
+use crate::events::emission::log_and_trace_event;
+use crate::events::emission::log_event;
+use crate::events::emission::trace_event;
 use crate::metrics::MetricTags;
 use crate::metrics::MetricsClient;
 use crate::metrics::MetricsConfig;

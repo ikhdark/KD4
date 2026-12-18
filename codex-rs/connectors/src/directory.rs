@@ -12,6 +12,8 @@ use crate::AppInfo;
 use crate::AppMetadata;
 
 mod apps;
+pub(super) mod cache;
+pub(super) mod refresh;
 
 #[derive(Debug, Deserialize)]
 pub struct DirectoryListResponse {

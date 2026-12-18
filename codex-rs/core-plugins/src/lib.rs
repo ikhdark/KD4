@@ -7,7 +7,6 @@ mod manager;
 pub mod manifest;
 pub mod marketplace;
 pub mod marketplace_add;
-mod marketplace_git;
 mod marketplace_policy;
 pub mod marketplace_remove;
 pub mod marketplace_upgrade;

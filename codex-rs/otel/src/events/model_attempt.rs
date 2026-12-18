@@ -1,7 +1,7 @@
 //! Model-attempt records, log-only details and trace-safe projections.
 
 use super::session_telemetry::SessionTelemetry;
-use super::shared::trace_event;
+use super::emission::trace_event;
 
 const MODEL_ATTEMPT_TRANSPORT: &str = "responses_websocket";
 

@@ -1,7 +1,13 @@
+//! Dispatch registered tools through validation, hooks, execution and output settlement.
+
 mod catalog;
 mod hooks;
 
 pub(crate) use catalog::RegisteredTool;
+use catalog::tool_not_registered_failure;
+use catalog::unsupported_tool_call_message;
+use hooks::PREPARED_HOOK_INPUT;
+pub(crate) use hooks::with_prepared_hook_input;
 use hooks::HookInputError;
 
 mod feedback;
@@ -57,7 +63,11 @@ pub(crate) use feedback::is_model_delivery_unavailable_receipt;
 pub(crate) use feedback::model_delivery_unavailable_receipt;
 use feedback::PostToolUseFeedbackOutput;
 use feedback::UnavailableModelProjectionOutput;
-use output_projection::generic_projection_is_exempt;
+use output_projection::admission_tracking_enabled;
+pub(crate) use output_projection::precomputed_projection_source_dependencies;
+use output_projection::projection_admission_required;
+use output_projection::projection_is_provider_visible;
+pub(crate) use output_projection::with_precomputed_projection_source_dependencies;
 pub(crate) use output_projection::ModelToolProjection;
 use output_projection::prepare_model_projection;
 use output_projection::project_model_output;
@@ -984,24 +994,6 @@ impl ToolRegistry {
     }
 }
 
-fn projection_is_provider_visible(source: &ToolCallSource) -> bool {
-    matches!(source, ToolCallSource::Direct)
-}
-
-fn admission_tracking_enabled(source: &ToolCallSource, configured: bool) -> bool {
-    configured && projection_is_provider_visible(source)
-}
-
-fn projection_admission_required(
-    source: &ToolCallSource,
-    tool_name: &ToolName,
-    force_inline_carrier: bool,
-) -> bool {
-    projection_is_provider_visible(source)
-        && (crate::tools::code_mode::is_orchestration_tool_name(tool_name)
-            || !generic_projection_is_exempt(tool_name, force_inline_carrier))
-}
-
 async fn notify_tool_finish_if_unclaimed(
     invocation: &ToolInvocation,
     dispatch_state: &ToolDispatchState,
@@ -1101,45 +1093,6 @@ async fn handle_any_tool(
     Ok(result)
 }
 
-pub(crate) async fn with_prepared_hook_input<F: std::future::Future>(
-    notice: Option<String>,
-    future: F,
-) -> F::Output {
-    PREPARED_HOOK_INPUT.scope(notice, future).await
-}
-
-tokio::task_local! {
-    static PREPARED_HOOK_INPUT: Option<String>;
-    static PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES:
-        std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>;
-}
-
-pub(crate) async fn with_precomputed_projection_source_dependencies<F>(
-    source_dependencies: Option<
-        std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-    >,
-    future: F,
-) -> F::Output
-where
-    F: std::future::Future,
-{
-    match source_dependencies {
-        Some(source_dependencies) => {
-            PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES
-                .scope(source_dependencies, future)
-                .await
-        }
-        None => future.await,
-    }
-}
-
-pub(crate) fn precomputed_projection_source_dependencies()
--> Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>> {
-    PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES
-        .try_with(Clone::clone)
-        .ok()
-}
-
 pub(crate) fn authorized_tool_invocation_sha256(
     turn: &TurnContext,
     payload: &ToolPayload,
@@ -1207,43 +1160,4 @@ pub(crate) fn validator_indeterminate_reason(
         ValidationErrorKind::RegexEngineFailure { .. } => Some("regex_engine_failure"),
         _ => None,
     }
-}
-
-fn tool_not_registered_failure(
-    message: String,
-    code: codex_protocol::tool_failure::ToolFailureCode,
-) -> FunctionCallError {
-    // Preserve the calling path's correction category without presenting a
-    // missing registration as a schema error or as an authorization decision.
-    let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(code, message);
-    failure.details = Some(serde_json::json!({"unavailable": "tool_not_registered"}));
-    FunctionCallError::structured(failure)
-}
-
-fn unsupported_tool_call_message(
-    payload: &ToolPayload,
-    tool_name: &ToolName,
-    tools: &HashMap<ToolName, RegisteredTool>,
-) -> String {
-    let message = match payload {
-        ToolPayload::Custom { .. } => format!("unsupported custom tool call: {tool_name}"),
-        _ => format!("unsupported call: {tool_name}"),
-    };
-    let leaf = tool_name.name.rsplit('.').next().unwrap_or(&tool_name.name);
-    let mut alternatives = tools.iter()
-        .filter(|(name, tool)| {
-            tool.exposure() != ToolExposure::Hidden
-                && (name.name == tool_name.name || name.name == leaf)
-        })
-        .map(|(name, _)| name.to_string()).collect::<Vec<_>>();
-    alternatives.sort();
-    let mut message = format!("{message}. Rejected before execution; no tool was run. Use an exact name and call form from the current tool declarations.");
-    if !alternatives.is_empty() {
-        message.push_str(&format!(" Current catalog names with this leaf: {}. These are name corrections, not proof of equivalent behavior or permission.", alternatives.join(", ")));
-    }
-    if tools.keys().any(|name| name.namespace.is_none() && name.name == "tool_search") {
-        message.push_str(" The registered tool_search can discover and activate tools; inspect its current contract.");
-    }
-    message.push_str(" Preserve earlier results and effects; this rejection does not authorize replaying other operations.");
-    message
 }

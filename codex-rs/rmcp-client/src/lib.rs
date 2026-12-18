@@ -5,7 +5,7 @@ mod logging_client_handler;
 mod program_resolver;
 mod rmcp_client;
 mod stdio_server_launcher;
-mod utils;
+mod server_environment;
 
 pub use rmcp::model::ElicitationAction;
 pub use rmcp_client::Elicitation;

@@ -1,3 +1,6 @@
+//! Context can travel in a user-role message without starting a turn. Keep fragment
+//! markers and the rollback boundary shared by reconstructed and client histories.
+
 mod additional_context;
 mod budget;
 mod code_mode_notification;

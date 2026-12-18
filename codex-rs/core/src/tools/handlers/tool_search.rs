@@ -5,7 +5,7 @@ use crate::tools::context::ToolSearchOutput;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::exact_reuse::ExactResultCache;
 use crate::tools::exact_reuse::ExactReuseKey;
-use crate::tools::handlers::tool_search_spec::create_tool_search_tool;
+use spec::create_tool_search_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use bm25::Tokenizer;
@@ -25,6 +25,7 @@ mod activation;
 mod handler_cache;
 mod index;
 mod result_budget;
+pub(crate) mod spec;
 
 pub(crate) use handler_cache::ToolSearchHandlerCache;
 use index::ToolSearchDocumentId;
@@ -388,7 +389,7 @@ impl ToolSearchHandler {
             let scopes = self
                 .search_infos
                 .iter()
-                .map(crate::tools::handlers::tool_search_spec::canonical_source)
+                .map(spec::canonical_source)
                 .collect::<std::collections::BTreeSet<_>>();
             let mut bytes = 0;
             let alternatives = scopes

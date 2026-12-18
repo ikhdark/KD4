@@ -23,6 +23,7 @@ use super::RuntimeStartGate;
 use super::RuntimeTerminationHandle;
 use super::StoredValue;
 use super::causal;
+use super::completion;
 use super::globals;
 use super::module_loader;
 use super::output_projection;
@@ -146,7 +147,7 @@ fn create_spare_runtime() -> std::io::Result<std_mpsc::Sender<RuntimeStart>> {
             isolate.set_host_import_module_dynamically_callback(
                 module_loader::dynamic_import_callback,
             );
-            isolate.set_promise_reject_callback(module_loader::promise_rejected);
+            isolate.set_promise_reject_callback(completion::promise_rejected);
             isolate.set_promise_hook(causal::promise_hook);
             v8::scope!(let scope, isolate);
             let context = v8::Context::new(scope, Default::default());

@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use tracing::warn;
 
 mod discovery;
+pub(super) mod git;
 mod source;
 
 pub use discovery::ConfiguredMarketplaceRootObservation;

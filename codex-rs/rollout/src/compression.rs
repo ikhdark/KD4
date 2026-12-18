@@ -10,7 +10,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+mod metrics;
 mod movement;
+mod path;
 mod reader;
 mod worker;
 
@@ -25,6 +27,10 @@ pub use movement::rollout_files_same_identity;
 use movement::rollout_handles_same_identity;
 use movement::rollouts_have_identical_bytes;
 pub use movement::try_lock_rollout_moves;
+pub use path::existing_rollout_path;
+pub(crate) use path::parse_rollout_file_name;
+pub use path::plain_rollout_path;
+pub use path::try_existing_rollout_path;
 pub use reader::RolloutLineReader;
 pub(crate) use reader::open_rollout_file_with_retry;
 pub use reader::open_rollout_line_reader;
@@ -364,16 +370,6 @@ fn persist_temp_file_noclobber(temp_path: &Path, destination: &Path) -> io::Resu
     }
 }
 
-/// Returns the plain `.jsonl` path for a plain or compressed rollout path.
-pub fn plain_rollout_path(path: &Path) -> PathBuf {
-    path::plain_rollout_path(path)
-}
-
-/// Parses a rollout file name, returning its plain `.jsonl` name when valid.
-pub(crate) fn parse_rollout_file_name(name: &str) -> Option<&str> {
-    file_name::parse_rollout_file_name(name)
-}
-
 /// A discovered rollout file, represented by exactly one physical path.
 ///
 /// This keeps directory walkers from reimplementing the plain/compressed
@@ -393,7 +389,7 @@ impl RolloutFile {
     /// an existing plain `.jsonl` file, without blocking the executor.
     pub(crate) async fn from_path_async(path: PathBuf) -> Option<Self> {
         let file_name = path.file_name().and_then(OsStr::to_str)?;
-        let plain_file_name = file_name::parse_rollout_file_name(file_name)?.to_string();
+        let plain_file_name = parse_rollout_file_name(file_name)?.to_string();
         if path::is_compressed_rollout_path(&path)
             && tokio::fs::try_exists(plain_rollout_path(&path))
                 .await
@@ -426,212 +422,6 @@ impl RolloutFile {
 /// Blocking counterpart of [`existing_rollout_path`] for scans already off the executor.
 pub(crate) fn existing_rollout_path_blocking(path: &Path) -> Option<PathBuf> {
     path::try_existing_rollout_path_blocking(path).ok().flatten()
-}
-
-mod metrics {
-    use std::time::Duration;
-
-    const FILE_COMPRESSED_BYTES_HISTOGRAM: &str = "codex.rollout_compression.file.compressed_bytes";
-    const FILE_COUNTER: &str = "codex.rollout_compression.file";
-    const FILE_DURATION_HISTOGRAM: &str = "codex.rollout_compression.file.duration_ms";
-    const FILE_SOURCE_BYTES_HISTOGRAM: &str = "codex.rollout_compression.file.source_bytes";
-    const FILE_COMPRESSION_RATIO_HISTOGRAM: &str =
-        "codex.rollout_compression.file.compression_ratio";
-    const MATERIALIZE_COUNTER: &str = "codex.rollout_compression.materialize";
-    const RUN_COUNTER: &str = "codex.rollout_compression.run";
-    const RUN_DURATION_HISTOGRAM: &str = "codex.rollout_compression.run.duration_ms";
-    const RATIO_BASIS_POINTS: u128 = 10_000;
-    const TEMP_CLEANUP_COUNTER: &str = "codex.rollout_compression.temp_cleanup";
-
-    pub(super) fn file(outcome: &'static str) {
-        counter(FILE_COUNTER, &[("outcome", outcome)]);
-    }
-
-    pub(super) fn file_duration(outcome: &'static str, duration: Duration) {
-        duration_histogram(FILE_DURATION_HISTOGRAM, duration, &[("outcome", outcome)]);
-    }
-
-    pub(super) fn source_bytes(outcome: &'static str, bytes: u64) {
-        histogram(
-            FILE_SOURCE_BYTES_HISTOGRAM,
-            saturating_i64(bytes),
-            &[("outcome", outcome)],
-        );
-    }
-
-    pub(super) fn compressed_bytes(outcome: &'static str, bytes: u64) {
-        histogram(
-            FILE_COMPRESSED_BYTES_HISTOGRAM,
-            saturating_i64(bytes),
-            &[("outcome", outcome)],
-        );
-    }
-
-    pub(super) fn compression_ratio(
-        outcome: &'static str,
-        source_bytes: u64,
-        compressed_bytes: u64,
-    ) {
-        if source_bytes == 0 {
-            return;
-        }
-        // Keep the ratio histogram integer-valued while preserving sub-percent precision.
-        let ratio = (u128::from(compressed_bytes) * RATIO_BASIS_POINTS) / u128::from(source_bytes);
-        histogram(
-            FILE_COMPRESSION_RATIO_HISTOGRAM,
-            saturating_i64(ratio),
-            &[("outcome", outcome)],
-        );
-    }
-
-    pub(super) fn materialize(outcome: &'static str) {
-        counter(MATERIALIZE_COUNTER, &[("outcome", outcome)]);
-    }
-
-    pub(super) fn run(status: &'static str) {
-        counter(RUN_COUNTER, &[("status", status)]);
-    }
-
-    pub(super) fn run_duration(status: &'static str, duration: Duration) {
-        duration_histogram(RUN_DURATION_HISTOGRAM, duration, &[("status", status)]);
-    }
-
-    pub(super) fn temp_cleanup(outcome: &'static str) {
-        counter(TEMP_CLEANUP_COUNTER, &[("outcome", outcome)]);
-    }
-
-    fn counter(name: &str, tags: &[(&str, &str)]) {
-        let Some(metrics) = codex_otel::global() else {
-            return;
-        };
-        let _ = metrics.counter(name, /*inc*/ 1, tags);
-    }
-
-    fn histogram(name: &str, value: i64, tags: &[(&str, &str)]) {
-        let Some(metrics) = codex_otel::global() else {
-            return;
-        };
-        let _ = metrics.histogram(name, value, tags);
-    }
-
-    fn duration_histogram(name: &str, duration: Duration, tags: &[(&str, &str)]) {
-        let Some(metrics) = codex_otel::global() else {
-            return;
-        };
-        let _ = metrics.record_duration(name, duration, tags);
-    }
-
-    fn saturating_i64(value: impl TryInto<i64>) -> i64 {
-        value.try_into().unwrap_or(i64::MAX)
-    }
-}
-
-/// Returns the existing rollout path, preferring the plain `.jsonl` file over
-/// its `.jsonl.zst` compressed sibling.
-pub async fn existing_rollout_path(path: &Path) -> Option<PathBuf> {
-    path::existing_rollout_path(path).await
-}
-
-/// Like [`existing_rollout_path`], but report filesystem errors if neither
-/// spelling could be selected rather than treating them as missing.
-pub async fn try_existing_rollout_path(path: &Path) -> std::io::Result<Option<PathBuf>> {
-    path::try_existing_rollout_path(path).await
-}
-
-mod path {
-    use std::ffi::OsStr;
-    use std::io;
-    use std::path::Path;
-    use std::path::PathBuf;
-
-    use super::COMPRESSED_SUFFIX;
-
-    pub(super) fn compressed_rollout_path(path: &Path) -> PathBuf {
-        if is_compressed_rollout_path(path) {
-            return path.to_path_buf();
-        }
-        let mut file_name = path
-            .file_name()
-            .map(OsStr::to_os_string)
-            .unwrap_or_else(|| OsStr::new("rollout.jsonl").to_os_string());
-        file_name.push(COMPRESSED_SUFFIX);
-        path.with_file_name(file_name)
-    }
-
-    pub(super) fn plain_rollout_path(path: &Path) -> PathBuf {
-        let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
-            return path.to_path_buf();
-        };
-        let Some(plain_file_name) = file_name.strip_suffix(COMPRESSED_SUFFIX) else {
-            return path.to_path_buf();
-        };
-        path.with_file_name(plain_file_name)
-    }
-
-    pub(super) fn is_compressed_rollout_path(path: &Path) -> bool {
-        path.file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.ends_with(".jsonl.zst"))
-    }
-
-    pub(super) async fn existing_rollout_path(path: &Path) -> Option<PathBuf> {
-        try_existing_rollout_path(path).await.ok().flatten()
-    }
-
-    pub(super) async fn try_existing_rollout_path(path: &Path) -> io::Result<Option<PathBuf>> {
-        let plain_path = plain_rollout_path(path);
-        let plain_error = match probe_file(tokio::fs::metadata(&plain_path).await) {
-            Ok(true) => return Ok(Some(plain_path)),
-            result => result.err(),
-        };
-        let compressed_path = compressed_rollout_path(&plain_path);
-        let compressed_probe = probe_file(tokio::fs::metadata(&compressed_path).await);
-        select_compressed_path(compressed_path, compressed_probe, plain_error)
-    }
-
-    pub(super) fn try_existing_rollout_path_blocking(path: &Path) -> io::Result<Option<PathBuf>> {
-        let plain_path = plain_rollout_path(path);
-        let plain_error = match probe_file(std::fs::metadata(&plain_path)) {
-            Ok(true) => return Ok(Some(plain_path)),
-            result => result.err(),
-        };
-        let compressed_path = compressed_rollout_path(&plain_path);
-        let compressed_probe = probe_file(std::fs::metadata(&compressed_path));
-        select_compressed_path(compressed_path, compressed_probe, plain_error)
-    }
-
-    fn probe_file(metadata: io::Result<std::fs::Metadata>) -> io::Result<bool> {
-        match metadata {
-            Ok(metadata) => Ok(metadata.is_file()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn select_compressed_path(
-        compressed_path: PathBuf,
-        compressed_probe: io::Result<bool>,
-        plain_error: Option<io::Error>,
-    ) -> io::Result<Option<PathBuf>> {
-        match compressed_probe {
-            Ok(true) => Ok(Some(compressed_path)),
-            Ok(false) => plain_error.map_or(Ok(None), Err),
-            Err(error) => Err(plain_error.unwrap_or(error)),
-        }
-    }
-}
-
-mod file_name {
-    use super::COMPRESSED_SUFFIX;
-
-    pub(super) fn parse_rollout_file_name(name: &str) -> Option<&str> {
-        let name = name.strip_suffix(COMPRESSED_SUFFIX).unwrap_or(name);
-        if name.starts_with("rollout-") && name.ends_with(".jsonl") {
-            Some(name)
-        } else {
-            None
-        }
-    }
 }
 
 fn create_file_with_permissions(path: &Path, permissions: &Permissions) -> io::Result<File> {

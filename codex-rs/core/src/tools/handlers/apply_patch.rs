@@ -1,3 +1,15 @@
+//! Coordinate patch admission, retry ownership and execution in the selected environment.
+pub(super) mod execution;
+pub(crate) mod operations;
+pub(super) mod policy;
+pub(crate) mod retries;
+
+const APPLY_PATCH_TRACE_TARGET: &str = module_path!();
+
+use execution::run_owned_patch;
+use policy::effective_patch_permissions;
+use policy::refuse_test_creation;
+
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
@@ -14,11 +26,6 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::events::ToolEmitter;
-use crate::tools::handlers::apply_patch_retries;
-use crate::tools::handlers::apply_patch_operations;
-use crate::tools::handlers::apply_patch_policy::effective_patch_permissions;
-use crate::tools::handlers::apply_patch_execution::run_owned_patch;
-use crate::tools::handlers::apply_patch_policy::refuse_test_creation;
 use codex_tools::builtin_specs::create_apply_patch_freeform_tool;
 use crate::tools::handlers::resolve_tool_environment;
 use crate::tools::handlers::updated_hook_command;
@@ -146,9 +153,9 @@ fn validate_retained_retry_hunks(hunks: &[Hunk]) -> Result<(), String> {
 }
 
 fn prepare_retained_retry(
-    retained: &apply_patch_retries::RetainedPatches,
+    retained: &retries::RetainedPatches,
     patch: &str,
-) -> Result<apply_patch_retries::PreparedRetry, String> {
+) -> Result<retries::PreparedRetry, String> {
     let retry = retained.prepare(patch)?;
     validate_retained_retry_hunks(&retry.args.hunks)?;
     Ok(retry)
@@ -237,10 +244,10 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                 ));
             };
             let original = input.clone();
-            let (declared_id, patch) = apply_patch_operations::split(input)?;
+            let (declared_id, patch) = operations::split(input)?;
             let operation_id = declared_id.unwrap_or_else(|| invocation.call_id.clone());
             let binding =
-                apply_patch_operations::binding(original, &invocation.step_context.environments);
+                operations::binding(original, &invocation.step_context.environments);
             let home = invocation.step_context.turn.config.codex_home.clone();
             let thread = invocation.session.thread_id.to_string();
             let id = operation_id.clone();
@@ -249,17 +256,17 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
             // The tracked owner holds the reservation from admission through
             // filesystem finalization and the durable receipt write.
             terminal_tasks.spawn(async move {
-                let admission = tokio::task::spawn_blocking(move || apply_patch_operations::begin(&home, &thread, &id, binding))
+                let admission = tokio::task::spawn_blocking(move || operations::begin(&home, &thread, &id, binding))
                     .await.map_err(|e| FunctionCallError::Fatal(format!("Patch operation admission failed: {e}")))??;
                 let operation = match admission {
-                    apply_patch_operations::Admission::Recovered(mut receipt) => {
+                    operations::Admission::Recovered(mut receipt) => {
                         receipt["historical_receipt"] = serde_json::json!(true);
                         receipt["current_freshness_verified"] = serde_json::json!(false);
                         let success = receipt["success"].as_bool();
                         return Ok(boxed_tool_output(codex_tools::JsonToolOutput::with_success(receipt, success)
                             .with_code_mode_failure_as_data()));
                     }
-                    apply_patch_operations::Admission::New(operation) => operation,
+                    operations::Admission::New(operation) => operation,
                 };
                 invocation.payload = ToolPayload::Custom { input: patch };
                 let cancellation = invocation.cancellation_token.clone();
@@ -317,7 +324,7 @@ impl ApplyPatchHandler {
         &self,
         invocation: ToolInvocation,
         cancelled_waiting_for_workspace: &mut bool,
-        checkpoint: apply_patch_operations::NativeCheckpoint,
+        checkpoint: operations::NativeCheckpoint,
     ) -> Result<ApplyPatchToolOutput, FunctionCallError> {
         let ToolInvocation {
             session,
@@ -336,7 +343,7 @@ impl ApplyPatchHandler {
                 "apply_patch handler received unsupported payload".to_string(),
             ));
         };
-        let retry = if apply_patch_retries::is_retry(&patch_input) {
+        let retry = if retries::is_retry(&patch_input) {
             Some(
                 prepare_retained_retry(
                     &session
@@ -505,7 +512,7 @@ impl ApplyPatchHandler {
             let has_failures = retry_id.is_none() && session.services.retained_patches.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner).has_failures();
             let failure_key = has_failures.then(||
-                apply_patch_retries::failure_key(&args, &failure_context())).flatten();
+                retries::failure_key(&args, &failure_context())).flatten();
             // An explicit retained Retry Patch intentionally re-verifies, even
             // without amendments. Hooks and workspace admission ran normally.
             let prior = if retry_id.is_none() {
@@ -585,7 +592,7 @@ impl ApplyPatchHandler {
                         && matches!(&parse_error, codex_apply_patch::ApplyPatchError::PatchContextMismatch(_))
                     {
                         let key = failure_key.or_else(|| codex_apply_patch::parse_patch(&retained_input).ok()
-                            .and_then(|args| apply_patch_retries::failure_key(&args, &failure_context())));
+                            .and_then(|args| retries::failure_key(&args, &failure_context())));
                         if let Some(key) = key {
                             session.services.retained_patches.lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -706,7 +713,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 let ToolPayload::Custom { input } = payload else {
                     return None;
                 };
-                let (_, patch) = apply_patch_operations::split(input).ok()?;
+                let (_, patch) = operations::split(input).ok()?;
                 let args = codex_apply_patch::parse_patch(&patch).ok()?;
                 native_addition_paths(&args.hunks)
             })()
@@ -741,8 +748,8 @@ impl CoreToolRuntime for ApplyPatchHandler {
     fn pre_tool_use_payload(&self, invocation: &ToolInvocation) -> Option<PreToolUsePayload> {
         let tool_name = self.pre_tool_use_hook_name(&invocation.tool_name, &invocation.payload)?;
         let mut command = apply_patch_payload_command(&invocation.payload)?;
-        let (operation_id, patch) = apply_patch_operations::split(&command).ok()?;
-        if apply_patch_retries::is_retry(&patch)
+        let (operation_id, patch) = operations::split(&command).ok()?;
+        if retries::is_retry(&patch)
             && let Ok(retry) = prepare_retained_retry(
                 &invocation
                     .session
@@ -753,7 +760,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 &patch,
             )
         {
-            command = apply_patch_operations::with_id(&retry.args.patch, operation_id.as_deref()).ok()?;
+            command = operations::with_id(&retry.args.patch, operation_id.as_deref()).ok()?;
         }
         Some(PreToolUsePayload {
             tool_name,
@@ -772,10 +779,10 @@ impl CoreToolRuntime for ApplyPatchHandler {
     ) -> Result<ToolInvocation, FunctionCallError> {
         let updated = updated_hook_command(&updated_input)?;
         let original = apply_patch_payload_command(&invocation.payload).unwrap_or_default();
-        let (operation_id, original_patch) = apply_patch_operations::split(&original)?;
-        let command = apply_patch_operations::with_id(updated, operation_id.as_deref())?;
-        let (_, patch) = apply_patch_operations::split(&command)?;
-        if apply_patch_retries::is_retry(&original_patch)
+        let (operation_id, original_patch) = operations::split(&original)?;
+        let command = operations::with_id(updated, operation_id.as_deref())?;
+        let (_, patch) = operations::split(&command)?;
+        if retries::is_retry(&original_patch)
         {
             let updated_guards = {
                 let args = codex_apply_patch::parse_patch(&patch)
@@ -833,7 +840,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 .as_str()
                 .expect("retained replacement id");
             invocation.payload = ToolPayload::Custom {
-                input: apply_patch_operations::with_id(&format!("*** Begin Patch\n*** Retry Patch: {id}\n*** End Patch"), operation_id.as_deref())?,
+                input: operations::with_id(&format!("*** Begin Patch\n*** Retry Patch: {id}\n*** End Patch"), operation_id.as_deref())?,
             };
             drop(retained);
             return Ok(invocation);

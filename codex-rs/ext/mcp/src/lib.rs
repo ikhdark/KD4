@@ -1,3 +1,6 @@
+//! Contribute MCP servers from executor plugins selected for a thread.
+//! Cache loads by capability root and binding, not by the displayed plugin name.
+
 use codex_runtime_config::Config;
 use codex_extension_api::ExtensionRegistryBuilder;
 

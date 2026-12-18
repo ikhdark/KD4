@@ -1,8 +1,8 @@
 use chrono::Utc;
 
 use super::LocalThreadStore;
-use super::helpers::matching_rollout_file_name;
-use super::helpers::scoped_rollout_path_async;
+use super::rollout_path::matching_rollout_file_name;
+use super::rollout_path::scoped_rollout_path_async;
 use crate::ArchiveThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;

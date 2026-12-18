@@ -1,12 +1,14 @@
+//! Project indexed metadata into stored threads and encode permission profiles for updates.
+
+use codex_git_utils::GitSha;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionSource;
 use codex_rollout::StateDbHandle;
 use codex_state::ThreadMetadata;
 
 use super::LocalThreadStore;
-use super::helpers::distinct_thread_metadata_title;
-use super::helpers::git_info_from_parts;
-use super::helpers::permission_profile_from_metadata_value;
 use crate::StoredThread;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
@@ -113,4 +115,39 @@ where
     serde_json::from_str(value)
         .or_else(|_| serde_json::from_value(serde_json::Value::String(value.to_string())))
         .unwrap_or(default)
+}
+
+pub(super) fn permission_profile_from_metadata_value(value: &str) -> PermissionProfile {
+    serde_json::from_str(value).unwrap_or_else(|_| PermissionProfile::read_only())
+}
+
+pub(super) fn permission_profile_to_metadata_value(
+    permission_profile: &PermissionProfile,
+) -> String {
+    match serde_json::to_string(permission_profile) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(target: "codex_thread_store::local::helpers", "failed to serialize permission profile metadata: {err}");
+            String::new()
+        }
+    }
+}
+
+pub(super) fn distinct_thread_metadata_title(metadata: &ThreadMetadata) -> Option<String> {
+    metadata.thread_name().map(str::to_owned)
+}
+
+pub(super) fn git_info_from_parts(
+    sha: Option<String>,
+    branch: Option<String>,
+    origin_url: Option<String>,
+) -> Option<GitInfo> {
+    if sha.is_none() && branch.is_none() && origin_url.is_none() {
+        return None;
+    }
+    Some(GitInfo {
+        commit_hash: sha.as_deref().map(GitSha::new),
+        branch,
+        repository_url: origin_url,
+    })
 }

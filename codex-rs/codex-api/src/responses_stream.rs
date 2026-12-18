@@ -1,10 +1,10 @@
-use crate::common::ResponseEvent;
-use crate::common::SafetyBuffering;
-use crate::common::SafetyBufferingTreatment;
 use crate::error::ApiError;
 use crate::rate_limits::RateLimitEventBody;
 use crate::rate_limits::parse_all_rate_limits;
 use crate::rate_limits::rate_limit_snapshot_from_event;
+use crate::responses::ResponseEvent;
+use crate::responses::SafetyBuffering;
+use crate::responses::SafetyBufferingTreatment;
 use crate::safety_buffering::X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER;
 use crate::safety_buffering::X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER;
 use crate::safety_buffering::treatment_from_headers;

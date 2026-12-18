@@ -28,7 +28,7 @@ use crate::EventProcessorWithJsonOutput;
 use crate::ExecRunArgs;
 use crate::cli::Command as ExecCommand;
 use crate::event_processor::EventProcessor;
-use crate::event_processor_with_human_output::EventProcessorWithHumanOutput;
+use crate::event_processor::human::EventProcessorWithHumanOutput;
 use crate::input::InitialOperation;
 use crate::output::ExecOutput;
 use crate::recovery;

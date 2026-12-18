@@ -7,7 +7,6 @@ use serde_json::Value as JsonValue;
 use super::Capability;
 use super::CapabilitySet;
 use super::DelegateRequestId;
-use super::HandshakeRejectReason;
 use super::ProtocolVersion;
 use super::RequestId;
 use super::SessionId;
@@ -124,6 +123,20 @@ impl HostHello {
     pub fn capabilities(&self) -> &CapabilitySet {
         &self.capabilities
     }
+}
+
+/// Explains why connection negotiation was rejected before any session opened.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "type", rename_all_fields = "camelCase")]
+pub enum HandshakeRejectReason {
+    #[serde(rename = "noCompatibleVersion")]
+    NoCompatibleVersion {
+        supported_versions: SupportedProtocolVersions,
+    },
+    #[serde(rename = "missingRequiredCapability")]
+    MissingRequiredCapability { capability: Capability },
+    #[serde(rename = "invalidHello")]
+    InvalidHello { message: String },
 }
 
 /// Messages sent from a client to the code-mode host.

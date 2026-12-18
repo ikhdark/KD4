@@ -1,3 +1,7 @@
+//! Process backends and their ordered event log. Replay consumes the same event sequence.
+
+pub(super) mod replay;
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;

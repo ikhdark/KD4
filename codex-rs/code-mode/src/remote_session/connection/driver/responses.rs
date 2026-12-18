@@ -16,14 +16,14 @@ use super::cell_ids::public_runtime_response;
 use super::cell_ids::public_wait_outcome;
 use super::cell_ids::runtime_response_cell_id;
 use super::cell_ids::wait_outcome_cell_id;
+use super::messages::DeliveredExecute;
+use super::messages::InitialResponse;
+use super::messages::PendingRequest;
+use super::messages::RemoteSession;
+use super::messages::UnclaimedExecute;
 use super::request_tracker::AbandonedControl;
 use super::request_tracker::CancellationAction;
 use super::session_registry::CellAdmissionError;
-use super::types::DeliveredExecute;
-use super::types::InitialResponse;
-use super::types::PendingRequest;
-use super::types::RemoteSession;
-use super::types::UnclaimedExecute;
 
 impl ConnectionDriver {
     fn resume_deferred_waits(&mut self, session: &RemoteSession, cell_id: &WireCellId) -> bool {

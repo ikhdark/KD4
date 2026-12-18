@@ -17,7 +17,7 @@ mod local;
 mod migrations;
 mod model;
 mod scope;
-mod shared;
+mod home_registry;
 mod write_contract;
 pub use write_contract::{WriteProhibition, SourceWriteOperation,
     SourceManifest, authorize_source_write, capture_source_manifest, dispatch_manifest,

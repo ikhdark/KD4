@@ -3,6 +3,7 @@
 //! The parent owns sampling and completion; this state distinguishes regular,
 //! explicitly terminal and exhausted requests without imposing a generation cap.
 
+use super::emit_status_affecting_turn_error;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::GenerationRequestDisposition;
@@ -162,4 +163,35 @@ pub(super) async fn record_forced_terminal_budget_boundary(
     };
     sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }))
         .await;
+}
+
+pub(super) async fn report_logical_generation_budget_exhausted(
+    sess: &Session,
+    turn_context: &TurnContext,
+    reported: &mut bool,
+) {
+    if std::mem::replace(reported, true) {
+        return;
+    }
+    emit_status_affecting_turn_error(
+        sess,
+        turn_context,
+        "terminal_response_used",
+        "This turn already used its required terminal response. Work is suspended before all requested work completed. Send another message to resume.",
+    )
+    .await;
+}
+
+pub(super) async fn admit_regular_follow_up(
+    sess: &Session,
+    turn_context: &TurnContext,
+    budget: &LogicalGenerationBudget,
+    exhaustion_reported: &mut bool,
+) -> bool {
+    if *exhaustion_reported || !budget.can_admit(/*terminal_requested*/ false) {
+        report_logical_generation_budget_exhausted(sess, turn_context, exhaustion_reported).await;
+        false
+    } else {
+        true
+    }
 }

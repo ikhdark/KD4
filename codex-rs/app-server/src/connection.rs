@@ -1,6 +1,9 @@
+mod cleanup;
+
+pub(super) use self::cleanup::ConnectionCleanupTasks;
+
 use crate::APP_SERVER_LOG_TARGET;
 use crate::AppServerTransport;
-use crate::connection_cleanup::ConnectionCleanupTasks;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::OutgoingMessageSender;

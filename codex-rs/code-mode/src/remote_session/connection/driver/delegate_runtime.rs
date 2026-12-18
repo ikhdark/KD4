@@ -28,11 +28,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::ConnectionDriver;
+use super::messages::DriverEvent;
 use super::notify_cell_closed;
 use super::session_registry::CellOwner;
 use super::session_registry::DelegateTarget;
 use super::session_registry::FailedSession;
-use super::types::DriverEvent;
 
 const MAX_RECENT_DELEGATE_REQUEST_IDS: usize = 4096;
 const DELEGATE_CANCELLATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);

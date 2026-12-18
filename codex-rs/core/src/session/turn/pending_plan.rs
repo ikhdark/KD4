@@ -1,3 +1,5 @@
+//! Stabilize pending-turn plans and report failures before persistence or model dispatch.
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -47,6 +49,8 @@ use super::context_maintenance::ProjectedPromptPressure;
 use super::context_maintenance::run_history_pre_sampling_compact;
 use super::context_maintenance::run_pending_input_pre_sampling_compact;
 use super::context_notice_item_if_changed;
+use crate::tasks::TurnTaskResult;
+use super::input::record_inspected_inputs;
 use super::planning_failure_with_timing;
 use super::tool_surface::built_tools_for_pending_turn;
 
@@ -665,4 +669,33 @@ pub(super) async fn commit_pending_turn_plan_effects(
             .turn_timing_state
             .record_planning_semantic_effect();
     }
+}
+
+pub(super) async fn finish_pending_turn_planning_failure(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    input: &[TurnInput],
+    err: CodexErr,
+) -> CodexResult<TurnTaskResult> {
+    record_inspected_inputs(sess, turn_context, input).await?;
+    if matches!(err, CodexErr::TurnAborted) {
+        return Err(err);
+    }
+
+    let error = err.to_codex_protocol_error();
+    sess.track_turn_codex_error(turn_context.as_ref(), &err);
+    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
+        .await;
+    sess.send_event(
+        turn_context.as_ref(),
+        EventMsg::Error(err.to_error_event(/*message_prefix*/ None)),
+    )
+    .await;
+    tracing::error!(target: "codex_core::session::turn", "Pending-turn planning failed before persistence or model send: {err}");
+    // Planning never drained the queue, so input that is still pending would
+    // re-enter this task and repeat the same failure without bound.
+    Ok(TurnTaskResult {
+        defer_pending_input: true,
+        ..TurnTaskResult::default()
+    })
 }

@@ -28,6 +28,11 @@ use serde_json::Value;
 use crate::tools::command_output_artifact::attach_canonical_output_artifact;
 
 use admission::admission_only_artifact_is_profitable;
+pub(super) use admission::admission_tracking_enabled;
+pub(crate) use admission::precomputed_projection_source_dependencies;
+pub(super) use admission::projection_admission_required;
+pub(super) use admission::projection_is_provider_visible;
+pub(crate) use admission::with_precomputed_projection_source_dependencies;
 pub(super) use admission::prepare_model_projection;
 use fragments::bounded_fragment_text;
 use recovery::append_projection_recovery;

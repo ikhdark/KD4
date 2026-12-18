@@ -1,3 +1,6 @@
+//! Shared dispatch for model and nested calls. Their admission paths converge
+//! here before hooks, workspace leases and the single terminal-outcome election.
+
 mod completion;
 mod workspace_hooks;
 
@@ -15,6 +18,7 @@ mod cancellation;
 mod reporting;
 
 mod model_admission;
+mod nested_admission;
 mod timing;
 mod workspace_evidence;
 mod workspace_gate;
@@ -33,7 +37,6 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::trace_span;
 use crate::FunctionCallError;
-use crate::agent::task_capabilities::TypedToolClass;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_execution::SamplingRequestSignalCollector;
@@ -47,14 +50,12 @@ use crate::tools::lifecycle::notify_tool_aborted;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::registry::install_synthetic_terminal_projection;
 use crate::tools::registry::record_synthetic_terminal_attempt;
-use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 use crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing;
 use codex_code_mode::CancellationCause;
 use codex_protocol::protocol::ToolLifecycleBoundary;
 use codex_protocol::protocol::TurnAbortReason;
-use codex_protocol::protocol::TurnTimingToolCallSource;
 use tracing::Instrument;
 
 use cancellation::CancelledDispatchCleanupPolicy;
@@ -62,7 +63,6 @@ use cancellation::supervise_cancelled_dispatch_cleanup;
 use timing::LifecycleCounter;
 use timing::LifecycleCounterGuard;
 use timing::ModelToolGateTimingGuard;
-use timing::ToolCallTimingGuard;
 use workspace_evidence::classify_workspace_call_at_admission;
 use workspace_evidence::executed_workspace_classification;
 use workspace_evidence::is_passive_workspace_poll;
@@ -102,29 +102,6 @@ pub(super) fn is_ordinary_turn_interruption(cause: Option<CancellationCause>) ->
             reason: TurnAbortReason::Interrupted,
         })
     )
-}
-
-fn tool_dispatch_outcome_label(result: &Result<AnyToolResult, FunctionCallError>) -> &'static str {
-    match result {
-        Ok(result) => match result.outcome_for_logging() {
-            codex_tools::ToolOutputOutcome::Success => "success",
-            codex_tools::ToolOutputOutcome::Failure => "failure",
-            codex_tools::ToolOutputOutcome::TimedOut => "timed_out",
-            codex_tools::ToolOutputOutcome::Yielded => "yielded",
-            codex_tools::ToolOutputOutcome::Skipped => "skipped",
-        },
-        Err(
-            FunctionCallError::DeniedToModel(_) | FunctionCallError::RequiredOperationBlocked(_),
-        ) => "blocked",
-        Err(FunctionCallError::Structured(failure)) => match failure.code {
-            codex_protocol::tool_failure::ToolFailureCode::PermissionDenied
-            | codex_protocol::tool_failure::ToolFailureCode::RequiredOperationBlocked => "blocked",
-            codex_protocol::tool_failure::ToolFailureCode::Cancelled => "cancelled",
-            _ => "failure",
-        },
-        Err(FunctionCallError::RespondToModel(_)) => "failure",
-        Err(FunctionCallError::Fatal(_)) => "fatal",
-    }
 }
 
 /// Refusal text for a tool call the model emitted during a tool-free terminal
@@ -228,54 +205,9 @@ impl ToolCallRuntime {
         }
     }
 
-    pub(crate) fn with_code_mode_user_intent(mut self, cell_id: &str, epoch: u64) -> Self {
-        self.code_mode_user_intent = Some((cell_id.to_string(), epoch));
-        self
-    }
-
-    /// A cell that outlives its authoring step keeps this step's plan
-    /// observation but not its identity, so it cannot inherit the allowance
-    /// this step earns from its own status updates.
-    pub(crate) fn with_code_mode_plan_sampling(
-        mut self,
-        authoring: Option<&crate::plan_store::PlanSamplingRevision>,
-    ) -> Self {
-        if let Some(current) = self.step_context.plan_sampling_revision.as_ref()
-            && !authoring.is_some_and(|authoring| authoring.same_step(current))
-        {
-            let detached = current.without_step();
-            Arc::make_mut(&mut self.step_context).plan_sampling_revision = Some(detached);
-        }
-        self
-    }
-
     pub(crate) fn with_terminal_completion_only(mut self, terminal_only: bool) -> Self {
         self.terminal_completion_only = terminal_only;
         self
-    }
-
-    /// Reuse must not bypass either phase of a configured tool hook.
-    fn pre_tool_use_hook_may_run(&self, call: &ToolCall) -> bool {
-        let hooks = self.session.hooks();
-        match self.step_context.tool_router() {
-            Some(router) => {
-                router.pre_tool_use_hook_may_run(&hooks, call)
-                    || router.post_tool_use_hook_may_run(&ToolInvocation {
-                        session: Arc::clone(&self.session),
-                        step_context: Arc::clone(&self.step_context),
-                        cancellation_token: CancellationToken::new(),
-                        tracker: Arc::clone(&self.tracker),
-                        call_id: call.call_id.clone(),
-                        tool_name: call.tool_name.clone(),
-                        source: ToolCallSource::Direct,
-                        payload: call.payload.clone(),
-                    })
-            }
-            None => {
-                hooks.has_handler_for(codex_protocol::protocol::HookEventName::PreToolUse)
-                    || hooks.has_handler_for(codex_protocol::protocol::HookEventName::PostToolUse)
-            }
-        }
     }
 
     pub(crate) fn ensure_execution_allowed(&self) -> Result<(), FunctionCallError> {
@@ -305,175 +237,8 @@ impl ToolCallRuntime {
         )
     }
 
-    /// These handlers already consume steering without aborting their owner.
-    /// Resolve registrations first so configured namespaces keep that behavior.
-    pub(crate) fn tool_yields_on_steering(&self, tool_name: &codex_tools::ToolName) -> bool {
-        let semantic = self.semantic_tool_name(tool_name);
-        crate::tools::code_mode::is_orchestration_tool_name(&semantic)
-            || semantic == codex_tools::ToolName::plain("sleep")
-            || semantic == codex_tools::ToolName::plain("wait_agent")
-    }
-
-    pub(crate) fn command_semantic_name(
-        &self,
-        tool_name: &codex_tools::ToolName,
-    ) -> Option<codex_tools::ToolName> {
-        let router = self.step_context.tool_router()?;
-        let semantic = router.semantic_tool_name(tool_name);
-        (router.semantic_capabilities(tool_name).native_command
-            || semantic == codex_tools::ToolName::plain("write_stdin"))
-        .then_some(semantic)
-    }
-
-    pub(super) fn is_native_file_read(&self, name: &codex_tools::ToolName) -> bool {
-        name.namespace.is_none()
-            && matches!(name.name.as_str(), "read_file" | "read_tool_output")
-            && self.step_context.tool_router().is_some_and(|router| {
-                router.classify_tool_name(&self.step_context.turn, name) == TypedToolClass::ReadSearch
-            })
-    }
-
-    pub(crate) fn resolve_tool_call(&self, call: ToolCall) -> Result<ToolCall, FunctionCallError> {
-        match self.step_context.tool_router() {
-            Some(router) => router.resolve_tool_call(call).map(|resolved| resolved.into_parts().0),
-            None => Ok(call),
-        }
-    }
-
-
-
-    pub(crate) fn take_eager_read_eligibility_with_proof(
-        &self,
-        call: &ToolCall,
-        earlier_calls_eligible: &mut bool,
-        read_only: bool,
-    ) -> bool {
-        let typed_read = self.step_context.tool_router().is_some_and(|router| {
-            matches!(
-                router.classify_tool_name(self.step_context.turn.as_ref(), &call.tool_name),
-                TypedToolClass::ReadSearch
-            )
-        });
-        // Hooks can change a read into a writer. Such commands must wait for
-        // ordinary dispatch, where the rewritten input is classified again.
-        let safe_read = typed_read
-            || (read_only
-                && call.tool_name.namespace.is_none()
-                && call.tool_name.name.as_str() == crate::tools::EXEC_COMMAND_TOOL_NAME
-                && !self.pre_tool_use_hook_may_run(call));
-        let parallel_read = safe_read
-            && self
-                .step_context
-                .tool_router()
-                .is_some_and(|router| router.tool_supports_parallel(call));
-        let eligible = *earlier_calls_eligible && safe_read;
-        // A serial read is still safe to overlap with the provider response.
-        // Close the prefix after admitting it so later calls cannot overtake
-        // the serial handler.
-        *earlier_calls_eligible = eligible && parallel_read;
-        eligible
-    }
-
-
-
-    pub(crate) fn create_tool_dispatch_timing(
-        &self,
-        item_accepted_at: TokioInstant,
-        eager: bool,
-    ) -> Arc<ToolDispatchTiming> {
-        Arc::new(ToolDispatchTiming::new_with_turn_clock(
-            Arc::clone(&self.step_context.turn.turn_timing_state),
-            item_accepted_at,
-            eager,
-        ))
-    }
-
-
-
-    pub(crate) fn handle_tool_call_with_admitted_revision(
-        self,
-        call: ToolCall,
-        source: ToolCallSource,
-        cancellation_token: CancellationToken,
-        admitted_revision: Option<Arc<Mutex<Option<u64>>>>,
-        workspace_evidence_baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
-        dispatch_state: Arc<ToolDispatchState>,
-    ) -> impl std::future::Future<Output = Result<AnyToolResult, FunctionCallError>> {
-        let timing = Arc::new(ToolDispatchTiming::new_with_turn_clock(
-            Arc::clone(&self.step_context.turn.turn_timing_state),
-            TokioInstant::now(),
-            /*eager*/ false,
-        ));
-        let accepted = if let ToolCallSource::CodeMode { parent_call_id, .. } = &source {
-            self.step_context.turn.tool_call_acceptance.try_accept(|| {
-                self.step_context
-                    .turn
-                    .turn_timing_state
-                    .try_record_accepted_tool_call(
-                        &call.call_id,
-                        timing.execution_id(),
-                        TurnTimingToolCallSource::CodeMode,
-                        parent_call_id.as_deref(),
-                        call.tool_name.name.as_str(),
-                    )
-            })
-        } else {
-            self.step_context.turn.tool_call_acceptance.try_accept(|| {
-                self.step_context
-                    .turn
-                    .turn_timing_state
-                    .try_record_accepted_tool_call(
-                        &call.call_id,
-                        timing.execution_id(),
-                        TurnTimingToolCallSource::Direct,
-                        None,
-                        call.tool_name.name.as_str(),
-                    )
-            })
-        };
-        async move {
-            if !accepted {
-                return Err(FunctionCallError::Fatal(format!(
-                    "refusing nested tool call `{}` after terminal acceptance was sealed or tool-call capacity was exhausted",
-                    call.call_id
-                )));
-            }
-            let tool_call_timing_guard = ToolCallTimingGuard::capture_for_turn(
-                Arc::clone(&timing),
-                Arc::clone(&self.step_context.turn.turn_timing_state),
-                &self.session.thread_id,
-                &self.step_context.turn.sub_id,
-                &call,
-                &source,
-            );
-            timing.mark_first_poll();
-            let _tool_call_timing_guard = tool_call_timing_guard;
-            let resolved = self.step_context.tool_router().ok_or_else(|| {
-                FunctionCallError::Fatal("step tool router was not finalized before tool execution".into())
-            }).and_then(|router| router.resolve_tool_call(call));
-            let result = self
-                .handle_tool_call_with_source_and_timing(
-                    resolved,
-                    source,
-                    cancellation_token,
-                    Arc::clone(&timing),
-                    ToolCallWorkspaceEvidenceContext {
-                        admitted_revision,
-                        baseline_slot: workspace_evidence_baseline_slot,
-                        dispatch_state: Some(dispatch_state),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            timing.record_outcome(tool_dispatch_outcome_label(&result));
-            // Own the returned-result boundary here. Inner dispatch marks the
-            // ordinary handler path, but cancellation and future early-return
-            // paths must record collection before this lifecycle guard drops.
-            timing.mark_output_collected();
-            result
-        }
-    }
-
+    /// Keep the dispatch task and its cancellation supervisor paired. Dropping
+    /// the caller signals the supervisor instead of abandoning cleanup.
     fn handle_tool_call_with_source_and_timing(
         self,
         call: Result<crate::tools::router::ResolvedToolCall, FunctionCallError>,
@@ -505,24 +270,7 @@ impl ToolCallRuntime {
             Err(error) => return Either::Left(std::future::ready(Err(error))),
         };
         let supports_parallel = router.tool_supports_parallel(&call);
-        let wait_for_runtime_cancellation = router.tool_waits_for_runtime_cancellation(&call);
-        let cleanup_deadline = router.tool_cancellation_cleanup_deadline(&call);
-        let owns_unified_exec_processes = router.tool_owns_unified_exec_processes(&call);
-        let requires_commit_barrier = router.tool_cancellation_requires_commit_barrier(&call);
-        // A runtime that guarantees this payload observational leaves nothing to
-        // roll back when cancelled. Process owners and state commits keep their
-        // own recovery facts.
-        let observational_call = router.permits_shared_workspace_observation(&call)
-            && !owns_unified_exec_processes
-            && !requires_commit_barrier;
-        // Native command sinks must finalize before publishing cancellation,
-        // just like resumable exec and cells. Reuse the registered identity and
-        // existing bounded cleanup owner; do not start another waiter/process.
-        let retains_cancelled_cell_output =
-            crate::tools::code_mode::is_orchestration_tool_name(&call.tool_name)
-                || (wait_for_runtime_cancellation
-                    && matches!(router.semantic_tool_name(&call.tool_name).name.as_str(),
-                        "exec_command" | "write_stdin" | "file_search"));
+        let cleanup_policy = CancelledDispatchCleanupPolicy::for_call(router, &call);
         let router = Arc::clone(router);
         let session = Arc::clone(&self.session);
         let step_context = Arc::clone(&self.step_context);
@@ -551,7 +299,7 @@ impl ToolCallRuntime {
             .then(|| Arc::new(OnceLock::<Arc<WorkspaceGateGuard>>::new()));
         // Shared calls also need exact effective-input identity for timeout recovery.
         // A guaranteed observational read has separate evidence of retry safety.
-        if deadline_gate.is_some() && !observational_call {
+        if deadline_gate.is_some() && !cleanup_policy.observational_call {
             dispatch_state.retain_nested_deadline_attempt();
         }
         let dispatch_deadline_gate = deadline_gate.clone();
@@ -600,9 +348,7 @@ impl ToolCallRuntime {
         let cancellation_token = cancellation_token.child_token();
         let caller_drop = cancellation_token.clone().drop_guard();
         let admission_cancellation_token = cancellation_token.clone();
-        let mut commit_guard = (owns_unified_exec_processes
-            || requires_commit_barrier
-            || retains_cancelled_cell_output)
+        let mut commit_guard = cleanup_policy.requires_terminal_cleanup()
             .then(|| self.session.retain_tool_dispatch_commit());
         let terminal_tasks = self.session.terminal_tasks.clone();
 
@@ -903,35 +649,10 @@ impl ToolCallRuntime {
                                     return std::future::pending().await;
                                 }
                                 admission_dispatch_state.try_complete();
-                                return Ok(AnyToolResult {
-                                    workspace_source_invalidated: false,
-                                    call_id: dispatch_call.call_id,
-                                    payload: dispatch_call.payload,
-                                    operation_history: None,
-                                    // Return failure as data, never a rejected JS
-                                    // promise that could cancel sibling calls.
-                                    result: crate::tools::context::boxed_tool_output(
-                                        codex_tools::JsonToolOutput::with_success(
-                                            serde_json::json!({
-                                                "kind": "workspace_gate_timeout",
-                                                "did_run": false,
-                                                "execution_state": "not_started",
-                                                "process_exited": false,
-                                                "exit_code": null,
-                                                "output_complete": false,
-                                                "output_reduced": false,
-                                                "raw_output_artifact_retention_limit_hit": false,
-                                                "output": result.0,
-                                            }),
-                                            Some(false),
-                                        )
-                                        .with_code_mode_failure_as_data(),
-                                    ),
-                                    model_projection: None,
-                                    source_dependencies: None,
-                                    code_mode_feedback: Vec::new(),
-                                    provider_read_offer_eligible: false,
-                                });
+                                return Ok(result.into_tool_result(
+                                    dispatch_call.call_id,
+                                    dispatch_call.payload,
+                                ));
                             }
                         },
                     )
@@ -1250,23 +971,16 @@ impl ToolCallRuntime {
                             }
                             cancellation_timing.mark_handler_exit_if_entered();
                         } else {
-                            if wait_for_runtime_cancellation {
+                            if cleanup_policy.wait_for_runtime_cancellation {
                                 runtime_cancellation_token.cancel();
                             }
                             let cleanup = supervise_cancelled_dispatch_cleanup(
                                 dispatch_handle,
-                                CancelledDispatchCleanupPolicy {
-                                    wait_for_runtime_cancellation,
-                                    owns_unified_exec_processes,
-                                    requires_commit_barrier,
-                                    cleanup_deadline,
-                                },
+                                cleanup_policy,
                                 abort_invocation.clone(),
                                 Arc::clone(&cancellation_timing),
                             );
-                            if owns_unified_exec_processes || requires_commit_barrier
-                                || retains_cancelled_cell_output || journal_nested_cancellation
-                            {
+                            if cleanup_policy.requires_terminal_cleanup() || journal_nested_cancellation {
                                 // A retained exec process is part of the turn's terminal
                                 // ownership barrier. Observe the handler and process
                                 // retirement before publishing TurnAborted, within the
@@ -1290,27 +1004,11 @@ impl ToolCallRuntime {
                                 abort_session.terminal_tasks.spawn(cleanup);
                             }
                         }
-                        // An admitted observational call (a native read) reports the
-                        // generic unknown-effects recovery above only because its
-                        // handler was dropped mid-read. State what its runtime
-                        // guarantees instead, so a cancelled read is not presented as
-                        // an effect to inspect.
-                        if hook_entered {
-                            let recovery = cancellation_recovery.get_or_insert_with(|| serde_json::json!({}));
-                            recovery["effects_state"] = "unknown".into();
-                            recovery["retry_safe"] = false.into();
-                            recovery["required_action"] = "A tool hook entered and its effects are not proven absent; inspect owned completion before considering a retry.".into();
-                        } else if !cancelled_before_admission
-                            && observational_call
-                            && let Some(recovery) = cancellation_recovery.as_mut()
-                            && recovery["live_operations"].as_array().is_none_or(Vec::is_empty)
-                        {
-                            recovery["effects_state"] = "none".into();
-                            recovery["retry_safe"] = true.into();
-                            recovery["effects"] = serde_json::json!({"safe_next_actions": [
-                                "Reissue this read if its result is still needed."]});
-                            recovery["required_action"] = "This read-only call was cancelled before it returned and changed nothing. Reissue it if its result is still needed.".into();
-                        }
+                        cleanup_policy.reconcile_effects(
+                            &mut cancellation_recovery,
+                            hook_entered,
+                            cancelled_before_admission,
+                        );
                         // Required state/process cleanup has joined. Lifecycle observers
                         // do not extend the turn's durable-commit barrier.
                         drop(commit_guard.take());

@@ -6,12 +6,15 @@
 //!
 //! | Responsibility | Start here (paths relative to `src/`) |
 //! | --- | --- |
-//! | Session state and usage | `session/mod.rs`, `session/settings.rs`, `state/`, `session/model_usage.rs` |
-//! | Sampling, retries, and tool results | `session/turn.rs`, `session/turn/` |
+//! | Session state and usage | `session.rs`, `session/settings.rs`, `state.rs`, `session/model_usage.rs` |
+//! | Session startup and replay capture | `session/session.rs`, `session/rollout_persistence.rs` |
+//! | Sampling, retries, and tool results | `session/turn.rs`, `session/turn/sampling_attempt.rs`, `session/turn/` |
+//! | Sampling gates and prompt admission | `session/turn/sampling_admission.rs`, `session/turn/prepared_prompt.rs` |
 //! | Execution control and stopping decisions | `session/turn_execution.rs`, `session/turn_execution/` |
 //! | Provider-native remote compaction | `compact/remote.rs` |
-//! | Tool dispatch and Code Mode | `tools/router.rs`, `tools/registry.rs`, `tools/registry/`, `tools/code_mode/` |
-//! | Process lifecycle | `unified_exec/` |
+//! | Tool admission, dispatch and cancellation | `tools/parallel.rs`, `tools/parallel/`, `tools/router.rs`, `tools/registry.rs`, `tools/registry/` |
+//! | Code Mode and nested results | `tools/code_mode.rs`, `tools/code_mode/nested_dispatch.rs`, `tools/code_mode/nested_results.rs` |
+//! | Process lifecycle and command handlers | `unified_exec.rs`, `tools/handlers/unified_exec.rs`, `tools/handlers/unified_exec/` |
 //! | Managed patch reconciliation and Cargo proof | `tools/source_path_repair.rs`, `tools/source_path_repair/` |
 //! | Agent completion delivery | `agent_communication/completion.rs` |
 //! | Rollout truncation and user-turn boundaries | `rollout/truncation.rs` |

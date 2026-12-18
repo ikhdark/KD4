@@ -15,6 +15,17 @@ use super::record_lifecycle_phase;
 use super::tool_not_registered_failure;
 use super::ToolRegistry;
 
+tokio::task_local! {
+    pub(super) static PREPARED_HOOK_INPUT: Option<String>;
+}
+
+pub(crate) async fn with_prepared_hook_input<F: std::future::Future>(
+    notice: Option<String>,
+    future: F,
+) -> F::Output {
+    PREPARED_HOOK_INPUT.scope(notice, future).await
+}
+
 pub(super) struct HookInputError {
     pub(super) error: FunctionCallError,
     pub(super) outcome: ToolCallOutcome,

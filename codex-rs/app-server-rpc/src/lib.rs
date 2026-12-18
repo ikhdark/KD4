@@ -1,3 +1,6 @@
+//! RPC state shared by the standalone and embedded servers. Connection gates own
+//! cancellation, serialization queues order work, and outgoing messages own settlement.
+
 #![recursion_limit = "256"]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 

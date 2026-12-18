@@ -1,3 +1,6 @@
+//! Each listener serializes live events with commands, including resume and replay.
+//! `idle` tracks unload eligibility; this module owns retirement through settlement.
+
 mod idle;
 mod resume;
 

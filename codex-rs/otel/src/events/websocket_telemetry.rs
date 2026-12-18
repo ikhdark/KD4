@@ -2,9 +2,9 @@
 use std::time::Duration;
 
 use super::session_telemetry::SessionTelemetry;
-use super::shared::log_and_trace_event;
-use super::shared::log_event;
-use super::shared::trace_event;
+use super::emission::log_and_trace_event;
+use super::emission::log_event;
+use super::emission::trace_event;
 use crate::metrics::RESPONSES_API_ENGINE_IAPI_TBT_DURATION_METRIC;
 use crate::metrics::RESPONSES_API_ENGINE_IAPI_TTFT_DURATION_METRIC;
 use crate::metrics::RESPONSES_API_ENGINE_SERVICE_TBT_DURATION_METRIC;

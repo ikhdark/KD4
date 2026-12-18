@@ -31,16 +31,13 @@ use super::delivery_recovery;
 use super::dispatch_input::build_nested_tool_payload;
 use super::is_exec_tool_name;
 use super::nested_results;
-use super::nested_results::bounded_failed_nested_json;
 use super::nested_results::bounded_failed_nested_text;
-use super::nested_results::bounded_serialized_json;
 use super::nested_results::nested_failure_delivery_identity;
 use super::nested_results::nested_output_fingerprints;
 use super::nested_results::retain_failed_dispatch_result;
 use super::nested_results::retained_nested_output;
 use super::operation_evidence;
 use super::patch_review::patch_review_notice;
-use super::search_slices;
 
 fn required_nested_tool_terminal_cause(
     outcome_context: ToolOutputOutcomeContext,
@@ -405,7 +402,7 @@ pub(super) async fn call_nested_tool(
         * 4
         / 5;
 
-    let (mut result_value, operation_history) = result.code_mode_result_with_budget(budget);
+    let (result_value, operation_history) = result.code_mode_result_with_budget(budget);
     tracing::info!(event.name = "codex.code_mode_nested_tool.semantic_result",
         turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
         runtime_tool_call_id = %runtime_tool_call_id,
@@ -433,91 +430,21 @@ pub(super) async fn call_nested_tool(
             &result_value,
             recovery_only,
         );
-    if let Some(recovery) = recovery {
-        // Keep the native representation while exposing the retained recovery
-        // route to JavaScript, not only to the later model-facing projection.
-        if let Some(fields) = result_value.as_object_mut() {
-            fields.insert("canonical_recovery".to_string(), recovery);
-        } else if let Some(text) = result_value.as_str() {
-            if let Ok(JsonValue::Object(mut fields)) = serde_json::from_str::<JsonValue>(text) {
-                fields.insert("canonical_recovery".to_string(), recovery);
-                result_value = JsonValue::String(JsonValue::Object(fields).to_string());
-            } else {
-                result_value = JsonValue::String(format!(
-                    "{text}\n{}",
-                    serde_json::json!({"canonical_recovery": recovery})
-                ));
-            }
-        }
-    }
-    // Neither registry history nor JS-relative indexes are evidence of a
-    // different producer result. Bind only the final, response-local rows.
-    let mut slices = if tool_name.namespace.is_none()
-        && matches!(tool_name.name.as_str(), "read_file" | "read_tool_output")
-    {
-        search_slices::mappings(&result_value)
-    } else {
-        Vec::new()
-    };
-    let producer_result = ((operation_history.is_some() || !slices.is_empty()) && result_value.is_object())
-        .then(|| result_value.clone());
-    for (index, mapping) in &mut slices {
-        result_value["results"][*index]["value"]["utf16_slices"] = mapping.take();
-    }
-    if let Some(history) = operation_history
-        && let Some(fields) = result_value.as_object_mut()
-    {
-        fields.entry("operation_history").or_insert(history);
-    }
-    if (tool_name == ToolName::plain("exec_command") || tool_name == ToolName::plain("write_stdin"))
-        && result_value.get("output_reduced") == Some(&JsonValue::Bool(true))
-    {
-        exec.turn
-            .turn_timing_state
-            .record_nested_tool_output_reduction();
-    }
-    // A failed nested result carries its remediation at the end of the
-    // message, so bound it from both ends; a successful one keeps the existing
-    // head-only bound. The byte budget is the same either way.
-    let nested_failed = !matches!(
+    let nested_results::script::NestedScriptPacket {
+        result_value,
+        producer_result,
+        nested_failed,
+        retained_output,
+        output_truncated,
+        result_bytes,
+    } = nested_results::script::prepare_packet(
+        &exec.turn.turn_timing_state,
+        &tool_name,
+        result_value,
+        operation_history,
+        recovery,
         outcome_context.outcome,
-        ToolOutputOutcome::Success | ToolOutputOutcome::Yielded
     );
-    let bounded_result = |value: &JsonValue| if nested_failed {
-        bounded_failed_nested_json(value)
-    } else {
-        bounded_serialized_json(value)
-    };
-    let mut packet = bounded_result(&result_value);
-    // The read owner already fitted the exact page. Optional JavaScript
-    // coordinates must not force narrower selectors or spill the page.
-    if !slices.is_empty()
-        && packet.2 > crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES
-    {
-        for (index, _) in slices {
-            if let Some(value) = result_value["results"][index]["value"].as_object_mut() {
-                value.shift_remove("utf16_slices");
-            }
-        }
-        packet = bounded_result(&result_value);
-    }
-    let (retained_output, output_truncated, result_bytes) = packet;
-    // The raw value is still the programmatic packet and its byte count is
-    // still used for transport and custody. A fallback delivered to the
-    // model must not expose a prefix of the raw MCP resource body.
-    let (retained_output, output_truncated) = if result_value.get("mcp_resource_preview").is_some()
-        && let Some(preview) = codex_code_mode::model_visible_tool_result(&tool_name, &result_value)
-    {
-        let (output, _, _) = if nested_failed {
-            bounded_failed_nested_json(&preview)
-        } else {
-            bounded_serialized_json(&preview)
-        };
-        // A preview is not exact recovery even when it fits in the excerpt.
-        (output, true)
-    } else {
-        (retained_output, output_truncated)
-    };
     exec.turn.turn_timing_state.record_native_nested_result(
         &nested_call_id, cell_id.as_str(), &runtime_tool_call_id,
         parent_tool_call_id.as_deref(), result_bytes,
@@ -834,58 +761,12 @@ pub(super) async fn call_nested_tool(
         &receipts,
     );
 
-    if failure_is_error
-        && matches!(
-            outcome_context.outcome,
-            ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut
-        )
-    {
-        let failure = result_value.get("tool_failure").and_then(|value| {
-            use serde::Deserialize;
-            if oversized {
-                // Avoid decoding and allocating the original bulky details
-                // only to discard them. Preserve the owner's control fields.
-                let controls = value.as_object()?.iter()
-                    .filter(|(key, _)| key.as_str() != "details")
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
-                codex_protocol::tool_failure::ToolFailure::deserialize(JsonValue::Object(controls)).ok()
-            } else {
-                codex_protocol::tool_failure::ToolFailure::deserialize(value).ok()
-            }
-        });
-        let failure = match failure {
-            Some(mut failure) => {
-                if oversized {
-                    failure.details = Some(script_result);
-                }
-                failure
-            }
-            None => {
-                let mut failure = codex_protocol::tool_failure::ToolFailure::new(
-                    codex_protocol::tool_failure::ToolFailureCode::Failed,
-                    format!("tool `{tool_name}` returned a failed result"),
-                );
-                failure.execution_state = codex_protocol::tool_failure::ToolExecutionState::Completed;
-                failure.details = Some(script_result);
-                failure
-            }
-        };
-        return Err(FunctionCallError::structured(failure));
-    }
-    // Promise fulfillment means the result was delivered, not that the tool
-    // succeeded. For failures deliberately returned as data, expose the
-    // owner's verdict to JS (including run_graph) without changing the
-    // canonical payload, its retention, or the model projection.
-    let mut script_result = script_result;
-    if !failure_is_error
-        && matches!(
-            outcome_context.outcome,
-            ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut
-        )
-        && let Some(fields) = script_result.as_object_mut()
-    {
-        fields.insert("success".into(), JsonValue::Bool(false));
-    }
-    Ok(script_result)
+    nested_results::script::deliver_result(
+        &tool_name,
+        outcome_context.outcome,
+        failure_is_error,
+        oversized,
+        &result_value,
+        script_result,
+    )
 }

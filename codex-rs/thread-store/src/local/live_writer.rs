@@ -316,7 +316,7 @@ async fn repair_resume_discovery_metadata(
             // A full row rebuild needs file-version reconciliation and rollout
             // timestamps. It also retains the archived state on resume.
             let archived =
-                super::helpers::rollout_path_is_archived(store.config.codex_home.as_path(), path);
+                super::rollout_path::rollout_path_is_archived(store.config.codex_home.as_path(), path);
             if !codex_rollout::state_integration::reconcile_rollout(db, path, Some(archived)).await {
                 return Err(thread_store_io_error(std::io::Error::other(
                     "resume metadata reconciliation remains deferred",

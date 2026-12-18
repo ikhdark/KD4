@@ -1,0 +1,203 @@
+//! Prepare immutable commit data and coordinate bounded retention admission.
+pub(super) mod attach;
+pub(super) mod create;
+pub(super) mod metadata;
+pub(super) mod retention;
+pub(super) mod staging;
+
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use codex_tools::CanonicalByteRange;
+use codex_tools::CanonicalToolResult;
+use sha2::Digest;
+use sha2::Sha256;
+use tokio::sync::OwnedSemaphorePermit;
+
+use crate::{
+    CanonicalOutputArtifact, LOGICAL_ARTIFACT_METADATA_VERSION, LogicalArtifactMetadata,
+    LogicalArtifactSegment, MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
+    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, ToolOutputArtifactId, record_slow_artifact_commit_phase,
+};
+use crate::canonical::metadata::{CanonicalMetadataBudget, normalized_unavailable_ranges};
+use crate::canonical::staging::{
+    ARTIFACT_STAGE_ADMISSION_WAIT, StageOwner, StagedLogicalSegment, retained_staged_segment,
+};
+use crate::retention::locks::{
+    record_retention_sweep_permit_failure, retention_sweep_admission_for_directory,
+};
+
+pub(super) struct StagedCanonicalOutput {
+    pub(super) directory: PathBuf,
+    pub(super) id: ToolOutputArtifactId,
+    pub(super) canonical: CanonicalToolResult,
+    pub(super) metadata_budget: CanonicalMetadataBudget,
+    pub(super) existing_bytes: Option<u64>,
+    pub(super) prepared: PreparedCanonicalCommit,
+    pub(super) segments: Vec<StagedLogicalSegment>,
+    pub(super) base_lease: Option<File>,
+    pub(super) _residency: Arc<File>,
+    pub(super) _stage_owner: StageOwner,
+}
+
+pub(super) struct PreparedCanonicalCommit {
+    pub(super) budget: u64,
+    pub(super) retained_bytes: u64,
+    pub(super) complete: bool,
+    pub(super) digest_matches_canonical: bool,
+    pub(super) unavailable_ranges: Vec<CanonicalByteRange>,
+    pub(super) metadata_bytes: Vec<u8>,
+}
+
+impl PreparedCanonicalCommit {
+    pub(super) fn new(
+        canonical: &CanonicalToolResult,
+        id: ToolOutputArtifactId,
+        metadata_budget: &CanonicalMetadataBudget,
+        existing_bytes: Option<u64>,
+        staged_segments: &[StagedLogicalSegment],
+        limit: Option<u64>,
+    ) -> Result<Self, String> {
+        if canonical.sha256.len() != 64
+            || !canonical.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !canonical.json_pointers.all_ranges_within(canonical.exact_bytes)
+            || !canonical.sections.iter().all(|section| {
+                section.canonical_range.is_none_or(|range| {
+                    range.start <= range.end && range.end <= canonical.exact_bytes
+                })
+            })
+        {
+            return Err("canonical artifact digest or recovery address metadata is invalid".into());
+        }
+        let budget = metadata_budget.for_segments(staged_segments.len())?;
+        let ceiling = MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD.min(MAX_RETAINED_ARTIFACT_BYTES_TOTAL);
+        let staged_len = staged_segments
+            .last()
+            .map_or_else(|| existing_bytes.unwrap_or_default(), |segment| segment.range.end);
+        let retained_bytes = staged_len.min(limit.unwrap_or_else(|| {
+            existing_bytes.unwrap_or_default().saturating_add(ceiling.saturating_sub(budget))
+        }));
+        let retained = &canonical.bytes[..retained_bytes as usize];
+        let segments = existing_bytes
+            .into_iter()
+            .map(|end| LogicalArtifactSegment {
+                index: 0,
+                range: CanonicalByteRange::new(0, end),
+            })
+            .chain(staged_segments.iter().filter_map(|segment| {
+                retained_staged_segment(segment, retained_bytes)
+            }))
+            .collect();
+        let unavailable_ranges = normalized_unavailable_ranges(
+            canonical.exact_bytes,
+            &canonical.unavailable_ranges,
+            retained_bytes,
+        );
+        let complete = retained_bytes == canonical.exact_bytes && canonical.unavailable_ranges.is_empty();
+        let retained_digest = hex::encode(Sha256::digest(retained));
+        let digest_matches_canonical = retained_digest == canonical.sha256;
+        if complete && !digest_matches_canonical {
+            return Err("retained bytes do not match the claimed canonical digest".into());
+        }
+        let metadata = LogicalArtifactMetadata {
+            version: LOGICAL_ARTIFACT_METADATA_VERSION,
+            artifact_id: id.to_string(),
+            canonical_kind: canonical.kind,
+            canonical_sha256: canonical.sha256.clone(),
+            retained_sha256: Some(retained_digest),
+            canonical_bytes: canonical.exact_bytes,
+            retained_bytes,
+            capture_complete: canonical.complete,
+            complete,
+            unavailable_ranges: unavailable_ranges.clone(),
+            json_pointers: canonical.json_pointers.clone(),
+            sections: canonical.sections.clone(),
+            line_starts: metadata_budget.line_starts(retained, canonical.bytes.len()),
+            segments,
+        };
+        let metadata_bytes = serde_json::to_vec(&metadata)
+            .map_err(|err| format!("failed to serialize artifact metadata: {err}"))?;
+        Ok(Self { budget, retained_bytes, complete, digest_matches_canonical, unavailable_ranges, metadata_bytes })
+    }
+}
+
+impl StagedCanonicalOutput {
+    pub(super) fn failed(&self, error: String) -> CanonicalOutputArtifact {
+        let retained_bytes = self.existing_bytes.unwrap_or_default();
+        CanonicalOutputArtifact {
+            id: Some(self.id),
+            retained_bytes,
+            complete: false,
+            unavailable_ranges: normalized_unavailable_ranges(
+                self.canonical.exact_bytes, &self.canonical.unavailable_ranges, retained_bytes,
+            ),
+            error: Some(error),
+        }
+    }
+
+    pub(super) fn prepare_smaller(
+        mut self,
+        retained_bytes: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<CanonicalOutputArtifact, Box<Self>> {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(self.failed("artifact retention changed during staged prefix preparation".into()));
+        }
+        self.prepared.metadata_bytes = Vec::new();
+        match PreparedCanonicalCommit::new(
+            &self.canonical, self.id, &self.metadata_budget, self.existing_bytes,
+            &self.segments, Some(retained_bytes),
+        ) {
+            Ok(prepared) => {
+                self.prepared = prepared;
+                Err(Box::new(self))
+            }
+            Err(error) => Ok(self.failed(error)),
+        }
+    }
+}
+
+pub(super) async fn commit_staged_canonical_output(
+    mut staged: StagedCanonicalOutput,
+    commit: impl Fn(
+        StagedCanonicalOutput, OwnedSemaphorePermit, tokio::time::Instant,
+    ) -> Result<CanonicalOutputArtifact, Box<StagedCanonicalOutput>>
+        + Copy + Send + 'static,
+) -> Result<(CanonicalOutputArtifact, Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>), tokio::task::JoinError> {
+    let (root, semaphore) = retention_sweep_admission_for_directory(&staged.directory).await?;
+    let deadline = tokio::time::Instant::now() + ARTIFACT_STAGE_ADMISSION_WAIT;
+    loop {
+        let admission_started = std::time::Instant::now();
+        let permit =
+            match tokio::time::timeout_at(deadline, Arc::clone(&semaphore).acquire_owned()).await {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(error)) => Err(format!("failed to admit canonical artifact: {error}")),
+                Err(_) => Err("timed out waiting for canonical artifact retention admission".to_owned()),
+            };
+        record_slow_artifact_commit_phase(&root, "process_admission", admission_started);
+        let permit = match permit {
+            Ok(permit) => permit,
+            Err(error) => {
+                record_retention_sweep_permit_failure(&root, &error);
+                // Dropping staged also cleans its files and releases the native
+                // slot. Keep that I/O off the asynchronous executor.
+                return tokio::task::spawn_blocking(move || (staged.failed(error), None)).await;
+            }
+        };
+        // The blocking worker owns admission even if the async coordinator is
+        // cancelled. Release it after commit and staging cleanup, not after
+        // the separate registration or receipt-completion callback.
+        let (result, admission) = tokio::task::spawn_blocking(move || {
+            let admission = staged._stage_owner._admission.take();
+            (commit(staged, permit, deadline), admission)
+        }).await?;
+        match result {
+            Ok(artifact) => return Ok((artifact, admission)),
+            Err(mut retry) => {
+                retry._stage_owner._admission = admission;
+                staged = *retry;
+            }
+        }
+    }
+}

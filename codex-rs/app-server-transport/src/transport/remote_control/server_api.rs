@@ -401,6 +401,13 @@ fn update_remote_control_server_token(
     Ok(())
 }
 
+// Enrollment and refresh use ChatGPT credentials. A 403 denies access, not
+// a request to rotate those credentials. Relay tokens are handled separately.
+pub(super) fn needs_account_auth_recovery(error: &io::Error) -> bool {
+    remote_control_server_request_error(error)
+        .is_some_and(|error| error.status == Some(StatusCode::UNAUTHORIZED))
+}
+
 pub(super) fn retryable_service_deadline(error: &io::Error) -> Option<Option<OffsetDateTime>> {
     let error = remote_control_server_request_error(error)?;
     error

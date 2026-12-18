@@ -10,6 +10,8 @@ use tracing::warn;
 use crate::scoped_workspace_gate::WORKSPACE_GATE_CALL;
 use crate::scoped_workspace_gate::WorkspaceGateCall;
 use crate::scoped_workspace_gate::WorkspaceGateHolder;
+use crate::tools::context::ToolPayload;
+use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
 use crate::turn_timing::TurnTimingState;
@@ -297,6 +299,40 @@ impl Drop for WorkspaceGlobalHolder {
 
 #[derive(Debug)]
 pub(super) struct WorkspaceGateTimeout(pub(super) String);
+
+impl WorkspaceGateTimeout {
+    pub(super) fn into_tool_result(self, call_id: String, payload: ToolPayload) -> AnyToolResult {
+        AnyToolResult {
+            workspace_source_invalidated: false,
+            call_id,
+            payload,
+            operation_history: None,
+            // Return failure as data, never a rejected JS
+            // promise that could cancel sibling calls.
+            result: crate::tools::context::boxed_tool_output(
+                codex_tools::JsonToolOutput::with_success(
+                    serde_json::json!({
+                        "kind": "workspace_gate_timeout",
+                        "did_run": false,
+                        "execution_state": "not_started",
+                        "process_exited": false,
+                        "exit_code": null,
+                        "output_complete": false,
+                        "output_reduced": false,
+                        "raw_output_artifact_retention_limit_hit": false,
+                        "output": self.0,
+                    }),
+                    Some(false),
+                )
+                .with_code_mode_failure_as_data(),
+            ),
+            model_projection: None,
+            source_dependencies: None,
+            code_mode_feedback: Vec::new(),
+            provider_read_offer_eligible: false,
+        }
+    }
+}
 
 // Admission is not execution. A long observation budget must not hide minutes
 // of waiting before a handler runs, and admission must leave the admitted call

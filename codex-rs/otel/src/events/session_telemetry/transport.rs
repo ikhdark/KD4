@@ -1,8 +1,8 @@
 use super::PendingObservation;
 use super::SessionTelemetry;
-use crate::events::shared::log_and_trace_event;
-use crate::events::shared::log_event;
-use crate::events::shared::trace_event;
+use crate::events::emission::log_and_trace_event;
+use crate::events::emission::log_event;
+use crate::events::emission::trace_event;
 use crate::events::websocket_telemetry::EventKind;
 use crate::metrics::API_CALL_COUNT_METRIC;
 use crate::metrics::API_CALL_DURATION_METRIC;

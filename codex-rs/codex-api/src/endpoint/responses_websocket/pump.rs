@@ -4,7 +4,7 @@ use super::WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT;
 use super::errors::map_wrapped_websocket_error_event;
 use super::errors::websocket_closed_before_dispatch;
 use super::errors::websocket_response_close_error;
-use crate::endpoint::responses_websocket_silence::LinkProbe;
+use super::silence::LinkProbe;
 use crate::error::ApiError;
 use bytes::Bytes;
 use codex_client::TransportError;

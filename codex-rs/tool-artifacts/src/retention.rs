@@ -1,4 +1,10 @@
 //! Admission, reconciliation scheduling and bounded retention drains.
+pub(super) mod eviction;
+pub(super) mod index;
+pub(super) mod listing;
+pub(super) mod locks;
+pub(super) mod refresh;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -9,26 +15,26 @@ use std::sync::atomic::Ordering;
 
 use crate::{RetentionModeKind, lock_retention_registry, record_slow_artifact_commit_phase};
 use crate::logical_transaction::reconcile_logical_artifact_transaction;
-use crate::retention_eviction::{
+use crate::retention::eviction::{
     EvictionBudget, RetentionUsage, enforce_indexed_global_retention_blocking,
     enforce_indexed_thread_retention_blocking, retention_usage_locked_blocking,
     run_scan_only_retention_blocking,
 };
-use crate::retention_index::{
+use crate::retention::index::{
     RetentionDeltaDisposition, RetentionIndex, RetentionIndexToken, RetentionRootMode,
     capture_retention_token_async, indexing_disabled, insert_dirty_root, next_index_generation,
     normalized_retention_path, normalized_tool_output_root, publish_known_record,
     publish_known_remove, reject_stale_delta, retention_delta_disposition,
     tool_output_root_for_directory, transition_current_root_to_dirty,
 };
-use crate::retention_listing::artifact_retention_record_blocking;
-use crate::retention_locks::{
+use crate::retention::listing::artifact_retention_record_blocking;
+use crate::retention::locks::{
     mark_retention_interprocess_index_stale, record_retention_sweep_permit_failure,
     retention_shared_lock_held, retention_sweep_admission, retention_sweep_permit,
     retention_sweep_permit_for_directory, take_retention_interprocess_index_stale,
     without_shared_retention_lock,
 };
-use crate::retention_refresh::{
+use crate::retention::refresh::{
     MAX_UNFINISHED_DEFERRED_REBUILDS, begin_retention_refresh_blocking,
     finish_retention_refresh_blocking, reconcile_retention_root_listing_transactions_blocking,
     recover_listed_logical_artifact_transactions_blocking,

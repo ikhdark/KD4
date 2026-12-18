@@ -12,7 +12,7 @@ use codex_http_client::RouteAwareClientPool;
 use super::CLIENT_ID;
 use super::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
 use super::storage::AuthDotJson;
-use super::util::try_parse_error_message;
+use super::error::try_parse_error_message;
 use crate::auth_body::BoundedAuthBodyError;
 use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;

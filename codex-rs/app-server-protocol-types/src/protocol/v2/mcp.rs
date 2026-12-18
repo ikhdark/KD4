@@ -1,3 +1,9 @@
+//! MCP server, resource and tool-call records, including elicitation payloads.
+
+mod elicitation;
+
+pub use elicitation::*;
+
 use codex_protocol::items::McpToolCallError as CoreMcpToolCallError;
 use codex_protocol::mcp::CallToolResult as CoreMcpCallToolResult;
 use codex_protocol::mcp::McpServerInfo;

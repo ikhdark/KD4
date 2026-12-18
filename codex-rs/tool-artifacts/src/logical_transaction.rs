@@ -11,7 +11,7 @@ use crate::{
     metadata_is_reparse_point, sync_parent_directory,
 };
 use crate::artifact_family::remove_logical_artifact_files;
-use crate::canonical_metadata::MAX_CANONICAL_METADATA_BYTES;
+use crate::canonical::metadata::MAX_CANONICAL_METADATA_BYTES;
 #[cfg(windows)]
 use crate::immutable_snapshot_cache;
 

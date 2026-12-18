@@ -529,7 +529,7 @@ impl HookProcess {
         child: HookChild,
         managed: codex_utils_pty::ManagedRootProcess,
         runtime: tokio::runtime::Handle,
-        #[cfg(windows)] plugin_snapshot: Option<Arc<super::plugin_snapshot::PluginSnapshot>>,
+        #[cfg(windows)] plugin_snapshot: Option<Arc<super::plugin_trust::snapshot::PluginSnapshot>>,
     ) -> Self {
         Self {
             running: Some(RunningHook {
@@ -595,7 +595,7 @@ struct RunningHook {
     managed: HookJobTermination,
     // The exact version survives a cancelled caller and retained Job cleanup.
     #[cfg(windows)]
-    _plugin_snapshot: Option<Arc<super::plugin_snapshot::PluginSnapshot>>,
+    _plugin_snapshot: Option<Arc<super::plugin_trust::snapshot::PluginSnapshot>>,
 }
 
 struct HookPipes {

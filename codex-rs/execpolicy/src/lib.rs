@@ -1,3 +1,6 @@
+//! Parse sources into policies and evaluate command and network rules. Evaluation
+//! does not persist an approval; `amend` owns appending an allow rule to disk.
+
 pub(crate) mod amend;
 pub(crate) mod decision;
 pub(crate) mod error;

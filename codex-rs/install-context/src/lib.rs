@@ -1,3 +1,6 @@
+//! Resolve installation layout from the executable. Bundled tool discovery and
+//! update advice consume that layout; neither selects the active configuration home.
+
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::OnceLock;

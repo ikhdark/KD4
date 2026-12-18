@@ -9,15 +9,15 @@ use crate::{
     ArtifactProtection, ToolOutputArtifactId, artifact_residency_file, raw_json_pointer_index,
 };
 use crate::artifact_family::logical_artifact_family_exists;
-use crate::canonical_create::create_canonical_output_artifact_with_backing;
+use crate::canonical::create::create_canonical_output_artifact_with_backing;
 use crate::history_protection::{
     publish_tool_history_protection, verify_tool_history_artifact_blocking,
 };
-use crate::retention_locks::{
+use crate::retention::locks::{
     record_retention_sweep_permit_failure, retention_sweep_admission_for_directory,
     retention_sweep_permit_blocking,
 };
-use crate::snapshot_authentication::{
+use crate::snapshot::authentication::{
     load_logical_metadata_with_snapshot, load_validated_logical_snapshot,
 };
 

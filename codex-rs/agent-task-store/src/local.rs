@@ -1,6 +1,5 @@
 mod admission;
 mod attempt_transitions;
-mod automatic_wake;
 mod bindings;
 mod capsules;
 mod dependencies;
@@ -16,9 +15,7 @@ mod source_inspection;
 mod task_reads;
 mod terminal_outcomes;
 mod validation;
-mod wake_poller;
-mod wake_streams;
-mod wake_subscriptions;
+mod wake;
 
 pub use edit_intents::{EditIntent, EditIntentRegion, EditIntentWarning};
 pub use followup_coverage::{FollowupCoverage, FollowupSettlement};
@@ -55,7 +52,7 @@ pub(crate) use validation::verified_evidence_kind;
 use validation::{
     active_validation_leases_tx, cancel_expired_validation_leases_tx, native_command_result,
 };
-use wake_poller::{DurableWakePoller, DurableWakeWaiter, durable_wake_watermark};
+use wake::poller::{DurableWakePoller, DurableWakeWaiter, durable_wake_watermark};
 
 use chrono::Utc;
 use codex_state::StateRuntime;

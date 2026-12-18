@@ -10,13 +10,13 @@ use crate::{
     ReadToolOutputError, ToolOutputArtifactId, load_tool_output_snapshot, run_blocking_artifact_io,
     sync_parent_directory,
 };
-use crate::canonical_create::create_canonical_output_artifact_with_backing;
-use crate::canonical_metadata::normalized_unavailable_ranges;
-use crate::retention_index::{
+use crate::canonical::create::create_canonical_output_artifact_with_backing;
+use crate::canonical::metadata::normalized_unavailable_ranges;
+use crate::retention::index::{
     capture_retention_token, publish_known_record, publish_known_remove, reject_stale_delta,
 };
-use crate::retention_listing::artifact_retention_record_blocking;
-use crate::retention_locks::{
+use crate::retention::listing::artifact_retention_record_blocking;
+use crate::retention::locks::{
     record_retention_sweep_permit_failure, retention_sweep_admission_for_directory,
     retention_sweep_permit_blocking,
 };

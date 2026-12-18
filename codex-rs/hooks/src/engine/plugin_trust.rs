@@ -5,6 +5,10 @@
 //! digest. Legacy approvals keep their existing first-use migration boundary.
 //! Ported from upstream 2bf2bdf82c ("Bind plugin hook approval to plugin contents").
 
+pub(super) mod fingerprint;
+#[cfg(windows)]
+pub(super) mod snapshot;
+
 use std::fs;
 use std::io;
 use std::io::Write;
@@ -21,7 +25,7 @@ use sha2::Sha256;
 #[cfg(windows)]
 #[derive(Debug, Default)]
 pub(super) struct PluginVersionCache {
-    versions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<super::plugin_snapshot::PluginSnapshot>>>>,
+    versions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<snapshot::PluginSnapshot>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +55,7 @@ impl PluginHookTrust {
     #[cfg(windows)]
     pub(super) async fn verified_version(
         &self,
-    ) -> io::Result<Arc<super::plugin_snapshot::PluginSnapshot>> {
+    ) -> io::Result<Arc<snapshot::PluginSnapshot>> {
         if self.trusted_hash != self.declaration_hash {
             return Err(io::Error::other("plugin hook declaration changed; approval required"));
         }
@@ -78,7 +82,7 @@ impl PluginHookTrust {
                 return Ok(Arc::clone(snapshot));
             }
 
-            let (snapshot, hash) = super::plugin_snapshot::PluginSnapshot::stage(&trust.root, &cancelled)?;
+            let (snapshot, hash) = snapshot::PluginSnapshot::stage(&trust.root, &cancelled)?;
             ensure_active(&cancelled)?;
             if !trust.matches_for_execution(&hash, &cancelled)? {
                 return Err(io::Error::other("plugin contents changed; hook approval required"));
@@ -101,7 +105,7 @@ impl PluginHookTrust {
         let (cancelled, _cancel_on_drop) = tokio::sync::oneshot::channel::<()>();
         tokio::task::spawn_blocking(move || {
             let content_hash =
-                super::plugin_fingerprint::plugin_content_hash(&trust.root, &|| {
+                fingerprint::plugin_content_hash(&trust.root, &|| {
                     cancelled.is_closed()
                 })?;
             let cancelled = || cancelled.is_closed();
@@ -275,7 +279,7 @@ pub(super) fn legacy_trust_path(
     }
     let directory = parent.join(".hook-trust");
     let identity = identity.finalize();
-    Some(directory.join(super::plugin_fingerprint::lower_hex(&identity)))
+    Some(directory.join(fingerprint::lower_hex(&identity)))
 }
 
 fn read_legacy_trust(path: &AbsolutePathBuf) -> io::Result<Option<String>> {

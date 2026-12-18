@@ -15,8 +15,8 @@ use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::remove_threads_name_entries;
 
 use super::LocalThreadStore;
-use super::helpers::matching_rollout_file_name;
-use super::helpers::scoped_rollout_path;
+use super::rollout_path::matching_rollout_file_name;
+use super::rollout_path::scoped_rollout_path;
 use crate::DeleteThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;

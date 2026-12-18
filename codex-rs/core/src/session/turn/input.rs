@@ -1,6 +1,7 @@
 //! Inspect and record owned input while preserving replay and pending-input custody.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use codex_analytics::TurnResolvedConfigFact;
 use codex_analytics::TurnSubmissionType;
@@ -8,6 +9,9 @@ use codex_async_utils::OrCancelExt;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::user_input::UserInput;
 use tokio_util::sync::CancellationToken;
 
@@ -18,6 +22,78 @@ use crate::hook_runtime::record_pending_input;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::stream_events_utils::TurnItemContributorPolicy;
+use crate::stream_events_utils::handle_non_tool_response_item;
+use crate::tasks::TurnTaskResult;
+
+pub(super) async fn finish_stopped_session_start(
+    sess: &Session,
+    turn_context: &TurnContext,
+    input: Vec<TurnInput>,
+) -> TurnTaskResult {
+    // Retained input is not permission to bypass a supported startup-hook stop.
+    // Only a new explicit submission may release this session-level fence.
+    sess.session_start_suspended.store(true, Ordering::Release);
+    let owned = if let Some(state) = sess
+        .input_queue
+        .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
+        .await
+    {
+        !state.lock().await.input_in_flight.is_empty()
+    } else {
+        false
+    };
+    // Installed startup already has a recovery copy. Direct/test callers do
+    // not, so preserve their prior transfer behavior without duplicating it.
+    if !owned {
+        sess.input_queue
+            .restore_transferred_startup_input(input)
+            .await;
+    }
+    sess.send_event(turn_context, EventMsg::Error(codex_protocol::protocol::ErrorEvent {
+        message: "SessionStart hook suspended this turn. Accepted input is retained; a new explicit submission is required to resume it.".to_string(),
+        codex_error_info: Some(codex_protocol::protocol::CodexErrorInfo::Other),
+    })).await;
+    TurnTaskResult {
+        defer_pending_input: true,
+        ..TurnTaskResult::default()
+    }
+}
+
+pub(super) async fn finish_opened_remote_project(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    input: &[TurnInput],
+) -> CodexResult<TurnTaskResult> {
+    record_inspected_inputs(sess, turn_context, input).await?;
+    let text = format!(
+        "Opened {}. Continue here. The phone's Projects list groups recent chats by folder, so older folders can drop off. To reopen one, send /project followed by its path in a new chat.",
+        turn_context.cwd().display()
+    );
+    let message = ResponseItem::Message {
+        id: None,
+        role: "assistant".into(),
+        content: vec![ContentItem::OutputText { text: text.clone() }],
+        phase: Some(codex_protocol::models::MessagePhase::FinalAnswer),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let item = handle_non_tool_response_item(
+        sess,
+        TurnItemContributorPolicy::Run(turn_context.extension_data.as_ref()),
+        &message,
+    )
+    .await
+    .ok_or_else(|| CodexErr::Fatal("Could not display the opened project".into()))?;
+    sess.record_conversation_items(turn_context, &[message]).await?;
+    sess.emit_turn_item_started(turn_context, &item).await;
+    crate::stream_events_utils::emit_finalized_assistant_text_replay(sess, turn_context, &item).await;
+    sess.emit_turn_item_completed(turn_context, item).await;
+    Ok(TurnTaskResult {
+        last_agent_message: Some(text),
+        defer_pending_input: true,
+        ..TurnTaskResult::default()
+    })
+}
 
 pub(super) struct RecordedInputOutcome {
     pub(super) should_stop: bool,

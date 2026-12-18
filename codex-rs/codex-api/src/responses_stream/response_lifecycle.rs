@@ -4,8 +4,8 @@
 use super::ResponsesEventError;
 use super::ResponsesStreamEvent;
 use super::parse_required_response_item;
-use crate::common::ResponseEvent;
 use crate::error::ApiError;
+use crate::responses::ResponseEvent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ReasoningItemContent;
 use codex_protocol::models::ReasoningItemReasoningSummary;

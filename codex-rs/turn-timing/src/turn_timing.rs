@@ -1,3 +1,8 @@
+//! `snapshot` clones live state for checkpoints and freezes it at completion.
+//! `protocol_snapshot` projects either snapshot onto the wire.
+//! `profile_types` holds the native profile and counters. `legacy` tracks the
+//! separate sampling phases used by analytics' `TurnProfile`.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
@@ -37,7 +42,6 @@ mod blocking;
 mod dependency;
 mod detail_archive;
 mod generation;
-mod generation_diagnostics;
 mod guards;
 mod legacy;
 mod measurements;
@@ -52,9 +56,7 @@ mod response_events;
 pub mod retries;
 mod sampling;
 mod snapshot;
-mod tool_closure;
-mod tool_dispatch;
-mod tool_output;
+mod tools;
 mod wall_clock;
 
 use accounting::{CreditBalanceWindow, ModelUsageReceipts};
@@ -75,8 +77,9 @@ pub use response_events::response_event_records_visible_output;
 use sampling::LiveTurnPhase;
 use snapshot::CheckpointedEntries;
 pub use snapshot::{attach_wall_clock_profile, retain_turn_timing_details};
-use tool_closure::ToolClosureLedger;
-use tool_output::ProjectionTiming;
+use tools::closure::ToolClosureLedger;
+use tools::output::ProjectionTiming;
+pub use tools::{ToolCallTimingLineage, tool_counts_as_useful_first_action};
 
 const NANOS_PER_MILLISECOND: u128 = 1_000_000;
 // Schema 37 counts retries/fallbacks only at unique physical transport entry.
@@ -89,72 +92,12 @@ const NANOS_PER_MILLISECOND: u128 = 1_000_000;
 // Schema 38 removes cross-transport fallback attempts and counters.
 pub const TIMING_SCHEMA_VERSION: u16 = 38;
 const MAX_DETERMINISTIC_CONTINUATION_RECEIPTS: usize = 64;
-const MAX_TOOL_CALL_TIMINGS: usize = 1_024;
 // These records are diagnostic histories, not the source of truth for the
 // additive counters above. Retain a useful tail while keeping a long-running
 // turn from accumulating identifiers and request metadata without bound.
 const MAX_MODEL_REQUEST_TIMINGS: usize = 1_024;
 const MAX_MODEL_REQUEST_PHYSICAL_ATTEMPT_IDS: usize = 64;
 const MAX_MODEL_REQUEST_PROGRESS_KINDS: usize = 64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolActionClass {
-    Infrastructure,
-    Discovery,
-    Domain,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ToolCallTimingLineage<'a> {
-    pub parent_call_id: Option<&'a str>,
-    pub parent_cell_id: Option<&'a str>,
-    pub runtime_tool_call_id: Option<&'a str>,
-}
-
-fn tool_action_class(tool_name: &str) -> ToolActionClass {
-    // Only known built-in namespaces carry our registration semantics. An
-    // external MCP tool with a coincidentally identical suffix is domain work.
-    let builtin = !tool_name.contains('.')
-        || ["functions.", "collaboration.", "agents."].iter().any(|prefix| tool_name.starts_with(prefix));
-    if !builtin {
-        return ToolActionClass::Domain;
-    }
-    let tool_name = tool_name.rsplit('.').next().unwrap_or(tool_name);
-    if matches!(
-        tool_name,
-        "exec"
-            | "update_plan"
-            | "request_user_input"
-            | "request_permissions"
-            | "wait"
-            | "wait_agent"
-            | "spawn_agent"
-            | "send_message"
-            | "send_input"
-            | "followup_task"
-            | "list_agents"
-            | "interrupt_agent"
-            | "close_agent"
-            | "resume_agent"
-            | "wait_for_environment"
-            | "write_stdin"
-    ) {
-        ToolActionClass::Infrastructure
-    } else if matches!(
-        tool_name,
-        "tool_search" | "list_mcp_resources"
-    ) {
-        ToolActionClass::Discovery
-    } else {
-        ToolActionClass::Domain
-    }
-}
-
-/// Compatibility predicate for the legacy useful-action fields. Useful now
-/// means domain work: neither control plumbing nor tool-schema discovery.
-pub fn tool_counts_as_useful_first_action(tool_name: &str) -> bool {
-    tool_action_class(tool_name) == ToolActionClass::Domain
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContinuationCause {

@@ -19,8 +19,8 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
-use super::HostState;
 use super::OUTGOING_FRAME_CAPACITY;
+use super::dispatch::HostState;
 use super::peer;
 use super::peer::HostPeer;
 

@@ -1,8 +1,8 @@
+//! Own the paired wait lifecycle and publish durable progress only after retention and cursor CAS.
+
 use super::*;
 use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
 use codex_tools::builtin_specs::create_wait_agent_tool_v2;
-use codex_agent_task_store::AssignmentId;
-use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::MAX_WAKE_EVENTS_PER_READ;
 use codex_agent_task_store::MAX_WAKE_EVENTS_PER_ROOT;
 use codex_agent_task_store::WakeEventId;
@@ -15,16 +15,14 @@ use codex_tools::ToolSpec;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
-use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 mod activity;
 mod authority;
+mod receivers;
+mod result;
 mod stalled;
 mod wake_pages;
 
@@ -46,6 +44,19 @@ use authority::is_delivered_completion_only;
 use authority::is_undelivered_completion_only;
 use authority::wait_owner_is_settled;
 pub(crate) use authority::inspect_authoritative_wait_snapshot;
+use receivers::WaitReceivers;
+use receivers::annotate_wait_receivers;
+use result::SELECTED_WAIT_MESSAGE;
+use result::SETTLED_OWNER_MESSAGE;
+pub(crate) use result::WaitAgentResult;
+use result::admission_fold_note;
+use result::completion_fold_note;
+use result::durable_receipt_pointer;
+use result::input_only_result;
+use result::nudge_sentence;
+use result::record_delivered_wait;
+use result::unopened_wait_result;
+use result::wait_cancelled;
 use stalled::nudge_stalled_assignments;
 use wake_pages::BacklogPageRead;
 use wake_pages::WakeEventDrain;
@@ -1211,45 +1222,7 @@ impl Handler {
                     .push_str(&nudge_sentence(&nudged_assignment_ids));
                 result.nudged_assignment_ids = std::mem::take(&mut nudged_assignment_ids);
             }
-            // Mail stays queued for the next request; name who it is from.
-            let mut mailbox_authors = Vec::new();
-            let mut receiver_enrichment_complete = true;
-            if result.mailbox_wake {
-                match observe_wait_receiver(
-                    deadline,
-                    &cancellation_token,
-                    session.input_queue.pending_mailbox_authors(),
-                )
-                .await
-                {
-                    Some(authors) => {
-                        for author in authors {
-                            if !mailbox_authors.contains(&author) {
-                                mailbox_authors.push(author);
-                            }
-                        }
-                    }
-                    None => receiver_enrichment_complete = false,
-                }
-            }
-            if !mailbox_authors.is_empty() {
-                let authors = mailbox_authors
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>();
-                result.message = result
-                    .message
-                    .replacen(MAILBOX_WAKE_MESSAGE, &mailbox_wake_message(&authors), 1);
-            }
-            receivers = wait_receivers(
-                &session,
-                result,
-                &mailbox_authors,
-                deadline,
-                &cancellation_token,
-            )
-            .await;
-            receivers.enrichment_incomplete |= !receiver_enrichment_complete;
+            receivers = annotate_wait_receivers(&session, result, deadline, &cancellation_token).await;
         }
 
         observation.finish(if result.is_ok() {"returned"} else {"failed"},
@@ -1335,116 +1308,9 @@ impl Drop for PendingWakeArtifact {
     }
 }
 
-const SELECTED_WAIT_MESSAGE: &str =
-    "Selected-child wait ended; terminal outcomes are not deliverable acceptance.";
-
-fn wait_cancelled() -> FunctionCallError {
-    FunctionCallError::RespondToModel("wait_agent cancelled".to_string())
-}
-
-fn unopened_wait_result(
-    turn: &crate::session::turn_context::TurnContext,
-    args: &WaitArgs,
-    cursor: Option<WakeEventId>,
-    started: Instant,
-    reason: &'static str,
-) -> Result<WaitAgentResult, FunctionCallError> {
-    if let Some(targets) = &args.targets {
-        return Ok(WaitAgentResult {
-            message: SELECTED_WAIT_MESSAGE.into(),
-            timed_out: reason == "timed_out",
-            completion: Some(json!({
-                "reason": reason,
-                "mode": args.completion_mode.unwrap_or_default(),
-                "outcomes": [],
-                "unresolved_targets": targets,
-                "acceptance": "not_evaluated",
-            })),
-            ..Default::default()
-        });
-    }
-    if reason == "cancelled" {
-        return Err(wait_cancelled());
-    }
-    Ok(input_only_result(turn, WaitOutcome::TimedOut, cursor, started))
-}
-
-fn record_delivered_wait(
-    turn: &crate::session::turn_context::TurnContext,
-    outcome: WaitOutcome,
-    wait_started: Instant,
-) {
-    turn.session_telemetry.counter(
-        "codex.multi_agent.root_wait",
-        1,
-        &[(
-            "outcome",
-            match outcome {
-                WaitOutcome::MailboxActivity => "mailbox",
-                WaitOutcome::DeferredCompletion => "deferred_completion",
-                WaitOutcome::DurableActivity => "durable_progress",
-                WaitOutcome::MaintenanceActivity => "maintenance_activity",
-                WaitOutcome::Steered => "steered",
-                WaitOutcome::BoundaryElapsed => "boundary_elapsed",
-                WaitOutcome::TimedOut => "timed_out",
-            },
-        )],
-    );
-    turn.session_telemetry.histogram(
-        "codex.multi_agent.root_wait_duration_ms",
-        i64::try_from(wait_started.elapsed().as_millis()).unwrap_or(i64::MAX),
-        &[],
-    );
-}
-
-fn durable_receipt_pointer(assignment_id: String, available: bool, attempt_id: Option<AttemptId>) -> JsonValue {
-    json!({
-        "available": available,
-        "source": "agent_task/get",
-        "assignment_id": assignment_id,
-        "attempt_id": attempt_id,
-    })
-}
-
 fn sha256_text(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
-
-fn input_only_result(
-    turn: &crate::session::turn_context::TurnContext,
-    outcome: WaitOutcome,
-    cursor: Option<WakeEventId>,
-    started: Instant,
-) -> WaitAgentResult {
-    turn.session_telemetry.counter(
-        "codex.multi_agent.root_wait",
-        1,
-        &[(
-            "outcome",
-            match outcome {
-                WaitOutcome::Steered => "steered",
-                WaitOutcome::MailboxActivity => "mailbox",
-                WaitOutcome::TimedOut => "timed_out",
-                _ => "deferred_completion",
-            },
-        )],
-    );
-    turn.session_telemetry.histogram(
-        "codex.multi_agent.root_wait_duration_ms",
-        i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-        &[],
-    );
-    // No durable page has been delivered. The cursor is unchanged (or
-    // uninitialized), and no authoritative completion or delivery receipt exists.
-    WaitAgentResult::from_outcome(
-        outcome,
-        cursor.map(|value| value.to_string()),
-        Vec::new(),
-        0,
-        Vec::new(),
-    )
-}
-
 
 impl CoreToolRuntime for Handler {
     fn delegates_workspace_admission(&self) -> bool {
@@ -1483,276 +1349,8 @@ struct WaitArgs {
     cursor: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct WaitAgentResult {
-    pub(crate) message: String,
-    pub(crate) timed_out: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) completion: Option<JsonValue>,
-    pub(crate) cursor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) previous_delivery: Option<JsonValue>,
-    pub(crate) typed_deltas: Vec<JsonValue>,
-    pub(crate) truncated_count: u64,
-    pub(crate) nudged_assignment_ids: Vec<String>,
-    #[serde(skip)]
-    pub(crate) deterministic_continuation_receipts: Vec<TurnTimingDeterministicContinuationReceipt>,
-    #[serde(skip)]
-    pub(crate) authoritative_wait_signal: Option<JsonValue>,
-    /// Mail ended this wait; the handler names its authors before returning.
-    #[serde(skip)]
-    pub(crate) mailbox_wake: bool,
-}
-
-/// Every message names its outcome kind. Mail is delivered with the next
-/// request, so a mailbox wake is never a statement that agent work finished.
-const MAILBOX_WAKE_MESSAGE: &str =
-    "Wait woke on mailbox activity: new agent messages arrive with your next request.";
-
-const SETTLED_OWNER_MESSAGE: &str = "Wait found no pending owned agent work: every assignment this wait owns has settled, so another wait returns immediately.";
-
-fn mailbox_wake_message(authors: &[String]) -> String {
-    format!(
-        "Wait woke on mailbox activity: messages from {} arrive with your next request.",
-        crate::session::turn_execution::bounded_path_list(authors)
-    )
-}
-
-fn nudge_sentence(nudged_assignment_ids: &[String]) -> String {
-    format!(
-        " Sent the one allowed no-progress nudge to assignments [{}].",
-        nudged_assignment_ids.join(", ")
-    )
-}
-
-fn admission_fold_note(count: usize) -> String {
-    format!(
-        " Skipped {count} admission-only (accepted) event(s) without waking; admission is not progress."
-    )
-}
-
-fn completion_fold_note(count: usize) -> String {
-    format!(
-        " Skipped {count} completion event(s) whose agent results were already delivered as messages."
-    )
-}
-
-#[derive(Default)]
-struct WaitReceivers {
-    thread_ids: Vec<codex_protocol::ThreadId>,
-    agents: Vec<codex_protocol::protocol::CollabAgentRef>,
-    states: HashMap<codex_protocol::ThreadId, AgentStatus>,
-    enrichment_incomplete: bool,
-}
-
-/// Bound optional receiver annotation, not the selected result or its paired
-/// terminal publication. A read that returns after the cutoff is not evidence.
-async fn observe_wait_receiver<T>(
-    deadline: Option<Instant>,
-    cancellation_token: &CancellationToken,
-    read: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    tokio::select! {
-        biased;
-        _ = cancellation_token.cancelled() => None,
-        _ = wait_until_deadline(deadline) => None,
-        value = read => {
-            (!cancellation_token.is_cancelled() && !deadline_elapsed(deadline)).then_some(value)
-        }
-    }
-}
-
-/// Agents whose durable deltas, selected completion outcomes/pending obligations,
-/// or mailbox messages this wait reports, with their current runtime states.
-async fn wait_receivers(
-    session: &crate::session::session::Session,
-    result: &WaitAgentResult,
-    mailbox_authors: &[AgentPath],
-    deadline: Option<Instant>,
-    cancellation_token: &CancellationToken,
-) -> WaitReceivers {
-    let mut receivers = WaitReceivers::default();
-    let agent_control = &session.services.agent_control;
-    let coordinator = agent_control.task_coordinator();
-    let mut thread_ids = Vec::new();
-    let mut seen_threads = HashSet::new();
-    let mut seen_assignments = BTreeSet::new();
-    let completion_outcomes = result
-        .completion
-        .as_ref()
-        .and_then(|completion| completion.get("outcomes"))
-        .and_then(JsonValue::as_array)
-        .into_iter()
-        .flatten();
-    let completion_pending = result
-        .completion
-        .as_ref()
-        .and_then(|completion| completion.get("pending"))
-        .and_then(JsonValue::as_array)
-        .into_iter()
-        .flatten();
-    for delta in result.typed_deltas.iter().chain(completion_outcomes).chain(completion_pending) {
-        let thread_id = if let Some(thread_id) = delta.get("thread_id").and_then(JsonValue::as_str)
-        {
-            codex_protocol::ThreadId::from_string(thread_id).ok()
-        } else if let Some(assignment_id) = delta
-            .get("assignment_id")
-            .and_then(JsonValue::as_str)
-            .and_then(|value| AssignmentId::parse(value).ok())
-        {
-            if !seen_assignments.insert(assignment_id) {
-                continue;
-            }
-            match observe_wait_receiver(
-                deadline,
-                cancellation_token,
-                coordinator.get_agent_task_binding(assignment_id),
-            )
-            .await
-            {
-                Some(Ok(binding)) => binding
-                    .and_then(|binding| binding.thread_id)
-                    .and_then(|value| codex_protocol::ThreadId::from_string(&value).ok()),
-                Some(Err(_)) | None => {
-                    receivers.enrichment_incomplete = true;
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(thread_id) = thread_id
-            && seen_threads.insert(thread_id)
-        {
-            thread_ids.push(thread_id);
-        }
-    }
-    let enrichment_closed = || cancellation_token.is_cancelled() || deadline_elapsed(deadline);
-    for author in mailbox_authors {
-        if enrichment_closed() {
-            receivers.enrichment_incomplete = true;
-            break;
-        }
-        let thread_id = agent_control.get_agent_id_for_path(author);
-        if enrichment_closed() {
-            receivers.enrichment_incomplete = true;
-            break;
-        }
-        if let Some(thread_id) = thread_id
-            && seen_threads.insert(thread_id)
-        {
-            thread_ids.push(thread_id);
-        }
-    }
-    for thread_id in thread_ids {
-        let metadata = if enrichment_closed() {
-            None
-        } else {
-            let metadata = agent_control.get_agent_metadata(thread_id);
-            (!enrichment_closed()).then_some(metadata)
-        };
-        if metadata.is_none() {
-            receivers.enrichment_incomplete = true;
-        }
-        let metadata = metadata.flatten().unwrap_or_default();
-        receivers.agents.push(codex_protocol::protocol::CollabAgentRef {
-            thread_id,
-            agent_nickname: metadata.agent_nickname,
-            agent_role: metadata.agent_role,
-        });
-        match observe_wait_receiver(deadline, cancellation_token, agent_control.get_status(thread_id))
-            .await
-        {
-            Some(status) => {
-                receivers.states.insert(thread_id, status);
-            }
-            None => receivers.enrichment_incomplete = true,
-        }
-        receivers.thread_ids.push(thread_id);
-    }
-    receivers
-}
-
-impl WaitAgentResult {
-    fn from_outcome(
-        outcome: WaitOutcome,
-        cursor: Option<String>,
-        typed_deltas: Vec<JsonValue>,
-        truncated_count: u64,
-        nudged_assignment_ids: Vec<String>,
-    ) -> Self {
-        let mut message = match outcome {
-            WaitOutcome::MailboxActivity => MAILBOX_WAKE_MESSAGE,
-            WaitOutcome::DeferredCompletion => {
-                "A deferred MCP result is waiting in your next response."
-            }
-            WaitOutcome::DurableActivity => "Durable typed-task progress is available.",
-            WaitOutcome::MaintenanceActivity => "Wait maintenance produced a state change.",
-            WaitOutcome::Steered => "Wait interrupted by new input.",
-            WaitOutcome::BoundaryElapsed => "Wait maintenance boundary elapsed.",
-            WaitOutcome::TimedOut => "Wait timed out.",
-        }
-        .to_string();
-        if !nudged_assignment_ids.is_empty() {
-            message.push_str(&nudge_sentence(&nudged_assignment_ids));
-        }
-        Self {
-            message,
-            timed_out: outcome == WaitOutcome::TimedOut,
-            completion: None,
-            cursor,
-            previous_delivery: None,
-            typed_deltas,
-            truncated_count,
-            nudged_assignment_ids,
-            deterministic_continuation_receipts: Vec::new(),
-            authoritative_wait_signal: None,
-            mailbox_wake: outcome == WaitOutcome::MailboxActivity,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AuthoritativeWaitSnapshot {
     pub(crate) owner: String,
     pub(crate) state_revision: String,
-}
-
-impl ToolOutput for WaitAgentResult {
-    fn log_preview(&self) -> String {
-        tool_output_json_text(self, "wait_agent")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
-
-    fn sampling_request_signal(&self) -> Option<JsonValue> {
-        self.authoritative_wait_signal.clone()
-    }
-
-    fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        let mut metadata =
-            crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(
-                self, true,
-            )?;
-        if let Some(receipt) = &self.previous_delivery {
-            metadata.essential_inline["previous_delivery"] = receipt.clone();
-        }
-        Some(metadata)
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, /*success*/ None, "wait_agent")
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, "wait_agent")
-    }
-
-    fn deterministic_continuation_receipts(
-        &self,
-    ) -> Vec<TurnTimingDeterministicContinuationReceipt> {
-        self.deterministic_continuation_receipts.clone()
-    }
 }

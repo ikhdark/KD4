@@ -1,3 +1,6 @@
+//! Install the embedded system skills under the selected Codex home.
+//! The skills extension selects and renders skills for a turn; installation does neither.
+
 use codex_utils_absolute_path::AbsolutePathBuf;
 use include_dir::Dir;
 use std::collections::hash_map::DefaultHasher;

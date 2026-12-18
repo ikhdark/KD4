@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::{LogicalArtifactMetadata, RawJsonPointerIndex, ToolOutputSelector, selective_json};
-use crate::snapshot_authentication::validated_snapshot_range;
+use crate::snapshot::authentication::validated_snapshot_range;
 
 /// Index borrowed lexical values without collapsing duplicate decoded keys.
 fn lexical_json_pointer_index(contents: &[u8]) -> Option<RawJsonPointerIndex> {

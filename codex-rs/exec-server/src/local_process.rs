@@ -1,4 +1,5 @@
 mod handle;
+mod launch;
 mod output;
 
 use std::collections::HashMap;
@@ -21,7 +22,7 @@ use crate::ExecServerError;
 use crate::ProcessId;
 use crate::StartedExecProcess;
 use crate::process::ExecProcessEventLog;
-use crate::process_sandbox::prepare_exec_request_cancellable;
+use launch::prepare_exec_request_cancellable;
 use crate::protocol::ExecOutputStream;
 use crate::protocol::ExecParams;
 use crate::protocol::ProcessCaptureGap;

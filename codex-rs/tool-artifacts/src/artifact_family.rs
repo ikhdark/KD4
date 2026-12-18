@@ -11,8 +11,8 @@ use crate::{
     logical_metadata_path, logical_transaction_path, metadata_is_reparse_point,
     retire_pending_artifact_sync,
 };
-use crate::retention_index::tool_output_root_for_directory;
-use crate::retention_locks::retention_shared_lock_held;
+use crate::retention::index::tool_output_root_for_directory;
+use crate::retention::locks::retention_shared_lock_held;
 #[cfg(windows)]
 use crate::immutable_snapshot_cache;
 

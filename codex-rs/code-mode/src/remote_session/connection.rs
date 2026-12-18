@@ -7,18 +7,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY;
-use codex_code_mode_protocol::host::CapabilitySet;
-use codex_code_mode_protocol::host::ClientHello;
-use codex_code_mode_protocol::host::ClientToHost;
 use codex_code_mode_protocol::host::FramedReader;
 use codex_code_mode_protocol::host::FramedWriter;
-use codex_code_mode_protocol::host::HostRequest;
-use codex_code_mode_protocol::host::HostToClient;
 use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
 use codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_REQUESTS;
-use codex_code_mode_protocol::host::ProtocolVersion;
-use codex_code_mode_protocol::host::SupportedProtocolVersions;
 use codex_utils_pty::ManagedRootProcess;
 use codex_utils_pty::process_observation::ObservedProcess;
 use tokio::io::AsyncBufReadExt;
@@ -39,13 +31,15 @@ use self::driver::DriverOutgoingFrame;
 use self::driver::ExecuteClaims;
 pub(super) use self::driver::RemoteSession;
 pub(super) use self::driver::SessionCleanup;
-use self::reader::drive_reader;
 pub(super) use self::requests::ControlRequestError;
+use self::transport::NegotiatedCapabilities;
+use self::transport::drive_reader;
+use self::transport::drive_writer;
 
 mod backend_stall;
 mod driver;
-mod reader;
 mod requests;
+mod transport;
 
 const IPC_CHANNEL_CAPACITY: usize = 128;
 // Frames the client can owe the host for work the host admits: a request and
@@ -225,80 +219,7 @@ impl Connection {
             .ok_or_else(|| "spawned code-mode host has no stdout".to_string())?;
         let mut reader = FramedReader::new(stdout);
         let mut writer = FramedWriter::new(stdin);
-        let handshake = async {
-            let catalog_capability = codex_code_mode_protocol::host::Capability::new(
-                codex_code_mode_protocol::host::TOOL_CATALOG_CAPABILITY,
-            )
-            .map_err(|error| error.to_string())?;
-            let state_capability = codex_code_mode_protocol::host::Capability::new(
-                codex_code_mode_protocol::host::NAMED_STATE_CAPABILITY,
-            )
-            .map_err(|error| error.to_string())?;
-            let receipt_capability = codex_code_mode_protocol::host::Capability::new(
-                codex_code_mode_protocol::host::RECEIPT_RECOVERY_CAPABILITY,
-            )
-            .map_err(|error| error.to_string())?;
-            let interrupt_capability =
-                codex_code_mode_protocol::host::Capability::new(HostRequest::INTERRUPT_CAUSE_CAPABILITY)
-                    .map_err(|error| error.to_string())?;
-            let nested_join_capability = codex_code_mode_protocol::host::Capability::new(
-                codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY,
-            ).map_err(|error| error.to_string())?;
-            let hello = ClientHello::new(
-                // Timeout pause is optional so older matched hosts remain usable.
-                SupportedProtocolVersions::try_new([ProtocolVersion::V1])
-                    .map_err(|err| err.to_string())?,
-                CapabilitySet::empty(),
-                CapabilitySet::try_new([
-                    catalog_capability.clone(),
-                    state_capability.clone(),
-                    receipt_capability.clone(),
-                    interrupt_capability.clone(),
-                    nested_join_capability.clone(),
-                    codex_code_mode_protocol::host::Capability::new(OUTPUT_ATTRIBUTION_CAPABILITY)
-                        .map_err(|error| error.to_string())?,
-                    codex_code_mode_protocol::host::Capability::new(
-                        codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
-                    ).map_err(|error| error.to_string())?,
-                    codex_code_mode_protocol::host::Capability::new(
-                        codex_code_mode_protocol::host::CAUSAL_INPUTS_CAPABILITY,
-                    ).map_err(|error| error.to_string())?,
-                ])
-                .map_err(|error| error.to_string())?,
-            )
-            .map_err(|err| err.to_string())?;
-            writer
-                .write(&ClientToHost::ClientHello(hello))
-                .await
-                .map_err(|err| format!("failed to write code-mode host hello: {err}"))?;
-            match reader
-                .read::<HostToClient>()
-                .await
-                .map_err(|err| format!("failed to read code-mode host hello: {err}"))?
-            {
-                Some(HostToClient::HostHello(hello))
-                    if hello.selected_version() == ProtocolVersion::V1 =>
-                {
-                    Ok((
-                        hello.capabilities().contains(&catalog_capability),
-                        hello.capabilities().contains(&state_capability),
-                        hello.capabilities().contains(&receipt_capability),
-                        hello.capabilities().contains(&codex_code_mode_protocol::host::Capability::new(
-                            codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
-                        ).map_err(|error| error.to_string())?),
-                        hello.capabilities().contains(&interrupt_capability),
-                        hello.capabilities().contains(&nested_join_capability),
-                    ))
-                }
-                Some(HostToClient::HandshakeRejected { reason }) => {
-                    Err(format!("code-mode host rejected the handshake: {reason:?}"))
-                }
-                Some(message) => Err(format!(
-                    "code-mode host returned an invalid handshake response: {message:?}"
-                )),
-                None => Err("code-mode host exited during handshake".to_string()),
-            }
-        };
+        let handshake = transport::negotiate(&mut reader, &mut writer);
         let handshake = within_host_budget("negotiate", HOST_HANDSHAKE_TIMEOUT, handshake);
         let handshake_result = match handshake.await {
             Some(result) => result,
@@ -307,14 +228,14 @@ impl Connection {
                 return Err("timed out negotiating with the code-mode host".to_string());
             }
         };
-        let (
+        let NegotiatedCapabilities {
             tool_catalog_references,
             named_state_snapshots,
             receipt_recovery,
             timeout_pause,
             interrupt_cause_supported,
             nested_parent_join,
-        ) = match handshake_result {
+        } = match handshake_result {
             Ok(enabled) => enabled,
             Err(err) => {
                 process.cleanup().await;
@@ -521,29 +442,6 @@ async fn drain_host_responses(
     }
     let _ = events.send(DriverEvent::Failed(reason)).await;
     let _ = driver_task.await;
-}
-
-async fn drive_writer<W: tokio::io::AsyncWrite + Unpin>(
-    mut writer: FramedWriter<W>,
-    mut frames: mpsc::Receiver<DriverOutgoingFrame>,
-    cancellation: CancellationToken,
-) -> Result<(), String> {
-    loop {
-        let frame = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return Ok(()),
-            frame = frames.recv() => frame.ok_or_else(|| "code-mode host outgoing stream closed".to_string())?,
-        };
-        tokio::select! {
-            biased;
-            // A partial frame cannot be resumed on this stream. Cancellation
-            // retires the entire connection; drop the writer, never replay it.
-            _ = cancellation.cancelled() => return Ok(()),
-            result = writer.write_frame(&frame.frame) => {
-                result.map_err(|err| format!("failed to write code-mode host message: {err}"))?;
-            }
-        }
-    }
 }
 
 fn task_failure(

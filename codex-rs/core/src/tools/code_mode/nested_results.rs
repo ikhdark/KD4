@@ -15,6 +15,7 @@ use super::CodeModeNestedResultEvidence;
 use super::ExecContext;
 
 mod compaction;
+pub(super) mod script;
 
 pub(super) use compaction::compact_emitted_native_read;
 pub(super) use compaction::compact_emitted_packet_recovery;

@@ -7,8 +7,6 @@
 
 mod cli;
 mod event_processor;
-mod event_processor_with_human_output;
-pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
 mod input;
 mod output;
@@ -50,9 +48,9 @@ use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::canonicalize_existing_preserving_symlinks;
 use codex_utils_cli::SharedCliOptions;
-pub use event_processor_with_jsonl_output::CodexStatus;
-pub use event_processor_with_jsonl_output::CollectedThreadEvents;
-pub use event_processor_with_jsonl_output::EventProcessorWithJsonOutput;
+pub use event_processor::jsonl::CodexStatus;
+pub use event_processor::jsonl::CollectedThreadEvents;
+pub use event_processor::jsonl::EventProcessorWithJsonOutput;
 pub use exec_events::AgentMessageItem;
 pub use exec_events::CodeModeCellItem;
 pub use exec_events::CodeModeCellStatus;

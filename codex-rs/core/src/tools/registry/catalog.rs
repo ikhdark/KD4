@@ -15,9 +15,46 @@ use super::preflight::CodeModeArgumentPreflight;
 use super::runtime::CoreToolRuntime;
 use super::runtime::TerminalFailureReuse;
 use super::runtime::ToolSemanticCapabilities;
-use super::tool_not_registered_failure;
 use super::ToolRegistry;
-use super::unsupported_tool_call_message;
+
+pub(super) fn tool_not_registered_failure(
+    message: String,
+    code: codex_protocol::tool_failure::ToolFailureCode,
+) -> FunctionCallError {
+    // Preserve the calling path's correction category without presenting a
+    // missing registration as a schema error or as an authorization decision.
+    let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(code, message);
+    failure.details = Some(serde_json::json!({"unavailable": "tool_not_registered"}));
+    FunctionCallError::structured(failure)
+}
+
+pub(super) fn unsupported_tool_call_message(
+    payload: &ToolPayload,
+    tool_name: &ToolName,
+    tools: &HashMap<ToolName, RegisteredTool>,
+) -> String {
+    let message = match payload {
+        ToolPayload::Custom { .. } => format!("unsupported custom tool call: {tool_name}"),
+        _ => format!("unsupported call: {tool_name}"),
+    };
+    let leaf = tool_name.name.rsplit('.').next().unwrap_or(&tool_name.name);
+    let mut alternatives = tools.iter()
+        .filter(|(name, tool)| {
+            tool.exposure() != ToolExposure::Hidden
+                && (name.name == tool_name.name || name.name == leaf)
+        })
+        .map(|(name, _)| name.to_string()).collect::<Vec<_>>();
+    alternatives.sort();
+    let mut message = format!("{message}. Rejected before execution; no tool was run. Use an exact name and call form from the current tool declarations.");
+    if !alternatives.is_empty() {
+        message.push_str(&format!(" Current catalog names with this leaf: {}. These are name corrections, not proof of equivalent behavior or permission.", alternatives.join(", ")));
+    }
+    if tools.keys().any(|name| name.namespace.is_none() && name.name == "tool_search") {
+        message.push_str(" The registered tool_search can discover and activate tools; inspect its current contract.");
+    }
+    message.push_str(" Preserve earlier results and effects; this rejection does not authorize replaying other operations.");
+    message
+}
 
 pub(crate) struct RegisteredTool {
     provider_authority: Option<String>,

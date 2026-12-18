@@ -1,3 +1,6 @@
+//! Translate core events in listener order. The match coordinates turn state and
+//! publication; client replies, command decoding and terminal effects have separate owners.
+
 mod client_responses;
 mod command_output;
 mod turn_events;

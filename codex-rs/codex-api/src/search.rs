@@ -1,4 +1,4 @@
-use crate::common::Reasoning;
+use crate::responses::Reasoning;
 use codex_protocol::models::ResponseItem;
 use schemars::JsonSchema;
 use serde::Deserialize;

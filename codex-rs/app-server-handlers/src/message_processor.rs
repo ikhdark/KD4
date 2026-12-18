@@ -1,3 +1,6 @@
+//! Admission decodes requests; serialization schedules them by resource before dispatch.
+//! Disconnect and shutdown stay here because they drain work across processors.
+
 mod admission;
 mod dispatch;
 mod serialization;

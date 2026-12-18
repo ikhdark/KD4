@@ -47,6 +47,7 @@ use super::invalid_request;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
 use indexmap::IndexMap;
+use tracing::Instrument;
 
 const DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR: &str =
     "direct app-server input is not allowed for spawned workers";

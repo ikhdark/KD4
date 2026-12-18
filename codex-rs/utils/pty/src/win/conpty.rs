@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use crate::win::psuedocon::PsuedoCon;
+use crate::win::pseudo_console::PsuedoCon;
 use anyhow::Context;
 use anyhow::Error;
 use filedescriptor::FileDescriptor;
@@ -342,7 +342,7 @@ impl MasterPty for ConPtyMasterPty {
 impl ConPtySlavePty {
     pub(crate) fn spawn_prepared(
         &self,
-        command: super::psuedocon::PreparedConPtyCommand,
+        command: super::pseudo_console::PreparedConPtyCommand,
         managed: &Arc<crate::ManagedRootProcess>,
         launch: &crate::managed_process::WindowsOperation,
     ) -> anyhow::Result<super::WinChild> {

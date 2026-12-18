@@ -1,6 +1,9 @@
+//! Decide which outputs need provider projection and reuse only the admitted source dependencies.
+
 use std::sync::Arc;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::CanonicalToolResult;
+use codex_tools::ToolName;
 use codex_tools::ToolOutputDiagnosticClass;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionFragmentKind;
@@ -11,6 +14,7 @@ use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::resolve_projected_output_limits;
 use serde_json::Value;
 use crate::tools::context::FunctionToolOutput;
+use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::ParsedFunctionArguments;
@@ -33,9 +37,56 @@ use super::rendering::preserved_non_text_content;
 use super::rendering::projected_response_item;
 use super::super::AnyToolResult;
 use super::super::authorized_tool_invocation_sha256;
-use super::super::precomputed_projection_source_dependencies;
-use super::super::projection_is_provider_visible;
 use super::super::UnavailableModelProjectionOutput;
+
+tokio::task_local! {
+    static PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES:
+        std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>;
+}
+
+pub(crate) async fn with_precomputed_projection_source_dependencies<F>(
+    source_dependencies: Option<
+        std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
+    >,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    match source_dependencies {
+        Some(source_dependencies) => {
+            PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES
+                .scope(source_dependencies, future)
+                .await
+        }
+        None => future.await,
+    }
+}
+
+pub(crate) fn precomputed_projection_source_dependencies()
+-> Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>> {
+    PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES
+        .try_with(Clone::clone)
+        .ok()
+}
+
+pub(in crate::tools::registry) fn projection_is_provider_visible(source: &ToolCallSource) -> bool {
+    matches!(source, ToolCallSource::Direct)
+}
+
+pub(in crate::tools::registry) fn admission_tracking_enabled(source: &ToolCallSource, configured: bool) -> bool {
+    configured && projection_is_provider_visible(source)
+}
+
+pub(in crate::tools::registry) fn projection_admission_required(
+    source: &ToolCallSource,
+    tool_name: &ToolName,
+    force_inline_carrier: bool,
+) -> bool {
+    projection_is_provider_visible(source)
+        && (crate::tools::code_mode::is_orchestration_tool_name(tool_name)
+            || !generic_projection_is_exempt(tool_name, force_inline_carrier))
+}
 
 /// Admission-only outputs below this size stay inline. A completed-tool
 /// history receipt is not materially smaller than the output it would replace,

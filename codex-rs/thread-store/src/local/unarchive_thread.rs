@@ -1,11 +1,15 @@
+use std::fs::FileTimes;
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::time::SystemTime;
+
 use codex_rollout::find_archived_thread_path_by_id_str;
 use codex_rollout::rollout_date_parts;
 
 use super::LocalThreadStore;
-use super::helpers::matching_rollout_file_name;
-use super::helpers::rollout_lookup_error;
-use super::helpers::scoped_rollout_path_async;
-use super::helpers::touch_modified_time;
+use super::rollout_path::matching_rollout_file_name;
+use super::rollout_path::rollout_lookup_error;
+use super::rollout_path::scoped_rollout_path_async;
 use crate::ArchiveThreadParams;
 use crate::StoredThread;
 use crate::ThreadStoreError;
@@ -138,3 +142,8 @@ async fn unarchive_thread_owned(
 }
 
 
+
+pub(super) fn touch_modified_time(path: &Path) -> std::io::Result<()> {
+    let times = FileTimes::new().set_modified(SystemTime::now());
+    OpenOptions::new().append(true).open(path)?.set_times(times)
+}

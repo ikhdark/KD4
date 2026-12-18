@@ -1,3 +1,6 @@
+//! Wire transports feed a shared ingress queue. Connection-specific routing and
+//! delivery policy live in the app-server runtime, above these transport workers.
+
 mod outgoing_message;
 mod transport;
 

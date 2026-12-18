@@ -167,6 +167,9 @@ apply_patch/
 !/codex-rs/core/src/tools/runtimes/apply_patch/
 /codex-rs/core/src/tools/runtimes/apply_patch/*
 !/codex-rs/core/src/tools/runtimes/apply_patch/assignment.rs
+!/codex-rs/core/src/tools/handlers/apply_patch/
+/codex-rs/core/src/tools/handlers/apply_patch/*
+!/codex-rs/core/src/tools/handlers/apply_patch/*.rs
 
 # coverage
 coverage/

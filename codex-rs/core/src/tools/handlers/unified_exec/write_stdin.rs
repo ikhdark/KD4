@@ -23,6 +23,8 @@ use std::sync::Arc;
 
 use super::super::shell_spec::create_write_stdin_tool_with_max_timeout;
 use super::post_unified_exec_tool_use_payload;
+use super::search_diagnostics::attach_hidden_rg_directory_advisory;
+use super::search_diagnostics::attach_missing_rg_path_advisory;
 
 mod outcome;
 
@@ -454,7 +456,7 @@ impl WriteStdinHandler {
                         if let Some(cwd) = session.services.command_execution
                             .process_local_cwd(args.session_id, incarnation).await
                         {
-                            super::exec_command::attach_missing_rg_path_advisory(
+                            attach_missing_rg_path_advisory(
                                 &mut output, &cwd, &turn,
                             ).await;
                         }
@@ -608,7 +610,7 @@ impl WriteStdinHandler {
             && let Some(cwd) = session.services.command_execution
                 .process_local_cwd(args.session_id, incarnation).await
         {
-            super::exec_command::attach_missing_rg_path_advisory(&mut response, &cwd, &turn)
+            attach_missing_rg_path_advisory(&mut response, &cwd, &turn)
                 .await;
         }
 
@@ -621,7 +623,7 @@ impl WriteStdinHandler {
                 .is_some_and(|capabilities| capabilities.incarnation == running.incarnation)
         {
             if let Some(cwd) = running.key.local_cwd() {
-                super::exec_command::attach_hidden_rg_directory_advisory(
+                attach_hidden_rg_directory_advisory(
                     &mut response,
                     &cwd,
                     &turn,
@@ -694,6 +696,10 @@ fn nested_return_margin_reached(
     })
 }
 
+fn default_write_stdin_yield_time_ms() -> u64 {
+    250
+}
+
 fn owner_wait_yield_time_ms(
     chars: &str,
     requested_yield_time_ms: Option<u64>,
@@ -711,7 +717,7 @@ fn owner_wait_yield_time_ms(
             DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
         })
     } else {
-        requested_yield_time_ms.unwrap_or_else(super::default_write_stdin_yield_time_ms)
+        requested_yield_time_ms.unwrap_or_else(default_write_stdin_yield_time_ms)
     }
 }
 

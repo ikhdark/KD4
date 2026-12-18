@@ -10,8 +10,8 @@ use crate::installed_marketplaces::metadata::installed_marketplace_source_identi
 use crate::installed_marketplaces::metadata::parse_configured_git_marketplace;
 use crate::installed_marketplaces::metadata::read_installed_marketplace_metadata;
 use crate::installed_marketplaces::metadata::write_installed_marketplace_metadata;
-use crate::marketplace_git::acquire_git_revision;
-use crate::marketplace_git::resolve_git_revision;
+use crate::marketplace::git::acquire_git_revision;
+use crate::marketplace::git::resolve_git_revision;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::try_lock_marketplace_operation;
 use crate::marketplace::validate_marketplace_root;

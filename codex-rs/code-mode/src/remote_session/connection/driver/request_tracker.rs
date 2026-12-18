@@ -14,13 +14,13 @@ use tokio::time::Instant;
 
 use super::super::backend_stall;
 use super::ExecuteClaims;
-use super::types::CancellableRequest;
-use super::types::DeferredWait;
-use super::types::DriverEvent;
-use super::types::InitialResponse;
-use super::types::PendingRequest;
-use super::types::RemoteSession;
-use super::types::UnclaimedExecute;
+use super::messages::CancellableRequest;
+use super::messages::DeferredWait;
+use super::messages::DriverEvent;
+use super::messages::InitialResponse;
+use super::messages::PendingRequest;
+use super::messages::RemoteSession;
+use super::messages::UnclaimedExecute;
 
 pub(super) enum CancellationAction {
     Send(RequestId),

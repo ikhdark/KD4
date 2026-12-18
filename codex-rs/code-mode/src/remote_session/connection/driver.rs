@@ -24,21 +24,21 @@ use tokio_util::sync::CancellationToken;
 pub(in crate::remote_session) use self::cleanup::SessionCleanup;
 pub(super) use self::cell_ids::remote_cell_id;
 use self::delegate_runtime::DelegateRuntime;
+pub(super) use self::messages::DriverCommand;
+pub(super) use self::messages::DriverEvent;
+pub(in crate::remote_session) use self::messages::RemoteSession;
 use self::request_tracker::RequestTracker;
 use self::session_registry::SessionRegistry;
-pub(super) use self::types::DriverCommand;
-pub(super) use self::types::DriverEvent;
-pub(in crate::remote_session) use self::types::RemoteSession;
 use super::backend_stall;
 
 mod cell_ids;
 mod cleanup;
 mod commands;
 mod delegate_runtime;
+mod messages;
 mod request_tracker;
 mod responses;
 mod session_registry;
-mod types;
 
 struct ClientToolCatalog {
     revision: u64,

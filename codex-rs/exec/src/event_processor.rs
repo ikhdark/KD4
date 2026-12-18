@@ -1,3 +1,9 @@
+//! Shared event handling and final-message selection for both output modes.
+//! Human output and JSONL keep their own item rendering and stream state.
+
+pub(super) mod human;
+pub(crate) mod jsonl;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

@@ -485,7 +485,7 @@ impl<'a> Discovery<'a> {
                             .listing_hashes
                             .entry(plugin.root.clone())
                             .or_insert_with(|| {
-                                super::plugin_fingerprint::plugin_content_hash(
+                                super::plugin_trust::fingerprint::plugin_content_hash(
                                     &plugin.root,
                                     cancelled,
                                 )

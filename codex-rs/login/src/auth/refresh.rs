@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use super::CLIENT_ID;
 use super::storage::OAuthContext;
-use super::util::try_parse_error_message;
+use super::error::try_parse_error_message;
 use crate::auth_body::BoundedAuthBodyError;
 use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;

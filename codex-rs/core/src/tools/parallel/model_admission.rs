@@ -1,19 +1,90 @@
+//! Model-emitted calls: eager-read eligibility, steering, admission and ordered result evidence.
+
 use codex_protocol::error::CodexErr;
 use codex_tools::ToolOutputOutcome;
+use crate::agent::task_capabilities::TypedToolClass;
 use crate::scoped_workspace_gate::WORKSPACE_GATE_CALL;
 use crate::scoped_workspace_gate::WorkspaceGateCall;
 use crate::tools::context::RequiredToolTerminal;
 use crate::tools::context::RequiredToolTerminalCause;
+use crate::tools::router::ToolCall;
 
 use super::*;
 use super::completion::required_tool_terminal;
 use super::completion::reused_failure_completion;
 use super::completion::settles_interrupted_tool_call;
 use super::completion::suppressed_function_response;
+use super::timing::ToolCallTimingGuard;
+use super::timing::tool_dispatch_outcome_label;
 use super::workspace_evidence::classify_workspace_call_at_admission_with_scope;
 use super::workspace_evidence::refreshes_native_command_dependencies;
 
 impl ToolCallRuntime {
+    /// Reuse must not bypass either phase of a configured tool hook.
+    pub(super) fn pre_tool_use_hook_may_run(&self, call: &ToolCall) -> bool {
+        let hooks = self.session.hooks();
+        match self.step_context.tool_router() {
+            Some(router) => {
+                router.pre_tool_use_hook_may_run(&hooks, call)
+                    || router.post_tool_use_hook_may_run(&ToolInvocation {
+                        session: Arc::clone(&self.session),
+                        step_context: Arc::clone(&self.step_context),
+                        cancellation_token: CancellationToken::new(),
+                        tracker: Arc::clone(&self.tracker),
+                        call_id: call.call_id.clone(),
+                        tool_name: call.tool_name.clone(),
+                        source: ToolCallSource::Direct,
+                        payload: call.payload.clone(),
+                    })
+            }
+            None => {
+                hooks.has_handler_for(codex_protocol::protocol::HookEventName::PreToolUse)
+                    || hooks.has_handler_for(codex_protocol::protocol::HookEventName::PostToolUse)
+            }
+        }
+    }
+
+    /// These handlers already consume steering without aborting their owner.
+    /// Resolve registrations first so configured namespaces keep that behavior.
+    pub(crate) fn tool_yields_on_steering(&self, tool_name: &codex_tools::ToolName) -> bool {
+        let semantic = self.semantic_tool_name(tool_name);
+        crate::tools::code_mode::is_orchestration_tool_name(&semantic)
+            || semantic == codex_tools::ToolName::plain("sleep")
+            || semantic == codex_tools::ToolName::plain("wait_agent")
+    }
+
+    pub(crate) fn take_eager_read_eligibility_with_proof(
+        &self,
+        call: &ToolCall,
+        earlier_calls_eligible: &mut bool,
+        read_only: bool,
+    ) -> bool {
+        let typed_read = self.step_context.tool_router().is_some_and(|router| {
+            matches!(
+                router.classify_tool_name(self.step_context.turn.as_ref(), &call.tool_name),
+                TypedToolClass::ReadSearch
+            )
+        });
+        // Hooks can change a read into a writer. Such commands must wait for
+        // ordinary dispatch, where the rewritten input is classified again.
+        let safe_read = typed_read
+            || (read_only
+                && call.tool_name.namespace.is_none()
+                && call.tool_name.name.as_str() == crate::tools::EXEC_COMMAND_TOOL_NAME
+                && !self.pre_tool_use_hook_may_run(call));
+        let parallel_read = safe_read
+            && self
+                .step_context
+                .tool_router()
+                .is_some_and(|router| router.tool_supports_parallel(call));
+        let eligible = *earlier_calls_eligible && safe_read;
+        // A serial read is still safe to overlap with the provider response.
+        // Close the prefix after admitting it so later calls cannot overtake
+        // the serial handler.
+        *earlier_calls_eligible = eligible && parallel_read;
+        eligible
+    }
+
     pub(crate) fn handle_model_tool_call_with_admission(
         self,
         call: ToolCall,

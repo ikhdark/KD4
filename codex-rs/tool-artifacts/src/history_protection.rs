@@ -19,20 +19,20 @@ use crate::artifact_family::{
     active_tool_history_protection_path, artifact_is_protected_blocking, open_protection_marker,
     protection_marker_matches,
 };
-use crate::retention_index::{
+use crate::retention::index::{
     capture_retention_token, capture_retention_token_async, normalized_retention_path,
     note_completed_protection_reconciliation, publish_known_record, publish_known_remove,
     reject_stale_delta,
 };
-use crate::retention_listing::{
+use crate::retention::listing::{
     artifact_retention_record_blocking, artifact_retention_record_with_bytes_blocking,
 };
-use crate::retention_locks::{
+use crate::retention::locks::{
     record_retention_sweep_permit_failure, retention_sweep_admission_for_directory,
     retention_sweep_permit_blocking, retention_sweep_permit_for_directory,
 };
-use crate::retention_refresh::refresh_retention_thread_directory_blocking;
-use crate::snapshot_authentication::{
+use crate::retention::refresh::refresh_retention_thread_directory_blocking;
+use crate::snapshot::authentication::{
     load_logical_metadata_with_snapshot, load_validated_logical_snapshot,
 };
 

@@ -251,3 +251,55 @@ impl SessionSettingsUpdate {
             && self.app_server_client_version.is_none()
     }
 }
+
+pub(super) fn append_startup_config_warnings(
+    config: &Config,
+    post_session_configured_events: &mut Vec<Event>,
+) {
+    for message in &config.startup_warnings {
+        post_session_configured_events.push(Event {
+            id: "".to_owned(),
+            msg: EventMsg::Warning(WarningEvent {
+                message: message.clone(),
+            }),
+        });
+    }
+    let config_path = config.codex_home.join(CONFIG_TOML_FILE);
+    {
+        // Attribute each flagged key to the layer that set it. A key
+        // injected by a managed or bundled layer is not in the user's
+        // config.toml, so advising them to edit that file cannot help.
+        let effective_config = config.config_layer_stack.effective_config();
+        let feature_config = effective_config.get("features").and_then(TomlValue::as_table);
+        let feature_origins = std::cell::OnceCell::new();
+        let user_config_file = config_path.display().to_string();
+        if let Some(event) = codex_features::unknown_features_warning_event_with_origins(
+            feature_config,
+            &user_config_file,
+            |key| {
+                let origins = feature_origins.get_or_init(|| {
+                    config.config_layer_stack.origins_for_effective_config(&effective_config)
+                });
+                let metadata =
+                    origins.get(&codex_config::config_origin_key(&["features", key]))?;
+                if matches!(metadata.name, codex_config::ConfigLayerSource::User { .. }) {
+                    return None;
+                }
+                Some(codex_config::format_config_layer_source(
+                    &metadata.name,
+                    CONFIG_TOML_FILE,
+                ))
+            },
+        ) {
+            post_session_configured_events.push(event);
+        }
+        if let Some(event) = unstable_features_warning_event(
+            feature_config,
+            config.suppress_unstable_features_warning,
+            &config.features,
+            &user_config_file,
+        ) {
+            post_session_configured_events.push(event);
+        }
+    }
+}

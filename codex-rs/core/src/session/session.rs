@@ -584,52 +584,7 @@ impl Session {
             // Warnings about this thread's own durable state belong in its rollout.
             let mut thread_state_warning_events = Vec::<Event>::new();
 
-            for message in &config.startup_warnings {
-                post_session_configured_events.push(Event {
-                    id: "".to_owned(),
-                    msg: EventMsg::Warning(WarningEvent {
-                        message: message.clone(),
-                    }),
-                });
-            }
-            let config_path = config.codex_home.join(CONFIG_TOML_FILE);
-            {
-                // Attribute each flagged key to the layer that set it. A key
-                // injected by a managed or bundled layer is not in the user's
-                // config.toml, so advising them to edit that file cannot help.
-                let effective_config = config.config_layer_stack.effective_config();
-                let feature_config = effective_config.get("features").and_then(TomlValue::as_table);
-                let feature_origins = std::cell::OnceCell::new();
-                let user_config_file = config_path.display().to_string();
-                if let Some(event) = codex_features::unknown_features_warning_event_with_origins(
-                    feature_config,
-                    &user_config_file,
-                    |key| {
-                        let origins = feature_origins.get_or_init(|| {
-                            config.config_layer_stack.origins_for_effective_config(&effective_config)
-                        });
-                        let metadata =
-                            origins.get(&codex_config::config_origin_key(&["features", key]))?;
-                        if matches!(metadata.name, codex_config::ConfigLayerSource::User { .. }) {
-                            return None;
-                        }
-                        Some(codex_config::format_config_layer_source(
-                            &metadata.name,
-                            CONFIG_TOML_FILE,
-                        ))
-                    },
-                ) {
-                    post_session_configured_events.push(event);
-                }
-                if let Some(event) = unstable_features_warning_event(
-                    feature_config,
-                    config.suppress_unstable_features_warning,
-                    &config.features,
-                    &user_config_file,
-                ) {
-                    post_session_configured_events.push(event);
-                }
-            }
+            configuration::append_startup_config_warnings(&config, &mut post_session_configured_events);
             let auth = auth.as_ref();
             let auth_mode = auth.map(CodexAuth::auth_mode);
             let account_id = auth.and_then(CodexAuth::get_account_id);
@@ -1008,32 +963,7 @@ impl Session {
                 next_internal_sub_id: AtomicU64::new(0),
             });
             phases.mark("hooks_services");
-            let capture_session = Arc::downgrade(&sess);
-            sess.services.model_client.set_retained_request_capture(Arc::new(move |capture| {
-                use codex_model_client::client::RetainedRequestEvidence;
-
-                let session = capture_session.upgrade();
-                if matches!(&capture, RetainedRequestEvidence::Full(capture) if capture.dispatch_overlapped)
-                    && let Some(session) = session.as_ref()
-                {
-                    // Register synchronously before the model client can dispatch or drop
-                    // its receipt. Only the publication gate authorizes the prepared
-                    // body; shutdown waits for these owners before retiring the writer.
-                    let owner = Arc::clone(session);
-                    let task = session.request_capture_tasks.spawn(async move {
-                        owner.retain_context_replay_capture(capture).await
-                    });
-                    return Box::pin(async move {
-                        task.await.map_err(|error| {
-                            CodexErr::Fatal(format!("context replay capture task failed: {error}"))
-                        })?
-                    });
-                }
-                Box::pin(async move {
-                    let session = session.ok_or(CodexErr::TurnAborted)?;
-                    session.retain_context_replay_capture(capture).await
-                })
-            }));
+            sess.install_retained_request_capture();
             runtime_init.0 = Some(Arc::clone(&sess));
             sess.schedule_startup_transport_preconnect().await;
             // Dispatch the SessionConfiguredEvent first and then report any errors.

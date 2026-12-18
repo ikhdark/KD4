@@ -22,6 +22,7 @@ use crate::transport::remote_control::enroll::is_missing_remote_app_server;
 use crate::transport::remote_control::enroll::load_persisted_remote_control_enrollment;
 use crate::transport::remote_control::enroll::persist_remote_control_enrollment;
 use crate::transport::remote_control::server_api::enroll_remote_control_server_with_client;
+use crate::transport::remote_control::server_api::needs_account_auth_recovery;
 use crate::transport::remote_control::server_api::refresh_remote_control_server_with_client;
 use codex_login::AuthManager;
 use codex_state::StateRuntime;
@@ -195,12 +196,13 @@ pub(super) async fn prepare_remote_control_enrollment(
                 .await?;
             }
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                if recover_remote_control_auth(
-                    auth_context.auth_recovery,
-                    auth_context.auth_change_rx,
-                    &auth,
-                )
-                .await
+                if needs_account_auth_recovery(&err)
+                    && recover_remote_control_auth(
+                        auth_context.auth_recovery,
+                        auth_context.auth_change_rx,
+                        &auth,
+                    )
+                    .await
                 {
                     return Err(state_repaired_error(format!(
                         "{err}; retrying after auth recovery"
@@ -368,7 +370,7 @@ async fn enroll_and_persist_remote_control_server(
     {
         Ok(new_enrollment) => new_enrollment,
         Err(err)
-            if err.kind() == ErrorKind::PermissionDenied
+            if needs_account_auth_recovery(&err)
                 && recover_remote_control_auth(
                     auth_context.recovery.auth_recovery,
                     auth_context.recovery.auth_change_rx,

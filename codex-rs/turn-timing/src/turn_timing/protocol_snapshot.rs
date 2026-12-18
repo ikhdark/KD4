@@ -13,7 +13,9 @@ use codex_protocol::protocol::TurnTimingModelRequest;
 use codex_protocol::protocol::TurnTimingPreFirstModelOutput;
 use codex_protocol::protocol::TurnTimingUnions;
 
-use super::generation_diagnostics::{
+pub(super) mod generation_diagnostics;
+
+use generation_diagnostics::{
     diagnostic_latency_aggregate, diagnostic_token_aggregate, generation_owner_count,
     purpose_aggregates, unique_generation_failure_signature_count,
     wait_generations_with_same_revision_count,

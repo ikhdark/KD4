@@ -23,7 +23,7 @@ use super::retire_auxiliary_storage;
 use super::storage_retired_marker_path;
 use super::validate_storage_retired_marker;
 use crate::ThreadStoreResult;
-use crate::local::helpers::matching_rollout_file_name;
+use crate::local::rollout_path::matching_rollout_file_name;
 
 const MAX_RECOVERY_BATCHES: usize = 128;
 

@@ -1,4 +1,4 @@
-use crate::common::SafetyBufferingTreatment;
+use crate::responses::SafetyBufferingTreatment;
 use http::HeaderMap;
 
 pub(crate) const X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER: &str = "x-codex-safety-buffering-enabled";

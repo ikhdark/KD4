@@ -1,7 +1,6 @@
 use crate::bash::parse_shell_lc_plain_commands;
 use std::path::Path;
 
-#[path = "windows_dangerous_commands.rs"]
 mod windows_dangerous_commands;
 
 pub fn command_might_be_dangerous(command: &[String]) -> bool {

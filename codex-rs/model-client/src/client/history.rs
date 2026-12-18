@@ -476,6 +476,33 @@ impl ModelClientSession {
         })
     }
 
+    pub(super) fn spawn_websocket_history(
+        &self,
+        request: &ResponsesApiRequest,
+        stable_context_fingerprint: [u8; 32],
+    ) -> PendingWebsocketHistory {
+        let request = request.clone();
+        // The predecessor's proof when inheritance alone failed, or the
+        // one a transport reset retired. The worker verifies either.
+        let seed = self
+            .websocket_session
+            .proven_history_seed()
+            .or_else(|| self.websocket_session.history_seed.clone());
+        let cancellation = CancellationToken::new();
+        let cancel_on_drop = cancellation.clone().drop_guard();
+        PendingWebsocketHistory {
+            task: AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+                Self::compute_websocket_history(
+                    &request,
+                    seed.as_ref(),
+                    Some(&cancellation),
+                )
+            })),
+            _cancel_on_drop: cancel_on_drop,
+            stable_context_fingerprint,
+        }
+    }
+
     pub(super) async fn resolve_pending_websocket_history(&mut self) {
         let Some(pending) = self.websocket_session.pending_history.take() else {
             return;

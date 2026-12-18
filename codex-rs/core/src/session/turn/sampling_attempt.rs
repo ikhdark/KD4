@@ -12,14 +12,12 @@ use super::prepared_prompt::ProviderReadOffers;
 use super::ordered_tool_delivery::drain_in_flight_with_buffer;
 use super::ordered_tool_delivery::hold_sampling_readiness_for_ordered_prefix;
 use super::ordered_tool_delivery::reconcile_turn_progress;
-use super::ordered_tool_delivery::record_sampling_timer_reconciliation;
 use super::ordered_tool_delivery::start_eager_tool_future;
-use super::prepared_prompt::PreparedPromptAdmission;
+use super::prepared_prompt::admit_prepared_prompt;
 use super::prepared_prompt::choose_provider_read_prompt;
 use super::prepared_prompt::prepared_prompt_admission;
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -34,13 +32,9 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AgentMessageContentDeltaEvent;
 use codex_protocol::protocol::AgentReasoningSectionBreakEvent;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::NextSampleBlockReason;
 use codex_protocol::protocol::ReasoningContentDeltaEvent;
 use codex_protocol::protocol::ReasoningRawContentDeltaEvent;
 use codex_protocol::protocol::SafetyBufferingEvent;
-use codex_protocol::protocol::SamplingBoundaryItem;
-use codex_protocol::protocol::ToolLifecycleTimerWait;
-use codex_protocol::protocol::ToolLifecycleWakeReason;
 use codex_protocol::protocol::TurnDiffEvent;
 use codex_protocol::protocol::WarningEvent;
 use futures::future::BoxFuture;
@@ -53,7 +47,6 @@ use tracing::info;
 use tracing::trace;
 use tracing::trace_span;
 
-use crate::client::AttemptPreparedCallback;
 use crate::client::ModelClientSession;
 use crate::client::StartupPrewarmClaim;
 use crate::client_common::Prompt;
@@ -65,7 +58,6 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session_startup_prewarm::SessionStartupPrewarmResolution;
-use crate::state::SamplingAdmission;
 use crate::state::TerminalWakeResult;
 use crate::stream_events_utils::FinalizedAssistantOutput;
 use crate::stream_events_utils::HandleOutputCtx;
@@ -78,14 +70,11 @@ use crate::stream_events_utils::raw_assistant_output_text_from_item;
 use crate::tool_history::ModelGenerationId;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::parallel::ToolCallRuntime;
-use crate::turn_timing::TurnLocalPhase;
 use crate::turn_timing::TurnTimingGuard;
-use crate::turn_timing::TurnTimingState;
 use crate::turn_timing::record_turn_ttft_metric;
 
-use super::AdmissionRefusedProjection;
+use super::sampling_admission;
 use super::SamplingRequestResult;
-use super::persist_sampling_prefix_before_dispatch;
 use super::service_tier_for_sampling;
 use super::terminal_read_delivery;
 
@@ -127,24 +116,6 @@ impl UnsettledSamplingRequestResult {
     }
 }
 
-
-struct SamplingGateWaiterGuard {
-    turn_timing_state: Arc<TurnTimingState>,
-}
-
-impl SamplingGateWaiterGuard {
-    fn new(turn_timing_state: Arc<TurnTimingState>) -> Self {
-        turn_timing_state.adjust_sampling_gate_waiters(1);
-        Self { turn_timing_state }
-    }
-}
-
-impl Drop for SamplingGateWaiterGuard {
-    fn drop(&mut self) {
-        self.turn_timing_state.adjust_sampling_gate_waiters(-1);
-    }
-}
-
 fn assign_missing_streamed_response_item_id(
     item: &mut ResponseItem,
     active_item: Option<&TurnItem>,
@@ -158,61 +129,6 @@ fn assign_missing_streamed_response_item_id(
         .filter(|item_id| !item_id.is_empty());
     item.set_id(active_item_id);
     Session::assign_missing_response_item_id(item);
-}
-
-/// Admit immutable prepared inputs, including their eligible full-reseed representations.
-async fn admit_prepared_prompt(
-    sess: &Session,
-    turn: &TurnContext,
-    prompt: &Prompt,
-    computed_admission: Option<PreparedPromptAdmission>,
-    terminal_read_projection: bool,
-) -> CodexResult<()> {
-    if !turn.model_info
-        .input_modalities
-        .contains(&codex_protocol::openai_models::InputModality::Image)
-    {
-        let image_count = crate::image_preparation::image_input_count(&prompt.input);
-        if image_count != 0 {
-            return Err(CodexErr::Fatal(format!(
-                "Model {} cannot receive the {image_count} required image attachment(s). Select an image-capable model before continuing.",
-                turn.model_info.slug,
-            )));
-        }
-    }
-    let admission = match computed_admission {
-        Some(admission) => admission,
-        None => prepared_prompt_admission(sess, turn, prompt).await,
-    };
-    if !admission.fits {
-        // The turn relieves this projection instead of treating the refusal as
-        // a provider overflow.
-        if terminal_read_projection {
-            info!(target: "codex_core::session::turn",
-                cause = "projected_prompt_exceeds_window",
-                prompt_budget_verdict = "exceeded",
-                recovery_route = "context_relief",
-                "terminal read prompt refused by full-window admission",
-            );
-        }
-        let requires_compaction = terminal_read_projection || (prompt.tool_calls_disabled
-            && turn.extension_data.get::<ProviderReadOffers>().is_some_and(|offers| {
-                [
-                    &prompt.input,
-                    &prompt.stable_context_fallback_input,
-                    &prompt.tool_history_fallback_input,
-                    &prompt.stable_context_tool_history_fallback_input,
-                ]
-                .into_iter()
-                .any(|input| offers.applies_to(input))
-            }));
-        turn.extension_data.insert(AdmissionRefusedProjection {
-            pressure: admission.local,
-            requires_compaction,
-        });
-        return Err(CodexErr::ContextWindowExceeded);
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -257,59 +173,12 @@ pub(super) fn try_run_sampling_request<'a>(
                 "realized context baseline is unknown before sampling",
             );
         }
-        let terminal = {
-            let active_turn = sess.active_turn.lock().await;
-            active_turn
-                .as_ref()
-                .and_then(|active| active.terminal.as_ref())
-                .filter(|terminal| terminal.turn_id() == turn_context.sub_id)
-                .cloned()
-                .ok_or(CodexErr::TurnAborted)?
-        };
-        let admission = terminal.sampling_admission();
-        if matches!(admission, SamplingAdmission::Closed) {
-            return Err(CodexErr::TurnAborted);
-        }
-        if let SamplingAdmission::Fenced(expected_generation) = admission {
-            turn_context
-                .turn_timing_state
-                .record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
-            let wait_started_at_ms = turn_context.turn_timing_state.monotonic_offset_ms();
-            let _sampling_waiter =
-                SamplingGateWaiterGuard::new(Arc::clone(&turn_context.turn_timing_state));
-            let wake = turn_context.turn_timing_state.observe_wait(
-                "sampling", "sampling:interrupt-resolution",
-                codex_protocol::timing::TurnTimingBlockingCategory::DependencyWait,
-                terminal.wait_for_interrupt_resolution(&expected_generation),
-            ).await;
-            let wait_finished_at_ms = turn_context.turn_timing_state.monotonic_offset_ms();
-            record_sampling_timer_reconciliation(
-                &turn_context.turn_timing_state,
-                ToolLifecycleTimerWait {
-                    wait_kind: "sampling_interrupt_resolution".to_string(),
-                    requested_timeout_ms: None,
-                    effective_timeout_ms: Some(
-                        wait_finished_at_ms.saturating_sub(wait_started_at_ms),
-                    ),
-                    deadline_at_ms: None,
-                    wake_reason: if wake != TerminalWakeResult::Stale {
-                        ToolLifecycleWakeReason::Completed
-                    } else {
-                        ToolLifecycleWakeReason::Retry
-                    },
-                    sequence: 0,
-                },
-                &mut active_without_pending_passes,
-                "sampling interrupt resolution",
-            )
-            .await;
-            if wake == TerminalWakeResult::PersistenceFailed {
-                return Err(CodexErr::Fatal(
-                    "interrupted request_user_input output was not durably persisted".to_string(),
-                ));
-            }
-            return Err(CodexErr::TurnAborted);
-        }
+        let terminal = sampling_admission::precheck(
+            &sess,
+            &turn_context,
+            &mut active_without_pending_passes,
+        )
+        .await?;
         let (read_prompt, computed_admission, terminal_read_projection) = if prompt.tool_calls_disabled {
             let projection = tokio::select! {
                 biased;
@@ -432,197 +301,15 @@ pub(super) fn try_run_sampling_request<'a>(
         }
         let model_request_timing_guard = turn_context.turn_timing_state.begin_model_request_wait();
         drop(preparation_timing_guard.take());
-        let boundary_session = Arc::clone(&sess);
-        let boundary_turn_context = Arc::clone(&turn_context);
-        let boundary_request_effort = request_effort.clone();
-        let boundary_cancellation_token = cancellation_token.clone();
-        let boundary_turn_id = turn_context.sub_id.clone();
-        let boundary_turn_timing = Arc::clone(&turn_context.turn_timing_state);
-        let (mut boundary_runtime_identity, boundary_harness_build) =
-            turn_context.runtime_identity().await;
-        if let Some(manifest) = pending_tool_manifest
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            boundary_runtime_identity.insert("tool_manifest_v1".to_string(), manifest.hash.clone());
-        }
-        let bound_context_attempts = Arc::new(Mutex::new(HashSet::new()));
-        let boundary_bound_context_attempts = Arc::clone(&bound_context_attempts);
-        let boundary_pending_tool_manifest = Arc::clone(&pending_tool_manifest);
-        let attempt_prepared: AttemptPreparedCallback = Arc::new(move |identity| {
-            let sess = Arc::clone(&boundary_session);
-            // Retain the request's own coordinator after detach or successor install.
-            let terminal = Arc::clone(&terminal);
-            let turn_context = Arc::clone(&boundary_turn_context);
-            let request_effort = boundary_request_effort.clone();
-            let cancellation_token = boundary_cancellation_token.clone();
-            let turn_id = boundary_turn_id.clone();
-            let turn_timing_state = Arc::clone(&boundary_turn_timing);
-            let runtime_identity = boundary_runtime_identity.clone();
-            let harness_build = boundary_harness_build.clone();
-            let bound_context_attempts = Arc::clone(&boundary_bound_context_attempts);
-            let pending_tool_manifest = Arc::clone(&boundary_pending_tool_manifest);
-            Box::pin(async move {
-                turn_timing_state
-                    .record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
-                let wait_started_at_ms = turn_timing_state.monotonic_offset_ms();
-                let mut active_without_pending_passes = 0;
-                let sampling_waiter =
-                    SamplingGateWaiterGuard::new(Arc::clone(&turn_timing_state));
-                let admission = match turn_timing_state.observe_wait(
-                    "sampling", "resource:sampling-admission",
-                    codex_protocol::timing::TurnTimingBlockingCategory::ResourceContention,
-                    terminal.acquire_sampling_admission(),
-                ).await {
-                    SamplingAdmission::Allowed(admission) => admission,
-                    SamplingAdmission::Closed => return Err(CodexErr::TurnAborted),
-                    SamplingAdmission::Fenced(expected_generation) => {
-                        let wake = turn_timing_state.observe_wait(
-                            "sampling", "sampling:interrupt-resolution",
-                            codex_protocol::timing::TurnTimingBlockingCategory::DependencyWait,
-                            terminal.wait_for_interrupt_resolution(&expected_generation),
-                        ).await;
-                        let wait_finished_at_ms = turn_timing_state.monotonic_offset_ms();
-                        record_sampling_timer_reconciliation(
-                            &turn_timing_state,
-                            ToolLifecycleTimerWait {
-                                wait_kind: "sampling_gate_acquisition_and_resolution".to_string(),
-                                requested_timeout_ms: None,
-                                effective_timeout_ms: Some(
-                                    wait_finished_at_ms.saturating_sub(wait_started_at_ms),
-                                ),
-                                deadline_at_ms: None,
-                                wake_reason: if wake != TerminalWakeResult::Stale {
-                                    ToolLifecycleWakeReason::Completed
-                                } else {
-                                    ToolLifecycleWakeReason::Retry
-                                },
-                                sequence: 0,
-                            },
-                            &mut active_without_pending_passes,
-                            "sampling gate fenced",
-                        )
-                        .await;
-                        return if wake == TerminalWakeResult::PersistenceFailed {
-                            Err(CodexErr::Fatal(
-                                "interrupted request_user_input output was not durably persisted"
-                                    .to_string(),
-                            ))
-                        } else {
-                            Err(CodexErr::TurnAborted)
-                        };
-                    }
-                };
-                drop(sampling_waiter);
-                let wait_finished_at_ms = turn_timing_state.monotonic_offset_ms();
-                record_sampling_timer_reconciliation(
-                    &turn_timing_state,
-                    ToolLifecycleTimerWait {
-                        wait_kind: "sampling_gate_acquisition".to_string(),
-                        requested_timeout_ms: None,
-                        effective_timeout_ms: Some(
-                            wait_finished_at_ms.saturating_sub(wait_started_at_ms),
-                        ),
-                        deadline_at_ms: None,
-                        wake_reason: ToolLifecycleWakeReason::Completed,
-                        sequence: 0,
-                    },
-                    &mut active_without_pending_passes,
-                    "sampling gate acquired",
-                )
-                .await;
-                let manifest = pending_tool_manifest
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                // Checkpointing, ordered persistence, and the rollout flush run on
-                // the critical path before every provider dispatch. Attribute them to
-                // the persistence phase rather than leaving them inside transport
-                // readiness, where they were indistinguishable from connection setup.
-                let persistence_guard =
-                    turn_timing_state.begin_local_phase(TurnLocalPhase::Persistence);
-                let mut timing_checkpoint = turn_timing_state.sampling_checkpoint();
-                timing_checkpoint.runtime_identity = runtime_identity;
-                timing_checkpoint.harness_build = harness_build;
-                let (bound_context, unresolved_context) = sess
-                    .bind_context_baseline_candidate(
-                        &identity.sampling_request_id,
-                        &identity.physical_attempt_id,
-                    )
-                    .await;
-                persist_sampling_prefix_before_dispatch(
-                    sess.as_ref(),
-                    manifest,
-                    SamplingBoundaryItem {
-                        sampling_request_id: identity.sampling_request_id.clone(),
-                        physical_attempt_id: identity.physical_attempt_id.clone(),
-                        turn_id: Some(turn_id),
-                        unresolved_context,
-                        timing_checkpoint: Some(timing_checkpoint),
-                    },
-                )
-                .await?;
-                // Preserve the accepted sampling prefix before another provider
-                // attempt, without joining tools still running in yielded cells.
-                // Their all-commits barrier belongs to terminalization; requiring
-                // quiescence here can starve sampling while background tools poll.
-                sess.flush_rollout().await?;
-                drop(persistence_guard);
-                if turn_context.session_source.is_non_root_agent() {
-                    // Recheck each physical attempt after transport preparation,
-                    // sampling admission and persistence waits, not before the gate.
-                    let environments = sess.services.turn_environments.snapshot().await;
-                    let environment = crate::tools::handlers::wait_for_tool_environment(
-                        &environments,
-                        &cancellation_token,
-                    )
-                    .await
-                    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?
-                    .ok_or_else(|| {
-                        CodexErr::InvalidRequest(
-                            "worker generation requires its selected workspace".into(),
-                        )
-                    })?;
-                    crate::client::validate_request_effort_for_model(
-                        &turn_context.model_info,
-                        request_effort.as_ref(),
-                    )
-                    .map_err(CodexErr::InvalidRequest)?;
-                    crate::tools::handlers::backend_capabilities::effective_snapshot(
-                        &environment,
-                        environment.cwd(),
-                        codex_file_system::FileSystemSandboxContext::default(),
-                        crate::tools::handlers::backend_capabilities::turn_configuration(&turn_context)
-                            .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?,
-                        codex_exec_server::CapabilityQuery::default(),
-                        true,
-                        &cancellation_token,
-                    )
-                    .await
-                    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
-                }
-                if bound_context {
-                    bound_context_attempts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert((
-                            identity.sampling_request_id.clone(),
-                            identity.physical_attempt_id.clone(),
-                        ));
-                }
-                turn_timing_state
-                    .record_next_sample_block_reason_async(NextSampleBlockReason::ReadyToSample).await;
-                // Preparation can await persistence and environment readiness
-                // while terminalization independently claims this turn.
-                if cancellation_token.is_cancelled()
-                    || !matches!(terminal.sampling_admission(), SamplingAdmission::Allowed(()))
-                {
-                    return Err(CodexErr::TurnAborted);
-                }
-                Ok(Some(admission))
-            })
-        });
+        let (attempt_prepared, bound_context_attempts) = sampling_admission::prepare_callback(
+            Arc::clone(&sess),
+            Arc::clone(&turn_context),
+            request_effort.clone(),
+            cancellation_token.clone(),
+            terminal,
+            &pending_tool_manifest,
+        )
+        .await;
         // In-memory history already contains the accepted ordered mutations.
         // Surface writer failures here; terminalization owns the durability barrier.
         sess.check_tool_history_persistence()?;

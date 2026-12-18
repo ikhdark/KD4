@@ -14,33 +14,18 @@ pub use producer_selection::select_producer_snapshot;
 pub use thread_reclaim::spawn_unresumable_thread_artifact_reclaim;
 pub mod recovery;
 pub mod source;
-#[path = "raw_output_artifact_task.rs"]
 pub mod capture;
-
-#[path = "artifact_comparison.rs"]
 pub mod comparison;
-
-#[path = "line_mapping.rs"]
 pub mod line_mapping;
-
-#[path = "structured_extraction.rs"]
 pub mod structured;
 pub mod structured_query;
-
-#[path = "retention_pressure.rs"]
 pub mod pressure;
 
 #[cfg(windows)]
-#[path = "artifact_snapshot_cache.rs"]
 mod immutable_snapshot_cache;
 
 mod artifact_family;
-mod canonical_attach;
-mod canonical_commit;
-mod canonical_create;
-mod canonical_metadata;
-mod canonical_retention;
-mod canonical_staging;
+mod canonical;
 mod durable_receipts;
 mod history_protection;
 mod history_remint;
@@ -49,27 +34,16 @@ mod logical_transaction;
 mod raw_output;
 mod raw_write;
 mod retention;
-mod retention_eviction;
-mod retention_index;
-mod retention_listing;
-mod retention_locks;
-mod retention_refresh;
 mod rollout_durability;
-mod selector_contract;
-mod selector_exact;
-mod selector_pricing;
-mod selector_ranges;
-mod selector_search;
-mod snapshot_authentication;
-mod snapshot_read;
-mod snapshot_selection;
+mod selector;
+mod snapshot;
 
-pub use canonical_attach::attach_canonical_output_artifact;
-pub use canonical_create::{
+pub use canonical::attach::attach_canonical_output_artifact;
+pub use canonical::create::{
     create_canonical_output_artifact, create_canonical_output_artifact_with_id,
     create_source_snapshot_artifact_with_completion, create_tool_history_output_artifact,
 };
-pub use canonical_retention::{PendingCanonicalRetention, reserve_canonical_retention};
+pub use canonical::retention::{PendingCanonicalRetention, reserve_canonical_retention};
 pub use durable_receipts::{
     DurableReceiptLoadError, create_durable_receipt_artifact, create_durable_recovery_artifact,
     load_durable_receipt, load_durable_receipt_checked,
@@ -88,18 +62,18 @@ pub use rollout_durability::{
     acquire_artifact_residency, artifact_residency_file, retain_external_rollout_ownership,
     sync_tool_output_artifacts,
 };
-pub use selector_contract::{
+pub use selector::{
     ByteSubdivisionPlan, ReadToolOutputResult, ToolOutputSelector, ToolOutputSelectorResult,
     ToolOutputSelectorStatus,
 };
-pub use selector_ranges::{normalize_byte_ranges_with_fit, normalize_line_ranges};
-pub use snapshot_read::{
+pub use selector::ranges::{normalize_byte_ranges_with_fit, normalize_line_ranges};
+pub use snapshot::{
     RetainedCommandOutputPage, audit_tool_output_reference, find_other_thread_artifact_owner,
     load_tool_output_snapshot, load_tool_output_snapshot_cancellable,
     read_complete_canonical_snapshot, read_retained_command_output_page,
     read_tool_output_selectors_with_ceiling_and_reuse,
 };
-pub use snapshot_selection::bounded_page_selectors;
+pub use snapshot::selection::bounded_page_selectors;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -123,34 +97,34 @@ use tokio_util::sync::CancellationToken;
 use crate::exact_reuse::ExactResultCache;
 use crate::exact_reuse::ExactReuseKey;
 use artifact_family::logical_artifact_stem;
-use canonical_metadata::canonical_line_starts;
+use canonical::metadata::canonical_line_starts;
 pub(crate) use history_protection::protect_active_tool_history_artifacts;
 use json_pointers::ValidatedJsonPointers;
-pub(crate) use retention_index::{RetentionModeKind, max_retained_artifacts_per_thread};
-use retention_index::{
+pub(crate) use retention::index::{RetentionModeKind, max_retained_artifacts_per_thread};
+use retention::index::{
     RetentionRootState, normalized_retention_path, transition_current_root_to_dirty,
 };
-use retention_locks::{
+use retention::locks::{
     record_retention_sweep_permit_failure, retention_process_admission,
     retention_sweep_permit_blocking_with_deadline,
 };
 use rollout_durability::{defer_artifact_sync, retire_pending_artifact_sync};
-use selector_exact::{
+use selector::exact::{
     exact_script_fragment_price, exact_selector_result, oversized_json_selection,
-    successful_exact_selector_result, too_large_result,
+    too_large_result,
 };
-use selector_pricing::{
+use selector::pricing::{
     SelectorPartCost, SelectorResponseCost, largest_fitting_byte_prefix,
     response_fits_recovery_token_ceiling, successful_byte_selector_result,
 };
-use selector_ranges::{invalid_selector_result, normalize_tool_output_selectors_with_fit};
-use selector_search::{
+use selector::ranges::{invalid_selector_result, normalize_tool_output_selectors_with_fit};
+use selector::search::{
     CommandSearchSnapshot, SearchBudget, mark_missing_search_context, search_argument_error,
     search_logical_artifact,
 };
-use snapshot_authentication::SnapshotReadLimit;
-use snapshot_read::load_tool_output_snapshot_with_limit;
-use snapshot_selection::{recovery_source_charge, select_tool_output_snapshot};
+use snapshot::authentication::SnapshotReadLimit;
+use snapshot::load_tool_output_snapshot_with_limit;
+use snapshot::selection::{recovery_source_charge, select_tool_output_snapshot};
 
 const ARTIFACT_EXPIRED_MESSAGE: &str = "artifact handle could not be resolved in this thread. This does not establish execution, failure or absence of effects. Use available output or reconcile state with the owner; do not replay the producer for recovery.";
 // A command's output writer holds its artifact until the process exits; a
@@ -235,93 +209,6 @@ const LOGICAL_ARTIFACT_METADATA_VERSION: u8 = 1;
 
 
 const LOGICAL_ARTIFACT_TRANSACTION_EXTENSION: &str = "transaction";
-/// The extra lookbehind byte distinguishes a clipped first line from a line
-/// boundary without scanning the prefix. Neither it nor the prefix is delivered.
-pub(crate) fn tail_window_limit(
-    selector: &ToolOutputSelector,
-    source_budget: usize,
-) -> Result<usize, &'static str> {
-    let ToolOutputSelector::Tail { lines, max_bytes } = selector else {
-        return Err("expected a tail selector");
-    };
-    if !(1..=ARTIFACT_TAIL_MAX_LINES).contains(lines)
-        || !(1..=ARTIFACT_TAIL_MAX_BYTES).contains(max_bytes)
-    {
-        return Err("tail requires 1..2000 lines and 1..1048576 max_bytes");
-    }
-    Ok((*max_bytes).min(source_budget).saturating_add(1))
-}
-
-/// Select at most N LF-delimited lines from a bounded EOF window. A final LF
-/// terminates its line, not an extra empty line; nonempty unterminated EOF counts
-/// as one line. A byte cap may return a partial first line, including split UTF-8.
-pub(crate) fn tail_selector_result(
-    selector: ToolOutputSelector,
-    window: &[u8],
-    source_end: u64,
-    source_budget: usize,
-) -> ToolOutputSelectorResult {
-    let limit = match tail_window_limit(&selector, source_budget) {
-        Ok(limit) => limit,
-        Err(message) => return invalid_selector_result(selector, message),
-    };
-    let ToolOutputSelector::Tail { lines, .. } = &selector else {
-        unreachable!("validated tail selector");
-    };
-    if source_budget == 0 {
-        return ToolOutputSelectorResult::state(selector, ToolOutputSelectorStatus::AggregateOmitted);
-    }
-    let window_start = source_end.saturating_sub(window.len() as u64);
-    let mut start = window.len().saturating_sub(limit - 1);
-    let mut boundaries = 0;
-    for index in (start..window.len()).rev() {
-        if window[index] == b'\n' && index + 1 != window.len() {
-            boundaries += 1;
-            if boundaries == *lines {
-                start = index + 1;
-                break;
-            }
-        }
-    }
-    let bytes = &window[start..];
-    let source_start = window_start + start as u64;
-    let first_line_partial = source_start > 0
-        && start.checked_sub(1).and_then(|index| window.get(index)) != Some(&b'\n');
-    let last_line_unterminated = bytes.last().is_some_and(|byte| *byte != b'\n');
-    let lines_returned = bytes.iter().filter(|byte| **byte == b'\n').count()
-        + usize::from(last_line_unterminated);
-    let children = (source_start > 0).then_some(ToolOutputSelector::Bytes {
-        start: 0,
-        end: source_start,
-    }).into_iter().collect();
-    let value = serde_json::json!({
-        "lines_returned": lines_returned,
-        "first_line_partial": first_line_partial,
-        "last_line_unterminated": last_line_unterminated,
-        "requested_lines_complete": !first_line_partial && (lines_returned == *lines || source_start == 0),
-        "window_bytes": window.len(),
-    });
-    let mut result = successful_exact_selector_result(
-        selector, CanonicalByteRange::new(source_start, source_end), children, bytes,
-    );
-    result.value = Some(value);
-    result
-}
-
-fn snapshot_tail_result(
-    selector: &ToolOutputSelector,
-    snapshot: &[u8],
-    source_budget: usize,
-) -> ToolOutputSelectorResult {
-    match tail_window_limit(selector, source_budget) {
-        Ok(limit) => tail_selector_result(
-            selector.clone(), &snapshot[snapshot.len().saturating_sub(limit)..],
-            snapshot.len() as u64, source_budget,
-        ),
-        Err(message) => invalid_selector_result(selector.clone(), message),
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct LogicalArtifactSegment {
     index: u32,
@@ -544,7 +431,6 @@ impl RawJsonPointerIndex {
     }
 }
 
-#[path = "command_output_artifact_json.rs"]
 mod selective_json;
 
 const RECOVERY_SELECTION_CANCELLED: &str = "artifact recovery cancelled before selection completed";
