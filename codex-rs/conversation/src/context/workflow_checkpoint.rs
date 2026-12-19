@@ -121,18 +121,41 @@ impl WorkflowCheckpoint {
             text: text.trim().to_string(),
         };
         let full = checkpoint.render();
-        let retained = items.iter().rev().any(|item| {
-            matches!(item, ResponseItem::Message { role, content, .. }
-                if role == "developer" && content.iter().any(|part|
-                    matches!(part, ContentItem::InputText { text } if text == &full)))
-        });
-        if retained {
-            Self {
-                text: RETAINED_REMINDER.to_string(),
-            }
+        let reminder = Self { text: RETAINED_REMINDER.to_string() };
+        let compact = reminder.render();
+        // A reminder refers to the most recent full checkpoint. An older
+        // match behind a different policy/activity snapshot is not enough.
+        let retained = items.iter().rev().filter_map(Self::checkpoint_text)
+            .find(|text| *text != compact);
+        if retained == Some(full.as_str()) {
+            reminder
         } else {
             checkpoint
         }
+    }
+
+    fn checkpoint_text(item: &ResponseItem) -> Option<&str> {
+        let ResponseItem::Message { role, content, .. } = item else { return None };
+        if role != "developer" {
+            return None;
+        }
+        let (start, end) = Self::type_markers();
+        content.iter().rev().find_map(|part| match part {
+            ContentItem::InputText { text } if text.starts_with(start) && text.ends_with(end) => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    /// Keep the first reminder per user turn and after a changed checkpoint.
+    /// Inspect retained history so compaction or rollback can re-arm delivery.
+    pub fn is_repeated_reminder(&self, items: &[ResponseItem]) -> bool {
+        self.text == RETAINED_REMINDER
+            && items.iter().rev()
+                .take_while(|item| !codex_context_fragments::is_user_turn_boundary(item))
+                .find_map(Self::checkpoint_text)
+                .is_some_and(|text| text == self.render())
     }
 }
 

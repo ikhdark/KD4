@@ -54,6 +54,7 @@ struct TurnTimingMeasurementEvidenceV1Schema {
     causal_identity: Option<TurnTimingEvidenceIdentitySchema>,
     requests: Option<TurnTimingEvidenceInventorySchema<TurnTimingEvidenceRequestSchema>>,
     outputs: Option<TurnTimingEvidenceInventorySchema<BTreeMap<String, serde_json::Value>>>,
+    budget_decisions: Option<TurnTimingEvidenceInventorySchema<BTreeMap<String, serde_json::Value>>>,
     tool_timing_overflow: Option<BTreeMap<String, serde_json::Value>>,
     process_wait_attribution: Option<BTreeMap<String, serde_json::Value>>,
 }

@@ -26,7 +26,7 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL: usize = 10_000;
 /// still lowers the effective ceiling.
 pub const MAX_OUTPUT_TOKENS_PER_EXEC_CALL: usize = 40_000;
 /// Fallback nested display budget when no owning cell budget is available.
-/// Runtime dispatch scales this reserve with the cell's remaining budget.
+/// Runtime dispatch scales this reserve with the owning cell's budget, not its buffered bytes.
 pub const MAX_NESTED_COMMAND_OUTPUT_TOKENS: usize = DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL * 4 / 5;
 /// Hard deadline applied to a single nested tool call when the host supplies no
 /// per-cell default. A host-supplied default must still leave room for the
@@ -142,7 +142,7 @@ pub struct CodeModeNestedToolCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub causal_predecessors: Option<Vec<String>>,
     /// Encoded output already buffered in the cell at dispatch. Nested display
-    /// projection uses this estimate; unprinted tool results are not charged.
+    /// projection is independent of this observation; final packet fitting charges printed output.
     #[serde(default)]
     pub buffered_output_bytes: usize,
     pub tool_name: ToolName,

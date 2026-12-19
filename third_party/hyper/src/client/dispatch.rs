@@ -37,6 +37,8 @@ pub(crate) fn channel<T, U>() -> (Sender<T, U>, Receiver<T, U>) {
     let tx = Sender { giver, inner: tx };
     let rx = Receiver {
         inner: rx,
+        #[cfg(feature = "http2")]
+        waiting: std::collections::VecDeque::new(),
         taker,
         wanting: true,
     };
@@ -157,13 +159,42 @@ impl<T, U> Clone for UnboundedSender<T, U> {
 
 pub(crate) struct Receiver<T, U> {
     inner: mpsc::UnboundedReceiver<Envelope<T, U>>,
+    #[cfg(feature = "http2")]
+    waiting: std::collections::VecDeque<Envelope<T, U>>,
     taker: want::Taker,
     // Tracks whether readiness (`want`) has already been granted for the next request
     wanting: bool,
 }
 
+// Queue elements are never projected as pinned. In particular enabling
+// HTTP/2 must not impose an Unpin bound on HTTP/1 request bodies.
+impl<T, U> Unpin for Receiver<T, U> {}
+
 impl<T, U> Receiver<T, U> {
+    #[cfg(feature = "http2")]
+    pub(crate) fn watch_cancellations(&mut self, cx: &mut Context<'_>) {
+        // A zero stream limit can last indefinitely. Observe cancellation
+        // even behind the parked stream, without opening any new streams.
+        for index in 0..64 {
+            match self.inner.poll_recv(cx) {
+                Poll::Ready(Some(env)) => self.waiting.push_back(env),
+                _ => break,
+            }
+            if index == 63 {
+                cx.waker().wake_by_ref();
+            }
+        }
+        self.waiting.retain_mut(|env| {
+            let (_, cb) = env.0.as_mut().expect("envelope not dropped");
+            cb.poll_canceled(cx).is_pending()
+        });
+    }
+
     pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(T, Callback<T, U>)>> {
+        #[cfg(feature = "http2")]
+        if let Some(mut env) = self.waiting.pop_front() {
+            return Poll::Ready(Some(env.0.take().expect("envelope not dropped")));
+        }
         if !self.wanting {
             self.taker.want();
             self.wanting = true;
@@ -187,6 +218,15 @@ impl<T, U> Receiver<T, U> {
 
     pub(crate) fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.close();
+        #[cfg(feature = "http2")]
+        if !self.waiting.is_empty() {
+            let count = self.waiting.len().min(64);
+            drop(self.waiting.drain(..count));
+            if !self.waiting.is_empty() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
         // A send that started before close may still be publishing its envelope.
         // Keep the receiver alive until all such envelopes have been canceled.
         while futures_core::ready!(self.inner.poll_recv(cx)).is_some() {}
@@ -325,6 +365,24 @@ impl<T> TrySendError<T> {
     }
 }
 
+// A successful channel send is not delivery: the request future can
+// still be dropped with the response waiting unclaimed in the channel.
+#[cfg(feature = "http2")]
+pub(crate) struct PendingResponse {
+    response: Response<Incoming>,
+    delivered: Option<futures_channel::oneshot::Sender<()>>,
+}
+
+#[cfg(feature = "http2")]
+impl PendingResponse {
+    pub(crate) fn claim(self) -> Response<Incoming> {
+        if let Some(delivered) = self.delivered {
+            let _ = delivered.send(());
+        }
+        self.response
+    }
+}
+
 #[cfg(feature = "http2")]
 pin_project! {
     pub struct SendWhen<B, E>
@@ -335,7 +393,8 @@ pin_project! {
         #[pin]
         pub(crate) when: ResponseFutMap<B, E>,
         #[pin]
-        pub(crate) call_back: Option<Callback<Request<B>, Response<Incoming>>>,
+        pub(crate) call_back: Option<Callback<Request<B>, PendingResponse>>,
+        pub(crate) delivered: Option<futures_channel::oneshot::Sender<()>>,
     }
 }
 
@@ -354,7 +413,10 @@ where
 
         match Pin::new(&mut this.when).poll(cx) {
             Poll::Ready(Ok(res)) => {
-                call_back.send(Ok(res));
+                call_back.send(Ok(PendingResponse {
+                    response: res,
+                    delivered: this.delivered.take(),
+                }));
                 Poll::Ready(())
             }
             Poll::Pending => {
@@ -370,7 +432,7 @@ where
                 trace!("send_when canceled");
                 // Tell pipe_task to reset the h2 stream so that
                 // RST_STREAM is sent and flow-control capacity freed.
-                this.when.as_mut().cancel();
+                drop(this.delivered.take());
                 Poll::Ready(())
             }
             Poll::Ready(Err((error, message))) => {

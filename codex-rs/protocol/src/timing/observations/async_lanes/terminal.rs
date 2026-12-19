@@ -359,6 +359,10 @@ impl TerminalSpan {
 }
 
 impl DurableRolloutSpan {
+    pub fn fail(mut self) {
+        self.0.close(TerminalEnd::OwnerOutcome("error"));
+    }
+
     pub fn finish(
         mut self,
         materialized: bool,

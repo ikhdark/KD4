@@ -9,6 +9,7 @@ use codex_tools::ToolPayload;
 use serde_json::Value;
 
 use super::SamplingRequestSignalCollector;
+use super::SamplingRequestSignalState;
 use super::SamplingToolCallRegistration;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
@@ -20,6 +21,32 @@ use super::action_identity::is_wait_tool;
 use super::action_identity::structured_action_identity_from_canonical;
 use super::action_identity::tool_name_matches;
 use super::tool_outcomes::response_evidence_identity;
+
+impl SamplingRequestSignalState {
+    pub(super) fn register_wait_action(
+        &mut self,
+        ordinal: u64,
+        tool_name: &ToolName,
+        arguments: &Value,
+    ) {
+        let interact = tool_name_matches(tool_name, "write_stdin");
+        let group_wait = tool_name_matches(tool_name, "wait_processes");
+        if interact || group_wait {
+            self.process_monitor_ordinals.insert(ordinal);
+        }
+        // Sending EOF and terminating a process both require empty chars,
+        // but neither is a passive wait. A group wait is observation only:
+        // it never supplies the command collection proof used by validation.
+        let passive_interaction = interact
+            && arguments.is_object()
+            && arguments.get("chars").is_none_or(|chars| chars == "")
+            && arguments["terminate"] != true
+            && arguments["close_stdin"] != true;
+        if is_wait_tool(tool_name) || group_wait || passive_interaction {
+            self.wait_call_count = self.wait_call_count.saturating_add(1);
+        }
+    }
+}
 
 impl SamplingRequestSignalCollector {
     pub(crate) fn register_deterministic_tool_call_with_reuse(
@@ -33,13 +60,6 @@ impl SamplingRequestSignalCollector {
         let live_process_poll = tool_name_matches(tool_name, "write_stdin");
         let direct_code_mode_exec = crate::tools::code_mode::is_exec_tool_name(tool_name);
         let canonical = canonical_tool_action(payload);
-        let wait = is_wait_tool(tool_name)
-            || (live_process_poll
-                && canonical
-                    .value
-                    .get("chars")
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty));
         let action_identity = deterministic_action_identity(tool_name, &canonical);
         let structured_action =
             structured_action_identity_from_canonical(tool_name, payload, &canonical);
@@ -94,14 +114,10 @@ impl SamplingRequestSignalCollector {
         state.registered_count = state.registered_count.saturating_add(1);
         state.register_call_ordinal(current_call_id, ordinal);
 
-        if wait {
-            state.wait_call_count = state.wait_call_count.saturating_add(1);
-        }
-        if live_process_poll {
-            state.process_monitor_ordinals.insert(ordinal);
-        }
+        state.register_wait_action(ordinal, tool_name, &canonical.value);
         if semantics.coordination && tool_name_matches(tool_name, "wait_agent") {
             state.dependency_wait_ordinals.insert(ordinal);
+            state.wait_call_count = state.wait_call_count.saturating_add(1);
         }
         if direct_code_mode_exec {
             state.direct_code_mode_exec_count = state.direct_code_mode_exec_count.saturating_add(1);

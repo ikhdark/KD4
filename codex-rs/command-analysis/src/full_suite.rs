@@ -164,6 +164,14 @@ pub struct FullSuitePermit {
     budget: Arc<FullSuiteBudget>,
     owner: String,
     generation: Arc<()>,
+    interruption_retry: bool,
+}
+
+impl FullSuitePermit {
+    /// Policy admission only. This is not evidence that a process started.
+    pub fn interruption_retry(&self) -> bool {
+        self.interruption_retry
+    }
 }
 
 const DUPLICATE_CALL: &str = "Full-suite launch blocked: this tool call already reserved or crossed the possible-start boundary; resume its live run instead of launching it twice.";
@@ -391,6 +399,7 @@ impl FullSuiteBudget {
             budget: Arc::clone(self),
             owner,
             generation,
+            interruption_retry: false,
         }))
     }
 
@@ -436,6 +445,7 @@ impl FullSuiteBudget {
                 && previous.compilation_inputs.as_ref().zip(compilation_inputs.as_ref())
                     .is_some_and(|(previous, current)| same_compilation_retry_inputs(previous, current))
         }) && unchanged.next().is_none();
+        let interruption_retry = retry;
         let (source_revision, retry) = if retry {
             // The second admission is distinct in a checkpoint even when the
             // selection and every tracked input are identical. A pending or
@@ -462,7 +472,7 @@ impl FullSuiteBudget {
             }),
             compilation_only, success: None,
         });
-        Ok(FullSuitePermit { budget: Arc::clone(self), owner, generation })
+        Ok(FullSuitePermit { budget: Arc::clone(self), owner, generation, interruption_retry })
     }
 
     /// Called only by the terminal execution owner, never by a status

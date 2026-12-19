@@ -278,6 +278,9 @@ impl State {
             // If the stream is already in a `Closed` state, do nothing,
             // provided that there are no frames still in the send queue.
             Closed(..) if !queued => {}
+            // A queued local reset is not evidence that the peer refused
+            // this request before processing it. Preserve the first error.
+            Closed(Cause::Error(_) | Cause::ErrorAfterEndStream(_)) => {}
             // A notionally `Closed` stream may still have queued frames in
             // the following cases:
             //
@@ -363,7 +366,14 @@ impl State {
 
     /// Set the stream state to reset locally.
     pub fn set_reset(&mut self, stream_id: StreamId, reason: Reason, initiator: Initiator) {
-        self.inner = Closed(Cause::Error(Error::Reset(stream_id, reason, initiator)));
+        let error = Error::Reset(stream_id, reason, initiator);
+        // Canceling an upload must not invalidate a completed response.
+        // Library errors can instead signal malformed END_STREAM frames.
+        self.inner = if initiator == Initiator::User {
+            self.closed_with_error(error)
+        } else {
+            Closed(Cause::Error(error))
+        };
     }
 
     /// Set the stream state to a scheduled reset.

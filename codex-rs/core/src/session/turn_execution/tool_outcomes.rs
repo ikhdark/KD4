@@ -69,6 +69,14 @@ impl SamplingToolOutcome {
                 .is_some_and(|signal| signal["command_log_capture_incomplete"] == true),
             process_observation_progress: signal
                 .is_some_and(|signal| signal["process_observation_progress"] == true),
+            settled_process_wait: signal
+                .and_then(|signal| signal.get("settled_process_wait"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|row| matches!(row["status"].as_str(), Some("exited" | "failed" | "unavailable")))
+                .filter_map(serialized_evidence_identity)
+                .collect(),
             validation_mutation_revision: signal
                 .and_then(|signal| signal["validation_mutation_revision"].as_u64()),
             background_process_id: signal
@@ -100,6 +108,16 @@ impl SamplingToolOutcome {
         // as generic failures).
         sampling_outcome.kind = kind;
         sampling_outcome
+    }
+
+    pub(super) fn observation_identity(&self) -> Option<String> {
+        if self.settled_process_wait.is_empty() {
+            self.source_evidence.as_ref().and_then(value_evidence_identity)
+        } else {
+            // The action binds the requested handles. Only actual observations
+            // contribute evidence; neither elapsed time nor pending siblings do.
+            serialized_evidence_identity(&self.settled_process_wait)
+        }
     }
 
     pub(super) fn is_failure_evidence(&self) -> bool {
@@ -167,10 +185,22 @@ pub(super) fn sampling_plan(signal: Option<&Value>) -> Option<UpdatePlanArgs> {
 }
 
 fn sampling_source_evidence(signal: Option<&Value>) -> Option<Value> {
-    signal
-        .and_then(|value| value.get("semantic_evidence"))
-        .filter(|value| !value.is_null())
-        .cloned()
+    let signal = signal?;
+    let evidence = signal.get("semantic_evidence").filter(|value| !value.is_null())?;
+    if let Some(digest) = signal["resume_progress_sha256"].as_str()
+        && evidence["source"] == "read_file"
+        && evidence["scope"]["path"] == crate::session::resume_inventory::LOCATOR
+        && evidence["scope"]["environment"] == "host-context"
+    {
+        // A status observation is not an immutable file extent. Use the same
+        // view identity for progress and repeated-action detection.
+        return Some(serde_json::json!({
+            "source": "resume_state",
+            "scope": evidence["scope"],
+            "identity": digest,
+        }));
+    }
+    Some(evidence.clone())
 }
 
 fn sampling_failure_is_terminal(signal: Option<&Value>) -> bool {

@@ -402,9 +402,10 @@ impl Builder {
         let duration = self
             .timer
             .check(self.h1_header_read_timeout, "header_read_timeout")?;
-        Some(HeaderReadTimeout(
-            self.timer.sleep_until(self.timer.now() + duration),
-        ))
+        Some(HeaderReadTimeout(match self.timer.now().checked_add(duration) {
+            Some(deadline) => self.timer.sleep_until(deadline),
+            None => self.timer.sleep(duration),
+        }))
     }
 
     /// Set whether HTTP/1 connections should try to use vectored writes,

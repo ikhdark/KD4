@@ -152,7 +152,10 @@ impl<'a> SchemaSearchEvidence<'a, '_> {
         if !self.take_node(depth) {
             return;
         }
-        let nested_resource = nested_resource || (depth != 0 && schema.schema_id.is_some());
+        // Legacy Draft 04 id can also reset the resource root. Prefer
+        // bounded fallback over resolving its pointers against the parent.
+        let nested_resource = nested_resource || (depth != 0
+            && (schema.schema_id.is_some() || schema.legacy_schema_id.is_some()));
         if let Some(schema_ref) = &schema.schema_ref {
             if nested_resource {
                 self.unresolved_resource_reference = true;

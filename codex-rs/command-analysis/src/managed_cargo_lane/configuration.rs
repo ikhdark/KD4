@@ -90,6 +90,7 @@ impl ConfigDirectory {
 
 pub(super) fn cargo_home(cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     env_value(env, "CARGO_HOME")
+        .filter(|path| !path.is_empty())
         .map(|path| cwd.join(path))
         .or_else(|| {
             env_value(env, if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -100,9 +101,16 @@ pub(super) fn cargo_home(cwd: &Path, env: &HashMap<String, String>) -> Option<Pa
 pub(super) fn config_directories(cwd: &Path, home: Option<&Path>) -> impl Iterator<Item = PathBuf> {
     let mut ancestors = cwd.ancestors().collect::<Vec<_>>();
     ancestors.reverse();
-    home.map(Path::to_path_buf)
+    // Cargo loads its home last only when no ancestor supplied it.
+    let directories = ancestors.into_iter().map(|path| path.join(".cargo")).collect::<Vec<_>>();
+    home.filter(|home| {
+        let identity = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        !directories.iter().any(|dir| {
+            dir == *home || dir.canonicalize().unwrap_or_else(|_| dir.clone()) == identity
+        })
+    }).map(Path::to_path_buf)
         .into_iter()
-        .chain(ancestors.into_iter().map(|path| path.join(".cargo")))
+        .chain(directories)
 }
 
 #[derive(Default)]
@@ -190,18 +198,27 @@ pub(super) fn read_discovered_config(
     Ok(None)
 }
 
+// Cargo derives config-relative values from the normalized lexical path,
+// not a symlink's destination or an uncollapsed parent component.
+fn config_path(directory: &Path, value: &str) -> Result<PathBuf, String> {
+    codex_utils_absolute_path::AbsolutePathBuf::try_resolve_literal_path_against_base(value, directory)
+        .map(|path| path.to_path_buf())
+        .map_err(|_| rejected("Cannot resolve Cargo configuration path."))
+}
+
 pub(super) fn read_config_override(
     value: &str,
     cwd: &Path,
     budget: &mut ConfigReadBudget,
     walk: &mut ConfigWalk,
 ) -> Result<CargoDirectories, String> {
-    if value.contains('=') {
+    // Cargo checks for a file first, even when its name contains '='.
+    if value.contains('=') && !cwd.join(value).exists() {
         let value = toml::from_str::<toml::Value>(value)
             .map_err(|_| rejected("Cannot parse Cargo --config override."))?;
         config_values(&value, cwd, cwd, budget, walk, &mut Vec::new())
     } else {
-        read_config(&cwd.join(value), budget, walk, &mut Vec::new())
+        read_config(&config_path(cwd, value)?, budget, walk, &mut Vec::new())
     }
 }
 
@@ -335,7 +352,7 @@ fn config_values(
                     .unwrap_or(false);
                 (path, optional)
             };
-            let path = include_dir.join(path);
+            let path = config_path(include_dir, path)?;
             if optional {
                 budget.note_config(&path)?;
                 if !config_exists(&path)? {
@@ -377,6 +394,39 @@ pub(super) fn cargo_manifest(cwd: &Path, explicit: Option<&str>) -> Option<PathB
     })
 }
 
+pub(super) fn workspace_paths<'a>(workspace: &'a toml::Value, key: &str) -> Option<Vec<&'a str>> {
+    match workspace.get(key) {
+        Some(paths) => paths.as_array()?.iter().map(toml::Value::as_str).collect(),
+        None => Some(Vec::new()),
+    }
+}
+
+pub(super) fn workspace_excluded(
+    root: &Path,
+    manifest: &Path,
+    members: &[&str],
+    exclusions: &[&str],
+) -> bool {
+    // Cargo checks literal path prefixes here, not glob patterns. Literal
+    // members take precedence even under an excluded parent.
+    if exclusions.is_empty() {
+        return false;
+    }
+    let normalized = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(manifest);
+    let manifest = normalized.as_ref().map_or(manifest, |path| path.as_path());
+    if manifest.parent() == Some(root) && manifest.ends_with("Cargo.toml") {
+        return false;
+    }
+    let matches = |path: &str| {
+        config_path(root, path).is_ok_and(|prefix| manifest.starts_with(prefix))
+    };
+    exclusions.iter().any(|path| matches(path))
+        && !members.iter().any(|path| {
+            manifest.starts_with(root.join(path))
+                || (!path.contains(['*', '?', '[']) && matches(path))
+        })
+}
+
 pub(super) fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
     cwd: &Path,
     manifest: Option<&Path>,
@@ -409,36 +459,32 @@ pub(super) fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
             let relative = directory
                 .strip_prefix(&parent)
                 .map_err(|_| rejected("Cannot prove Cargo workspace membership."))?;
-            let matches = |key| -> Result<bool, String> {
-                let Some(patterns) = workspace.get(key) else {
-                    return Ok(false);
-                };
-                let patterns = patterns
-                    .as_array()
-                    .ok_or_else(|| rejected("Cargo workspace membership is not an array."))?;
-                for pattern in patterns {
-                    let pattern = pattern
-                        .as_str()
-                        .ok_or_else(|| rejected("Cargo workspace member is not a path."))?;
-                    let pattern = glob::Pattern::new(pattern)
-                        .map_err(|_| rejected("Cannot parse Cargo workspace member pattern."))?;
-                    if pattern.matches_path_with(
-                        relative,
-                        glob::MatchOptions {
-                            require_literal_separator: true,
-                            ..glob::MatchOptions::new()
-                        },
-                    ) {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
+            let paths = |key| {
+                workspace_paths(workspace, key)
+                    .ok_or_else(|| rejected("Cargo workspace membership is not a path array."))
             };
-            if matches("exclude")? {
+            let members = paths("members")?;
+            if workspace_excluded(&parent, &directory.join("Cargo.toml"), &members, &paths("exclude")?) {
                 return Ok(directory);
             }
-            if matches("members")? {
-                return Ok(parent);
+            for member in members {
+                if !member.contains(['*', '?', '[']) {
+                    if config_path(&parent, member)? == directory {
+                        return Ok(parent);
+                    }
+                    continue;
+                }
+                let pattern = glob::Pattern::new(member)
+                    .map_err(|_| rejected("Cannot parse Cargo workspace member pattern."))?;
+                if pattern.matches_path_with(
+                    relative,
+                    glob::MatchOptions {
+                        require_literal_separator: true,
+                        ..glob::MatchOptions::new()
+                    },
+                ) {
+                    return Ok(parent);
+                }
             }
             // Cargo can infer members through path dependencies. Without the
             // dependency graph, an unmatched nested package is not proof that

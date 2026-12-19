@@ -235,7 +235,11 @@ impl TurnCompletionAssessment {
         );
         Self::append_observations(
             &mut result,
-            "pending checks (terminal result not observed)",
+            if pending_checks.len() == 4 {
+                "pending check sample (terminal result not observed; older totals unknown)"
+            } else {
+                "pending checks (terminal result not observed)"
+            },
             pending_checks,
             &[],
         );

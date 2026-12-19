@@ -1,6 +1,34 @@
 //! Record gate decisions and settle the affected attempt and workspace actor.
 use super::*;
 
+pub(super) fn requires_main(gate: &AgentGate) -> bool {
+    matches!(gate.kind, GateKind::Review | GateKind::Verification)
+        && matches!(
+            gate.status,
+            GateStatus::Failed | GateStatus::ChangesRequested | GateStatus::Violated
+        )
+}
+
+/// Also fences stored completed attempts from before violated review and
+/// verification verdicts triggered the same transition as other rejections.
+pub(super) async fn has_negative_verdict_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    attempt_id: AttemptId,
+) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM gate_verdicts
+         WHERE attempt_id = ? AND kind IN (?, ?) AND status IN (?, ?, ?))",
+    )
+    .bind(attempt_id.to_string())
+    .bind(encode(&GateKind::Review)?)
+    .bind(encode(&GateKind::Verification)?)
+    .bind(encode(&GateStatus::Failed)?)
+    .bind(encode(&GateStatus::ChangesRequested)?)
+    .bind(encode(&GateStatus::Violated)?)
+    .fetch_one(&mut **transaction)
+    .await?)
+}
+
 impl LocalAgentTaskStore {
     async fn set_agent_gate_impl(
         &self,
@@ -78,14 +106,7 @@ impl LocalAgentTaskStore {
         if gate.status.is_sealed() {
             record_gate_verdict_tx(&mut transaction, attempt.attempt_id, &gate).await?;
         }
-        if attempt.state == AttemptState::Completed
-            && (matches!(
-                (kind, status),
-                (GateKind::Review, GateStatus::Failed)
-                    | (GateKind::Verification, GateStatus::Failed | GateStatus::ChangesRequested)
-            ) || kind == GateKind::Review
-                && status == GateStatus::ChangesRequested)
-        {
+        if attempt.state == AttemptState::Completed && requires_main(&gate) {
             transition_attempt_to_needs_main_tx(&mut transaction, &attempt).await?;
             append_observation_tx(
                 &mut transaction,

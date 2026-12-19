@@ -363,8 +363,6 @@ export type { ReasoningTextDeltaNotification } from "./ReasoningTextDeltaNotific
 export type { RemoteControlClient } from "./RemoteControlClient";
 export type { RemoteControlClientsListOrder } from "./RemoteControlClientsListOrder";
 export type { RemoteControlConnectionStatus } from "./RemoteControlConnectionStatus";
-export type { RemoteControlDisableParams } from "./RemoteControlDisableParams";
-export type { RemoteControlEnableParams } from "./RemoteControlEnableParams";
 export type { RemoteControlStatusChangedNotification } from "./RemoteControlStatusChangedNotification";
 export type { RemoteMarketplaceLoadErrorInfo } from "./RemoteMarketplaceLoadErrorInfo";
 export type { RequestPermissionProfile } from "./RequestPermissionProfile";

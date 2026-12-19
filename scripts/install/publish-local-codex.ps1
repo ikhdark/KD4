@@ -331,26 +331,36 @@ function Resolve-PublishCargoConfigTarget {
     if ($distinct.Count -eq 1) { return $distinct[0] }
 }
 
+function Get-LocalPublishToolFileIdentity {
+    param([string]$Command)
+
+    # Bind the executable selected from the build working directory, without
+    # invoking arbitrary wrappers or assuming a custom linker accepts --version.
+    $tool = Get-Command $Command -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $tool) { return [ordered]@{ status = "not resolved" } }
+    return [ordered]@{ path = $tool.Path; sha256 = Get-FileSha256 -Path $tool.Path }
+}
+
 function Get-LocalPublishBuildRecipeFingerprint {
     param([string]$RepoRoot)
 
     $codexRs = Join-Path $RepoRoot "codex-rs"
     $identity = [ordered]@{
-        schemaVersion = 6
+        schemaVersion = 7
         command = "cargo build -p codex-cli -p codex-code-mode-host --profile <profile>"
         searchCommand = "cargo build --locked --manifest-path third_party/ripgrep/Cargo.toml --bin rg --release"
         noSccache = [bool]$NoSccache
         cargo = $null
         rustc = $null
-        linker = $null
+        linker = [ordered]@{}
+        wrappers = [ordered]@{}
         environment = [ordered]@{}
         cargoConfig = [ordered]@{}
         nativeArchive = $null
         pgo = Get-LocalPublishPgoConfiguration -RepoRoot $RepoRoot -Profile $Profile `
             -GenerateDirectory $PgoGenerateDirectory -ProfileData $PgoProfileData
     }
-    # The linker is the lld-link publish injects; its version, not just its
-    # path, is identity because scoop's `current` junction keeps the path stable.
+    # Resolve the publisher's fallback from the same location as the build.
     $linkerPath = Get-CodexRustLldLinkPath
     # Probe from codex-rs so rustup resolves the toolchain (rust-toolchain.toml
     # and directory overrides) the publish build uses. Hash stdout only: rustup
@@ -361,8 +371,7 @@ function Get-LocalPublishBuildRecipeFingerprint {
     try {
         foreach ($tool in @(
                 [pscustomobject]@{ Name = "cargo"; Command = "cargo"; Arguments = @("--version", "--verbose") },
-                [pscustomobject]@{ Name = "rustc"; Command = (Get-LocalPublishCompilerPath); Arguments = @("-Vv") },
-                [pscustomobject]@{ Name = "linker"; Command = $linkerPath; Arguments = @("--version") }
+                [pscustomobject]@{ Name = "rustc"; Command = (Get-LocalPublishCompilerPath); Arguments = @("-Vv") }
             )) {
             $commandPath = if ($tool.Name -eq "cargo") {
                 Get-CodexRustCargoPath
@@ -373,12 +382,6 @@ function Get-LocalPublishBuildRecipeFingerprint {
                 if ($null -ne $application) { $application.Path }
             }
             if (-not $commandPath) {
-                # The shared build owner leaves Cargo/MSVC's default linker
-                # alone when no lld-link override is installed.
-                if ($tool.Name -eq "linker" -and -not $tool.Command) {
-                    $identity.linker = @{ status = "no publisher linker override" }
-                    continue
-                }
                 throw "Could not resolve local publish tool: $($tool.Name)"
             }
             $probe = Invoke-CodexPublishProbe -Executable $commandPath -Arguments $tool.Arguments
@@ -389,7 +392,26 @@ function Get-LocalPublishBuildRecipeFingerprint {
                 path = [IO.Path]::GetFullPath($commandPath)
                 versionSha256 = Get-TextSha256 -Value (($probe.Stdout -creplace '\r\n',"`n").Trim())
             }
-            if ($tool.Name -eq "rustc") {
+            if ($tool.Name -eq "cargo") {
+                # All overlays report the same pinned upstream version. The
+                # launcher alone does not identify the Cargo that did the work.
+                $identity.cargo.sha256 = Get-CachedLocalPublishFileSha256 -Path $commandPath -ForceRefresh
+                if (-not (Test-Sha256Text $identity.cargo.sha256)) {
+                    throw "Could not bind local publish Cargo bytes: $commandPath"
+                }
+                $bin = [IO.Path]::GetDirectoryName($identity.cargo.path)
+                $payload = [IO.Path]::Combine($bin, "cargo-real.exe")
+                $locator = [IO.Path]::Combine($bin, "rustup-path.txt")
+                if ([IO.File]::Exists($payload) -or [IO.File]::Exists($locator)) {
+                    $identity.cargo.payloadSha256 = Get-CachedLocalPublishFileSha256 -Path $payload -ForceRefresh
+                    $identity.cargo.locatorSha256 = Get-CachedLocalPublishFileSha256 -Path $locator -ForceRefresh
+                    if (-not (Test-Sha256Text $identity.cargo.payloadSha256) -or
+                        -not (Test-Sha256Text $identity.cargo.locatorSha256)) {
+                        throw "Could not bind local publish Cargo dispatcher inputs: $bin"
+                    }
+                }
+            }
+            elseif ($tool.Name -eq "rustc") {
                 $identity.rustc.sha256 = Get-FileSha256 -Path $commandPath
                 $hostLine = [regex]::Match($probe.Stdout, '(?m)^host:[ \t]*(\S+)')
                 if (-not (Test-Sha256Text $identity.rustc.sha256) -or -not $hostLine.Success) {
@@ -397,6 +419,48 @@ function Get-LocalPublishBuildRecipeFingerprint {
                 }
                 $compilerHost = $hostLine.Groups[1].Value
             }
+        }
+        if (-not $NoSccache -and $Profile -ne "pgo") {
+            foreach ($name in @("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")) {
+                $wrapper = Get-CodexRustDirectCompilerWrapper -Name $name
+                if ($wrapper) { $identity.wrappers[$name] = Get-LocalPublishToolFileIdentity -Command $wrapper }
+            }
+        }
+
+        # Cross builds can link both host build tools and target executables.
+        # An explicit linker wins over the auto-detected lld-link for each triple.
+        $target = Get-LocalPublishBuildTarget -RepoRoot $RepoRoot -Profile $Profile
+        $defaultLinker = $null
+        foreach ($triple in @($compilerHost, $target) | Select-Object -Unique) {
+            if (-not $triple) { continue }
+            $name = "CARGO_TARGET_$($triple.Replace('-', '_').ToUpperInvariant())_LINKER"
+            $configured = [Environment]::GetEnvironmentVariable($name, "Process")
+            if ([string]::IsNullOrWhiteSpace($configured)) {
+                if (-not $linkerPath -or $triple -notin @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")) {
+                    $identity.linker[$name] = [ordered]@{ status = "no publisher linker override" }
+                    continue
+                }
+                $configured = $linkerPath
+            }
+            if ($null -ne $defaultLinker -and $configured -eq $linkerPath) {
+                $identity.linker[$name] = $defaultLinker
+                continue
+            }
+            $selected = Get-LocalPublishToolFileIdentity -Command $configured
+            if ($linkerPath -and $configured -eq $linkerPath -and -not $selected["path"]) {
+                throw "Could not resolve local publish linker: $linkerPath"
+            }
+            if ($linkerPath -and $selected["path"] -eq $linkerPath) {
+                # Just may have populated the override itself. Keep the version
+                # probe: a Scoop shim can stay byte-identical while LLVM changes.
+                $probe = Invoke-CodexPublishProbe -Executable $selected.path -Arguments @("--version")
+                if ($probe.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($probe.Stdout)) {
+                    throw "Could not identify local publish linker: $($probe.Stderr)"
+                }
+                $selected["versionSha256"] = Get-TextSha256 -Value (($probe.Stdout -creplace '\r\n',"`n").Trim())
+                $defaultLinker = $selected
+            }
+            $identity.linker[$name] = $selected
         }
     }
     finally { Pop-Location }
@@ -1322,6 +1386,37 @@ function Get-LocalPublishBuildInputSnapshot {
         $relevantPaths.Add(([string]$inputPath -replace "\\", "/"))
     }
 
+    # skills/build.rs stages the filesystem, not the Git index. Bind ignored
+    # files and directory names (including empty directories) to the skip key.
+    # Keep the file-only receipt separate from these directory records.
+    $skillDirectories = [Collections.Generic.List[string]]::new()
+    $skillRoot = "codex-rs/skills/src/assets/samples"
+    try {
+        $ancestor = $RepoRoot
+        foreach ($part in $skillRoot.Split('/')) {
+            $ancestor = [IO.Path]::Combine($ancestor, $part)
+            if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) { return $null }
+        }
+        $pending = [Collections.Generic.Stack[string]]::new()
+        $pending.Push($skillRoot)
+        while ($pending.Count) {
+            $relative = $pending.Pop()
+            $skillDirectories.Add($relative)
+            $directory = [IO.DirectoryInfo]::new([IO.Path]::Combine($RepoRoot, $relative))
+            foreach ($entry in $directory.EnumerateFileSystemInfos()) {
+                if ($entry -is [IO.DirectoryInfo] -and $entry.Name -ceq "__pycache__") { continue }
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $null }
+                $child = "$relative/$($entry.Name)"
+                if ($entry -is [IO.DirectoryInfo]) { $pending.Push($child) }
+                else { $relevantPaths.Add($child) }
+            }
+        }
+    }
+    catch {
+        Write-Verbose "Bundled skill inventory unavailable: $($_.Exception.Message)"
+        return $null
+    }
+    $skillDirectories.Sort([StringComparer]::Ordinal)
     [string[]]$sortedPaths = @($relevantPaths.ToArray())
     [Array]::Sort($sortedPaths, [StringComparer]::Ordinal)
 
@@ -1333,8 +1428,12 @@ function Get-LocalPublishBuildInputSnapshot {
     [long]$sourceBytes = 0
     try {
         $recipeFingerprint = Get-LocalPublishBuildRecipeFingerprint -RepoRoot $RepoRoot
-        $prefixBytes = $utf8.GetBytes("codex-local-publish-inputs-v6`nhead=$(([string]$headCommit[0]).Trim())`nrecipe=$recipeFingerprint`n")
+        $prefixBytes = $utf8.GetBytes("codex-local-publish-inputs-v7`nhead=$(([string]$headCommit[0]).Trim())`nrecipe=$recipeFingerprint`n")
         [void]$sha256.TransformBlock($prefixBytes, 0, $prefixBytes.Length, $prefixBytes, 0)
+        foreach ($directory in $skillDirectories) {
+            $bytes = $utf8.GetBytes("dir:$($utf8.GetByteCount($directory)):$directory`n")
+            [void]$sha256.TransformBlock($bytes, 0, $bytes.Length, $bytes, 0)
+        }
         $previousPath = $null
         foreach ($normalized in $sortedPaths) {
             if ($normalized -ceq $previousPath) {
@@ -3371,6 +3470,11 @@ function Set-ProcessEnvironmentVariable {
         Remove-Item -LiteralPath "Env:$Name" -ErrorAction SilentlyContinue
         return
     }
+    if ($Value -is [string] -and $Value.Length -eq 0) {
+        # Older .NET versions otherwise remove inherited empty Cargo overrides.
+        Set-CodexRustEmptyProcessEnvironmentVariable -Name $Name
+        return
+    }
     [System.Environment]::SetEnvironmentVariable($Name, [string]$Value, "Process")
 }
 
@@ -3398,29 +3502,14 @@ function Enable-SccacheForPublish {
         return
     }
 
-    if (-not (Get-Command sccache -ErrorAction SilentlyContinue)) {
-        foreach ($envName in @("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER")) {
-            $wrapper = [System.Environment]::GetEnvironmentVariable($envName, "Process")
-            if (
-                -not [string]::IsNullOrWhiteSpace($wrapper) -and
-                [System.IO.Path]::GetFileName($wrapper.Trim().Trim('"')) -in @("sccache", "sccache.exe")
-            ) {
-                Set-ProcessEnvironmentVariable -Name $envName -Value $null
-            }
-        }
-        Write-ProofLine "rustcWrapper" "<none: sccache not found>"
-        return
+    # Use the same direct compiler policy with or without sccache on PATH.
+    # Installing a temporary RUSTC_WRAPPER masks CARGO_BUILD_RUSTC_WRAPPER.
+    Set-CodexRustDirectCompilerEnvironment
+    $wrapper = $env:RUSTC_WRAPPER
+    if ($null -eq $wrapper) {
+        $wrapper = $env:CARGO_BUILD_RUSTC_WRAPPER
     }
-
-    Set-ProcessEnvironmentVariable -Name "SCCACHE_BASEDIRS" -Value (Get-CodexRustSccacheBaseDir -RepoRoot $RepoRoot)
-    Set-ProcessEnvironmentVariable -Name "SCCACHE_CACHE_SIZE" -Value (Get-CodexRustSccacheCacheSize)
-    if ([string]::IsNullOrWhiteSpace($env:RUSTC_WRAPPER)) {
-        Set-ProcessEnvironmentVariable -Name "RUSTC_WRAPPER" -Value "sccache"
-    }
-    Ensure-CodexRustSccacheServer -RepoRoot $RepoRoot
-    Write-ProofLine "sccacheBaseDir" $env:SCCACHE_BASEDIRS
-    Write-ProofLine "sccacheCacheSize" $env:SCCACHE_CACHE_SIZE
-    Write-ProofLine "rustcWrapper" $env:RUSTC_WRAPPER
+    Write-ProofLine "rustcWrapper" $wrapper
 }
 
 function Restore-SccachePublishEnv {
@@ -4034,15 +4123,18 @@ function Get-LocalPublishCargoObservation {
         if ($cargoProbe.ExitCode -ne 0 -or -not $cargoVersion) { throw "Could not identify the local publish Cargo." }
         $linkers = [ordered]@{}
         $explicitTarget = Get-LocalPublishBuildTarget -RepoRoot $RepoRoot -Profile $Profile
-        $target = if ($explicitTarget) { $explicitTarget } elseif ($rustc -match '(?m)^host: (\S+)') { $Matches[1] }
-        foreach ($name in $environment.Keys) {
-            if (-not $target -or $name -ne "CARGO_TARGET_$($target.Replace('-', '_'))_LINKER") { continue }
-            $linker = $environment[$name]
-            $tool = Get-Command $linker -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -ne $tool) {
-                $probe = Invoke-CodexPublishProbe -Executable $tool.Source -Arguments @("--version")
-                $linkers[$name] = @{ path = $tool.Source; sha256 = Get-FileSha256 -Path $tool.Source; version = if ($probe.ExitCode -eq 0) { $probe.Stdout.Trim() } }
+        $compilerHost = if ($rustc -match '(?m)^host: (\S+)') { $Matches[1] }
+        $target = if ($explicitTarget) { $explicitTarget } else { $compilerHost }
+        foreach ($triple in @($target, $compilerHost) | Select-Object -Unique) {
+            if (-not $triple) { continue }
+            $name = "CARGO_TARGET_$($triple.Replace('-', '_').ToUpperInvariant())_LINKER"
+            if (-not $environment[$name]) { continue }
+            $selected = Get-LocalPublishToolFileIdentity -Command $environment[$name]
+            if ($triple -eq $target -and $selected["path"]) {
+                $probe = Invoke-CodexPublishProbe -Executable $selected.path -Arguments @("--version")
+                $selected["version"] = if ($probe.ExitCode -eq 0) { $probe.Stdout.Trim() }
             }
+            $linkers[$name] = $selected
         }
     }
     finally { $ErrorActionPreference = $oldErrorActionPreference }
@@ -4100,10 +4192,10 @@ function Invoke-CodexBuild {
     $effectiveNoSccache = [bool]$NoSccache -or $null -ne $pgo
     $cargoConfigLines = @(Get-LocalPublishCargoConfigLines -Profile $Profile -DisableSccache $effectiveNoSccache -Pgo $pgo)
     if ($Profile -eq "release") {
-        Write-ProofLine "releaseProfile" "release: opt-level=3, debug=0, thin LTO, codegen-units=1, runtime-dependency-codegen-units=1, build-dependencies=Cargo defaults, incremental=false"
+        Write-ProofLine "releaseProfile" "release defaults: opt-level=3, debug=0, thin LTO, codegen-units=1, runtime-dependency-codegen-units=1, build-dependencies=Cargo defaults, incremental=false"
     }
     if ($Profile -eq "rebuild") {
-        Write-ProofLine "rebuildProfile" "rebuild: inherits release, LTO off, codegen-units=16"
+        Write-ProofLine "rebuildProfile" "rebuild defaults: inherits release, LTO off, codegen-units=16"
     }
     if ($Profile -in @("rebuild", "release", "pgo")) {
         Write-ProofLine "linkerOptimization" "Windows MSVC: /OPT:REF, /OPT:ICF"
@@ -4213,7 +4305,7 @@ function Invoke-CodexBuild {
                 Write-ProofLine 'v8ArchiveConsumedSha256' $selectedV8Archive.Sha256
             }
             Set-ProcessEnvironmentVariable -Name "CARGO_TARGET_DIR" -Value $null
-            Write-ProofLine "staticMsvcCrt" "enabled for all windows-msvc profiles via codex-rs/.cargo/config.toml"
+            Write-ProofLine "staticMsvcCrt" "configured for all windows-msvc profiles via scripts/build/cargo-config.toml"
             Enable-BuildMetadataForPublish -RepoRoot $RepoRoot -Profile $Profile -Previous $previousBuildMetadataEnv
             Enable-SccacheForPublish -RepoRoot $RepoRoot -DisableSccache $effectiveNoSccache
             Set-CodexRustMsvcLinkerEnvironment

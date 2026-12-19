@@ -144,7 +144,7 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
                             Some(&blocking_cancellation),
                             fields,
                             items,
-                            logical_request_bytes.unwrap_or(wire_request_bytes),
+                            logical_request_bytes,
                         )
                         .inspect(|_| {
                             measured_full_encoded_input = true;

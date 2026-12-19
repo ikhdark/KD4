@@ -74,7 +74,9 @@ pub(in super::super) fn source_inspection_selectors(packet: &serde_json::Value) 
     if !source_inspection_delivery_eligible(packet) { return Vec::new(); }
     packet["results"].as_array().into_iter().flatten().filter_map(|result| {
         if result["status"] != "ok"
-            || !matches!(result["selector"]["kind"].as_str(), Some("bytes" | "lines" | "section"))
+            // A bounded tail delivers only its exact suffix; neither the
+            // requested line count nor its prefix child acquires any bytes.
+            || !matches!(result["selector"]["kind"].as_str(), Some("bytes" | "lines" | "tail" | "section"))
             || !(result["text"].is_string() || result["data_base64"].is_string())
         {
             return None;
@@ -164,7 +166,9 @@ pub(super) fn compact_file_diagnostics(value: &mut serde_json::Value, invocation
     if let Some(errors) = value.get_mut("selector_errors").and_then(serde_json::Value::as_array_mut) {
         for error in errors {
             let candidates = error["candidates"].as_array().map_or(0, Vec::len);
-            error["omitted_candidates"] = json!(error["omitted_candidates"].as_u64().unwrap_or(0) + candidates as u64);
+            if let Some(count) = error["omitted_candidates"].as_u64() {
+                error["omitted_candidates"] = json!(count + candidates as u64);
+            }
             error["candidates"] = json!([]);
             if let Some(message) = error["message"].as_str() {
                 let end = message.floor_char_boundary(message.len().min(160));

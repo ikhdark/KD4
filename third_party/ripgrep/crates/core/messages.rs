@@ -129,6 +129,41 @@ pub(crate) fn set_errored() {
     ERRORED.store(true, Ordering::Relaxed);
 }
 
+/// The walker returns parent/global ignore diagnostics as errors and
+/// directory-local ones on the entry itself. Apply the same rule to both
+/// and to explicit ignore files. Only malformed rules are suppressible;
+/// failed reads, matcher setup and traversal errors affect search status.
+pub(crate) fn walk_error(err: ignore::Error) {
+    use ignore::Error;
+
+    fn malformed_rule(err: &Error) -> bool {
+        match err {
+            Error::WithPath { err, .. } | Error::WithDepth { err, .. } => {
+                malformed_rule(err)
+            }
+            Error::WithLineNumber { err, .. } => {
+                malformed_rule(err)
+                    || err.io_error().is_some_and(|io| {
+                        io.kind() == std::io::ErrorKind::InvalidData
+                            && !err.is_ignore_reader_failure()
+                    })
+            }
+            Error::Glob { glob: Some(_), .. } => true,
+            _ => false,
+        }
+    }
+
+    if let Error::Partial(errors) = err {
+        for error in errors {
+            walk_error(error);
+        }
+    } else if malformed_rule(&err) {
+        ignore_message!("{}", stderr_error(err));
+    } else {
+        err_message!("{}", stderr_error(err));
+    }
+}
+
 /// Return `path` with control characters replaced if stderr is a terminal.
 pub(crate) fn stderr_path(path: &Path) -> Cow<'_, Path> {
     if !std::io::stderr().is_terminal() {

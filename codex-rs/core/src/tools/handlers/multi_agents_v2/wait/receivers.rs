@@ -36,7 +36,7 @@ pub(super) async fn annotate_wait_receivers(
     let mut mailbox_authors = Vec::new();
     let mut receiver_enrichment_complete = true;
     if result.mailbox_wake {
-        match observe_wait_receiver(
+        match observe_wait_enrichment(
             deadline,
             cancellation_token,
             session.input_queue.pending_mailbox_authors(),
@@ -74,9 +74,9 @@ pub(super) async fn annotate_wait_receivers(
     receivers
 }
 
-/// Bound optional receiver annotation, not the selected result or its paired
-/// terminal publication. A read that returns after the cutoff is not evidence.
-async fn observe_wait_receiver<T>(
+/// Bound optional enrichment, not the selected result or its paired terminal
+/// publication. A read that returns after the cutoff is not evidence.
+pub(super) async fn observe_wait_enrichment<T>(
     deadline: Option<Instant>,
     cancellation_token: &CancellationToken,
     read: impl std::future::Future<Output = T>,
@@ -132,7 +132,7 @@ async fn wait_receivers(
             if !seen_assignments.insert(assignment_id) {
                 continue;
             }
-            match observe_wait_receiver(
+            match observe_wait_enrichment(
                 deadline,
                 cancellation_token,
                 coordinator.get_agent_task_binding(assignment_id),
@@ -189,7 +189,7 @@ async fn wait_receivers(
             agent_nickname: metadata.agent_nickname,
             agent_role: metadata.agent_role,
         });
-        match observe_wait_receiver(deadline, cancellation_token, agent_control.get_status(thread_id))
+        match observe_wait_enrichment(deadline, cancellation_token, agent_control.get_status(thread_id))
             .await
         {
             Some(status) => {

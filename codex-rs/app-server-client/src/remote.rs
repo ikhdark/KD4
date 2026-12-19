@@ -70,6 +70,7 @@ pub struct RemoteAppServerConnectArgs {
     pub file_change_effects: bool,
     /// Capacity for command/event queues and dispatched requests awaiting replies
     /// (clamped to at least one). Excess requests receive a retryable overload error.
+    /// Zero selects one. Startup rejects capacities above Tokio's MAX_PERMITS.
     pub channel_capacity: usize,
 }
 impl RemoteAppServerConnectArgs {
@@ -139,6 +140,9 @@ pub struct RemoteAppServerRequestHandle {
 impl RemoteAppServerClient {
     pub async fn connect(args: RemoteAppServerConnectArgs) -> IoResult<Self> {
         let channel_capacity = args.channel_capacity.max(1);
+        if channel_capacity > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(IoError::new(ErrorKind::InvalidInput, "channel_capacity exceeds Tokio's permit limit"));
+        }
         let initialize_params = args.initialize_params();
         match args.endpoint {
             RemoteAppServerEndpoint::WebSocket {

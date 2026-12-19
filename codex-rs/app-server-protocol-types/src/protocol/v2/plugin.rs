@@ -106,6 +106,9 @@ pub struct MarketplaceUpgradeErrorInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct PluginListParams {
+    /// Refresh the global remote directory rather than serving a cached snapshot.
+    #[ts(optional = nullable)]
+    pub force_refetch: Option<bool>,
     /// Optional working directories used to discover repo marketplaces. When omitted,
     /// only home-scoped marketplaces and the official curated marketplace are considered.
     #[ts(optional = nullable)]

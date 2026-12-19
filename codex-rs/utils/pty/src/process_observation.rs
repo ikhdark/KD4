@@ -11,6 +11,20 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 
+#[cfg(windows)]
+mod cargo;
+
+#[derive(Serialize)]
+pub struct CargoObservation {
+    pub version: u8,
+    pub instance_id: String,
+    pub execution_id: Option<String>,
+    pub root_pid: Option<u32>,
+    pub writer_pid: Option<u64>,
+    pub attempted: Option<u64>,
+    pub rows: Vec<[u64; 7]>,
+}
+
 const DETAIL_LIMIT: usize = 256;
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 static RECORDER_ID: LazyLock<String> =
@@ -68,6 +82,8 @@ pub struct ProcessStartSnapshot {
 
 #[derive(Debug)]
 struct RecordedRoot {
+    #[cfg(windows)]
+    cargo: Option<Option<cargo::Channel>>,
     creation: Arc<ProcessStart>,
     observation: Arc<ObservedProcessState>,
 }
@@ -152,7 +168,15 @@ impl ProcessStartRecorder {
         if let Ok(mut details) = self.details.try_lock()
             && details.roots.len() < DETAIL_LIMIT
         {
+            #[cfg(windows)]
+            let cargo = (creation.producer == "unified_pipe"
+                && creation.role == ProcessRole::RequestedRoot
+                && creation.resolved_executable.as_deref().and_then(|s| std::path::Path::new(s).file_name())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("cargo.exe") || s.eq_ignore_ascii_case("cargo-real.exe")))
+                .then(|| creation.os_pid.and_then(cargo::Channel::create));
             details.roots.push(RecordedRoot {
+                #[cfg(windows)]
+                cargo,
                 creation,
                 observation: Arc::clone(observation),
             });
@@ -206,6 +230,31 @@ impl ProcessObservationContext {
     pub async fn scope<F: Future>(self, future: F) -> F::Output {
         ACTIVE.scope(self, future).await
     }
+    /// Consume only the root bound to this native execution, once, after exit.
+    pub fn take_cargo(&self) -> Option<CargoObservation> {
+        #[cfg(not(windows))]
+        return None;
+        #[cfg(windows)]
+        {
+            let (start, channel) = {
+                let mut details = self.recorder.details.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let root = details.roots.iter_mut().find(|r| r.cargo.is_some()
+                    && r.creation.execution_id.as_ref() == Some(&self.execution_id))?;
+                (Arc::clone(&root.creation), root.cargo.take()?)
+            };
+            let (writer, count, rows) = channel.map(cargo::Channel::read).unwrap_or_default();
+            Some(CargoObservation {
+                version: 1,
+                instance_id: start.instance_id.clone(),
+                execution_id: start.execution_id.clone(),
+                root_pid: start.os_pid,
+                writer_pid: (writer != 0).then_some(writer),
+                attempted: (writer != 0).then_some(count),
+                rows,
+            })
+        }
+    }
+
     pub fn snapshot(&self) -> ProcessStartSnapshot {
         let mut snapshot = self.recorder.snapshot();
         if snapshot.roots.iter().all(|root| root.environment.is_none()) {

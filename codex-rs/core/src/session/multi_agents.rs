@@ -37,6 +37,10 @@ pub(crate) fn full_usage_hint_text(
 
 fn render_usage_hint(text: &str, config: &MultiAgentV2Config) -> String {
     let slots = config.max_concurrent_threads_per_session;
+    let effective = config.child_capacity() + 1;
+    if effective < slots {
+        return format!("{text}\nThe configured limit is {slots}; the runtime supports {effective} concurrent executions including the root, not a count of free slots or a workload budget.");
+    }
     format!("{text}\nThe configured limit is {slots} concurrent executions including the root, not a count of free slots or a workload budget.")
 }
 

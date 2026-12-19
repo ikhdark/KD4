@@ -1148,18 +1148,37 @@
         "null"
       ]
     },
+    "dynamicToolExecutor": {
+      "const": false
+    },
     "excludeTurns": {
       "description": "When true, return only thread metadata and live-resume state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after resuming.",
       "type": "boolean"
     },
     "history": {
-      "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. Use this history instead of loading from disk. Not allowed when `threadId` identifies a loaded thread.",
-      "items": {
-        "$ref": "#/definitions/ResponseItem"
-      },
-      "type": [
-        "array",
-        "null"
+      "allOf": [
+        {
+          "default": null,
+          "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. Use this history instead of loading from disk. Not allowed when `threadId` identifies a loaded thread.",
+          "items": {
+            "$ref": "#/definitions/ResponseItem"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        {
+          "items": {
+            "not": {
+              "properties": {
+                "type": {
+                  "const": "other"
+                }
+              }
+            }
+          }
+        }
       ]
     },
     "initialTurnsPage": {

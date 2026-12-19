@@ -234,21 +234,50 @@ fn ambiguous_compaction_calls(
     calls
 }
 
-pub(super) fn consumed_source_items(items: &[ResponseItem]) -> Vec<ResponseItem> {
+fn is_interruption_boundary(item: &ResponseItem) -> bool {
+    use crate::context::ContextualUserFragment;
+
+    // Process-loss recovery appends timing and replay evidence after the marker.
+    matches!(item, ResponseItem::Message { role, content, .. }
+        if role == "developer" && matches!(content.first(),
+            Some(ContentItem::InputText { text }) if crate::context::TurnAborted::matches_text(text)))
+}
+
+pub(super) fn source_observations(
+    items: &[ResponseItem],
+    window_start: usize,
+    projected_items: &[ResponseItem],
+) -> Vec<ResponseItem> {
     // Expired advice is developer-only: it cannot change call pairing, model
     // boundaries, or summary identity. Select in the source index space before
     // cloning, then apply the history owner's exact advice-retention predicate.
     let end = compaction_tail_start(items);
     let pairs = crate::tool_occurrence::pairs(items);
     let ambiguous_calls = ambiguous_compaction_calls(items, &pairs, end);
+    let trimmed = !std::ptr::eq(items, projected_items);
     crate::context_manager::current_turn_advice_items(items)
         .filter(|(index, item)| {
+            // A search receipt can replace even an unread output for request fit.
+            // Its hash alone cannot restore the original result set.
+            if trimmed
+                && matches!(item, ResponseItem::ToolSearchOutput { .. })
+                && projected_items.get(*index) != Some(*item)
+            {
+                return true;
+            }
             // A tail phase checkpoint still retires consumed outputs above it;
             // a pinned summarizer input applies it as sampling did.
             (*index < end
                 || crate::tool_history::phase_checkpoint_ids(item).is_some())
                 && !pairs[*index].is_some_and(|paired| *index < end && paired >= end)
                 && !ambiguous_calls.contains(index)
+                // Earlier handoffs have their own archives. Carried tool results
+                // and interruption boundaries are archived only on consumption,
+                // even when they precede the previous opaque checkpoint.
+                && (compaction_output_call_id(item).is_some()
+                    || is_interruption_boundary(item)
+                    || (*index >= window_start
+                        && matches!(item, ResponseItem::Message { role, .. } if role == "assistant")))
         })
         .map(|(_, item)| item.clone())
         .collect()
@@ -286,9 +315,11 @@ pub(super) fn is_compaction_model_generated_item(item: &ResponseItem) -> bool {
         | ResponseItem::FunctionCall { .. }
         | ResponseItem::ToolSearchCall { .. }
         | ResponseItem::ImageGenerationCall { .. }
-        | ResponseItem::CustomToolCall { .. }
-        | ResponseItem::Compaction { .. } => true,
-        ResponseItem::CompactionTrigger { .. }
+        | ResponseItem::CustomToolCall { .. } => true,
+        // The installer puts the opaque checkpoint after the unread tail.
+        // A second compaction is not evidence of ordinary sampling in between.
+        ResponseItem::Compaction { .. }
+        | ResponseItem::CompactionTrigger { .. }
         | ResponseItem::ConfigurationUpdate { .. }
         | ResponseItem::AdditionalTools { .. }
         | ResponseItem::FunctionCallOutput { .. }
@@ -356,7 +387,7 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
     let mut retained = strip_compaction_startup_envelopes(
         crate::context_manager::current_turn_advice_items(items)
             .filter(|(index, item)| {
-                *index >= tail_start
+                (*index >= tail_start && !matches!(item, ResponseItem::Compaction { .. }))
                     // Bring only prerequisite calls across the consumed boundary.
                     // An interval starting at a late result's call can import unrelated
                     // consumed results, even without their already-retired calls.
@@ -496,6 +527,7 @@ pub(super) fn build_bounded_input_history(
             .enumerate()
             .filter(|(_, item)| {
                 crate::session::is_unified_exec_resume_invalidation(item)
+                    || is_interruption_boundary(item)
                     || codex_rollout::is_rollout_reconstruction_notice(item)
                     || crate::stable_context::is_unsettled_tool_recovery_notice(item)
                     || is_selected_skill_item(item)
@@ -503,8 +535,8 @@ pub(super) fn build_bounded_input_history(
                         item,
                     )
             })
-            // Provenance is retained verbatim in source order, outside the
-            // model-visible text budget (history projection never sends it).
+            // Keep developer boundaries and native provenance intact. Receipt
+            // projection still controls which metadata reaches the model.
             .map(|(index, item)| (index, item.clone())),
     );
     let latest_assistant = unresolved.iter().rposition(

@@ -58,20 +58,20 @@ pub(crate) fn file_selector_schema() -> JsonSchema {
             .as_mut()
             .and_then(|properties| properties.get_mut("id"))
     {
-        id.description = Some("Use outline to list Rust/Python/JavaScript items or Markdown headings, then a returned ID for exact source including descendants. An outline page gives names, signatures, lines, tests, explicit module paths and unverified linked_path_candidates, or heading titles, levels, parent IDs and exact heading/section byte ranges. Duplicate Markdown titles have distinct IDs; ATX/Setext headings are recognized outside code blocks. Imports are not listed; the first page gives their line runs as import_ranges. Verify module candidates through the selected filesystem only when following them. IDs are source-hash-bound; read_tool_output preserves them on the original snapshot. Ordinary reads do not parse code.".to_string());
+        id.description = Some("Use outline to list Rust/Python/JavaScript/TypeScript/TSX/PowerShell items, Markdown headings or explicit TOML tables, then a returned ID for exact source. TOML (.toml ≤256 KiB) spans each header to the next header or EOF; repeated array members have distinct IDs. An outline page gives names, signatures, lines, tests, explicit module paths and unverified linked_path_candidates, or heading titles, levels, parent IDs and exact heading/section byte ranges. Duplicate Markdown titles have distinct IDs; ATX/Setext headings are recognized outside code blocks. Imports are not listed as definitions; the first page summarizes up to 16 indexed import runs as import_ranges. Verify module candidates through the selected filesystem only when following them. IDs are source-hash-bound; read_tool_output preserves them on the original snapshot. Ordinary reads do not parse code.".to_string());
     }
     if let Some(variants) = &mut schema.one_of {
         variants.push(selector_variant(
             "symbol",
             BTreeMap::from([("name".to_string(), JsonSchema::string(Some(
-                "Unique Rust/Python/JavaScript item name, optionally qualified (Type::method, <Type as Trait>::method, module::Type::method, or Class.method). Exact qualified names precede suffix matches. Rust impl blocks use impl Type or impl Trait for Type, optionally module-qualified; duplicate blocks remain ambiguous. Batch known symbols and enclosing searches to avoid search-then-read calls. No type resolution or macro expansion; text hits are not semantic references.".to_string(),
+                "Unique Rust/Python/JavaScript/TypeScript/TSX/PowerShell item name, optionally qualified (Type::method, <Type as Trait>::method, module::Type::method, or Class.method). PowerShell (.ps1/.psm1) names ignore case; use Outer.Inner or Class.Member and retain scope prefixes. Exact qualified names precede suffix matches. Rust impl blocks use impl Type or impl Trait for Type, optionally module-qualified; duplicate blocks remain ambiguous. Batch known symbols and enclosing searches to avoid search-then-read calls. No type resolution or macro expansion; text hits are not semantic references.".to_string(),
             )))]),
             vec!["name"],
         ));
         variants.push(selector_variant(
             "enclosing",
             BTreeMap::from([("line".to_string(), bounded_integer(1, u64::MAX,
-                "One-based line in the smallest enclosing Rust/Python/JavaScript item. Returns complete source lines, including Rust docs/attributes or Python decorators.".to_string(),
+                "One-based line in the smallest enclosing Rust/Python/JavaScript/TypeScript/TSX/PowerShell item. Resolves to the item's byte range, including Rust docs/attributes or Python decorators, not necessarily whole lines. Use a symbol or another line if ambiguous.".to_string(),
             ))]),
             vec!["line"],
         ));
@@ -115,7 +115,7 @@ fn selector_schema() -> JsonSchema {
         BTreeMap::from([(
             "id".to_string(),
             JsonSchema::string(Some(
-                "Stable section ID advertised by the original projection. A Rust/Python/JavaScript or Markdown snapshot saved with an outline lists source-bound item IDs at id outline; select a returned ID for exact source.".to_string(),
+                "Stable section ID advertised by the original projection. A Rust/Python/JavaScript/TypeScript/TSX/PowerShell, Markdown or TOML snapshot with retained structural metadata supports id outline for source-bound item IDs; select a returned ID for exact source. Standalone symbol and enclosing selectors require read_file.".to_string(),
             )),
         )]),
         vec!["id"],
@@ -172,7 +172,7 @@ fn selector_schema() -> JsonSchema {
                     ),
                     (
                         "enclosing".to_string(),
-                        JsonSchema::boolean(Some("Also hydrate complete enclosing Rust/Python/JavaScript items for this bounded page; defaults to false. Continuations preserve this option. Non-item hits retain ordinary context; check enclosing_complete and selector errors.".to_string())),
+                        JsonSchema::boolean(Some("Also hydrate complete enclosing Rust/Python/JavaScript/TypeScript/TSX/PowerShell items for this bounded page; defaults to false. Continuations preserve this option. Non-item hits retain ordinary context; check enclosing_complete and selector errors.".to_string())),
                     ),
                     (
                         "start_byte".to_string(),

@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Instant;
-use std::time::SystemTime;
 
 use codex_app_server_protocol::ThreadHistoryBuilder;
 use codex_app_server_protocol::ThreadHistoryChangeSet;
@@ -45,10 +44,10 @@ pub(super) type SharedLocalThreadProjection = Arc<LocalThreadProjectionEntry>;
 pub(super) struct LocalThreadProjectionEntry {
     state: Arc<Mutex<LocalThreadProjection>>,
     operation_gate: Arc<Semaphore>,
-    source_version: Mutex<Option<(PathBuf, u64, Option<SystemTime>)>>,
+    source_version: Mutex<Option<codex_rollout::RolloutHistoryVersion>>,
     payload_versions: Mutex<Vec<codex_rollout::PayloadDependencyVersion>>,
     /// Source version whose last unloaded read had reconstruction gaps.
-    gap_source_version: Mutex<Option<(PathBuf, u64, Option<SystemTime>)>>,
+    gap_source_version: Mutex<Option<codex_rollout::RolloutHistoryVersion>>,
     gap_retry_after: Mutex<Option<Instant>>,
     last_unloaded_read: StdMutex<Option<Instant>>,
 }

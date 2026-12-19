@@ -76,7 +76,6 @@ impl Ord for TrackedPath {
 /// Tracks the net text diff for the current turn from committed apply_patch
 /// mutations. Unattributed changes recheck only these tracked paths.
 pub struct TurnDiffTracker {
-    pub(crate) workspace_bridges: Vec<crate::tools::handlers::workspace::Bridge>,
     valid: bool,
     invalidation_reported: bool,
     /// The latest reported invalidation warning, held for the next model request:
@@ -123,7 +122,6 @@ pub struct TurnDiffTracker {
 impl Default for TurnDiffTracker {
     fn default() -> Self {
         Self {
-            workspace_bridges: Vec::new(),
             valid: true,
             invalidation_reported: false,
             pending_model_warning: None,

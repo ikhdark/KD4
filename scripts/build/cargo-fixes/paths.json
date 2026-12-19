@@ -1,0 +1,104 @@
+[
+  {
+    "path": "crates/cargo-util/src/paths.rs",
+    "sha256": "788f10be458b47a93740cb13a74eb65e86ada97391ea0263b488e760d34b85a1",
+    "edits": [
+      {
+        "old": "/// Writes a file to disk atomically.",
+        "new": "// Leave room for tempfile's random suffix even when the destination\n// component is at the filesystem's 255-character limit.\nfn temp_prefix(name: &OsStr) -> &OsStr {\n    if name.len() > 240 {\n        OsStr::new(\".cargo-\")\n    } else {\n        name\n    }\n}\n\n/// Writes a file to disk atomically."
+      },
+      {
+        "old": "    let mut tmp = TempFileBuilder::new().prefix(name).tempfile_in(parent)?;",
+        "new": "    let mut tmp = TempFileBuilder::new()\n        .prefix(temp_prefix(name))\n        .tempfile_in(parent)?;"
+      },
+      {
+        "old": "/// Returns the maximum mtime of the given path, recursing into\n/// subdirectories, and following symlinks.\npub fn mtime_recursive(path: &Path) -> Result<FileTime> {\n    let meta = metadata(path)?;\n    if !meta.is_dir() {\n        return Ok(FileTime::from_last_modification_time(&meta));\n    }",
+        "new": "/// Like `mtime`, but also account for a link retargeted to an older input.\npub fn mtime_with_symlink(path: &Path) -> Result<FileTime> {\n    Ok(input_metadata(path)?.1)\n}\n\n// metadata(path) follows the entire chain but omits changes to intermediate\n// links. Keep the OS-resolved target authoritative (including missing inputs)\n// and collect the accessible link timestamps, bounded even during a retarget.\nfn link_mtime(path: &Path, mut modified: FileTime) -> FileTime {\n    let mut link = std::borrow::Cow::Borrowed(path);\n    for _ in 0..64 {\n        let Ok(next) = link_target(link.as_ref()) else { break };\n        let Ok(meta) = fs::symlink_metadata(&next) else { break };\n        if !meta.is_symlink() {\n            break;\n        }\n        modified = modified.max(FileTime::from_last_modification_time(&meta));\n        link = std::borrow::Cow::Owned(next);\n    }\n    modified\n}\n\nfn input_metadata(path: &Path) -> Result<(Metadata, FileTime)> {\n    let meta = symlink_metadata(path)?;\n    let modified = FileTime::from_last_modification_time(&meta);\n    if !meta.is_symlink() {\n        return Ok((meta, modified));\n    }\n    // Follow the link even if it is newer so dangling inputs stay missing.\n    let target = metadata(path)?;\n    let target_modified = FileTime::from_last_modification_time(&target);\n    Ok((target, link_mtime(path, modified).max(target_modified)))\n}\n\n/// Returns the maximum mtime of the given path, recursing into\n/// subdirectories, and following symlinks.\npub fn mtime_recursive(path: &Path) -> Result<FileTime> {\n    let (meta, root_mtime) = input_metadata(path)?;\n    if !meta.is_dir() {\n        return Ok(root_mtime);\n    }"
+      },
+      {
+        "old": "        // or_else handles the case where there are no files in the directory.\n        .unwrap_or_else(|| FileTime::from_last_modification_time(&meta));",
+        "new": "        .unwrap_or(root_mtime)\n        .max(root_mtime);"
+      },
+      {
+        "old": "    let parent = path.parent().unwrap();\n    let base = path.file_name().unwrap();",
+        "new": "    let parent = path\n        .parent()\n        .with_context(|| format!(\"cannot create directory `{}` without a parent\", path.display()))?;\n    let base = path\n        .file_name()\n        .with_context(|| format!(\"cannot create directory `{}` without a name\", path.display()))?;"
+      },
+      {
+        "old": "    let tempdir = TempFileBuilder::new().prefix(base).tempdir_in(parent)?;",
+        "new": "    let tempdir = TempFileBuilder::new()\n        .prefix(temp_prefix(base))\n        .tempdir_in(parent)?;"
+      },
+      {
+        "old": "    if !file.exists() {\n        let _ = std::fs::write(\n            file,\n            \"Signature: 8a477f597d28d172789f06886806bc55",
+        "new": "    // Never truncate a concurrent creator's tag or follow a dangling tag link.\n    if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(file) {\n        let _ = file.write_all(\n            b\"Signature: 8a477f597d28d172789f06886806bc55"
+      },
+      {
+        "old": "            FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, GetFileAttributesW, SetFileAttributesW,\n        };\n\n        let path: Vec<u16> = path.as_os_str().encode_wide().chain(once(0)).collect();\n        unsafe {\n            SetFileAttributesW(\n                path.as_ptr(),\n                GetFileAttributesW(path.as_ptr()) | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,\n            );\n        }",
+        "new": "            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, GetFileAttributesW,\n            INVALID_FILE_ATTRIBUTES, SetFileAttributesW,\n        };\n\n        let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();\n        if path.contains(&0) {\n            return;\n        }\n        path.push(0);\n        unsafe {\n            let attrs = GetFileAttributesW(path.as_ptr());\n            if attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {\n                SetFileAttributesW(path.as_ptr(), attrs | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);\n            }\n        }"
+      },
+      {
+        "old": "        use std::iter::once;\n        use std::os::windows::prelude::OsStrExt;",
+        "new": "        use std::os::windows::prelude::OsStrExt;"
+      },
+      {
+        "old": "use std::iter;",
+        "new": "#[cfg(not(windows))]\nuse std::iter;"
+      },
+      {
+        "old": "    if exec.components().count() == 1 {\n        let paths = env::var_os(\"PATH\").ok_or_else(|| anyhow::format_err!(\"no PATH\"))?;\n        let candidates = env::split_paths(&paths).flat_map(|path| {",
+        "new": "    #[cfg(windows)]\n    let search_path = {\n        let name = exec.as_os_str().as_encoded_bytes();\n        anyhow::ensure!(\n            !name.is_empty() && !name.ends_with(b\"/\") && !name.ends_with(b\"\\\\\"),\n            \"program path has no file name\"\n        );\n        !name.contains(&b'/') && !name.contains(&b'\\\\')\n    };\n    #[cfg(not(windows))]\n    let search_path = exec.components().count() == 1;\n\n    if search_path {\n        let paths = env::var_os(\"PATH\").ok_or_else(|| anyhow::format_err!(\"no PATH\"))?;\n        // Like std::process::Command on Windows, never let an extensionless\n        // shadow file win, or replace a user-supplied extension.\n        #[cfg(windows)]\n        let candidates = env::split_paths(&paths)\n            .filter(|path| !path.as_os_str().is_empty())\n            .map(|path| {\n                let mut candidate = path.join(exec);\n                if !exec.as_os_str().as_encoded_bytes().contains(&b'.') {\n                    candidate.set_extension(env::consts::EXE_EXTENSION);\n                }\n                candidate\n            });\n        #[cfg(not(windows))]\n        let candidates = env::split_paths(&paths).flat_map(|path| {"
+      },
+      {
+        "old": "        anyhow::bail!(\"no executable for `{}` found in PATH\", exec.display())\n    } else {\n        Ok(exec.into())",
+        "new": "        anyhow::bail!(\"no executable for `{}` found in PATH\", exec.display())\n    } else {\n        // For explicit paths Command tries an appended .exe before the\n        // original path, even if another extension is already present.\n        #[cfg(windows)]\n        {\n            let name = exec.as_os_str().as_encoded_bytes();\n            if !name[name.len().saturating_sub(4)..].eq_ignore_ascii_case(b\".exe\") {\n                let mut candidate = exec.as_os_str().to_owned();\n                candidate.push(env::consts::EXE_SUFFIX);\n                let candidate = PathBuf::from(candidate);\n                if candidate.symlink_metadata().is_ok() {\n                    return Ok(candidate);\n                }\n            }\n        }\n        Ok(exec.into())"
+      },
+      {
+        "old": "    let mut perms = p.metadata()?.permissions();",
+        "new": "    // On Windows SetFileAttributesW updates the link itself, not its target.\n    #[cfg(windows)]\n    let mut perms = p.symlink_metadata()?.permissions();\n    #[cfg(not(windows))]\n    let mut perms = p.metadata()?.permissions();"
+      },
+      {
+        "old": "/// Writes a file to disk atomically.",
+        "new": "fn link_target(path: &Path) -> Result<PathBuf> {\n    let target = fs::read_link(path)\n        .with_context(|| format!(\"failed to read symlink at `{}`\", path.display()))?;\n    // A relative link below a junction can climb out of the physical\n    // directory. Resolving \"..\" against the spelling of the junction\n    // could select an unrelated file beside it instead.\n    #[cfg(windows)]\n    if target.is_relative()\n        && target.components().any(|c| c == Component::ParentDir)\n        && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())\n    {\n        return Ok(parent.canonicalize()?.join(target));\n    }\n    Ok(path.with_file_name(target))\n}\n\n/// Writes a file to disk atomically."
+      },
+      {
+        "old": "        let target = fs::read_link(path.as_ref())\n            .with_context(|| format!(\"failed to read symlink at `{}`\", path.display()))?;\n        path = std::borrow::Cow::Owned(path.with_file_name(target));",
+        "new": "        path = std::borrow::Cow::Owned(link_target(path.as_ref())?);"
+      },
+      {
+        "old": "                let sym_mtime = FileTime::from_last_modification_time(&sym_meta);",
+        "new": "                let sym_mtime = link_mtime(\n                    e.path(),\n                    FileTime::from_last_modification_time(&sym_meta),\n                );"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/path.rs",
+    "sha256": "6f9d9425c99f7f08731f3472393fe00d036b1252e82a804e3c44005c5c3c327e",
+    "edits": [
+      {
+        "old": "        let mtime = paths::mtime(&file).unwrap_or_else(|_| FileTime::zero());",
+        "new": "        let mtime = paths::mtime_with_symlink(&file).unwrap_or_else(|_| FileTime::zero());"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_clean.rs",
+    "sha256": "a76afb1abd0d46216009e07fcfcea9d986f992cbf151c81ec8c67fce7219b98e",
+    "edits": [
+      {
+        "old": "        // Real cleanup already observes the path as missing on a second visit.\n        if self.dry_run && !self.seen_roots.insert(path.to_path_buf()) {\n            return Ok(());\n        }",
+        "new": "        // Compare both the original spelling and the resolved directory\n        // (case aliases, short names and junctions in parent components).\n        // Never resolve a link being removed: its target is not removed.\n        let directory_alias = if self.dry_run && meta.is_dir() {\n            path.canonicalize().ok().filter(|alias| alias != path)\n        } else {\n            None\n        };\n        let had_roots = !self.seen_roots.is_empty();\n        if self.dry_run {\n            for root in std::iter::once(path).chain(directory_alias.as_deref()) {\n                for ancestor in root.ancestors() {\n                    if self.seen_roots.contains(ancestor) {\n                        return Ok(());\n                    }\n                    // A lexical prefix before `..` need not be an ancestor.\n                    if ancestor.ends_with(\"..\") {\n                        break;\n                    }\n                }\n            }\n            self.seen_roots.insert(path.to_path_buf());\n            self.seen_roots.extend(directory_alias.iter().cloned());\n        }"
+      },
+      {
+        "old": "        for entry in walkdir::WalkDir::new(path).contents_first(true) {\n            let entry = entry?;\n            self.progress.on_clean()?;",
+        "new": "        for entry in walkdir::WalkDir::new(path)\n            .follow_root_links(false)\n            .contents_first(true)\n        {\n            let entry = entry?;\n            self.progress.on_clean()?;\n            // The reverse order is possible too: an earlier root may be\n            // inside this one. Exclude that subtree, not the current root.\n            if self.dry_run && had_roots {\n                let covered = |p: &Path| {\n                    p.ancestors()\n                        .take(entry.depth())\n                        .any(|ancestor| self.seen_roots.contains(ancestor))\n                };\n                if covered(entry.path())\n                    || directory_alias.as_ref().is_some_and(|alias| {\n                        entry.path().strip_prefix(path)\n                            .is_ok_and(|suffix| covered(&alias.join(suffix)))\n                    })\n                {\n                    continue;\n                }\n            }"
+      },
+      {
+        "old": "            .map(|path| walkdir::WalkDir::new(path).into_iter().count())",
+        "new": "            .map(|path| {\n                walkdir::WalkDir::new(path)\n                    .follow_root_links(false)\n                    .into_iter()\n                    .count()\n            })"
+      },
+      {
+        "old": "        use std::os::windows::ffi::OsStrExt;\n        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};\n        use windows_sys::Win32::Storage::FileSystem::{\n            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES,\n            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,\n            OPEN_EXISTING,\n        };\n\n        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();\n        wide.push(0);\n\n        let handle = unsafe {\n            CreateFileW(\n                wide.as_ptr(),\n                FILE_READ_ATTRIBUTES,\n                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,\n                std::ptr::null(),\n                OPEN_EXISTING,\n                FILE_ATTRIBUTE_NORMAL,\n                std::ptr::null_mut(),\n            )\n        };\n        if handle == INVALID_HANDLE_VALUE {\n            return None;\n        }\n\n        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };\n        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };\n        unsafe { CloseHandle(handle) };",
+        "new": "        use std::os::windows::fs::OpenOptionsExt;\n        use std::os::windows::io::AsRawHandle;\n        use windows_sys::Win32::Storage::FileSystem::{\n            BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,\n            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,\n        };\n\n        // Match std's long-path and UNC handling used for the traversal.\n        // Keep attribute-only access and do not deny any sharing mode.\n        let file = fs::OpenOptions::new()\n            .access_mode(FILE_READ_ATTRIBUTES)\n            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)\n            .open(path)\n            .ok()?;\n        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };\n        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };"
+      }
+    ]
+  }
+]

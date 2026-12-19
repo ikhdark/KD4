@@ -176,7 +176,7 @@ pub async fn has_unavailable_session_meta(
 ///
 /// Thread metadata reads only the records named by
 /// [`codex_state::rollout_item_affects_thread_metadata`], so everything else is
-/// classified from its leading bytes and dropped without a JSON parse or a payload
+/// classified from its leading bytes and dropped after version checks without a payload
 /// read. Only a referenced `session_meta` body is ever hydrated: an unreadable tool
 /// manifest, timing checkpoint or terminal event cannot change this projection and
 /// is therefore not a payload gap.
@@ -236,17 +236,14 @@ fn scan_rollout_metadata(
                 // The classifier found a complete ignorable header. Drain
                 // through the same reader so decode, I/O and stop errors still
                 // propagate before this record is counted.
-                reader.skip_until(b'\n')?;
+                wire_format.observe_skipped(&raw, &mut reader)?;
+                decoder.note_undecoded_record();
+                accumulator.note_undecoded_record(rollout_path);
+                continue;
             }
         }
         if raw.iter().all(u8::is_ascii_whitespace) {
             wire_format.advance_record();
-            continue;
-        }
-        if !needs_parse {
-            wire_format.advance_record();
-            decoder.note_undecoded_record();
-            accumulator.note_undecoded_record(rollout_path);
             continue;
         }
         let text = decode_rollout_line(std::mem::take(&mut raw));
@@ -262,7 +259,7 @@ fn scan_rollout_metadata(
         if text.trim().is_empty() {
             continue;
         }
-        if crate::payload_artifact::is_context_replay_reference(&text) {
+        if !needs_parse || crate::payload_artifact::is_context_replay_reference(&text) {
             decoder.note_undecoded_record();
             accumulator.note_undecoded_record(rollout_path);
             continue;
@@ -433,7 +430,8 @@ fn reference_record_needs_parse(rest: &[u8]) -> bool {
     match take_string_field(&rest[digits..], br#","item_type":""#) {
         // Writers offload only patch ends, terminal events, manifests and timing
         // checkpoints besides session metadata; none of those affect metadata.
-        Some((b"tool_manifest" | b"sampling_boundary" | b"context_replay" | b"event_msg", _)) => false,
+        Some((b"tool_manifest" | b"sampling_boundary" | b"context_replay"
+            | b"session_diagnostics" | b"event_msg", _)) => false,
         _ => true,
     }
 }

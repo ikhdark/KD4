@@ -355,59 +355,7 @@ pub(super) fn is_rg_program(program: &str) -> bool {
     matches_ignore_ascii_case(program_name(program), &["rg", "rga", "ripgrep"])
 }
 
-pub(super) fn rg_option_consumes_next(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-A" | "--after-context"
-            | "-B"
-            | "--before-context"
-            | "-C"
-            | "--context"
-            | "--context-separator"
-            | "--color"
-            | "--colors"
-            | "-d"
-            | "--max-depth"
-            | "--maxdepth"
-            | "--dfa-size-limit"
-            | "-e"
-            | "--regexp"
-            | "-E"
-            | "--encoding"
-            | "--engine"
-            | "-f"
-            | "--file"
-            | "--field-context-separator"
-            | "--field-match-separator"
-            | "-g"
-            | "--glob"
-            | "--iglob"
-            | "--ignore-file"
-            | "--hostname-bin"
-            | "--hyperlink-format"
-            | "-j"
-            | "--threads"
-            | "-m"
-            | "--max-count"
-            | "-M"
-            | "--max-columns"
-            | "--max-filesize"
-            | "--path-separator"
-            | "--pre"
-            | "--pre-glob"
-            | "-r"
-            | "--replace"
-            | "--regex-size-limit"
-            | "--sort"
-            | "--sortr"
-            | "-t"
-            | "--type"
-            | "--type-add"
-            | "--type-clear"
-            | "-T"
-            | "--type-not"
-    )
-}
+pub(super) use codex_shell_command::is_safe_command::rg_option_consumes_next;
 
 pub(super) fn program_name(program: &str) -> &str {
     let program = strip_matching_quotes(program.trim());

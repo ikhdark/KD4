@@ -372,10 +372,19 @@ async fn assess_selected_with_calls_tx(
                     };
                     fingerprints.insert(inspection.path.clone(), fingerprint);
                 }
-                satisfied = fingerprints.get(&inspection.path).and_then(Option::as_ref)
-                    .is_some_and(|(hash, bytes)| hash == &inspection.source_sha256 && *bytes == inspection.bytes);
-                if satisfied { "complete native source acquisition; current file hash matched at this observation".into() }
-                else { "captured source is stale, unavailable or outside the bound repository".into() }
+                match fingerprints.get(&inspection.path).and_then(Option::as_ref) {
+                    Some((hash, bytes)) if hash == &inspection.source_sha256 && *bytes == inspection.bytes => {
+                        "complete native source acquisition; current file hash matched at this observation".into()
+                    }
+                    Some(_) => {
+                        satisfied = false;
+                        "captured source is stale: current file hash or byte count differs".into()
+                    }
+                    None => {
+                        satisfied = false;
+                        "current source could not be verified within the bound repository and read limits".into()
+                    }
+                }
             }
         } else {
             satisfied = false;
@@ -457,12 +466,36 @@ pub(super) fn require_passed(
     assessments: &[CriterionAssessment],
     results: &[CriterionResult],
     status: AgentStatusClaim,
+    criteria: &[crate::AcceptanceCriterion],
 ) -> StoreResult<()> {
-    if let Some(assessment) = assessments.iter().find(|assessment| !assessment.satisfied
+    // Give the submitting worker all actionable gaps from this observation,
+    // without exposing its paths or call IDs through other roots' blockers.
+    let mut gaps = assessments.iter().filter(|assessment| !assessment.satisfied
         && (status == AgentStatusClaim::Completed || results.iter().any(|result|
-            result.criterion_id == assessment.criterion_id && result.status == CriterionStatus::Passed)))
-    {
-        return Err(StoreError::CriterionResultsInvalid(format!("{}: {}", assessment.criterion_id, assessment.reason)));
+            result.criterion_id == assessment.criterion_id && result.status == CriterionStatus::Passed)));
+    let mut details = Vec::new();
+    for gap in gaps.by_ref().take(8) {
+        let mut detail = format!("{}: {}", gap.criterion_id, gap.reason);
+        if let Some(policy) = criteria.iter().find(|criterion| criterion.id == gap.criterion_id)
+            .map(|criterion| &criterion.evidence_policy)
+            && policy.kind == CriterionEvidenceRequirement::SourceInspection
+            && let Some(requirement) = &policy.required_evidence
+        {
+            let reference = results.iter().find(|result| result.criterion_id == gap.criterion_id)
+                .and_then(|result| result.evidence_ref.as_ref());
+            detail.push_str(&format!("; required {requirement:?}"));
+            if let Some(reference) = reference {
+                detail.push_str(&format!(", cited {:?}", reference.call_id));
+            }
+        }
+        details.push(detail);
+    }
+    if !details.is_empty() {
+        let remaining = gaps.count();
+        if remaining > 0 {
+            details.push(format!("{remaining} additional unmet evidence criteria"));
+        }
+        return Err(StoreError::CriterionResultsInvalid(details.join("; ")));
     }
     Ok(())
 }

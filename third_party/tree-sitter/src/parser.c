@@ -304,7 +304,7 @@ static ErrorStatus ts_parser__version_status(
 ) {
   unsigned cost = ts_stack_error_cost(self->stack, version);
   bool is_paused = ts_stack_is_paused(self->stack, version);
-  if (is_paused) cost += ERROR_COST_PER_SKIPPED_TREE;
+  if (is_paused) cost = ts_error_cost_add(cost, ERROR_COST_PER_SKIPPED_TREE);
   return (ErrorStatus) {
     .cost = cost,
     .node_count = ts_stack_node_count_since_error(self->stack, version),
@@ -760,13 +760,13 @@ static void ts_parser__set_cached_token(
 static bool ts_parser__has_included_range_difference(
   const TSParser *self,
   uint32_t start_position,
-  uint32_t end_position
+  uint64_t end_position
 ) {
   return ts_range_array_intersects(
     &self->included_range_differences,
     self->included_range_difference_index,
     start_position,
-    end_position
+    end_position > UINT32_MAX ? UINT32_MAX : (uint32_t)end_position
   );
 }
 
@@ -820,7 +820,7 @@ static Subtree ts_parser__reuse_node(
                  byte_offset,
                  ts_subtree_is_eof(result)
                    ? end_byte_offset
-                   : end_byte_offset + ts_subtree_lookahead_bytes(result)
+                   : (uint64_t)end_byte_offset + ts_subtree_lookahead_bytes(result)
                )) {
       reason = "contains_different_included_range";
     }
@@ -1960,9 +1960,10 @@ static bool ts_parser__balance_subtree(TSParser *self) {
     if (tree.ptr->repeat_depth > 0) {
       Subtree child1 = ts_subtree_children(tree)[0];
       Subtree child2 = ts_subtree_children(tree)[tree.ptr->child_count - 1];
-      long repeat_delta = (long)ts_subtree_repeat_depth(child1) - (long)ts_subtree_repeat_depth(child2);
-      if (repeat_delta > 0) {
-        unsigned n = (unsigned)repeat_delta;
+      uint32_t left_depth = ts_subtree_repeat_depth(child1);
+      uint32_t right_depth = ts_subtree_repeat_depth(child2);
+      if (left_depth > right_depth) {
+        unsigned n = left_depth - right_depth;
 
         for (unsigned i = n / 2; i > 0; i /= 2) {
           ts_subtree_compress(tree, i, self->language, &self->tree_pool.tree_stack);

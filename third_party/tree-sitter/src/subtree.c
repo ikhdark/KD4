@@ -369,7 +369,8 @@ void ts_subtree_summarize_children(
 
   uint32_t structural_index = 0;
   const TSSymbol *alias_sequence = ts_language_alias_sequence(language, self.ptr->production_id);
-  uint32_t lookahead_end_byte = 0;
+  // A one-byte EOF lookahead can extend beyond the last representable offset.
+  uint64_t lookahead_end_byte = 0;
 
   const Subtree *children = ts_subtree_children(self);
   for (uint32_t i = 0; i < self.ptr->child_count; i++) {
@@ -393,8 +394,8 @@ void ts_subtree_summarize_children(
       self.ptr->size = length_add(self.ptr->size, ts_subtree_total_size(child));
     }
 
-    uint32_t child_lookahead_end_byte =
-      self.ptr->padding.bytes +
+    uint64_t child_lookahead_end_byte =
+      (uint64_t)self.ptr->padding.bytes +
       self.ptr->size.bytes +
       ts_subtree_lookahead_bytes(child);
     if (child_lookahead_end_byte > lookahead_end_byte) {
@@ -467,7 +468,7 @@ void ts_subtree_summarize_children(
     if (!ts_subtree_extra(child)) structural_index++;
   }
 
-  self.ptr->lookahead_bytes = lookahead_end_byte - self.ptr->size.bytes - self.ptr->padding.bytes;
+  self.ptr->lookahead_bytes = (uint32_t)(lookahead_end_byte - self.ptr->size.bytes - self.ptr->padding.bytes);
 
   if (
     self.ptr->symbol == ts_builtin_sym_error ||
@@ -694,7 +695,7 @@ Subtree ts_subtree_edit(Subtree self, const TSInputEdit *input_edit, SubtreePool
     Length padding = ts_subtree_padding(*entry.tree);
     Length total_size = length_add(padding, size);
     uint32_t lookahead_bytes = ts_subtree_lookahead_bytes(*entry.tree);
-    uint32_t end_byte = total_size.bytes + lookahead_bytes;
+    uint64_t end_byte = (uint64_t)total_size.bytes + lookahead_bytes;
     if (edit.start.bytes > end_byte || (is_noop && edit.start.bytes == end_byte)) continue;
 
     // If the edit is entirely within the space before this subtree, then shift this
@@ -763,7 +764,7 @@ Subtree ts_subtree_edit(Subtree self, const TSInputEdit *input_edit, SubtreePool
       child_right = length_add(child_left, child_size);
 
       // If this child ends before the edit, it is not affected.
-      if (child_right.bytes + ts_subtree_lookahead_bytes(*child) < edit.start.bytes) continue;
+      if ((uint64_t)child_right.bytes + ts_subtree_lookahead_bytes(*child) < edit.start.bytes) continue;
 
       // Keep editing child nodes until a node is reached that starts after the edit.
       // Also, if this node's validity depends on its column position, then continue

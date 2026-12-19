@@ -370,12 +370,6 @@ impl TurnTimingState {
         backoff: Option<Duration>,
         resolve_source: impl FnOnce(&TurnTimingStateInner) -> Option<RetrySource>,
     ) {
-        if self.runtime_async_observations_enabled() {
-            self.observe_runtime_queued("recovery_retry_decision", "", serde_json::json!({
-                "trigger":trigger, "http_status":http_status, "stream_failure":stream_failure,
-                "action":action,
-                "requested_backoff_ns":backoff.map(|delay| delay.as_nanos())}));
-        }
         let mut state = self.state();
         if state.completed_snapshot.is_some() {
             return;
@@ -395,6 +389,23 @@ impl TurnTimingState {
         });
         if state.activity.retry > 0 {
             state.retry_decisions.begin_wait(now_ns);
+        }
+        // Publish only an admitted plan. Use the ledger's identity and owner
+        // timestamp, not the journal enqueue time or a later dispatch.
+        if self.runtime_async_observations_enabled()
+            && let Some(decision) = state.retry_decisions.pending.clone()
+        {
+            drop(state);
+            self.observe_runtime_queued("recovery_retry_decision", &decision.decision_id.to_string(),
+                serde_json::json!({
+                    "decision_id":decision.decision_id, "generation_index":decision.generation_index,
+                    "owner_at_ns":decision.started_ns, "phase":decision.phase,
+                    "source_sampling_request_id":decision.source_sampling_request_id,
+                    "source_physical_attempt_id":decision.source_physical_attempt_id,
+                    "trigger":decision.trigger, "http_status":decision.http_status,
+                    "stream_failure":decision.stream_failure, "action":decision.action,
+                    "requested_backoff_ns":decision.planned_backoff_ns,
+                }));
         }
     }
 }

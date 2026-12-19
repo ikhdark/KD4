@@ -1,0 +1,12 @@
+[
+  {
+    "path": "src/util/mod.rs",
+    "sha256": "16357968440be2df52b0b7dd200807dfb1e6b23894951fac0e8f74de658ec37f",
+    "edits": [
+      {
+        "old": "pub use self::canonical_url::CanonicalUrl;",
+        "new": "mod kd4_observation;\npub(crate) use self::kd4_observation::kd4_connected;\npub use self::kd4_observation::{kd4_event, kd4_unit};\npub use self::canonical_url::CanonicalUrl;"
+      }
+    ]
+  }
+]

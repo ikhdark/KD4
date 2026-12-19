@@ -100,6 +100,12 @@ fn compiler_location_error(line: &str) -> bool {
     line.match_indices(": ").any(|(separator, _)| {
         let diagnostic = &line[separator + 2..];
         let diagnostic_error = starts_with_ascii_case(diagnostic, "fatal error:")
+            // rustc --error-format=short (Cargo --message-format=short)
+            // prefixes both coded and uncoded errors with file:line:column.
+            || starts_with_ascii_case(diagnostic, "error:")
+            || strip_prefix_ascii_case(diagnostic, "error[E")
+                .and_then(|coded| coded.split_once("]:"))
+                .is_some_and(|(digits, _)| digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()))
             || strip_prefix_ascii_case(diagnostic, "fatal error ")
                 .or_else(|| strip_prefix_ascii_case(diagnostic, "error "))
                 .and_then(|coded| coded.split_once(':'))

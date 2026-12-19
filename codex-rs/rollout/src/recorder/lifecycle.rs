@@ -363,6 +363,8 @@ impl RolloutRecorder {
     }
 
     async fn flush_with_durability(&self, durable: bool) -> std::io::Result<()> {
+        let requested_at = (durable && codex_protocol::timing::observations::runtime_async_enabled())
+            .then(std::time::Instant::now);
         let enqueue_guard = self
             .writer_task
             .enqueue_gate
@@ -372,7 +374,7 @@ impl RolloutRecorder {
         self.writer_task.ensure_active("flush the rollout")?;
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(RolloutCmd::Flush { ack: tx, durable })
+            .send(RolloutCmd::Flush { ack: tx, durable, requested_at })
             .await
             .map_err(|e| {
                 self.writer_task.terminal_failure().unwrap_or_else(|| {

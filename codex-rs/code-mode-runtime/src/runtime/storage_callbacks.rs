@@ -69,7 +69,7 @@ pub(super) fn store_callback(
     };
     let admission = scope.get_slot::<RuntimeState>().and_then(|state| {
         if (!state.stored_value_writes.contains_key(&key)
-            && state.stored_value_writes.len() >= 2 * MAX_SESSION_STORED_VALUES)
+            && state.stored_value_writes.len() >= super::MAX_STORED_WRITES)
             || (!state.stored_values.contains_key(&key)
                 && state.stored_values.len() >= MAX_SESSION_STORED_VALUES)
         {
@@ -107,7 +107,9 @@ pub(super) fn store_callback(
             return;
         }
         Err(super::value::JsonConversionError::TooLarge) => {
-            reject_storage_limit(scope);
+            reject_value_limit(scope, &format!(
+                "The value did not fit the {max_bytes}-byte serialization allowance (replacement credit included)."
+            ));
             return;
         }
         Err(super::value::JsonConversionError::Invalid(error_text)) => {
@@ -118,7 +120,7 @@ pub(super) fn store_callback(
     let (presentation, required) =
         super::output_projection::capture_stored_presentation(scope, value).unwrap_or_default();
     if required && presentation.is_none() {
-        reject_storage_limit(scope);
+        reject_value_limit(scope, "Required hidden evidence did not fit; the value was not stored.");
         return;
     }
     if scope.is_execution_terminating() {
@@ -159,7 +161,7 @@ pub(super) fn store_callback(
             .and_then(|total| total.checked_add(stored.bytes));
         // Serialization may run user toJSON methods and reenter storage.
         if (state.stored_value_writes.contains_key(&key)
-            || state.stored_value_writes.len() < 2 * MAX_SESSION_STORED_VALUES)
+            || state.stored_value_writes.len() < super::MAX_STORED_WRITES)
             && state.stored_values.len() + usize::from(previous_bytes.is_none())
             <= MAX_SESSION_STORED_VALUES
             && let Some(total_bytes) =
@@ -173,10 +175,17 @@ pub(super) fn store_callback(
 
         // Admission is transactional: rejection leaves the previous values and
         // staged writes intact. An uncaught exception still rejects the cell.
-        Some(previous_bytes.is_none() && state.stored_values.len() >= MAX_SESSION_STORED_VALUES)
+        Some((previous_bytes.is_none() && state.stored_values.len() >= MAX_SESSION_STORED_VALUES,
+            stored.bytes, remaining))
     });
-    if let Some(entry_limit) = limit_error {
-        reject_store_admission(scope, entry_limit);
+    if let Some((entry_limit, charge, remaining)) = limit_error {
+        if !entry_limit && charge > remaining {
+            reject_value_limit(scope, &format!(
+                "The full entry including required evidence needs {charge} bytes; {remaining} available."
+            ));
+        } else {
+            reject_store_admission(scope, entry_limit);
+        }
     }
 }
 
@@ -191,6 +200,20 @@ fn reject_store_admission(scope: &mut v8::PinScope<'_, '_>, entry_limit: bool) {
     } else {
         reject_storage_limit(scope);
     }
+}
+
+fn reject_value_limit(scope: &mut v8::PinScope<'_, '_>, cause: &str) {
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let usage = scope.get_slot_mut::<RuntimeState>().map(|state| {
+        state.storage_limit_rejected = true;
+        format!("{} bytes across {} entries, including staged writes", state.total_stored_value_bytes, state.stored_values.len())
+    }).unwrap_or_default();
+    throw_type_error(scope, &format!(
+        "{} {cause} Usage: {usage}. If the cell fails, none of its staged writes commit.",
+        stored_value_limit_message()
+    ));
 }
 
 fn reject_storage_limit(scope: &mut v8::PinScope<'_, '_>) {
@@ -289,12 +312,14 @@ pub(super) fn delete_stored_callback(
         .stored_value_writes
         .iter()
         .filter(|(existing, value)| *existing != &key && value.deleted)
-        .fold(deletion.bytes, |total, (_, value)| {
-            total.saturating_add(value.bytes)
+        .fold(deletion.bytes.saturating_sub(b"null".len()), |total, (_, value)| {
+            total.saturating_add(value.bytes.saturating_sub(b"null".len()))
         });
+    // A tombstone's fixed null marker is bounded by MAX_STORED_WRITES.
+    // Charge the encoded keys against the byte quota, not live value space.
     if deletion_bytes > MAX_SESSION_STORED_VALUE_BYTES
         || (!state.stored_value_writes.contains_key(&key)
-            && state.stored_value_writes.len() >= 2 * MAX_SESSION_STORED_VALUES)
+            && state.stored_value_writes.len() >= super::MAX_STORED_WRITES)
     {
         reject_storage_limit(scope);
         return;
@@ -315,7 +340,12 @@ pub(super) fn list_keys_callback(
     let options = if args.get(0).is_undefined() {
         serde_json::json!({})
     } else {
-        match super::value::v8_value_to_json(scope, args.get(0)) {
+        // A cursor can occupy nearly the entire store. Charge the options
+        // envelope and the widest valid page limit separately from the key.
+        let framing = br#"{"after":,"limit":18446744073709551615}"#.len();
+        match super::value::v8_value_to_json_with_limit(
+            scope, args.get(0), MAX_SESSION_STORED_VALUE_BYTES + framing,
+        ) {
             Ok(Some(value)) if value.is_object() => value,
             _ => {
                 throw_type_error(

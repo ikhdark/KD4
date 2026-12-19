@@ -14,6 +14,12 @@ use tokio::time::Instant;
 use crate::historical::{read_git, read_git_command, relative_git_path, spawn_git_read};
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
+
+/// The watch clock excludes setup. Each capture owns two sequential
+/// controls (porcelain status then state digest). A notification just
+/// before expiry may require both its own capture and a final rescan.
+pub const WATCH_CAPTURE_ALLOWANCE: Duration =
+    crate::operations::GIT_COMMAND_TIMEOUT.saturating_mul(1 + 2 * 3);
 use crate::status::{GitStatus, inspect_status_with_identity};
 use identity::{
     FileIdentity, ObservedPath, file_identity, nested_checkout_identity, validate_observed_name,

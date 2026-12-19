@@ -28,7 +28,7 @@ pub(super) fn completed_process_output(
     let artifact_id = result["raw_output_artifact_id"].as_str().map(str::to_owned);
     if let (Some(bytes), Some(artifact_id)) = (retained_size, artifact_id) {
         if bytes > 0 {
-            let cap = args.max_output_tokens
+            let cap = args.max_output_tokens.filter(|tokens| *tokens > 0)
                 .map(|tokens| (tokens as u64).saturating_mul(4))
                 .unwrap_or(4096)
                 .min(bytes);
@@ -56,6 +56,11 @@ pub(super) fn completed_process_output(
             "outcome": "failure",
             "failure": {"fingerprint": "unified_exec.completed_process_recovery"}
         })));
+    // Recovery can settle an outstanding launch by process ID. It must
+    // never register the original validation as a newly executed check.
+    if let Some(fields) = retained_signal.as_mut().and_then(serde_json::Value::as_object_mut) {
+        fields.remove("command_validation");
+    }
     if let Some(success) = success
         && result["process_exited"] == true
     {

@@ -134,7 +134,7 @@ impl PromptContextBreakdown {
                 && tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG))
                 .then(std::time::Instant::now);
             let mut writer = CheckpointWriter::new(Vec::new(), checkpoint);
-            serde_json::to_writer(&mut writer, item)?;
+            serde_json::to_writer(&mut writer, &codex_protocol::models::ProviderItem(item))?;
             checkpoint()?;
             let serialized_item = writer.inner;
             if let Some(started) = serialization_started {

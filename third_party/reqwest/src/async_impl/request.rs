@@ -23,7 +23,7 @@ use crate::{Method, Url};
 use http::{request::Parts, Extensions, Request as HttpRequest, Version};
 
 #[derive(Clone, Copy)]
-pub(super) struct RequestDeadline(pub(super) tokio::time::Instant);
+pub(crate) struct RequestDeadline(pub(super) tokio::time::Instant);
 
 /// A request which can be executed with `Client::execute()`.
 pub struct Request {

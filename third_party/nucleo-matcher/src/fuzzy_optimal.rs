@@ -63,19 +63,19 @@ const UNMATCHED: ScoreCell = ScoreCell {
     // is always atleast BONUS_CONSECUTIVE so
     // this constant can never occur naturally
     consecutive_bonus: 0,
-    matched: true,
+    matched: 1,
 };
 
 fn next_m_cell(p_score: u16, bonus: u16, m_cell: ScoreCell) -> ScoreCell {
     if m_cell == UNMATCHED {
         return ScoreCell {
             score: p_score + bonus + SCORE_MATCH,
-            matched: false,
-            consecutive_bonus: bonus as u8,
+            matched: 0,
+            consecutive_bonus: bonus,
         };
     }
 
-    let mut consecutive_bonus = max(m_cell.consecutive_bonus as u16, BONUS_CONSECUTIVE);
+    let mut consecutive_bonus = max(m_cell.consecutive_bonus, BONUS_CONSECUTIVE);
     if bonus >= BONUS_BOUNDARY && bonus > consecutive_bonus {
         consecutive_bonus = bonus
     }
@@ -85,14 +85,14 @@ fn next_m_cell(p_score: u16, bonus: u16, m_cell: ScoreCell) -> ScoreCell {
     if score_match > score_skip {
         ScoreCell {
             score: score_match + SCORE_MATCH,
-            matched: true,
-            consecutive_bonus: consecutive_bonus as u8,
+            matched: 1,
+            consecutive_bonus,
         }
     } else {
         ScoreCell {
             score: score_skip + SCORE_MATCH,
-            matched: false,
-            consecutive_bonus: bonus as u8,
+            matched: 0,
+            consecutive_bonus: bonus,
         }
     }
 }
@@ -212,8 +212,8 @@ impl<H: Char> MatcherDataView<'_, H> {
                         score: *bonus as u16 * BONUS_FIRST_CHAR_MULTIPLIER
                             + SCORE_MATCH
                             + prefix_bonus / PREFIX_BONUS_SCALE,
-                        matched: false,
-                        consecutive_bonus: *bonus,
+                        matched: 0,
+                        consecutive_bonus: *bonus as u16,
                     }
                 } else {
                     UNMATCHED
@@ -224,7 +224,7 @@ impl<H: Char> MatcherDataView<'_, H> {
                 *score_cell
             };
             if INDICES {
-                matrix_cell.set(p_matched, m_cell.matched);
+                matrix_cell.set(p_matched, m_cell.matched != 0);
             }
             prev_p_score = p_score;
             prev_m_score = m_cell.score;
@@ -242,8 +242,8 @@ impl<H: Char> MatcherDataView<'_, H> {
                         score: bonus[0] as u16 * BONUS_FIRST_CHAR_MULTIPLIER
                             + SCORE_MATCH
                             + prefix_bonus / PREFIX_BONUS_SCALE,
-                        matched: false,
-                        consecutive_bonus: bonus[0],
+                        matched: 0,
+                        consecutive_bonus: bonus[0] as u16,
                     }
                 } else {
                     UNMATCHED
@@ -259,7 +259,7 @@ impl<H: Char> MatcherDataView<'_, H> {
                 UNMATCHED
             };
             if INDICES {
-                matrix_cell.set(p_matched, m_cell.matched);
+                matrix_cell.set(p_matched, m_cell.matched != 0);
             }
             prev_p_score = p_score;
             prev_m_score = m_cell.score;
@@ -327,7 +327,7 @@ impl<H: Char> MatcherDataView<'_, H> {
         let (mut row_idx, mut row_off, mut row) = row_iter.next().unwrap();
         let mut col = max_score_end;
         let relative_last_row_off = last_row_off as usize + 1 - self.row_offs.len();
-        let mut matched = self.current_row[col as usize + relative_last_row_off].matched;
+        let mut matched = self.current_row[col as usize + relative_last_row_off].matched != 0;
         col += last_row_off - row_off - 1;
         loop {
             if matched {

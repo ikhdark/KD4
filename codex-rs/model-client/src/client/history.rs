@@ -116,7 +116,7 @@ impl CanonicalPrefixHash {
             }
             let normalized = normalized_websocket_history_item(item);
             serialized.clear();
-            serde_json::to_writer(&mut serialized, &normalized)?;
+            serde_json::to_writer(&mut serialized, &codex_protocol::models::ProviderItem(&normalized))?;
             let mut hasher = Sha256::new();
             hasher.update(WEBSOCKET_HISTORY_HASH_DOMAIN);
             hasher.update(self.digest);
@@ -318,7 +318,10 @@ fn response_item_json_matches(previous: &ResponseItem, current: &ResponseItem) -
 
 /// The exact prefix rule: equal after wire normalization, and opaque JSON
 /// unchanged in key order and numeric lexeme.
-fn websocket_history_items_match(previous: &ResponseItem, current: &ResponseItem) -> bool {
+pub(crate) fn websocket_history_items_match(
+    previous: &ResponseItem,
+    current: &ResponseItem,
+) -> bool {
     (previous == current
         || normalized_websocket_history_item(previous)
             == normalized_websocket_history_item(current))

@@ -23,6 +23,10 @@ pub(super) enum LogicalGenerationAdmission {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LogicalGenerationBudget {
+    // Same-turn re-entry after late steering must not reuse generation
+    // identities or restore the spawned agent's compaction allowance.
+    next_generation_ordinal: u32,
+    context_pressure_events: u32,
     regular_generations_exhausted: bool,
     terminal_generation_used: bool,
     /// A terminal generation refused before dispatch returned the allowance;
@@ -31,8 +35,24 @@ pub(crate) struct LogicalGenerationBudget {
 }
 
 impl LogicalGenerationBudget {
+    pub(super) fn has_started_generation(self) -> bool {
+        self.next_generation_ordinal != 0
+    }
+
+    pub(super) fn take_generation_ordinal(&mut self) -> u32 {
+        let ordinal = self.next_generation_ordinal;
+        self.next_generation_ordinal = ordinal.saturating_add(1);
+        ordinal
+    }
+
+    pub(super) fn context_pressure_events(self) -> u32 {
+        self.context_pressure_events
+    }
+
     pub(super) fn accepted_user_input(&mut self) {
-        self.regular_generations_exhausted = false;
+        if self.regular_generations_exhausted {
+            return;
+        }
         self.terminal_generation_used = false;
         self.terminal_generation_refunded = false;
     }
@@ -54,7 +74,13 @@ impl LogicalGenerationBudget {
 
     /// The next regular request becomes the one forced final synthesis.
     pub(super) fn exhaust_regular_generations(&mut self) {
-        self.regular_generations_exhausted = true;
+        if !self.regular_generations_exhausted {
+            // A previous schema/answer repair cannot spend the worker's
+            // separate, once-only pressure handback.
+            self.terminal_generation_used = false;
+            self.terminal_generation_refunded = false;
+            self.regular_generations_exhausted = true;
+        }
     }
 
     pub(super) fn is_exhausted(self) -> bool {
@@ -66,7 +92,7 @@ impl LogicalGenerationBudget {
     }
 
     pub(super) fn admit(&mut self, terminal_requested: bool) -> LogicalGenerationAdmission {
-        if terminal_requested {
+        if terminal_requested && !self.regular_generations_exhausted {
             if self.terminal_generation_used {
                 return LogicalGenerationAdmission::Exhausted;
             }
@@ -133,16 +159,36 @@ pub(super) enum ForcedTerminalReason {
 /// Counts a mid-turn context-pressure event. A spawned agent at its budget
 /// gets one forced final synthesis instead of another context window.
 pub(super) fn observe_context_pressure_event(
-    session_source: &SessionSource,
-    events: &mut u32,
+    turn: &TurnContext,
     budget: &mut LogicalGenerationBudget,
 ) -> bool {
-    *events = events.saturating_add(1);
-    let reached = *events >= MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS
-        && matches!(
-            session_source,
-            SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. })
-        );
+    budget.context_pressure_events = budget.context_pressure_events.saturating_add(1);
+    if !matches!(
+        &turn.session_source,
+        SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. })
+    ) {
+        return false;
+    }
+    let reached = budget.context_pressure_events >= MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS;
+    let limit = i64::from(MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS);
+    let used = i64::from(budget.context_pressure_events);
+    turn.turn_timing_state.record_budget_decisions(
+        &turn.model_info.slug, turn.model_context_window(), Some(&turn.sub_id),
+        &[crate::turn_timing::BudgetDecision {
+            owner: "session.generation_budget",
+            budget_id: "subagent_context_pressure",
+            kind: "hard",
+            boundary: "mid_turn_compaction",
+            unit: "compactions",
+            default_limit: Some(limit),
+            effective: Some(limit),
+            hard_limit: Some(limit),
+            consumed: Some(used),
+            demand: Some(used),
+            hit: Some(reached),
+            ..Default::default()
+        }],
+    );
     if reached {
         budget.exhaust_regular_generations();
     }

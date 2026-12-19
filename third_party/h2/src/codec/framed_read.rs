@@ -145,6 +145,15 @@ impl FrameDecoder {
     }
 }
 
+fn connection_frame_error(kind: Kind, err: frame::Error) -> Error {
+    let reason = match err {
+        frame::Error::BadFrameSize | frame::Error::InvalidPayloadLength => Reason::FRAME_SIZE_ERROR,
+        _ => Reason::PROTOCOL_ERROR,
+    };
+    tracing::debug!(?kind, ?err, ?reason, "failed to load frame");
+    Error::library_go_away(reason)
+}
+
 /// Decodes a frame.
 ///
 /// This function is intentionally de-generified and outlined because it is very large.
@@ -174,14 +183,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             // Parse the header frame w/o parsing the payload
             let (mut frame, mut payload) = match frame::$frame::$load($head, $bytes) {
                 Ok(res) => res,
-                Err(frame::Error::BadFrameSize) => {
-                    proto_err!(conn: "truncated header-bearing frame");
-                    return Err(Error::library_go_away(Reason::FRAME_SIZE_ERROR));
-                },
-                Err(e) => {
-                    proto_err!(conn: "failed to load frame; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
-                }
+                Err(e) => return Err(connection_frame_error(kind, e)),
             };
 
             let is_end_headers = frame.is_end_headers();
@@ -226,68 +228,42 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
     let frame = match kind {
         Kind::Settings => {
-            let res = frame::Settings::load(head, &bytes[frame::HEADER_LEN..]);
-
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load SETTINGS frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            frame::Settings::load_for_decode(head, &bytes[frame::HEADER_LEN..])
+                .map_err(|(err, reason)| {
+                    tracing::debug!(?err, ?reason, "failed to load SETTINGS frame");
+                    Error::library_go_away(reason)
+                })?
+                .into()
         }
         Kind::Ping => {
             let res = frame::Ping::load(head, &bytes[frame::HEADER_LEN..]);
-
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load PING frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            res.map_err(|e| connection_frame_error(kind, e))?.into()
         }
         Kind::WindowUpdate => {
-            let res = frame::WindowUpdate::load(head, &bytes[frame::HEADER_LEN..]);
-
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load WINDOW_UPDATE frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            let res = frame::WindowUpdate::load_for_decode(head, &bytes[frame::HEADER_LEN..]);
+            res.map_err(|e| connection_frame_error(kind, e))?.into()
         }
         Kind::Data => {
             bytes.advance(frame::HEADER_LEN);
             let res = frame::Data::load(head, bytes.freeze());
-
-            // TODO: Should this always be connection level? Probably not...
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load DATA frame; err={:?}", e);
-                Error::library_go_away(if e == frame::Error::BadFrameSize {
-                    Reason::FRAME_SIZE_ERROR
-                } else {
-                    Reason::PROTOCOL_ERROR
-                })
-            })?
-            .into()
+            res.map_err(|e| connection_frame_error(kind, e))?.into()
         }
         Kind::Headers => header_block!(Headers, load_for_decode, head, bytes),
         Kind::Reset => {
             let res = frame::Reset::load(head, &bytes[frame::HEADER_LEN..]);
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load RESET frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            res.map_err(|e| connection_frame_error(kind, e))?.into()
         }
         Kind::GoAway => {
             let res = frame::GoAway::load(head, &bytes[frame::HEADER_LEN..]);
-            res.map_err(|e| {
-                proto_err!(conn: "failed to load GO_AWAY frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
-            })?
-            .into()
+            res.map_err(|e| connection_frame_error(kind, e))?.into()
         }
         Kind::PushPromise => header_block!(PushPromise, load, head, bytes),
         Kind::Priority => {
             match frame::Priority::load(head, &bytes[frame::HEADER_LEN..]) {
                 Ok(frame) => frame.into(),
+                Err(frame::Error::InvalidPayloadLength) => {
+                    return Err(Error::library_reset(head.stream_id(), Reason::FRAME_SIZE_ERROR));
+                }
                 Err(frame::Error::InvalidDependencyId) => {
                     // A stream cannot depend on itself. An endpoint MUST
                     // treat this as a stream error (Section 5.4.2) of type
@@ -422,6 +398,13 @@ where
             let bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                 Some(Ok(bytes)) => bytes,
                 Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
+                None if self.decoder.partial.take().is_some() => {
+                    let err = io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed during HTTP/2 header block",
+                    );
+                    return Poll::Ready(Some(Err(err.into())));
+                }
                 None => return Poll::Ready(None),
             };
 

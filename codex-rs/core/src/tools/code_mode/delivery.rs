@@ -212,8 +212,7 @@ impl CodeModeService {
             .packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cells
-            .get_mut(cell_id.as_str())
+            .metrics_mut(cell_id.as_str())
         {
             metrics.turn_id = Some(turn_id.to_string());
         }
@@ -229,8 +228,7 @@ impl CodeModeService {
             .packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cells
-            .get_mut(cell_id.as_str())
+            .metrics_mut(cell_id.as_str())
         {
             metrics.delivery_retired = true;
         }
@@ -270,8 +268,7 @@ impl CodeModeService {
             .packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cells
-            .get_mut(cell_id.as_str())
+            .metrics_mut(cell_id.as_str())
         {
             if metrics.delivery_retired {
                 return;
@@ -450,7 +447,6 @@ impl CodeModeService {
         if obligations().any(|(_, coverage)| !coverage.recovered()) {
             let mut refusal = delivery_recovery_refusal(obligations());
             if let Ok(delivery) = delivery {
-                admission.retained_answers.clear();
                 admission.retained_answers.insert(
                     turn.sub_id.clone(),
                     RetainedDeliveryAnswer {

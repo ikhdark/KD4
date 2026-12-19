@@ -399,9 +399,8 @@ impl ReceiveGuard {
     }
 }
 
-// On drop, Quinn stops the receive stream even if a read is pending in
-// h3-quinn. Calling h3-quinn's explicit stop_sending after a pending poll
-// instead would panic: the read future temporarily owns the stream.
+// Dropping the receive half stops reception, including a pending read.
+// Cancellation alone does not imply a malformed response.
 
 struct SendGuard(Option<SendHalf>);
 
@@ -524,8 +523,8 @@ impl Incoming {
         self.phase = Phase::Done;
         self.remaining = Some(0);
         if let Some(mut stream) = self.recv.get_mut().0.take() {
-            // A pending adapter read owns the Quinn stream; dropping it
-            // stops reception safely. Send the explicit code when available.
+            // A failed upload can interrupt a pending response read. Leave
+            // that cancellation to drop rather than reporting a message error.
             if !graceful && !self.recv_pending {
                 stream.stop_sending(Code::H3_MESSAGE_ERROR);
             }

@@ -62,13 +62,15 @@ impl CodeModeService {
                 && (code.contains("load(") || code.contains("read_files(") || code.contains("read_sources("))
                 && code.split("if").skip(1).any(|tail| tail.trim_start().starts_with('('))
         }).map(str::to_owned);
-        self.packet_admission
+        // A fast cell can already have been sealed by a concurrent observer.
+        // Never shadow its receipt with an empty packet in the active map.
+        if let Some(metrics) = self.packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cells
-            .entry(cell_id.to_string())
-            .or_default()
-            .edit_draft = draft;
+            .metrics_mut(cell_id.as_str())
+        {
+            metrics.edit_draft = draft;
+        }
         self.cell_parent_call_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -77,15 +79,17 @@ impl CodeModeService {
 
     pub(super) fn seal_completed_cells(&self) {
         for cell_id in self.dispatch_broker.take_closed_cells() {
+            // Hold admission through the handoff so a parent lookup cannot
+            // see both the active and terminal identities absent.
+            let mut admission = self
+                .packet_admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let parent = self
                 .cell_parent_call_ids
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(cell_id.as_str());
-            let mut admission = self
-                .packet_admission
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(mut packet) = admission.cells.remove(cell_id.as_str()) {
                 packet.terminal_parent_call_id = parent;
                 admission.terminal_cells.insert(cell_id.to_string(), packet);

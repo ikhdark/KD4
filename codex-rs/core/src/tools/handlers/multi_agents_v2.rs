@@ -55,6 +55,21 @@ mod task;
 mod target;
 pub(crate) mod wait;
 
+struct ReportBudget(usize);
+
+impl std::io::Write for ReportBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
+            std::io::Error::other("agent report budget exceeded")
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The kind of a host-side storage failure, or `None` when the store rejected
 /// the call itself (scope, state, or argument validation).
 fn task_store_failure_kind(error: &codex_agent_task_store::StoreError) -> Option<&'static str> {

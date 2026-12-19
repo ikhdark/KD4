@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 mod process_invalidation;
+mod reasoning;
 mod tool_recovery;
 
 pub(super) use process_invalidation::append_unified_exec_resume_invalidation_with_rollout;
@@ -23,7 +24,11 @@ pub(super) use tool_recovery::*;
 #[derive(Debug)]
 pub(super) struct RolloutReconstruction {
     pub(super) history: Vec<ResponseItem>,
-    pub(super) reasoning_generations: Vec<codex_protocol::protocol::ReasoningGenerationItem>,
+    pub(super) reasoning_generations: Vec<(
+        codex_protocol::protocol::ReasoningGenerationItem,
+        Option<codex_protocol::protocol::TokenUsage>,
+    )>,
+    pub(super) reasoning_estimates: HashMap<[u8; 32], codex_protocol::protocol::TokenUsage>,
     pub(super) plan: Option<UpdatePlanArgs>,
     pub(super) plan_lineage: Option<RestoredPlanLineage>,
 
@@ -547,10 +552,21 @@ impl Session {
         let mut additional_context_state = None;
         let mut repository_sources = None;
         let mut recovery_marker_retained = false;
+        let mut reasoning = reasoning::ReasoningReplay::default();
         for (offset, item) in rollout_suffix.iter().enumerate() {
             let index = rollout_suffix_start + offset;
             if discarded_history_effect_indexes.contains(&index) {
+                // Discarded effects include the rollback marker. Never carry a
+                // pending attempt or delayed receipt across a removed segment.
+                reasoning.end_turn();
                 continue;
+            }
+            // Missing records can hide an intervening attempt or rollback.
+            if reconstruction_notice.is_none() {
+                if implicit_user_boundaries.contains(&index) {
+                    reasoning.end_turn();
+                }
+                reasoning.observe(item, history.raw_items().len());
             }
             match item {
                 RolloutItem::ReasoningGeneration(record) => {
@@ -663,7 +679,15 @@ impl Session {
             previous_id: None,
             id: None,
         });
-        let reasoning_generations = history.reasoning_generations();
+        let generations = history.reasoning_generations();
+        let reasoning_estimates = reasoning.estimates(&history, &generations);
+        let reasoning_generations = generations
+            .into_iter()
+            .map(|record| {
+                let usage = reasoning.usage(&record);
+                (record, usage)
+            })
+            .collect();
         let mut history = history.into_raw_items();
         history.retain(|item| !codex_rollout::is_rollout_reconstruction_notice(item));
         let recovery_history_index = history.len();
@@ -739,6 +763,7 @@ impl Session {
         RolloutReconstruction {
             history,
             reasoning_generations,
+            reasoning_estimates,
             plan,
             plan_lineage,
 

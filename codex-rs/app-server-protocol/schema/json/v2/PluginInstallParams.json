@@ -33,12 +33,19 @@
   },
   "properties": {
     "marketplacePath": {
-      "anyOf": [
+      "allOf": [
         {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         {
-          "type": "null"
+          "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
         }
       ]
     },

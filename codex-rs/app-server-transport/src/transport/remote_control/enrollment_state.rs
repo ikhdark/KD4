@@ -150,7 +150,7 @@ impl RemoteControlEnrollmentState {
         if let Some(deadline) = self.retry_after() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                RemoteControlServiceDeferred::new(Some(deadline.reported_at())),
+                RemoteControlServiceDeferred::new(deadline.reported_at()),
             ));
         }
         Ok(())
@@ -162,7 +162,7 @@ impl RemoteControlEnrollmentState {
         headers: &axum::http::HeaderMap,
     ) -> Option<time::OffsetDateTime> {
         self.record_retry_after_deadline(status, headers)
-            .map(RemoteControlDeadline::reported_at)
+            .and_then(RemoteControlDeadline::reported_at)
     }
 
     // Parse relative advice once at headers so diagnostics cannot move its deadline.

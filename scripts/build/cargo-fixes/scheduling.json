@@ -1,0 +1,220 @@
+[
+  {
+    "path": "src/compiler/job_queue/mod.rs",
+    "sha256": "fe9ec76d64336c6a89fdcb6df95d8e6e2c61528b512d708d5b0201e405c5c3e6",
+    "events": [
+      "Fields: kind unit a b c. U=kd4_unit, 0 in unit field for queue scope. Flags 0=false/1=true. JobId starts at 0 per queue. Slots = coordinator-held tokens + one implicit slot, not host capacity. Active includes inline and unprocessed finishes.",
+      "300 0 configured_jobs inherited_jobserver keep_going : queue new. Configured jobs is NOT the inherited pool size.",
+      "301 U dependency_count dirty admitted_total : queued, after its 302 records.",
+      "302 U dependency_U metadata_only 0 : effective scheduler edge including synthesized dependencies.",
+      "303 0 admitted_total 0 0 : priority calculation begins.",
+      "304 0 admitted_total 0 0 : graph finalized; zero-dependency units eligible.",
+      "305 U priority pending_including_U active : ready dequeue, not eligibility time.",
+      "306 U JobId active slots : dispatch after active insertion, before inline execution or launch attempt.",
+      "310 U JobId metadata_only disposition : coordinator finish; 0 released, 1 rejected (including warning denial), 2 tolerated docs failure/released, 3 finish logging failed/not released. Only metadata_only=0 is terminal.",
+      "311 U producer_U metadata_only 0 : final dependency satisfied, U now eligible.",
+      "312 U phase JobId_or_0 remaining_active : dropped, 1=status before allocation, 2=launch failed.",
+      "313 0 failed not_dequeued pending : drain result, not whole command result.",
+      "314 0 0 0 0 : jobserver helper setup failed.",
+      "315 U JobId remaining_active slots : full finish received, before coordinator disposition.",
+      "320 0 active pending slots : about to request one shared token, not reserved for a unit.",
+      "321 0 failed 0 0 : helper callback, before queuing token.",
+      "322 0 failed active slots : token handled; slots includes successful receipt.",
+      "323 0 extra_tokens_removed extra_tokens_retained drain_end : coordinator truncation or final holdings about to drop; excludes queued callbacks.",
+      "324 0 active pending slots : completed scheduling pass with pending work and no spare slots.",
+      "325 0 active pending slots : enter timed message pop, not proof of token starvation.",
+      "326 0 elapsed_us wake 0 : timed pop result 0 timeout/empty, 1 token, 2 full finish, 3 metadata, 4 other."
+    ],
+    "edits": [
+      {
+        "old": "    pub fn new(bcx: &BuildContext<'_, '_>) -> JobQueue {",
+        "new": "    pub fn new(bcx: &BuildContext<'_, '_>) -> JobQueue {\n        crate::util::kd4_event(\n            300, 0, bcx.jobs() as u64, bcx.gctx.jobserver_from_env().is_some() as u64,\n            bcx.build_config.keep_going as u64,\n        );"
+      },
+      {
+        "old": "        self.queue.queue(unit.clone(), job, queue_deps, 100);",
+        "new": "        let key = crate::util::kd4_unit(unit);\n        let dirty = job.freshness().is_dirty();\n        let dependencies = queue_deps.len();\n        let queue_deps = queue_deps.into_iter().inspect(|(dep, artifact)| {\n            crate::util::kd4_event(\n                302, key, crate::util::kd4_unit(dep), (*artifact == Artifact::Metadata) as u64, 0,\n            );\n        });\n        self.queue.queue(unit.clone(), job, queue_deps, 100);\n        crate::util::kd4_event(301, key, dependencies as u64, dirty as u64, self.queue.len() as u64);"
+      },
+      {
+        "old": "        self.queue.queue_finished();",
+        "new": "        crate::util::kd4_event(303, 0, self.queue.len() as u64, 0, 0);\n        self.queue.queue_finished();\n        crate::util::kd4_event(304, 0, self.queue.len() as u64, 0, 0);"
+      },
+      {
+        "old": "                messages.push(Message::Token(token));",
+        "new": "                crate::util::kd4_event(321, 0, token.is_err() as u64, 0, 0);\n                messages.push(Message::Token(token));"
+      },
+      {
+        "old": "            .context(\"failed to create helper thread for jobserver management\")?;",
+        "new": "            .inspect_err(|_| crate::util::kd4_event(314, 0, 0, 0, 0))\n            .context(\"failed to create helper thread for jobserver management\")?;"
+      },
+      {
+        "old": "        while let Some((unit, job, priority)) = self.queue.dequeue() {",
+        "new": "        while let Some((unit, job, priority)) = self.queue.dequeue() {\n            crate::util::kd4_event(\n                305, crate::util::kd4_unit(&unit), priority as u64,\n                self.pending_queue.len() as u64 + 1, self.active.len() as u64,\n            );"
+      },
+      {
+        "old": "                jobserver_helper.request_token();",
+        "new": "                self.kd4_snapshot(320);\n                jobserver_helper.request_token();"
+      },
+      {
+        "old": "                job.freshness(),\n            )?;\n            self.run(&unit, job, build_runner, scope)?;",
+        "new": "                job.freshness(),\n            )\n            .inspect_err(|_| {\n                crate::util::kd4_event(312, crate::util::kd4_unit(&unit), 1, 0, self.active.len() as u64);\n            })?;\n            self.run(&unit, job, build_runner, scope)?;\n        }\n        if !self.pending_queue.is_empty() {\n            self.kd4_snapshot(324);"
+      },
+      {
+        "old": "    fn has_extra_tokens(&self) -> bool {",
+        "new": "    fn kd4_snapshot(&self, kind: u32) {\n        crate::util::kd4_event(\n            kind, 0, self.active.len() as u64, self.pending_queue.len() as u64,\n            self.tokens.len() as u64 + 1,\n        );\n    }\n\n    fn kd4_finished(id: JobId, unit: &Unit, artifact: Artifact, disposition: u64, ready: &[&Unit]) {\n        let key = crate::util::kd4_unit(unit);\n        let metadata = (artifact == Artifact::Metadata) as u64;\n        crate::util::kd4_event(310, key, id.0 as u64, metadata, disposition);\n        for next in ready {\n            crate::util::kd4_event(311, crate::util::kd4_unit(next), key, metadata, 0);\n        }\n    }\n\n    fn has_extra_tokens(&self) -> bool {"
+      },
+      {
+        "old": "                        let unit = self.active.remove(&id).unwrap();",
+        "new": "                        let unit = self.active.remove(&id).unwrap();\n                        crate::util::kd4_event(\n                            315, crate::util::kd4_unit(&unit), id.0 as u64,\n                            self.active.len() as u64, self.tokens.len() as u64 + 1,\n                        );"
+      },
+      {
+        "old": "                        let unblocked = self.queue.finish(&unit, &artifact);",
+        "new": "                        let unblocked = self.queue.finish(&unit, &artifact);\n                        Self::kd4_finished(id, &unit, artifact, 2, &unblocked);"
+      },
+      {
+        "old": "                    Err(error) => {\n                        if artifact == Artifact::All {",
+        "new": "                    Err(error) => {\n                        Self::kd4_finished(id, &unit, artifact, 1, &[]);\n                        if artifact == Artifact::All {"
+      },
+      {
+        "old": "            Message::Token(acquired_token) => {\n                let token = acquired_token.context(\"failed to acquire jobserver token\")?;\n                self.tokens.push(token);",
+        "new": "            Message::Token(acquired_token) => {\n                let failed = acquired_token.is_err();\n                crate::util::kd4_event(\n                    322, 0, failed as u64, self.active.len() as u64,\n                    self.tokens.len() as u64 + 1 + u64::from(!failed),\n                );\n                let token = acquired_token.context(\"failed to acquire jobserver token\")?;\n                self.tokens.push(token);"
+      },
+      {
+        "old": "                self.tokens.truncate(self.active.len() - 1);\n                match self.messages.pop(Duration::from_millis(500)) {",
+        "new": "                let held = self.tokens.len();\n                self.tokens.truncate(self.active.len() - 1);\n                if held != self.tokens.len() {\n                    crate::util::kd4_event(\n                        323, 0, (held - self.tokens.len()) as u64, self.tokens.len() as u64, 0,\n                    );\n                }\n                self.kd4_snapshot(325);\n                let start = Instant::now();\n                let message = self.messages.pop(Duration::from_millis(500));\n                let elapsed = start.elapsed();\n                let wake = match &message {\n                    None => 0,\n                    Some(Message::Token(_)) => 1,\n                    Some(Message::Finish(_, Artifact::All, ..)) => 2,\n                    Some(Message::Finish(_, Artifact::Metadata, ..)) => 3,\n                    Some(_) => 4,\n                };\n                crate::util::kd4_event(326, 0, elapsed.as_micros() as u64, wake, 0);\n                match message {"
+      },
+      {
+        "old": "        (result, self.timings)",
+        "new": "        crate::util::kd4_event(323, 0, self.tokens.len() as u64, 0, 1);\n        crate::util::kd4_event(\n            313, 0, result.is_err() as u64, self.queue.len() as u64, self.pending_queue.len() as u64,\n        );\n        (result, self.timings)"
+      },
+      {
+        "old": "        assert!(self.active.insert(id, unit.clone()).is_none());",
+        "new": "        assert!(self.active.insert(id, unit.clone()).is_none());\n        let key = crate::util::kd4_unit(unit);\n        crate::util::kd4_event(\n            306, key, id.0 as u64, self.active.len() as u64, self.tokens.len() as u64 + 1,\n        );"
+      },
+      {
+        "old": "            let state = JobState::new(\n                id,",
+        "new": "            let state = JobState::new(\n                id,\n                key,"
+      },
+      {
+        "old": "                    self.active.remove(&id);",
+        "new": "                    self.active.remove(&id);\n                    crate::util::kd4_event(312, key, 2, id.0 as u64, self.active.len() as u64);"
+      },
+      {
+        "old": "            }\n            return Err(e);\n        }\n        let unblocked = self.queue.finish(unit, &artifact);",
+        "new": "            }\n            Self::kd4_finished(id, unit, artifact, 3, &[]);\n            return Err(e);\n        }\n        let unblocked = self.queue.finish(unit, &artifact);\n        Self::kd4_finished(id, unit, artifact, 0, &unblocked);"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/job_queue/job_state.rs",
+    "sha256": "20b5f2751ae8e3cc79368261f4c1244947835ed512b0e29729c942153b148f64",
+    "events": [
+      "307 U JobId dirty 0 : enter job work (dirty=0 inline).",
+      "308 U JobId outcome 0 : worker finish before full message, 0 success, 1 error, 2 absent result on unwind.",
+      "309 U JobId required 0 : worker metadata notification (including synthetic), before enqueue.",
+      "330 U JobId exclusive 0 : unit LockManager enter; 1 exclusive request, 0 downgrade.",
+      "331 U elapsed_us exclusive failed : LockManager returned, call latency, not confirmed contention.",
+      "335 U call_count total_us maximum_us : bounded output push latencies for the job including queue overhead, not confirmed blocking."
+    ],
+    "edits": [
+      {
+        "old": "use std::{cell::Cell, marker, sync::Arc};",
+        "new": "use std::time::{Duration, Instant};\nuse std::{cell::Cell, marker, sync::Arc};"
+      },
+      {
+        "old": "    /// messages back to the main thread.\n    id: JobId,",
+        "new": "    /// messages back to the main thread.\n    id: JobId,\n    kd4_key: u64,\n    bounded_time: Cell<(u64, Duration, Duration)>,"
+      },
+      {
+        "old": "    pub(super) fn new(\n        id: JobId,",
+        "new": "    pub(super) fn new(\n        id: JobId,\n        kd4_key: u64,"
+      },
+      {
+        "old": "        Self {\n            id,\n            messages,",
+        "new": "        Self {\n            id,\n            kd4_key,\n            bounded_time: Cell::default(),\n            messages,"
+      },
+      {
+        "old": "    pub fn running(&self, cmd: &ProcessBuilder) {",
+        "new": "    fn push_bounded(&self, message: Message) {\n        let start = Instant::now();\n        self.messages.push_bounded(message);\n        let elapsed = start.elapsed();\n        let (calls, total, peak) = self.bounded_time.get();\n        self.bounded_time.set((calls + 1, total + elapsed, peak.max(elapsed)));\n    }\n\n    pub fn running(&self, cmd: &ProcessBuilder) {"
+      },
+      {
+        "old": "            self.messages.push_bounded(Message::Stdout(stdout));",
+        "new": "            self.push_bounded(Message::Stdout(stdout));"
+      },
+      {
+        "old": "            self.messages.push_bounded(Message::Stderr(stderr));",
+        "new": "            self.push_bounded(Message::Stderr(stderr));"
+      },
+      {
+        "old": "            self.messages.push_bounded(Message::Diagnostic {",
+        "new": "            self.push_bounded(Message::Diagnostic {"
+      },
+      {
+        "old": "        self.messages.push_bounded(Message::Warning {",
+        "new": "        self.push_bounded(Message::Warning {"
+      },
+      {
+        "old": "        self.messages\n            .push(Message::Finish(self.id, Artifact::Metadata, Ok(()), EventTime::now()));",
+        "new": "        let when = EventTime::now();\n        crate::util::kd4_event(309, self.kd4_key, self.id.0 as u64, self.rmeta_required as u64, 0);\n        self.messages\n            .push(Message::Finish(self.id, Artifact::Metadata, Ok(()), when));"
+      },
+      {
+        "old": "        self.lock_manager.lock(lock)",
+        "new": "        crate::util::kd4_event(330, self.kd4_key, self.id.0 as u64, 1, 0);\n        let start = Instant::now();\n        let result = self.lock_manager.lock(lock);\n        let elapsed = start.elapsed();\n        crate::util::kd4_event(\n            331, self.kd4_key, elapsed.as_micros() as u64, 1, result.is_err() as u64,\n        );\n        result"
+      },
+      {
+        "old": "        self.lock_manager.downgrade_to_shared(lock)",
+        "new": "        crate::util::kd4_event(330, self.kd4_key, self.id.0 as u64, 0, 0);\n        let start = Instant::now();\n        let result = self.lock_manager.downgrade_to_shared(lock);\n        let elapsed = start.elapsed();\n        crate::util::kd4_event(\n            331, self.kd4_key, elapsed.as_micros() as u64, 0, result.is_err() as u64,\n        );\n        result"
+      },
+      {
+        "old": "            messages: &self.messages,\n            id: self.id,",
+        "new": "            messages: &self.messages,\n            id: self.id,\n            kd4_key: self.kd4_key,\n            bounded_time: &self.bounded_time,"
+      },
+      {
+        "old": "        sender.result = Some(job.run(&self));",
+        "new": "        crate::util::kd4_event(\n            307, self.kd4_key, self.id.0 as u64, job.freshness().is_dirty() as u64, 0,\n        );\n        sender.result = Some(job.run(&self));"
+      },
+      {
+        "old": "            id: JobId,\n            result: Option<CargoResult<()>>,",
+        "new": "            id: JobId,\n            result: Option<CargoResult<()>>,\n            kd4_key: u64,\n            bounded_time: &'a Cell<(u64, Duration, Duration)>,"
+      },
+      {
+        "old": "                let result = self\n                    .result\n                    .take()\n                    .unwrap_or_else(|| Err(anyhow::format_err!(\"worker panicked\")));\n                self.messages\n                    .push(Message::Finish(self.id, Artifact::All, result, EventTime::now()));",
+        "new": "                let missing = self.result.is_none();\n                let result = self\n                    .result\n                    .take()\n                    .unwrap_or_else(|| Err(anyhow::format_err!(\"worker panicked\")));\n                let when = EventTime::now();\n                let outcome = if missing { 2 } else { result.is_err() as u64 };\n                crate::util::kd4_event(308, self.kd4_key, self.id.0 as u64, outcome, 0);\n                let (calls, total, peak) = self.bounded_time.get();\n                crate::util::kd4_event(\n                    335, self.kd4_key, calls, total.as_micros() as u64, peak.as_micros() as u64,\n                );\n                self.messages\n                    .push(Message::Finish(self.id, Artifact::All, result, when));"
+      }
+    ]
+  },
+  {
+    "path": "src/util/flock.rs",
+    "sha256": "d21295c277b89081a6081d9865f701b45cbfa5ec8f2c8331b8c3fd883a8d7c28",
+    "events": [
+      "332 0 result 0 0 : Filesystem lock try; 0 acquired, 1 would block, 2 unsupported (bypassed), 3 error. Includes try-only APIs; not a count of blocking waits.",
+      "333 0 exclusive 0 0 : contended Filesystem blocking lock enter, after status.",
+      "334 0 elapsed_us exclusive failed : contended Filesystem blocking lock return. No path or file identity; use measured duration rather than pairing by order."
+    ],
+    "edits": [
+      {
+        "old": "        acquire(gctx, msg, &path, &|| imp::try_lock_exclusive(&f), &|| {",
+        "new": "        acquire(gctx, msg, &path, true, &|| imp::try_lock_exclusive(&f), &|| {"
+      },
+      {
+        "old": "        let (path, f) = self.open(path.as_ref(), &OpenOptions::new().read(true), false)?;\n        acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {",
+        "new": "        let (path, f) = self.open(path.as_ref(), &OpenOptions::new().read(true), false)?;\n        acquire(gctx, msg, &path, false, &|| imp::try_lock_shared(&f), &|| {"
+      },
+      {
+        "old": "        let (path, f) = self.open(path.as_ref(), &opts, true)?;\n        acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {",
+        "new": "        let (path, f) = self.open(path.as_ref(), &opts, true)?;\n        acquire(gctx, msg, &path, false, &|| imp::try_lock_shared(&f), &|| {"
+      },
+      {
+        "old": "    match lock_try() {\n        Ok(()) => Ok(true),\n\n        // In addition to ignoring NFS which is commonly not working we also\n        // just ignore locking on filesystems that look like they don't\n        // implement file locking.\n        Err(TryLockError::Error(e)) if error_unsupported(&e) => Ok(true),\n\n        Err(TryLockError::Error(e)) => {\n            let e = anyhow::Error::from(e);\n            let cx = format!(\"failed to lock file: {}\", path.display());\n            Err(e.context(cx))\n        }\n\n        Err(TryLockError::WouldBlock) => Ok(false),",
+        "new": "    match lock_try() {\n        Ok(()) => {\n            crate::util::kd4_event(332, 0, 0, 0, 0);\n            Ok(true)\n        }\n\n        // In addition to ignoring NFS which is commonly not working we also\n        // just ignore locking on filesystems that look like they don't\n        // implement file locking.\n        Err(TryLockError::Error(e)) if error_unsupported(&e) => {\n            crate::util::kd4_event(332, 0, 2, 0, 0);\n            Ok(true)\n        }\n\n        Err(TryLockError::Error(e)) => {\n            crate::util::kd4_event(332, 0, 3, 0, 0);\n            let e = anyhow::Error::from(e);\n            let cx = format!(\"failed to lock file: {}\", path.display());\n            Err(e.context(cx))\n        }\n\n        Err(TryLockError::WouldBlock) => {\n            crate::util::kd4_event(332, 0, 1, 0, 0);\n            Ok(false)\n        }"
+      },
+      {
+        "old": "fn acquire(\n    gctx: &GlobalContext,\n    msg: &str,\n    path: &Path,",
+        "new": "fn acquire(\n    gctx: &GlobalContext,\n    msg: &str,\n    path: &Path,\n    exclusive: bool,"
+      },
+      {
+        "old": "    lock_block().with_context(|| format!(\"failed to lock file: {}\", path.display()))?;",
+        "new": "    crate::util::kd4_event(333, 0, exclusive as u64, 0, 0);\n    let start = std::time::Instant::now();\n    let result = lock_block();\n    let elapsed = start.elapsed();\n    crate::util::kd4_event(\n        334, 0, elapsed.as_micros() as u64, exclusive as u64, result.is_err() as u64,\n    );\n    result.with_context(|| format!(\"failed to lock file: {}\", path.display()))?;"
+      }
+    ]
+  }
+]

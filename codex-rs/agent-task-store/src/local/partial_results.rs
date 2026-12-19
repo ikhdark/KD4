@@ -7,6 +7,22 @@ use serde::Deserialize;
 
 const MAX_PARTIAL_RESULT_BYTES: usize = 64 * 1024;
 
+fn checked_partial(
+    assignment: &Assignment,
+    attempt_id: AttemptId,
+    (version, body): (i64, String),
+) -> StoreResult<AgentPartialResult> {
+    let item: AgentPartialResult = decode(&body)?;
+    if item.schema_version != 1 || item.assignment_id != assignment.assignment_id
+        || item.attempt_id != attempt_id || item.repository_id != assignment.repository_id
+        || item.workspace_id != assignment.workspace_id || i64::from(item.version) != version
+        || item.version == 0 || item.version == HOST_PARTIAL_VERSION_BASE
+    {
+        return Err(StoreError::InvalidAssignment("stored partial result identity mismatch".into()));
+    }
+    Ok(item)
+}
+
 /// Host-synthesized periodic rows are numbered `HOST_PARTIAL_VERSION_BASE + n`
 /// (n = 1, 2, ...), apart from a worker's own publications (versions 1 up to
 /// this base, exclusive). They never advance the `expected_version` a worker
@@ -116,11 +132,11 @@ impl LocalAgentTaskStore {
         let attempt = load_attempt_tx(&mut transaction, attempt_id).await?;
         let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
         TaskActor::RootSession(root_session_id).require_root_for(&assignment.root_session_id)?;
-        let latest = sqlx::query_scalar::<_, String>(
-            "SELECT body_json FROM partial_results WHERE attempt_id = ? AND version < ? ORDER BY version DESC LIMIT 1",
+        let latest = sqlx::query_as::<_, (i64, String)>(
+            "SELECT version, body_json FROM partial_results WHERE attempt_id = ? AND version < ? ORDER BY version DESC LIMIT 1",
         ).bind(attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
             .fetch_optional(&mut *transaction).await?
-            .map(|body| decode::<AgentPartialResult>(&body)).transpose()?;
+            .map(|row| checked_partial(&assignment, attempt_id, row)).transpose()?;
         let current_version = latest.as_ref().map_or(0, |result| result.version);
         let version = expected_version.checked_add(1).ok_or_else(|| {
             StoreError::InvalidAssignment("partial result version exhausted".into())
@@ -356,25 +372,25 @@ impl LocalAgentTaskStore {
             ));
         }
         let body = match version {
-            Some(version) => sqlx::query_scalar::<_, String>(
-                "SELECT body_json FROM partial_results WHERE attempt_id = ? AND version = ?",
+            Some(version) => sqlx::query_as::<_, (i64, String)>(
+                "SELECT version, body_json FROM partial_results WHERE attempt_id = ? AND version = ?",
             ).bind(attempt.attempt_id.to_string()).bind(i64::from(version))
                 .fetch_optional(&mut *transaction).await?,
             None => {
-                let worker = sqlx::query_scalar::<_, String>(
-                    "SELECT body_json FROM partial_results WHERE attempt_id = ? AND version < ? ORDER BY version DESC LIMIT 1",
+                let worker = sqlx::query_as::<_, (i64, String)>(
+                    "SELECT version, body_json FROM partial_results WHERE attempt_id = ? AND version < ? ORDER BY version DESC LIMIT 1",
                 ).bind(attempt.attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
                     .fetch_optional(&mut *transaction).await?;
                 match worker {
                     Some(body) => Some(body),
-                    None => sqlx::query_scalar::<_, String>(
-                        "SELECT body_json FROM partial_results WHERE attempt_id = ? AND version >= ? ORDER BY version DESC LIMIT 1",
+                    None => sqlx::query_as::<_, (i64, String)>(
+                        "SELECT version, body_json FROM partial_results WHERE attempt_id = ? AND version >= ? ORDER BY version DESC LIMIT 1",
                     ).bind(attempt.attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
                         .fetch_optional(&mut *transaction).await?,
                 }
             }
         };
         transaction.commit().await?;
-        body.map(|body| decode(&body)).transpose()
+        body.map(|row| checked_partial(&assignment, attempt.attempt_id, row)).transpose()
     }
 }

@@ -12,6 +12,7 @@ use crate::FunctionCallError;
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::tools::context::ToolDispatchState;
 use crate::tools::registry::AnyToolResult;
+use crate::tools::router::ResolvedToolCall;
 use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
@@ -63,16 +64,16 @@ impl ToolCallRuntime {
             })
     }
 
-    pub(crate) fn resolve_tool_call(&self, call: ToolCall) -> Result<ToolCall, FunctionCallError> {
-        match self.step_context.tool_router() {
-            Some(router) => router.resolve_tool_call(call).map(|resolved| resolved.into_parts().0),
-            None => Ok(call),
-        }
+    pub(crate) fn resolve_tool_call(&self, call: ToolCall) -> Result<ResolvedToolCall, FunctionCallError> {
+        self.step_context.tool_router().ok_or_else(|| {
+            FunctionCallError::Fatal("step tool router was not finalized before tool execution".into())
+        })?.resolve_tool_call(call)
     }
 
     pub(crate) fn handle_tool_call_with_admitted_revision(
         self,
         call: ToolCall,
+        resolved: Result<ResolvedToolCall, FunctionCallError>,
         source: ToolCallSource,
         cancellation_token: CancellationToken,
         admitted_revision: Option<Arc<Mutex<Option<u64>>>>,
@@ -128,9 +129,6 @@ impl ToolCallRuntime {
             );
             timing.mark_first_poll();
             let _tool_call_timing_guard = tool_call_timing_guard;
-            let resolved = self.step_context.tool_router().ok_or_else(|| {
-                FunctionCallError::Fatal("step tool router was not finalized before tool execution".into())
-            }).and_then(|router| router.resolve_tool_call(call));
             let result = self
                 .handle_tool_call_with_source_and_timing(
                     resolved,

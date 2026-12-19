@@ -1,5 +1,6 @@
 mod preparation;
 mod prepared_cache;
+mod reasoning_estimates;
 mod recording;
 mod retirement;
 mod token_accounting;
@@ -10,6 +11,7 @@ use preparation::SamplingProjectionCacheEntry;
 use prepared_cache::PendingPreparedAppend;
 use prepared_cache::PreparedHistoryFingerprint;
 use prepared_cache::PreparedPromptItems;
+use reasoning_estimates::ReasoningEstimates;
 use recording::ToolCallClassificationIndex;
 use crate::context::ContextualUserFragment;
 use crate::context::PromptProvenanceSidecar;
@@ -52,6 +54,10 @@ pub type SharedPromptProjections = [Arc<[ResponseItem]>; 4];
 pub struct SamplingReplaySnapshot {
     pub canonical_history: Arc<Vec<ResponseItem>>,
     pub tool_history_state: Arc<ToolHistoryState>,
+    // Only a live receipt can supply this estimate. Deserialized snapshots
+    // use the ordinary fallback, never untrusted token counts.
+    #[serde(skip)]
+    reasoning_estimates: ReasoningEstimates,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +251,7 @@ pub struct ContextManager {
     world_state_baseline: Option<Arc<WorldStateSnapshot>>,
     /// Ranges admitted from completed model streams in this canonical history.
     completed_reasoning_generations: Arc<VecDeque<ReasoningGenerationItem>>,
+    reasoning_estimates: ReasoningEstimates,
     /// When `pressure_reasoning_retirement` is enabled, sampling prompts leave out
     /// reasoning older than the generations the latest context-pressure
     /// retirement kept. Stored history keeps every item.
@@ -272,6 +279,7 @@ impl ContextManager {
             realized_context_baseline: RealizedContextBaseline::Unknown,
             world_state_baseline: None,
             completed_reasoning_generations: Arc::default(),
+            reasoning_estimates: ReasoningEstimates::default(),
             pressure_reasoning_retirement: false,
         }
     }
@@ -385,6 +393,7 @@ impl ContextManager {
         SamplingReplaySnapshot {
             canonical_history: Arc::clone(&self.items),
             tool_history_state: Arc::clone(&self.tool_history),
+            reasoning_estimates: self.reasoning_estimates.clone(),
         }
     }
 
@@ -470,6 +479,7 @@ impl ContextManager {
     pub fn replace(&mut self, mut items: Vec<ResponseItem>) {
         items.retain(is_api_message);
         Arc::make_mut(&mut self.tool_history).retain_for_history(&items);
+        self.reasoning_estimates.retain_history(&items);
         self.items = Arc::new(items);
         // Existing receipts describe the input before this replacement.
         self.forced_context_floor = None;

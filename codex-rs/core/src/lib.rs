@@ -168,6 +168,7 @@ mod invariants;
 mod plan_store;
 pub mod retry;
 mod state;
+pub use state::additional_context_rendered_bytes;
 mod tasks;
 mod user_shell_command;
 
@@ -176,6 +177,7 @@ pub use attestation::AttestationProvider;
 pub use attestation::GenerateAttestationFuture;
 pub use client::ModelClient;
 pub use client::ModelClientSession;
+pub use client::validate_request_effort_for_model;
 pub use client::X_CODEX_INSTALLATION_ID_HEADER;
 pub use client::X_CODEX_ROUTING_HINT_HEADER;
 pub use client::X_CODEX_TURN_METADATA_HEADER;

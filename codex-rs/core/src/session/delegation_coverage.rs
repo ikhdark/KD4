@@ -171,10 +171,16 @@ impl Session {
                 continue;
             }
             if delegation_settlement(&task).is_none() {
-                // A verdict can settle a soft gate on this same attempt.
-                // An abandoned or failed attempt never earns that retry.
-                let may_settle = task.current_attempt.state == codex_agent_task_store::AttemptState::Completed
-                    && task.gates.iter().any(|gate| gate.status == codex_agent_task_store::GateStatus::Pending);
+                use codex_agent_task_store::GateStatus;
+
+                // The sealed claim is immutable; source freshness, dependency
+                // evidence and pending gates can recover on this same attempt.
+                // Only cache a miss that cannot become eligible on re-observation.
+                let may_settle = task.receipt.as_ref().is_some_and(|receipt| {
+                    receipt.completes_current_contract(&task.assignment, &task.current_attempt)
+                }) && task.gates.iter().all(|gate| {
+                    matches!(gate.status, GateStatus::Passed | GateStatus::Waived | GateStatus::Pending)
+                });
                 if !may_settle {
                     let mut open = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(entry) = open.iter_mut().find(|entry| entry.coverage_id == dispatch.coverage_id) {

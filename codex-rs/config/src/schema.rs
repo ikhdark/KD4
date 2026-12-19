@@ -13,6 +13,14 @@ use serde_json::Map;
 use serde_json::Value;
 use std::path::Path;
 
+pub fn config_version_schema(_: &mut SchemaGenerator) -> Schema {
+    SchemaObject {
+        instance_type: Some(InstanceType::Integer.into()),
+        enum_values: Some(vec![Value::from(crate::config_toml::CURRENT_CONFIG_VERSION)]),
+        ..Default::default()
+    }.into()
+}
+
 /// Schema for the public, user-settable `[features]` map.
 pub fn features_schema(schema_gen: &mut SchemaGenerator) -> Schema {
     let mut object = SchemaObject {

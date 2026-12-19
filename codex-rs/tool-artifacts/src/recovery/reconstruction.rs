@@ -218,9 +218,20 @@ pub(super) fn pending_search_context(
 }
 
 pub(super) fn shortened_search_cursor(owner: &ToolOutputSelectorResult) -> Option<ToolOutputSelector> {
-    owner.value.as_ref().is_some_and(|value| value["page_shortened"] == true)
-        .then(|| owner.continuation.clone())
-        .flatten()
+    let value = owner.value.as_ref()?;
+    if value["page_shortened"] != true {
+        return None;
+    }
+    // The normal next-page cursor keeps its original width. Recovery, like
+    // read_file's recipe, must request only the missing part of this page.
+    let mut cursor = owner.continuation.clone()?;
+    let ToolOutputSelector::Search { max_results, .. } = &mut cursor else {
+        return None;
+    };
+    let total = usize::try_from(value["total_matches"].as_u64()?).ok()?;
+    let returned = usize::try_from(value["matches_returned"].as_u64()?).ok()?;
+    *max_results = (*max_results).min(total).saturating_sub(returned);
+    (*max_results > 0).then_some(cursor)
 }
 
 pub(super) fn selector_stop_reason(status: ToolOutputSelectorStatus) -> Option<ContinuationStopReason> {
@@ -253,23 +264,20 @@ pub(super) fn next_owner_continuation(
         });
     }
 
+    // A byte child drains only its owner's extent. Directory entries (and
+    // the earlier prefix of a tail) are optional navigation, not fragments.
+    if let ToolOutputSelector::Bytes { end, .. } = consumed
+        && let Some(range) = predecessor.canonical_range
+    {
+        return (*end < range.end).then_some(ToolOutputSelector::Bytes {
+            start: *end,
+            end: range.end,
+        });
+    }
     predecessor
         .child_selectors
         .iter()
         .position(|child| child == consumed)
         .and_then(|index| predecessor.child_selectors.get(index.saturating_add(1)))
         .cloned()
-        .or_else(|| {
-            // Large or nonuniform ranges intentionally have no uniform plan.
-            // Re-select their suffix to compute its next bounded UTF-8 page;
-            // exhausting the first advertised child is not owner completion.
-            let ToolOutputSelector::Bytes { end, .. } = consumed else {
-                return None;
-            };
-            let range = predecessor.canonical_range?;
-            (*end < range.end).then_some(ToolOutputSelector::Bytes {
-                start: *end,
-                end: range.end,
-            })
-        })
 }

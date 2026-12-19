@@ -65,7 +65,7 @@ pub(in crate::tools::code_mode) fn prepare_packet(
     {
         fields.entry("operation_history").or_insert(history);
     }
-    if (*tool_name == ToolName::plain("exec_command") || *tool_name == ToolName::plain("write_stdin"))
+    if (tool_name.namespace.is_none() && matches!(tool_name.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin"))
         && result_value.get("output_reduced") == Some(&JsonValue::Bool(true))
     {
         timing.record_nested_tool_output_reduction();

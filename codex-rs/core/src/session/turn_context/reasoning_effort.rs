@@ -227,9 +227,9 @@ impl Session {
         turn: &TurnContext,
     ) -> (Option<ReasoningEffortConfig>, Option<ReasoningEffortConfig>) {
         let selected = turn.request_reasoning_effort();
-        // A custom wire effort suppresses positional updates, as sampling does
+        // An absent or custom effort suppresses positional updates, as sampling does
         // after clearing the pin. Presets can reuse the sampling baseline.
-        let request_effort = if matches!(selected.as_ref(), Some(ReasoningEffortConfig::Custom(_))) {
+        let request_effort = if matches!(selected.as_ref(), None | Some(ReasoningEffortConfig::Custom(_))) {
             selected.clone()
         } else {
             self.pinned_request_reasoning_effort(turn)

@@ -143,7 +143,8 @@ impl ToolOutputSnapshot {
     ) -> Result<ReadToolOutputResult, ReadToolOutputError> {
         check_selection_cancelled(cancellation.as_ref())?;
         let snapshot = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        let observer = codex_protocol::timing::observations::structural::StructuralObserver::current();
+        tokio::task::spawn_blocking(move || observer.enter(|| {
             let cancellation = cancellation.as_ref();
             check_selection_cancelled(cancellation)?;
             // Loading the snapshot rechecks custody/access and authenticates
@@ -203,7 +204,7 @@ impl ToolOutputSnapshot {
                 snapshot.selections.insert(key, Arc::new(result.clone()), charge);
             }
             Ok(result)
-        })
+        }))
         .await
         .map_err(|err| ReadToolOutputError::Io(format!("failed to select artifact: {err}")))?
     }

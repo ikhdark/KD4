@@ -203,6 +203,11 @@ pub trait ToolOutput: Send {
         ToolOutputOutcomeContext::new(self.outcome_for_logging())
     }
 
+    /// Content-free edit receipt for rollout diagnostics, never a sampling signal.
+    fn patch_measurement(&self) -> Option<JsonValue> {
+        None
+    }
+
     /// Internal, request-local signal consumed by the normal sampling loop.
     /// This is never serialized into the public protocol.
     fn sampling_request_signal(&self) -> Option<JsonValue> {
@@ -376,6 +381,10 @@ where
 
     fn outcome_context(&self) -> ToolOutputOutcomeContext {
         (**self).outcome_context()
+    }
+
+    fn patch_measurement(&self) -> Option<JsonValue> {
+        (**self).patch_measurement()
     }
 
     fn sampling_request_signal(&self) -> Option<JsonValue> {

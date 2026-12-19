@@ -95,7 +95,6 @@ impl AnyConnectionBackend for SqliteConnection {
         Box::pin(
             self.worker
                 .execute(query, args, self.row_channel_size, persistent, None)
-                .map_ok(flume::Receiver::into_stream)
                 .try_flatten_stream()
                 .map(
                     move |res: sqlx_core::Result<Either<SqliteQueryResult, SqliteRow>>| match res? {
@@ -119,7 +118,6 @@ impl AnyConnectionBackend for SqliteConnection {
             let mut stream = pin!(
                 self.worker
                     .execute(query, args, self.row_channel_size, persistent, Some(1))
-                    .map_ok(flume::Receiver::into_stream)
                     .await?
             );
 

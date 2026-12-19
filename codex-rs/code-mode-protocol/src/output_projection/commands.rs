@@ -134,7 +134,7 @@ pub(super) fn compact_command_recovery(raw: &Value, object: &mut serde_json::Map
 /// Keep each instrumented root's created executable and prepared shell startup.
 /// Unobserved, dropped or unresolved launches, unresolved search roots and
 /// observed descendants keep the complete receipt; the script value is unchanged.
-pub(super) fn routine_launch_receipt(receipt: &Value) -> Option<Value> {
+pub fn routine_launch_receipt(receipt: &Value) -> Option<Value> {
     let receipt = receipt.as_object()?;
     if !receipt.get("unobserved_launch_environment")?.is_null()
         || receipt.get("dropped_details")?.as_u64()? != 0

@@ -279,6 +279,14 @@ impl JsonlWriter {
         &self,
         rollout_items: &[&CapturedRolloutItem],
     ) -> std::io::Result<Vec<u8>> {
+        self.encode_with_revision(rollout_items, None).await.map(|(bytes, _)| bytes)
+    }
+
+    pub(super) async fn encode_with_revision(
+        &self,
+        rollout_items: &[&CapturedRolloutItem],
+        revision: Option<crate::diagnostic_revision::Revision>,
+    ) -> std::io::Result<(Vec<u8>, Option<crate::diagnostic_revision::Revision>)> {
         // Cloning the descriptors shares admitted bodies and their permits.
         // Keep one blocking job per batch, including normal inline records;
         // their JSON encoding can be as expensive as a detached payload.
@@ -291,7 +299,9 @@ impl JsonlWriter {
         );
         tokio::task::spawn_blocking(move || {
             let _custody = custody;
-            Self::encode_rollout_items_blocking(&path, &items)
+            let bytes = Self::encode_rollout_items_blocking(&path, &items)?;
+            let revision = revision.and_then(|revision| revision.append(&bytes));
+            Ok((bytes, revision))
         })
         .await
         .map_err(IoError::other)?
@@ -340,6 +350,7 @@ impl JsonlWriter {
                 );
             let stream_body = line.diagnostic_origin.is_none()
                 && (stream_replay
+                    || matches!(item.as_ref(), RolloutItem::SessionDiagnostics(_))
                     || known_large_body
                     || crate::payload_artifact::is_file_change_record(item));
             if !known_large_replay && !known_large_body {

@@ -245,6 +245,7 @@ enum RolloutCmd {
     Flush {
         ack: oneshot::Sender<std::io::Result<()>>,
         durable: bool,
+        requested_at: Option<std::time::Instant>,
     },
     Shutdown {
         ack: oneshot::Sender<std::io::Result<()>>,
@@ -479,6 +480,7 @@ impl RolloutRecorder {
         // start it now rather than on the first turn.
         codex_utils_build_info::prehash_executable();
         let _ = codex_protocol::timing::observations::prepare_terminal_lane();
+        let _ = codex_protocol::timing::observations::prepare_runtime_async_lane();
         let (writer, deferred_log_file_info, rollout_path, meta, tool_manifests, thread_id) = match params {
             RolloutRecorderParams::Create {
                 session_id,
@@ -581,6 +583,19 @@ impl RolloutRecorder {
         let writer_task_for_spawn = Arc::clone(&writer_task);
         let rollout_path_for_spawn = rollout_path.clone();
         let lease_custody = RolloutLeaseCustody(Arc::clone(&writer_task));
+        use codex_protocol::timing::observations;
+        let mut lifecycle = observations::runtime_async_enabled().then(|| {
+            observations::Span::start_queued(
+                "rollout_writer_lifecycle",
+                &thread_id.map(|id| id.to_string()).unwrap_or_default(),
+                "",
+                &crate::diagnostic_revision::store_id(&rollout_path),
+                serde_json::json!({
+                    "resumed": writer.is_some(),
+                    "scope": "background_writer_loop_not_durability_or_lease_release",
+                }),
+            )
+        });
         let handle = tokio::task::spawn(async move {
             let _lease_custody = lease_custody;
             // Keep queued commands and their replies alive until any terminal
@@ -597,12 +612,21 @@ impl RolloutRecorder {
                 thread_id,
                 tool_manifests,
                 Arc::clone(&writer_task_for_spawn),
+                &mut lifecycle,
             )
             .await;
-            if let Err(err) = result {
+            if let Some(lifecycle) = lifecycle {
+                match &result {
+                    Ok(reason) => lifecycle.finish(reason, serde_json::Value::Null),
+                    Err(err) => lifecycle.finish("error", serde_json::json!({
+                        "error_kind": format!("{:?}", err.kind()),
+                    })),
+                }
+            }
+            if let Err(err) = &result {
                 // This is the terminal background-task failure path. Normal I/O failures stay inside
                 // `rollout_writer`, are reported through command acks, and leave items buffered for retry.
-                writer_task_for_spawn.mark_failed(Arc::clone(&err));
+                writer_task_for_spawn.mark_failed(Arc::clone(err));
                 drop(rx);
                 error!(
                     "rollout writer task failed for {}: {err}; error_kind={:?}; raw_os_error={:?}",
@@ -678,6 +702,7 @@ struct AppendWriterTiming {
     decode: Duration,
     replay_discard: Duration,
     writer_materialize: Duration,
+    source_revision: Option<crate::diagnostic_revision::Revision>,
 }
 
 struct JsonlWriter {
@@ -690,6 +715,9 @@ struct JsonlWriter {
     /// `settled_end` as covered by the last successful `sync_data` on this
     /// handle, with no append attempted through it since.
     synced_end: Option<u64>,
+    /// Normalized index stream observed under the append protocol, paired
+    /// with its physical frontier. Never a proof of payload or SQLite state.
+    index_checkpoint: Option<(u64, crate::diagnostic_revision::Revision)>,
     _payload_sync_owner: Arc<crate::payload_artifact::PayloadSyncOwner>,
     _append_lock: Arc<compression::RolloutAppendLock>,
     _payload_retention: Arc<std::fs::File>,

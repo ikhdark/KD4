@@ -7,6 +7,7 @@ use crate::validation::ValidationClassification;
 use crate::validation::ValidationExecutionMode;
 use crate::validation::ValidationOperation;
 use crate::validation::arguments::CARGO_VALUE_OPTIONS;
+use crate::validation::arguments::cargo_option;
 use crate::validation::arguments::cargo_subcommand_index;
 use crate::validation::arguments::option_flags;
 use crate::validation::arguments::python_interactive;
@@ -220,7 +221,7 @@ pub(super) fn policy_cargo(args: &[String]) -> ValidationPolicyClassification {
             let mut other_targets = false;
             let mut cursor = index + 1;
             while let Some(arg) = args.get(cursor) {
-                let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+                let (flag, inline) = cargo_option(arg);
                 if benchmark && flag == "--" { break; }
                 if matches!(flag, "--workspace" | "--all" | "-a" | "--exclude" | "--") {
                     return Policy::Restricted;
@@ -233,12 +234,8 @@ pub(super) fn policy_cargo(args: &[String]) -> ValidationPolicyClassification {
                     other_targets |= !literal;
                 }
                 other_targets |= matches!(flag, "--lib" | "--bins" | "--bin" | "--examples" | "--example" | "--tests" | "--test" | "--benches" | "--all-targets");
-                if matches!(flag, "-p" | "--package") || arg.starts_with("-p") && arg.len() > 2 {
-                    let value = if matches!(flag, "-p" | "--package") {
-                        inline.or_else(|| args.get(cursor + 1).map(String::as_str))
-                    } else {
-                        Some(&arg[2..])
-                    };
+                if matches!(flag, "-p" | "--package") {
+                    let value = inline.or_else(|| args.get(cursor + 1).map(String::as_str));
                     if !value.is_some_and(literal_package_selector) { return Policy::Restricted; }
                     targeted = true;
                 }

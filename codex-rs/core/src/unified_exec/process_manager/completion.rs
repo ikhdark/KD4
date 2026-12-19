@@ -305,7 +305,31 @@ impl UnifiedExecProcessManager {
         // Capture immutable terminal streams before taking either commit lock.
         // A response prepared while output was pending has no snapshot yet.
         let terminal_output = if response.process_exited && process.output_is_closed() {
-            Some(process.snapshot_tool_output(tty).await)
+            let snapshot = process.snapshot_tool_output(tty).await;
+            // EOF and artifact publication can follow the observation cutoff
+            // while the exit watcher finishes. Keep its latest recovery handle.
+            if let Some(artifact) = process.try_raw_output_artifact() {
+                response.raw_output_artifact = Some(artifact);
+            }
+            // Fold a late, lossless pipe tail into this still-unacknowledged
+            // report. Preserve separate polls for gaps, binary streams and
+            // display-only notices rather than sacrificing an exact delta.
+            if response.process_id.is_some()
+                && snapshot.aggregated_output_is_exact
+                && snapshot.streams_are_exact
+                && let Ok(mut buffer) = output_buffer.try_lock()
+                && buffer.has_uncollected_output()
+                && buffer.output_ranges().is_some()
+                && std::str::from_utf8(&snapshot.stdout).is_ok()
+                && std::str::from_utf8(&snapshot.stderr).is_ok()
+            {
+                buffer.collect_pending_output();
+                (response.raw_output, response.output_ranges) = buffer.projected_pending_output(true);
+                response.stream_ranges = buffer.pending_stream_ranges();
+                response.original_token_count =
+                    Some(approx_token_count(&String::from_utf8_lossy(&response.raw_output)));
+            }
+            Some(snapshot)
         } else {
             None
         };

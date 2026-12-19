@@ -69,6 +69,7 @@ pub(crate) use ordered_tool_delivery::reconcile_turn_progress_event_async;
 pub(crate) use prepared_prompt::ProviderReadOffers;
 pub(crate) use prepared_prompt::prompt_token_estimates;
 
+pub(crate) use context_maintenance::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use context_maintenance::ConsumedOutputRetirement;
 use context_maintenance::ContextPressureRelief;
 use context_maintenance::ProjectedPromptPressure;
@@ -220,6 +221,7 @@ pub(crate) fn run_turn<'a>(
         // How the overflow arm last relieved the context, until a request
         // completes. A summary leaves no smaller history to summarize.
         let mut unsampled_overflow_relief: Option<ContextPressureRelief> = None;
+        let mut unsampled_checkpoint = None;
         let mut soft_compaction_deferred = false;
         let mut one_request_soft_limit_waiver = None;
         if run_pending_session_start_hooks(&sess, &turn_context).await {
@@ -370,7 +372,6 @@ pub(crate) fn run_turn<'a>(
         // Pending-turn planning is stable and compare-and-commit has atomically
         // begun persistence under the session-state owner.
 
-        let mut can_drain_pending_input = input.is_empty();
         record_inspected_inputs(&sess, &turn_context, &input).await?;
 
         sess.set_previous_turn_settings(Some(PreviousTurnSettings {
@@ -398,13 +399,8 @@ pub(crate) fn run_turn<'a>(
         let mut pending_continuation_cause = None;
         let mut pending_generation_request: Option<GenerationRequestDisposition> = None;
         let mut missing_answer_terminal_repair_revision: Option<String> = None;
-        let mut has_started_generation = false;
-        let mut logical_generation_ordinal = 0_u32;
         let mut generation_budget_error_reported = false;
-        // Mid-turn context-limit compactions (or retirements) in this turn; they
-        // bound how much a spawned agent reads before it reports to its parent.
-        let mut context_pressure_events = 0_u32;
-        let mut subagent_context_budget_reached = false;
+        let mut subagent_context_budget_reached = !logical_generation_budget.has_regular_generation_capacity();
         let mut defer_pending_input = false;
         // Although from the perspective of codex.rs, TurnDiffTracker has the lifecycle of a Task which contains
         // many turns, from the perspective of the user, it is a single turn.
@@ -436,7 +432,6 @@ pub(crate) fn run_turn<'a>(
         // compaction reopens the ordinary pending-input drain.
 
         let mut next_step_context = Some(first_step_context);
-        let mut initial_mailbox_pending = true;
         let mut first_router = Some(first_router);
         'sampling_loop: loop {
             // Metadata belongs to this attempt, while underlying evidence stays in
@@ -462,6 +457,7 @@ pub(crate) fn run_turn<'a>(
             // regular continuation (including provider-false and Stop repairs)
             // reopens delivery before the input snapshot. Exhausted/forced-final
             // turns leave next-turn mail alone and manufacture no drain request.
+            let has_started_generation = logical_generation_budget.has_started_generation();
             if has_started_generation && logical_generation_budget.has_regular_generation_capacity()
             {
                 sess.input_queue
@@ -474,17 +470,13 @@ pub(crate) fn run_turn<'a>(
             // Steering admitted during startup belongs in the first request. Use
             // the ordinary ordered recorder rather than building an obsolete
             // sampling attempt just to have the steering fence discard it.
-            let drain_pending_input = can_drain_pending_input
-                || (initial_mailbox_pending && sess.input_queue.has_pending_user_intent());
-            let collect_mailbox =
-                !drain_pending_input && std::mem::take(&mut initial_mailbox_pending);
-            let recorded_input = if logical_generation_budget.has_regular_generation_capacity()
-                && (drain_pending_input || collect_mailbox)
-            {
-                if drain_pending_input {
-                    initial_mailbox_pending = false;
-                }
-                drain_and_record_pending_inputs(&sess, &turn_context, collect_mailbox, &input)
+            // Every retry after pressure relief is also a safe point, even
+            // when the very first projection was refused before dispatch.
+            let recorded_input = if logical_generation_budget.has_regular_generation_capacity() {
+                let initial_mailbox_only = !has_started_generation
+                    && !input.is_empty()
+                    && !sess.input_queue.has_pending_user_intent();
+                drain_and_record_pending_inputs(&sess, &turn_context, initial_mailbox_only, &input)
                     .await?
             } else {
                 RecordedInputOutcome {
@@ -513,6 +505,15 @@ pub(crate) fn run_turn<'a>(
             }
             if recorded_input.renews_generation_budget {
                 logical_generation_budget.accepted_user_input();
+                // A queued disposition describes the previous instructions.
+                // Do not apply its delivery-only fence or failure identity to
+                // new work. Receipt and budget fences are reapplied below.
+                if has_started_generation {
+                    pending_generation_request = None;
+                    missing_answer_terminal_repair_revision = None;
+                    // Preserve a tool, compaction or hook cause already owed.
+                    pending_continuation_cause.get_or_insert(ContinuationCause::PendingInput);
+                }
             }
             if recorded_input.should_stop {
                 emit_status_affecting_turn_error(
@@ -532,16 +533,14 @@ pub(crate) fn run_turn<'a>(
                 Some(step_context) => step_context,
                 None => sess.capture_step_context(Arc::clone(&turn_context)).await?,
             };
-            // The prebuilt first step may predate the pending-input drain. Only
-            // recorded input, not a later steering arrival, grants new authority.
-            Arc::make_mut(&mut step_context).user_intent_epoch =
-                sess.input_queue.incorporated_user_intent_epoch();
+            // Only the prebuilt step predates the drain. Fresh captures
+            // already include both fences from the incorporated input.
             if prebuilt_step_context {
-                // Accepting that input resets the derived plan, so a sampling fence
-                // captured before the drain rejected every turn's first plan update.
-                // The model-visible plan is rendered after this point.
-                Arc::make_mut(&mut step_context).plan_sampling_revision =
-                    Some(sess.services.plan_store.sampling_revision().await);
+                let step = Arc::make_mut(&mut step_context);
+                step.user_intent_epoch = sess.input_queue.incorporated_user_intent_epoch();
+                // Accepting input resets the derived plan. Its model-visible
+                // snapshot is rendered after the new fence is captured.
+                step.plan_sampling_revision = Some(sess.services.plan_store.sampling_revision().await);
             }
             let request_baselines = {
                 let tracker = turn_diff_tracker.lock().await;
@@ -557,7 +556,7 @@ pub(crate) fn run_turn<'a>(
             };
             let request_signals = turn_execution.collector(&request_baselines);
             let mut generation_request = pending_generation_request.take().unwrap_or_else(|| {
-                if !has_started_generation {
+                if prebuilt_step_context || recorded_input.instructions_changed {
                     turn_execution.initial_generation_request(&request_baselines)
                 } else {
                     GenerationRequestDisposition {
@@ -656,10 +655,6 @@ pub(crate) fn run_turn<'a>(
             // Answer repair, forced synthesis and completion hooks may
             // format a result, but cannot settle open requirements.
             let gate_plan_final = !authored_receipt_sealed();
-            let hold_pending_validation_answer = ordinary_root
-                && allows_ordinary_final_reconciliation()
-                && !validation_stop_recovery_attempted
-                && turn_execution.has_pending_validation_for_stop();
             // A historical proof can become stale while the provider is sampling,
             // even with no local tool mutation. Hold its candidate until settlement.
             let has_validation_receipts = !authored_receipt_sealed()
@@ -667,25 +662,19 @@ pub(crate) fn run_turn<'a>(
                     !plan.validation_receipts.is_empty()
                 });
             // Terminal hooks can veto the provisional answer even without plan receipts.
+            let request_hooks = sess.hooks();
             let hold_stop_final = completion_stop_hook_event(&turn_context.session_source)
-                .is_some_and(|event| sess.hooks().has_handler_for(event));
-            if ordinary_root
-                || hold_stop_final
-                || has_validation_receipts
-                || hold_pending_validation_answer
-            {
+                .is_some_and(|event| request_hooks.has_handler_for(event));
+            if ordinary_root || hold_stop_final || has_validation_receipts {
                 let _ = turn_context.extension_data.get_or_init(
                     crate::stream_events_utils::DeferredFinalOutput::default,
                 );
             }
 
-            has_started_generation = true;
-
             let generation_id = ModelGenerationId {
                 turn_id: turn_context.sub_id.clone(),
-                ordinal: logical_generation_ordinal,
+                ordinal: logical_generation_budget.take_generation_ordinal(),
             };
-            logical_generation_ordinal = logical_generation_ordinal.saturating_add(1);
             let prior_delivery = blocked_delivery.take().filter(|proof| {
                 proof.user_intent_epoch == step_context.user_intent_epoch
                     && sess.input_queue.is_current_user_intent(proof.user_intent_epoch)
@@ -729,14 +718,19 @@ pub(crate) fn run_turn<'a>(
                     sess.record_conversation_items(turn_context.as_ref(), std::slice::from_ref(&item))
                         .await?;
                 }
-                super::workflow_checkpoint::maybe_record_workflow_checkpoint(
+                if let Some(id) = super::workflow_checkpoint::maybe_record_workflow_checkpoint(
                     sess.as_ref(),
                     turn_context.as_ref(),
                     checkpoint_policy,
                     checkpoint_activity,
                     embedded_policy_source.is_some(),
                 )
-                .await?;
+                .await?
+                {
+                    // Exact retirement can retry the same unsampled history without
+                    // appending another reminder. Keep the original ID until sampled.
+                    unsampled_checkpoint = Some(id);
+                }
 
                 world_state = sess
                     .record_step_world_state_if_changed(step_context.as_ref())
@@ -779,12 +773,10 @@ pub(crate) fn run_turn<'a>(
                 record_sampling_notices(
                     sess.as_ref(),
                     turn_context.as_ref(),
-                    step_context
-                        .mcp_tool_snapshot()
-                        .await
-                        .temporarily_unavailable,
+                    step_context.plan_sampling_revision.as_ref(),
+                    mcp_snapshot.temporarily_unavailable,
                     budget_forced_terminal,
-                    context_pressure_events,
+                    logical_generation_budget.context_pressure_events(),
                 )
                 .await?;
                 sess.record_reasoning_effort_override(&turn_context).await?;
@@ -868,6 +860,7 @@ pub(crate) fn run_turn<'a>(
                 Ok((sampling_request_output, _)) => {
                     one_request_soft_limit_waiver = None;
                     unsampled_overflow_relief = None;
+                    unsampled_checkpoint = None;
                     let SamplingRequestResult {
                         needs_follow_up: model_needs_follow_up,
                         generation_cache_warm,
@@ -901,7 +894,7 @@ pub(crate) fn run_turn<'a>(
                         turn_execution.refresh_plan(plan);
                     }
                     turn_execution.settle(&request_signals, &background_completions);
-                    let progress_kinds = turn_execution.observe_progress(
+                    let (progress_kinds, progressed) = turn_execution.observe_progress(
                         &request_baselines,
                         &request_signals,
                         &settled_state,
@@ -932,7 +925,6 @@ pub(crate) fn run_turn<'a>(
                                     last_agent_message = None;
                                     pending_generation_request = None;
                                     pending_continuation_cause = Some(ContinuationCause::PendingInput);
-                                    can_drain_pending_input = true;
                                     continue 'sampling_loop;
                                 }
                                 plan_blocker::Handoff::Stop(detail) => {
@@ -1020,13 +1012,22 @@ pub(crate) fn run_turn<'a>(
                     if let Some(evidence) = request_signals.completion_evidence_key() {
                         completion_evidence = Some(evidence);
                     }
-                    can_drain_pending_input = true;
-                    let (has_pending_input, token_status) = collect_post_sampling_state(
+                    // Overlap the usual continuation estimate with the input
+                    // check. Finals need no history snapshot unless a pending
+                    // input reopens work or tracing requests the measurement.
+                    let context_status = || super::context_window::context_window_token_status(
+                        sess.as_ref(),
+                        turn_context.as_ref(),
+                    );
+                    let (has_pending_input, mut token_status) = collect_post_sampling_state(
                         sess.input_queue.has_pending_input(&sess.active_turn),
-                        super::context_window::context_window_token_status(
-                            sess.as_ref(),
-                            turn_context.as_ref(),
-                        ),
+                        async {
+                            if model_needs_follow_up && !generation_request.terminal_completion_only {
+                                Some(context_status().await)
+                            } else {
+                                None
+                            }
+                        },
                     )
                     .instrument(trace_span!("run_turn.collect_post_sampling_state"))
                     .await;
@@ -1055,7 +1056,6 @@ pub(crate) fn run_turn<'a>(
                                     last_agent_message = None;
                                     pending_generation_request = None;
                                     pending_continuation_cause = Some(ContinuationCause::PendingInput);
-                                    can_drain_pending_input = true;
                                     continue 'sampling_loop;
                                 }
                                 plan_blocker::Handoff::Stop(detail) => terminal.message = detail,
@@ -1108,14 +1108,31 @@ pub(crate) fn run_turn<'a>(
                             .await;
                         }
                     }
-                    let draft_reconciliation_eligible = ordinary_root
-                        && allows_ordinary_final_reconciliation()
-                        && budget_forced_terminal.is_none()
+                    let unsteered_request = budget_forced_terminal.is_none()
                         && !has_pending_input
                         && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
                         && !has_terminal_feedback
                         && !server_end_turn_false
                         && !turn_execution.has_pending_validation_for_stop();
+                    // Only the request that sealed this attempt may offer its handoff.
+                    // A refused offer leaves the ordinary tool-free generation intact.
+                    if !ordinary_root
+                        && gate_plan_final
+                        && !generation_request.terminal_completion_only
+                        && !stop_hook_active
+                        && unsteered_request
+                        && needs_follow_up
+                        && tool_result_continuation
+                        && !sampled_assistant_output
+                        && let Some(sealed) = turn_context.extension_data
+                            .get::<crate::agent::task_coordinator::AuthoredReceiptSealed>()
+                        && Arc::ptr_eq(&request_hooks, &sess.hooks())
+                    {
+                        request_signals.offer_direct_receipt_handoff(&sealed, &request_hooks);
+                    }
+                    let draft_reconciliation_eligible = ordinary_root
+                        && allows_ordinary_final_reconciliation()
+                        && unsteered_request;
                     let settled_draft_scope = || {
                         let mut scope = turn_execution.baselines_with_tool_exposure_revision(
                             settled_state.mutation_revision,
@@ -1200,8 +1217,7 @@ pub(crate) fn run_turn<'a>(
                         progress_kinds.clone(),
                         request_signals.structured_action_fingerprint(),
                         request_signals.has_no_structured_actions(),
-                        progress_kinds.is_empty()
-                            && !request_signals.observed_successful_process_monitor(),
+                        !progressed,
                     );
                     pending_generation_request = next_generation_request;
                     if request_signals.is_wait_only() {
@@ -1223,7 +1239,9 @@ pub(crate) fn run_turn<'a>(
                         || authored_receipt_sealed()
                         || (!has_pending_input
                             && !logical_generation_budget.has_regular_generation_capacity());
-                    let mut token_status = token_status;
+                    if token_status.is_none() && (needs_follow_up || tracing::enabled!(tracing::Level::TRACE)) {
+                        token_status = Some(context_status().await);
+                    }
                     let cache_forecast = if needs_follow_up {
                         client_session.cache_forecast()
                     } else {
@@ -1231,7 +1249,7 @@ pub(crate) fn run_turn<'a>(
                     };
                     if needs_follow_up
                         && !next_request_is_tool_free
-                        && !token_status.token_limit_reached
+                        && token_status.as_ref().is_some_and(|status| !status.token_limit_reached)
                         && retire_consumed_tool_outputs_before_limit(
                             sess.as_ref(),
                             turn_context.as_ref(),
@@ -1243,40 +1261,38 @@ pub(crate) fn run_turn<'a>(
                     {
                         // Later decisions in this iteration compare against the
                         // limit, so they must see the post-retirement usage.
-                        token_status = super::context_window::context_window_token_status(
-                            sess.as_ref(),
-                            turn_context.as_ref(),
-                        )
-                        .await;
+                        token_status = Some(context_status().await);
                     }
                     // Canonical history includes settled native bytes, not necessarily
                     // the next provider view. Let prepared-prompt admission own the
                     // compaction decision for this continuation; it sees all siblings,
                     // notices, and fallback representations before dispatch.
-                    let check_prepared_delivery = token_status.token_limit_reached
+                    let pressure = token_status.as_ref().is_some_and(|status| status.token_limit_reached);
+                    let check_prepared_delivery = pressure
                         && needs_follow_up
                         && !has_pending_input
                         && provider_read_offers.has_entries()
                         && provider_read_offers.applies_to(sess.clone_history().await.raw_items());
-                    let token_limit_reached =
-                        token_status.token_limit_reached && !check_prepared_delivery;
+                    let token_limit_reached = pressure && !check_prepared_delivery;
 
-                    trace!(
-                        turn_id = %turn_context.sub_id,
-                        total_usage_tokens = token_status.active_context_tokens,
-                        auto_compact_scope_tokens = token_status.auto_compact_scope_tokens,
-                        auto_compact_scope_limit = ?token_status.auto_compact_scope_limit,
-                        auto_compact_limit_scope = ?turn_context.config.model_auto_compact_token_limit_scope,
-                        auto_compact_window_prefill_tokens = ?token_status.auto_compact_window_prefill_tokens,
-                        full_context_window_limit = ?token_status.full_context_window_limit,
-                        full_context_window_limit_reached = token_status.full_context_window_limit_reached,
-                        token_limit_reached,
-                        check_prepared_delivery,
-                        model_needs_follow_up,
-                        has_pending_input,
-                        needs_follow_up,
-                        "post sampling token usage"
-                    );
+                    if let Some(token_status) = token_status.as_ref() {
+                        trace!(
+                            turn_id = %turn_context.sub_id,
+                            total_usage_tokens = token_status.active_context_tokens,
+                            auto_compact_scope_tokens = token_status.auto_compact_scope_tokens,
+                            auto_compact_scope_limit = ?token_status.auto_compact_scope_limit,
+                            auto_compact_limit_scope = ?turn_context.config.model_auto_compact_token_limit_scope,
+                            auto_compact_window_prefill_tokens = ?token_status.auto_compact_window_prefill_tokens,
+                            full_context_window_limit = ?token_status.full_context_window_limit,
+                            full_context_window_limit_reached = token_status.full_context_window_limit_reached,
+                            token_limit_reached,
+                            check_prepared_delivery,
+                            model_needs_follow_up,
+                            has_pending_input,
+                            needs_follow_up,
+                            "post sampling token usage"
+                        );
+                    }
                     if tracing::event_enabled!(
                         target: POST_SAMPLING_TOKEN_ESTIMATE_TARGET,
                         tracing::Level::TRACE,
@@ -1298,7 +1314,7 @@ pub(crate) fn run_turn<'a>(
                         && !has_pending_input
                         && token_limit_reached
                         && !soft_compaction_deferred
-                        && can_defer_compaction_once(
+                        && token_status.as_ref().is_some_and(|token_status| can_defer_compaction_once(
                             turn_execution.plan_completed()
                                 || pending_generation_request
                                     .as_ref()
@@ -1316,7 +1332,7 @@ pub(crate) fn run_turn<'a>(
                                 } && !token_status.full_context_window_limit_reached),
                             token_status.active_context_tokens,
                             turn_context.model_context_window(),
-                        );
+                        ));
                     soft_compaction_deferred |= defer_compaction;
                     if defer_compaction && !has_pending_input {
                         let tracker = turn_diff_tracker.lock().await;
@@ -1334,7 +1350,7 @@ pub(crate) fn run_turn<'a>(
                             sess.as_ref(),
                             turn_context.as_ref(),
                             &mut turn_execution,
-                            convergence_decision.as_mut(),
+                            convergence_decision.take().as_mut(),
                         )
                         .await?;
                         let relief = match run_auto_compact(
@@ -1345,6 +1361,7 @@ pub(crate) fn run_turn<'a>(
                             Some(Arc::clone(&world_state)),
                             CompactionReason::ContextLimit,
                             CompactionPhase::MidTurn,
+                            !subagent_context_budget_reached,
                             ConsumedOutputRetirement::Eligible {
                                 projected_pressure: None,
                             },
@@ -1352,6 +1369,13 @@ pub(crate) fn run_turn<'a>(
                         )
                         .await
                         {
+                            Ok(ContextPressureRelief::BudgetExhausted) => {
+                                defer_pending_input = true;
+                                last_agent_message = Some(
+                                    "Work incomplete: the final handback did not fit the remaining worker context. Resume from retained evidence.".to_string(),
+                                );
+                                break;
+                            }
                             Ok(relief) => relief,
                             Err(err) => {
                                 if matches!(err, CodexErr::TurnAborted) {
@@ -1377,32 +1401,15 @@ pub(crate) fn run_turn<'a>(
                                 break 'sampling_loop;
                             }
                         };
-                        can_drain_pending_input = true;
-                        // Only a summary/replacement is a compaction. Routine retirement
-                        // keeps the ordinary label, as proactive retirement does.
-                        pending_continuation_cause = if relief == ContextPressureRelief::Compaction {
-                            Some(ContinuationCause::Compaction)
-                        } else {
-                            ordinary_continuation_cause(
-                                tool_result_continuation,
-                                server_end_turn_false,
-                                has_pending_input,
-                            )
-                        };
-                        // Routine retirement is the exact, recoverable operation that
-                        // proactive retirement performs uncounted; only pressure it
-                        // cannot absorb spends a spawned agent's compaction budget.
+                        // Only a summary invalidates a held delivery. Routine
+                        // exact retirement falls through to ordinary handoff,
+                        // with all plan, scope and epoch checks still required.
                         if relief.counts_as_context_pressure_event() {
+                            pending_continuation_cause = Some(ContinuationCause::Compaction);
                             subagent_context_budget_reached |= observe_context_pressure_event(
-                                &turn_context.session_source,
-                                &mut context_pressure_events,
+                                &turn_context,
                                 logical_generation_budget,
                             );
-                        }
-                        // A requested reset still commits, but it cannot revoke an
-                        // already accepted answer or manufacture another generation.
-                        // Completion hooks and pending-input admission remain below.
-                        if needs_follow_up {
                             continue;
                         }
                     }
@@ -1787,10 +1794,15 @@ pub(crate) fn run_turn<'a>(
                                 turn_context.deferred_tool_activation_revision(),
                             )
                             .relevant_state_fingerprint();
+                        // A native result and an assistant answer share the
+                        // same settled revision, including the hook exception.
+                        let stale_candidate = candidate.is_some()
+                            && output_state.revision.as_deref() != Some(completion_output_revision.as_str());
                         output_state.reconcile_revision(&completion_output_revision);
-                        if candidate.is_none()
-                            && !output_state.has_answer()
-                            && !generation_budget_error_reported
+                        if stale_candidate
+                            || (candidate.is_none()
+                                && !output_state.has_answer()
+                                && !generation_budget_error_reported)
                         {
                             emit_status_affecting_turn_error(
                                 sess.as_ref(),
@@ -1800,9 +1812,8 @@ pub(crate) fn run_turn<'a>(
                             ).await;
                             return Ok(rejected_completion_result(defer_pending_input));
                         }
-                        // A native picker dismissal has the same publish-time
-                        // steering race as a carried delivery. The original input
-                        // still owns its eligibility through the history append.
+                        // Native handoffs and carried deliveries must retain the
+                        // original input's eligibility through the history append.
                         if (gate_plan_final && turn_execution.plan_snapshot().is_some())
                             || ordinary_root || hold_stop_final || reused_final || has_validation_receipts
                             || turn_execution.plan_snapshot().is_some_and(|plan| {
@@ -1810,7 +1821,7 @@ pub(crate) fn run_turn<'a>(
                                     && !plan.validation_receipts.is_empty()
                             })
                             || candidate.as_ref().is_some_and(|result| {
-                                result.adapter == "artifact_handoff"
+                                matches!(result.adapter.as_str(), "artifact_handoff" | "agent_receipt")
                             })
                         {
                             reconciled_final_epoch = Some(step_context.user_intent_epoch);
@@ -1870,8 +1881,14 @@ pub(crate) fn run_turn<'a>(
                     if turn_context.post_tool_stop_reason.get().is_none()
                         && !unsampled_overflow_relief
                             .is_some_and(ContextPressureRelief::counts_as_context_pressure_event)
+                        // A dispatched terminal request has spent its one
+                        // allowance. Recovery must not turn a schema or answer
+                        // repair into a fresh tool-capable generation. Exhausted
+                        // turns still report their budget boundary below.
                         && (admission_refusal.is_some()
-                            || !provider_overflow_recovery_attempted) =>
+                            || (!provider_overflow_recovery_attempted
+                                && (!generation_request.terminal_completion_only
+                                    || logical_generation_budget.is_exhausted()))) =>
                 {
                     let retire_consumed_outputs = match admission_refusal.as_deref() {
                         // Admission refused this projection before dispatch. Like a
@@ -1917,11 +1934,19 @@ pub(crate) fn run_turn<'a>(
                         Some(Arc::clone(&world_state)),
                         CompactionReason::ContextLimit,
                         CompactionPhase::MidTurn,
+                        !subagent_context_budget_reached,
                         retire_consumed_outputs,
                         &cancellation_token,
                     )
                     .await
                     {
+                        Ok(ContextPressureRelief::BudgetExhausted) => {
+                            defer_pending_input = true;
+                            last_agent_message = Some(
+                                "Work incomplete: the final handback did not fit the remaining worker context. Resume from retained evidence.".to_string(),
+                            );
+                            break;
+                        }
                         Ok(relief) => relief,
                         Err(err) => {
                             if matches!(err, CodexErr::TurnAborted) {
@@ -1949,18 +1974,25 @@ pub(crate) fn run_turn<'a>(
                         pending_generation_request =
                             Some(request_before_forced_terminal.unwrap_or(generation_request));
                         missing_answer_terminal_repair_revision = repair_revision;
+                        if relief == ContextPressureRelief::RoutineRetirement {
+                            // The refused projection did not use the proof's
+                            // single admitted sample. Recheck it at dispatch.
+                            blocked_delivery = prior_delivery;
+                        }
                     } else {
                         pending_generation_request = None;
                     }
                     // Turn timing restores the refused cause after exact retirement.
                     // Only an applied summary creates a compaction continuation.
                     if relief == ContextPressureRelief::Compaction {
+                        if let Some(id) = unsampled_checkpoint.take() {
+                            super::workflow_checkpoint::rearm_lost_workflow_checkpoint(&sess, id).await;
+                        }
                         pending_continuation_cause = Some(ContinuationCause::Compaction);
                     }
                     if relief.counts_as_context_pressure_event() {
                         subagent_context_budget_reached |= observe_context_pressure_event(
-                            &turn_context.session_source,
-                            &mut context_pressure_events,
+                            &turn_context,
                             logical_generation_budget,
                         );
                     }
@@ -2168,8 +2200,8 @@ pub(crate) async fn service_tier_for_sampling(
 }
 
 /// A prompt that sampling admission refused before dispatch, so the provider
-/// never measured it. The projection uses local estimates: relief rewrites the
-/// observed prefix, after which admission has no calibration for the prompt.
+/// never measured it. Relief must cover both the triggering demand and the
+/// local estimate used if rewriting the prefix invalidates calibration.
 #[derive(Clone, Copy, Debug)]
 struct AdmissionRefusedProjection {
     pressure: ProjectedPromptPressure,

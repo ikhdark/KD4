@@ -549,8 +549,12 @@ fn lease_current_marketplace_plugin(
 fn installed_tree_matches(source: &Path, installed: &Path, fallback: Option<&str>) -> bool {
     let fallback = fallback.filter(|_| find_plugin_manifest_path(source).is_none());
     let mut budget = PluginTreeComparisonBudget {
-        entries: 100_000,
-        bytes: 4 * 1024 * 1024 * 1024,
+        // Publication charges only source entries. The installed tree may
+        // also have one generated entry in the traversal: the entire fallback
+        // directory (verified separately below) or plugin.json inside it.
+        installed_entries: crate::store::MAX_LOCAL_PLUGIN_SOURCE_ENTRIES + usize::from(fallback.is_some()),
+        source_entries: crate::store::MAX_LOCAL_PLUGIN_SOURCE_ENTRIES,
+        bytes: crate::store::MAX_LOCAL_PLUGIN_SOURCE_BYTES,
     };
     match compare_plugin_tree(source, installed, fallback, 0, &mut budget) {
         Ok(equal) => equal,
@@ -567,7 +571,8 @@ fn installed_tree_matches(source: &Path, installed: &Path, fallback: Option<&str
 }
 
 struct PluginTreeComparisonBudget {
-    entries: usize,
+    installed_entries: usize,
+    source_entries: usize,
     bytes: u64,
 }
 
@@ -578,20 +583,24 @@ fn compare_plugin_tree(
     depth: usize,
     budget: &mut PluginTreeComparisonBudget,
 ) -> io::Result<bool> {
-    if depth > 128 {
+    if depth > crate::store::MAX_LOCAL_PLUGIN_SOURCE_DEPTH {
         return Ok(false);
     }
     let mut remaining = HashSet::new();
     for entry in fs::read_dir(installed)? {
-        if budget.entries == 0 {
+        if budget.installed_entries == 0 {
             return Ok(false);
         }
-        budget.entries -= 1;
+        budget.installed_entries -= 1;
         remaining.insert(entry?.file_name());
     }
 
     let has_fallback_dir = depth == 0 && fallback.is_some();
     for entry in fs::read_dir(source)? {
+        if budget.source_entries == 0 {
+            return Ok(false);
+        }
+        budget.source_entries -= 1;
         let entry = entry?;
         let name = entry.file_name();
         if !remaining.remove(&name) {

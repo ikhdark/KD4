@@ -190,6 +190,11 @@ impl ThreadHistoryBuilder {
         self.current_turn.is_some()
     }
 
+    /// An error may set Failed before the terminal record has been appended.
+    pub fn active_turn_was_aborted(&self) -> bool {
+        self.current_turn.as_ref().is_some_and(|turn| turn.closed_by_abort)
+    }
+
     pub fn active_turn_id_if_explicit(&self) -> Option<String> {
         self.current_turn
             .as_ref()
@@ -218,8 +223,11 @@ impl ThreadHistoryBuilder {
             EventMsg::TurnStarted(payload) => self.handle_turn_started(payload),
             EventMsg::TurnComplete(payload) => self.handle_turn_complete(payload),
             EventMsg::ImportedTurnClosed(payload) => {
+                let closing = self.current_turn.as_ref()
+                    .filter(|turn| turn.id == payload.turn_id)
+                    .map(|_| self.turns.len());
                 self.handle_turn_complete(payload);
-                if let Some(index) = self.finished_turn_index(&payload.turn_id) {
+                if let Some(index) = closing.or_else(|| self.finished_turn_index(&payload.turn_id)) {
                     // The stable wire status stays `completed`; completion facts
                     // the imported source never asserted remain absent.
                     let turn = &mut self.turns[index];
@@ -373,6 +381,21 @@ impl ThreadHistoryBuilder {
     }
 
     fn handle_item_completed(&mut self, payload: &ItemCompletedEvent) {
+        // Legacy history may have a canonical user input without a start.
+        // A raw message by itself is never proof of a visible submission.
+        if let CoreItem::UserMessage(user) = &payload.item
+            && user.id.starts_with("msg_user_")
+            && !payload.turn_id.is_empty()
+            && !self.contains_turn(&payload.turn_id)
+            && !self.rolled_back_turn_ids.contains(&payload.turn_id)
+            && self.current_turn.as_ref().is_none_or(|turn| turn.closed_by_abort || !turn.opened_explicitly)
+        {
+            self.finish_current_turn();
+            self.current_turn = Some(self.new_turn(
+                payload.turn_id.clone(), TurnStatus::InProgress, None, false,
+            ));
+            self.record_changed_turn(self.turns.len());
+        }
         if let CoreItem::AgentMessage(agent) = &payload.item
             && !has_visible_agent_message(agent)
         {
@@ -445,13 +468,14 @@ impl ThreadHistoryBuilder {
             turn.surfaced_result = None;
             turn.closed_by_abort = true;
         };
-        let Some(turn_id) = payload.turn_id.as_deref() else {
-            return;
-        };
-        if let Some(turn) = self.current_turn.as_mut().filter(|turn| turn.id == turn_id) {
+        // Older rollouts omitted the owner. Only the open occurrence may
+        // inherit an unscoped abort; never fall back from an explicit ID.
+        let index = if let Some(turn) = self.current_turn.as_mut().filter(|turn| {
+            payload.turn_id.as_ref().map_or(!turn.closed_by_abort, |id| id == &turn.id)
+        }) {
             apply_abort(turn);
-            self.record_changed_turn(self.turns.len());
-        } else if let Some(turn_index) = self.finished_turn_index(turn_id) {
+            self.turns.len()
+        } else if let Some(turn_index) = payload.turn_id.as_deref().and_then(|id| self.finished_turn_index(id)) {
             let turn = &mut self.turns[turn_index];
             turn.status = abort_status;
             if turn.status != TurnStatus::Failed {
@@ -463,7 +487,31 @@ impl ThreadHistoryBuilder {
                 .then(|| payload.timing.as_deref().cloned())
                 .flatten();
             turn.surfaced_result = None;
-            self.record_changed_turn(turn_index);
+            turn_index
+        } else {
+            return;
+        };
+        self.record_changed_turn(index);
+        // A process loss can bypass the core paired-lifecycle close. Mirror
+        // its unreported wait outcome without inventing child statuses.
+        let items = if index == self.turns.len() {
+            &mut self.current_turn.as_mut().expect("active abort owner").items
+        } else {
+            &mut self.turns[index].items
+        };
+        for (position, item) in items.iter_mut().enumerate() {
+            if let ThreadItem::CollabAgentToolCall {
+                tool: codex_app_server_protocol_types::CollabAgentTool::Wait,
+                status,
+                ..
+            } = item
+                && *status == codex_app_server_protocol_types::CollabAgentToolCallStatus::InProgress
+            {
+                *status = codex_app_server_protocol_types::CollabAgentToolCallStatus::Failed;
+                if let Some(changes) = self.active_change_set.as_mut() {
+                    changes.changed_items.insert((index, position));
+                }
+            }
         }
     }
 

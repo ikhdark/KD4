@@ -25,9 +25,4 @@ threadSource?: ThreadSource | null,
 /**
  * Capability roots selected for this thread by the hosting platform.
  */
-selectedCapabilityRoots?: Array<SelectedCapabilityRoot> | null,
-/**
- * If true, opt into emitting raw Responses API items on the event stream.
- * This is for internal use only (e.g. Codex Cloud).
- */
-experimentalRawEvents?: boolean};
+selectedCapabilityRoots?: Array<SelectedCapabilityRoot> | null} & { ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean };

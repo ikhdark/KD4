@@ -999,7 +999,7 @@ fn parse_schema_in_scope<'a>(
     // part of its own.
     let mut references: Vec<Schema> = Vec::new();
     if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
-        let Some(schema) = resolve_reference(reference, ctx, resolver, state)? else {
+        let Some(schema) = resolve_reference(reference, ctx, resolver, state, false)? else {
             return Ok(None);
         };
         references.push(schema);
@@ -1013,7 +1013,7 @@ fn parse_schema_in_scope<'a>(
             // [`Resolver::lookup`] implements the dynamic rule already: a fragment naming a
             // `$dynamicAnchor` resolves against the outermost resource in scope declaring it, one
             // that does not resolves as `$ref`.
-            let Some(schema) = resolve_reference(reference, ctx, resolver, state)? else {
+            let Some(schema) = resolve_reference(reference, ctx, resolver, state, true)? else {
                 return Ok(None);
             };
             references.push(schema);
@@ -2920,7 +2920,7 @@ fn fold_reference(
         return Ok(None);
     }
     let result = (|| {
-        let (target, target_resolver, target_draft) = resolver.lookup(reference)?.into_inner();
+        let (target, target_resolver, target_draft) = resolver.lookup_static(reference)?.into_inner();
         if target_draft != ctx.draft() {
             return Ok(None);
         }
@@ -3503,10 +3503,23 @@ fn resolve_reference<'a>(
     ctx: &CanonicalizationContext,
     resolver: &Resolver<'a>,
     state: &mut ParseState<'a, '_>,
+    dynamic: bool,
 ) -> Result<Option<Schema>, CanonicalizationError> {
     let base_uri = resolver.base_uri();
     let location = resolver.resolve_uri(&base_uri.borrow(), reference)?;
-    let resolved = resolver.lookup(reference)?;
+    let resolved = if dynamic {
+        resolver.lookup(reference)?
+    } else {
+        resolver.lookup_static(reference)?
+    };
+    let location = if dynamic && location.fragment().is_some_and(|fragment| {
+        !fragment.as_str().is_empty()
+            && percent_encoding::percent_decode_str(fragment.as_str()).next() != Some(b'/')
+    }) {
+        Arc::new(resolved.resolver().base_uri().with_fragment(location.fragment()))
+    } else {
+        location
+    };
     reference_to_definition(reference, location.as_str(), resolved, ctx, state)
 }
 

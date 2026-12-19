@@ -429,7 +429,16 @@ impl PartialErrorBuilder {
     }
 
     fn push_ignore_io(&mut self, err: Error) {
-        if !err.is_io() || err.is_ignore_reader_failure() {
+        // BufRead::lines reports an invalid UTF-8 rule as InvalidData. It
+        // is a parse diagnostic, not a missing/unreadable optional file.
+        // Keep the diagnostic even when it is the only bad line.
+        let detail = match &err {
+            Error::WithPath { err, .. } => err.as_ref(),
+            other => other,
+        };
+        let invalid_line = matches!(detail, Error::WithLineNumber { .. })
+            && detail.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData);
+        if !err.is_io() || err.is_ignore_reader_failure() || invalid_line {
             self.push(err);
         }
     }

@@ -38,6 +38,21 @@ struct GroupArgs {
     results: Vec<FindingReportRef>,
 }
 
+// A valid canonical artifact is not proof the parent acquired these
+// reports. Check the direct spill threshold as well as the history policy.
+async fn reports_fit(output: &(dyn ToolOutput + Sync), invocation: &ToolInvocation) -> bool {
+    if matches!(invocation.source, crate::tools::context::ToolCallSource::CodeMode { .. }) {
+        return true;
+    }
+    let limit = crate::tools::context::direct_projection_limit(invocation).await;
+    if let Some(metadata) = output.projection_metadata()
+        && codex_utils_string::approx_token_count_exceeds(&metadata.spillable_text.join("\n"), limit)
+    {
+        return false;
+    }
+    crate::tools::context::ensure_exact_model_delivery(output, invocation).is_ok()
+}
+
 async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let ToolPayload::Function { ref arguments } = invocation.payload else {
         return Err(FunctionCallError::RespondToModel("group_agent_findings requires function arguments".into()));
@@ -122,7 +137,7 @@ async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Functi
     ) || serde_json::to_vec(output.value()).is_ok_and(|encoded| {
         encoded.len() <= codex_code_mode::host::MAX_FRAME_BYTES / 2 - 1024 * 1024
     });
-    if reports_inline && let Some(root) = coordinator.root_session_id() {
+    if reports_inline && reports_fit(&output, &invocation).await && let Some(root) = coordinator.root_session_id() {
         record_result_consumption(&invocation, &store, &root, &reports).await;
     }
     Ok(boxed_tool_output(output))
@@ -423,8 +438,7 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
             };
             if !args.reconstruct_statuses
                 && response.reconstructed_statuses.is_some()
-                && crate::tools::context::ensure_exact_model_delivery(&response, &invocation)
-                    .is_err()
+                && !reports_fit(&response, &invocation).await
             {
                 response.reconstructed_statuses = None;
             }
@@ -433,7 +447,7 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         return Err(status_recovery_error("version 2 is unavailable"));
     }
     if let Some(result) = &response.partial_result
-        && crate::tools::context::ensure_exact_model_delivery(&response, &invocation).is_ok()
+        && reports_fit(&response, &invocation).await
     {
         record_result_consumption(&invocation, &store, &root, std::slice::from_ref(result)).await;
     }

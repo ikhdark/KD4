@@ -51,6 +51,11 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
     type Error = String;
 
     fn try_from(raw: RawReadFileArgs) -> Result<Self, Self::Error> {
+        // A directory search can return several paths (including lock files).
+        // Don't pass the entire transcript to Windows or guess the first match.
+        if raw.revision.is_none() && raw.path.contains(['\r', '\n']) {
+            return Err("read_file requires one path, not newline-delimited output. Select the exact file from the existing results or pass distinct paths to read_files.".into());
+        }
         // Dispatch consumes this flag before replay lookup/storage; the handler
         // always reads the selected filesystem when it is actually invoked.
         // Freshness probes also require the exact requested path.

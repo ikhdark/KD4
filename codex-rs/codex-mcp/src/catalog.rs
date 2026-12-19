@@ -346,6 +346,10 @@ impl ResolvedMcpCatalog {
         self.servers.get(name)
     }
 
+    pub fn enabled_configs(&self) -> impl Iterator<Item = &McpServerConfig> {
+        self.servers.values().map(ResolvedMcpServer::config).filter(|config| config.enabled)
+    }
+
     pub fn configured_servers(&self) -> HashMap<String, McpServerConfig> {
         self.servers
             .iter()

@@ -11,6 +11,7 @@ pub use preview::REMOTE_PREVIEW_FIELD_BYTES;
 pub use preview::preview_remote_notification;
 mod protocol;
 mod segment;
+pub use segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
 mod server_api;
 mod startup;
 mod websocket;

@@ -72,7 +72,8 @@ fn compare(
         return Err("opaque Rust declaration syntax changed; generated items were not compared");
     }
     let mut affected = BTreeSet::new();
-    for (key, variants) in &before.items {
+    for (index, (key, variants)) in before.items.iter().enumerate() {
+        budget.poll(index)?;
         if after.items.get(key) != Some(variants) {
             insert_change(&mut affected, key)?;
         }
@@ -80,7 +81,8 @@ fn compare(
     // A new member can change an existing trait's requirements even though
     // none of its previous members changed. Other wholly new items do not
     // invalidate old declarations.
-    for key in after.items.keys() {
+    for (index, key) in after.items.keys().enumerate() {
+        budget.poll(index)?;
         if !before.items.contains_key(key)
             && let Some((_, owner)) = key.split_last()
             && owner.last().is_some_and(|(kind, _)| *kind == "trait")
@@ -89,9 +91,11 @@ fn compare(
             insert_change(&mut affected, trait_key)?;
         }
     }
-    let changes = affected
-        .into_iter()
-        .map(|key| Change {
+    let mut changes = Vec::with_capacity(affected.len());
+    for key in affected {
+        // Each hint can scan all indexed macro inputs for this scope.
+        budget.check_time()?;
+        changes.push(Change {
             identity: key
                 .iter()
                 .map(|(kind, text)| format!("{kind} {text}"))
@@ -102,8 +106,8 @@ fn compare(
             }),
             removed: !after.items.contains_key(key),
             macro_hint: removed_field_hint(key, &before, &after),
-        })
-        .collect();
+        });
+    }
     budget.check_time()?;
     Ok(changes)
 }
@@ -139,7 +143,11 @@ impl Budget {
         if self.nodes > MAX_NODES {
             return Err("Rust declaration node budget exceeded");
         }
-        if self.nodes.is_multiple_of(256) {
+        self.poll(self.nodes)
+    }
+
+    fn poll(&self, index: usize) -> Scan<()> {
+        if index.is_multiple_of(256) {
             self.check_time()?;
         }
         Ok(())
@@ -313,9 +321,11 @@ fn collect<'a>(source: &'a str, budget: &mut Budget, index_inputs: bool) -> Scan
         ..Surface::default()
     };
     scope(root, source, &mut Vec::new(), &mut surface, budget, 0)?;
-    for signatures in surface.items.values_mut() {
+    for (index, signatures) in surface.items.values_mut().enumerate() {
+        budget.poll(index)?;
         signatures.sort_unstable();
     }
+    budget.check_time()?;
     Ok(surface)
 }
 

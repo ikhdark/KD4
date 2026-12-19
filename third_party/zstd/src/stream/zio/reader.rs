@@ -21,6 +21,13 @@ pub struct Reader<R, D> {
     // Whether the operation has consumed any input yet.
     // Until then, `!finished_frame` does not mean we are inside a frame.
     started: bool,
+
+    // A failed fill_buf must retry the source, not run the codec on
+    // empty input until it reports a no-progress error.
+    needs_input: bool,
+
+    // read_to_end may have decoded a probe before a failed reservation.
+    pending_probe: Option<([u8; 32], usize)>,
 }
 
 enum State {
@@ -44,6 +51,8 @@ impl<R, D> Reader<R, D> {
             single_frame: false,
             finished_frame: false,
             started: false,
+            needs_input: false,
+            pending_probe: None,
         }
     }
 
@@ -54,6 +63,7 @@ impl<R, D> Reader<R, D> {
 
     /// Returns a mutable reference to the underlying operation.
     pub fn operation_mut(&mut self) -> &mut D {
+        self.needs_input = false;
         &mut self.operation
     }
 
@@ -72,6 +82,19 @@ impl<R, D> Reader<R, D> {
         self.reader
     }
 
+    fn drain_probe(&mut self, output: &mut [u8]) -> Option<usize> {
+        let (bytes, len) = self.pending_probe.as_mut()?;
+        let n = output.len().min(*len);
+        output[..n].copy_from_slice(&bytes[..n]);
+        if n == *len {
+            self.pending_probe = None;
+        } else {
+            bytes.copy_within(n..*len, 0);
+            *len -= n;
+        }
+        Some(n)
+    }
+
     /// Flush any internal buffer.
     ///
     /// Returns the number of bytes written without reading any more input.
@@ -82,9 +105,13 @@ impl<R, D> Reader<R, D> {
         if output.is_empty() {
             return Ok(0);
         }
+        if let Some(n) = self.drain_probe(output) {
+            return Ok(n);
+        }
 
         match self.state {
             State::Reading => {
+                self.needs_input = false;
                 let mut dst = OutBuffer::around(output);
                 self.operation.flush(&mut dst)?;
                 Ok(dst.pos())
@@ -147,6 +174,7 @@ where
                     return Ok(());
                 }
 
+                self.needs_input = false;
                 let mut src = InBuffer::around(input);
                 // No output space: zstd will only consume the input backing
                 // the output it has already handed us, and stops at the end of
@@ -225,9 +253,13 @@ where
             let result = if written == buf.capacity() {
                 // Check for EOF before growing a full (or empty) vector.
                 let mut probe = [0; 32];
-                self.read(&mut probe).map(|n| {
+                self.read(&mut probe).and_then(|n| {
+                    if buf.try_reserve(n).is_err() {
+                        self.pending_probe = Some((probe, n));
+                        return Err(io::ErrorKind::OutOfMemory.into());
+                    }
                     buf.extend_from_slice(&probe[..n]);
-                    n
+                    Ok(n)
                 })
             } else {
                 // Initialize only one block of spare capacity at a time.
@@ -262,9 +294,12 @@ where
         if buf.is_empty() {
             return Ok(0);
         }
+        if let Some(n) = self.drain_probe(buf) {
+            return Ok(n);
+        }
 
         // Keep trying until _something_ has been written.
-        let mut first = true;
+        let mut first = !self.needs_input;
         loop {
             match self.state {
                 State::Reading => {
@@ -275,7 +310,10 @@ where
                             // eprintln!("First run, no input coming.");
                             b""
                         } else {
-                            fill_buf(&mut self.reader)?
+                            self.needs_input = true;
+                            let input = fill_buf(&mut self.reader)?;
+                            self.needs_input = false;
+                            input
                         };
 
                         // eprintln!("Input = {:?}", input);

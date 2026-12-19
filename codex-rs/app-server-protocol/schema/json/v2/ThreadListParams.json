@@ -117,6 +117,7 @@
         "null"
       ]
     },
+    "projectId": false,
     "searchTerm": {
       "description": "Optional substring filter for thread summary metadata used by listing (the title and, when available, cached preview text). For persisted conversation messages and matching excerpts, use the `thread/search` method.",
       "type": [

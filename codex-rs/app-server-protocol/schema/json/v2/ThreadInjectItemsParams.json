@@ -1028,12 +1028,116 @@
   },
   "properties": {
     "items": {
-      "description": "Supported Responses API items to append to the thread's model-visible history. Submitting the same items in a new request appends them again. Do not retry blindly when the first request may have committed.",
-      "items": {
-        "$ref": "#/definitions/InjectedResponseItem"
-      },
-      "minItems": 1,
-      "type": "array"
+      "allOf": [
+        {
+          "description": "Supported Responses API items to append to the thread's model-visible history. Submitting the same items in a new request appends them again. Do not retry blindly when the first request may have committed.",
+          "items": {
+            "$ref": "#/definitions/InjectedResponseItem"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "items": {
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "const": "message"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "content": {
+                      "items": {
+                        "if": {
+                          "properties": {
+                            "type": {
+                              "const": "input_image"
+                            }
+                          }
+                        },
+                        "then": {
+                          "properties": {
+                            "image_url": {
+                              "pattern": "^[Dd][Aa][Tt][Aa]:"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "function_call_output",
+                        "custom_tool_call_output"
+                      ]
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "output": {
+                      "items": {
+                        "if": {
+                          "properties": {
+                            "type": {
+                              "const": "input_image"
+                            }
+                          }
+                        },
+                        "then": {
+                          "properties": {
+                            "image_url": {
+                              "pattern": "^[Dd][Aa][Tt][Aa]:"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "if": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "message",
+                    "additional_tools"
+                  ]
+                }
+              }
+            },
+            "not": {
+              "properties": {
+                "type": {
+                  "enum": [
+                    "other",
+                    "compaction_trigger"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "role": {
+                  "not": {
+                    "pattern": "^(?:[Ss][Yy][Ss][Tt][Ee][Mm]|[Dd][Ee][Vv][Ee][Ll][Oo][Pp][Ee][Rr])$"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "threadId": {
       "type": "string"

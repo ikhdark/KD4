@@ -1,0 +1,452 @@
+[
+  {
+    "path": "src/resolver/context.rs",
+    "sha256": "099d4b919386e963716a43b133dddd4f7e76b8ccfd4c3fc570fb6dee6f3dc5c0",
+    "edits": [
+      {
+        "old": "        match self.activations.entry(id.as_activations_key()) {\n            im_rc::hashmap::Entry::Occupied(o) => {\n                debug_assert_eq!(\n                    &o.get().0,\n                    summary,\n                    \"cargo does not allow two semver compatible versions\"\n                );\n",
+        "new": "        // If we've got a parent dependency which activated us, *and*\n        // the dependency has a different source id listed than the\n        // `summary` itself, then things get interesting. This basically\n        // means that a `[patch]` was used to augment `dep.source_id()`\n        // with `summary`.\n        //\n        // In this scenario we want to consider the activation key, as\n        // viewed from the perspective of `dep.source_id()`, as being\n        // fulfilled. This means that we need to add a second entry in\n        // the activations map for the source that was patched, in\n        // addition to the source of the actual `summary` itself.\n        //\n        // Without this it would be possible to have both 1.0.0 and\n        // 1.1.0 \"from crates.io\" in a dependency graph if one of those\n        // versions came from a `[patch]` source.\n        if let Some((_, dep)) = parent {\n            if dep.source_id() != id.source_id() {\n                let key =\n                    ActivationsKey::new(id.name(), id.version().into(), dep.source_id());\n                // A path or workspace package may be active before its\n                // first use through this patch. Claim the alias even then.\n                match self.activations.entry(key) {\n                    im_rc::hashmap::Entry::Occupied(o) => {\n                        if &o.get().0 != summary {\n                            return Err((o.get().0.package_id(), ConflictReason::Semver).into());\n                        }\n                    }\n                    im_rc::hashmap::Entry::Vacant(v) => {\n                        v.insert((summary.clone(), age));\n                    }\n                }\n            }\n        }\n\n        match self.activations.entry(id.as_activations_key()) {\n            im_rc::hashmap::Entry::Occupied(o) => {\n                // A replacement may bypass the ordinary candidate filter.\n                if &o.get().0 != summary {\n                    return Err((o.get().0.package_id(), ConflictReason::Semver).into());\n                }\n"
+      },
+      {
+        "old": "\n                // If we've got a parent dependency which activated us, *and*\n                // the dependency has a different source id listed than the\n                // `summary` itself, then things get interesting. This basically\n                // means that a `[patch]` was used to augment `dep.source_id()`\n                // with `summary`.\n                //\n                // In this scenario we want to consider the activation key, as\n                // viewed from the perspective of `dep.source_id()`, as being\n                // fulfilled. This means that we need to add a second entry in\n                // the activations map for the source that was patched, in\n                // addition to the source of the actual `summary` itself.\n                //\n                // Without this it would be possible to have both 1.0.0 and\n                // 1.1.0 \"from crates.io\" in a dependency graph if one of those\n                // versions came from a `[patch]` source.\n                if let Some((_, dep)) = parent {\n                    if dep.source_id() != id.source_id() {\n                        let key =\n                            ActivationsKey::new(id.name(), id.version().into(), dep.source_id());\n                        let prev = self.activations.insert(key, (summary.clone(), age));\n                        if let Some((previous_summary, _)) = prev {\n                            return Err(\n                                (previous_summary.package_id(), ConflictReason::Semver).into()\n                            );\n                        }\n                    }\n                }\n\n",
+        "new": ""
+      },
+      {
+        "old": "        parent: Option<(&Summary, &Dependency)>,\n    ) -> ActivateResult<bool> {\n",
+        "new": "        parent: Option<(&Summary, &Dependency)>,\n        replaced: bool,\n    ) -> ActivateResult<bool> {\n"
+      },
+      {
+        "old": "                if let Some(link) = summary.links() {\n",
+        "new": "                // Only the package actually built owns the native link.\n                if let Some(link) = summary.links().filter(|_| !replaced) {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/dep_cache.rs",
+    "sha256": "b9328383c41b802a4efef6a33af6cb811fb492fd73b1f59bc30cdc28a8d86014",
+    "edits": [
+      {
+        "old": "            assert_eq!(\n                s.name(),\n                summary.name(),\n                \"dependency should be hard coded to have the same name\"\n            );\n",
+        "new": "            anyhow::ensure!(\n                s.name() == summary.name(),\n                \"replacement specification `{spec}` matched `{}` but tried to replace it with `{}`; \\\n                 replacements must have the same package name\",\n                summary.name(),\n                s.name(),\n            );\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/encode.rs",
+    "sha256": "1e62d3c2ee1511a52d32238a10f2c5b0c6f9fbe0648fa50a8499276e6317e85b",
+    "edits": [
+      {
+        "old": "        map.entry(id.name().as_str())\n            .or_insert_with(HashMap::default)\n            .entry(id.version().to_string())\n            .or_insert_with(HashMap::default)\n            .insert(id.source_id(), *id);\n",
+        "new": "        // Distinct lockfile spellings (including different git revisions)\n        // can resolve to the same package key. Never merge their edges or\n        // silently choose one checksum.\n        let sources = map\n            .entry(id.name().as_str())\n            .or_insert_with(HashMap::default)\n            .entry(id.version().to_string())\n            .or_insert_with(HashMap::default);\n        if sources.insert(id.source_id(), *id).is_some() {\n            bail!(\"package `{id}` is specified twice in the lockfile\");\n        }\n"
+      },
+      {
+        "old": "    let mut lookup_id = |enc_id: &TomlLockfilePackageId| -> Option<PackageId> {\n",
+        "new": "    let mut lookup_id = |enc_id: &TomlLockfilePackageId| -> CargoResult<Option<PackageId>> {\n"
+      },
+      {
+        "old": "        let by_version = map.get(enc_id.name.as_str())?;\n",
+        "new": "        let Some(by_version) = map.get(enc_id.name.as_str()) else {\n            return Ok(None);\n        };\n"
+      },
+      {
+        "old": "            Some(version) => by_version.get(version)?,\n",
+        "new": "            Some(version) => match by_version.get(version) {\n                Some(by_source) => by_source,\n                None => return Ok(None),\n            },\n"
+      },
+      {
+        "old": "                if by_version.len() == 1 {\n                    by_version.values().next().unwrap()\n                } else {\n                    return None;\n                }\n",
+        "new": "                if by_version.len() == 1 {\n                    by_version.values().next().unwrap()\n                } else {\n                    return Ok(None);\n                }\n"
+      },
+      {
+        "old": "        match &enc_id.source {\n            Some(source) => by_source\n                .get(&SourceId::from_url(&source.source_str()).unwrap())\n                .cloned(),\n",
+        "new": "        Ok(match &enc_id.source {\n            Some(source) => by_source\n                .get(&SourceId::from_url(source.source_str())?)\n                .cloned(),\n"
+      },
+      {
+        "old": "                if let Some(path) = path_packages.next() {\n                    if path_packages.next().is_some() {\n                        return None;\n                    }\n                    Some(*path)\n",
+        "new": "                if let Some(path) = path_packages.next() {\n                    if path_packages.next().is_some() {\n                        return Ok(None);\n                    }\n                    Some(*path)\n"
+      },
+      {
+        "old": "                // ... and failing that we probably had a bad git merge of\n                // `Cargo.lock` or something like that, so just ignore this.\n                } else {\n                    None\n                }\n            }\n        }\n    };\n",
+        "new": "                // ... and failing that we probably had a bad git merge of\n                // `Cargo.lock` or something like that, so just ignore this.\n                } else {\n                    None\n                }\n            }\n        })\n    };\n"
+      },
+      {
+        "old": "            if let Some(to_depend_on) = lookup_id(edge) {\n",
+        "new": "            if let Some(to_depend_on) = lookup_id(edge)? {\n"
+      },
+      {
+        "old": "                assert!(pkg.dependencies.is_none());\n                if let Some(replace_id) = lookup_id(replace) {\n",
+        "new": "                if pkg.dependencies.is_some() {\n                    bail!(\"package `{id}` specifies both `replace` and `dependencies` in the lockfile\");\n                }\n                if let Some(replace_id) = lookup_id(replace)? {\n"
+      },
+      {
+        "old": "        let Some(id) = lookup_id(&enc_id) else {\n",
+        "new": "        let Some(id) = lookup_id(&enc_id)? else {\n"
+      },
+      {
+        "old": "    let prefix = \"checksum \";\n",
+        "new": "    // Legacy metadata must not overwrite a modern package checksum,\n    // even if the lockfile format is only inferred during lookup.\n    let mut legacy_checksums = HashMap::default();\n    let prefix = \"checksum \";\n"
+      },
+      {
+        "old": "        checksums.insert(id, v);\n    }\n    // If `checksum` was listed in `[metadata]` but we were previously\n    // listed as `V2` then assume some sort of bad git merge happened, so\n    // discard all checksums and let's regenerate them later.\n    if !to_remove.is_empty() && version >= ResolveVersion::V2 {\n        checksums.drain();\n    }\n",
+        "new": "        legacy_checksums.insert(id, v);\n    }\n    // Ignore stale legacy metadata after a mixed-format merge, but retain\n    // all package checksums for Resolve::merge_from to verify.\n    if version == ResolveVersion::V1 {\n        checksums.extend(legacy_checksums);\n    }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/errors.rs",
+    "sha256": "570d63aaa7fc00a4fc8152a159d300e4f671476b6cc31f5e80055da2cc10325c",
+    "edits": [
+      {
+        "old": "                    let latest = candidates.last().expect(\"in the non-empty branch\");\n",
+        "new": "                    let latest = candidates\n                        .iter()\n                        .max_by_key(|summary| summary.version())\n                        .expect(\"in the non-empty branch\");\n"
+      },
+      {
+        "old": "                    let _ = writeln!(&mut msg, \"  version {} is yanked\", summary.version());\n",
+        "new": "                    if let Some(violation) = version_prefs.too_new(&summary) {\n                        has_too_new = true;\n                        let _ = writeln!(\n                            &mut msg,\n                            \"  version {} is yanked and too new ({})\",\n                            summary.version(),\n                            violation.note(),\n                        );\n                    } else {\n                        let _ = writeln!(&mut msg, \"  version {} is yanked\", summary.version());\n                    }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/features.rs",
+    "sha256": "58f8f463541b0f280dd845e20b317e234886313d6d25e1214056092158a5cdb0",
+    "edits": [
+      {
+        "old": "                    \"ws\" => unimplemented!(),\n",
+        "new": ""
+      },
+      {
+        "old": "use crate::workspace::{FeatureValue, PackageId, PackageIdSpec, PackageSet, Workspace};\n",
+        "new": "use crate::workspace::{FeatureValue, Package, PackageId, PackageIdSpec, PackageIdSpecQuery, PackageSet, Workspace};\n"
+      },
+      {
+        "old": "    compare: bool,\n}\n",
+        "new": "    compare: bool,\n    /// In package mode, keep the validated request for each root of this\n    /// partition. A member may be a normal dependency in another partition.\n    partition: Option<HashMap<PackageId, CliFeatures>>,\n}\n"
+      },
+      {
+        "old": "    /// Creates a new `FeatureOpts` for the given behavior.\n    pub fn new_behavior(behavior: ResolveBehavior, has_dev_units: HasDevUnits) -> FeatureOpts {\n",
+        "new": "    pub(crate) fn for_package(\n        mut self,\n        ws: &Workspace<'_>,\n        spec: &PackageIdSpec,\n        members: &[(&Package, CliFeatures)],\n    ) -> Self {\n        // An external -p target can only be reached through workspace roots.\n        let external = !members.iter().any(|(pkg, _)| spec.matches(pkg.package_id()));\n        self.partition = Some(members.iter().filter_map(|&(pkg, ref features)| {\n            (external || spec.matches(pkg.package_id())\n                || (!ws.allows_new_cli_feature_behavior() && ws.current_opt() == Some(pkg)))\n                .then(|| (pkg.package_id(), features.clone()))\n        }).collect());\n        self\n    }\n\n    pub(crate) fn members_with_features<'a>(\n        &self,\n        ws: &'a Workspace<'_>,\n        specs: &[PackageIdSpec],\n        cli_features: &CliFeatures,\n    ) -> CargoResult<Vec<(&'a Package, CliFeatures)>> {\n        let Some(roots) = &self.partition else {\n            return ws.members_with_features(specs, cli_features);\n        };\n        Ok(ws.members().filter_map(|pkg| {\n            roots.get(&pkg.package_id()).map(|features| (pkg, features.clone()))\n        }).collect())\n    }\n\n    pub(crate) fn dev_deps_enabled(&self, pkg: PackageId) -> bool {\n        !self.decouple_dev_deps\n            && self.partition.as_ref().is_none_or(|roots| roots.contains_key(&pkg))\n    }\n\n    /// Creates a new `FeatureOpts` for the given behavior.\n    pub fn new_behavior(behavior: ResolveBehavior, has_dev_units: HasDevUnits) -> FeatureOpts {\n"
+      },
+      {
+        "old": "                compare: false,\n            },\n",
+        "new": "                compare: false,\n                partition: None,\n            },\n"
+      },
+      {
+        "old": "    processed_deps: HashSet<PackageFeaturesKey>,\n",
+        "new": "    processed_deps: HashSet<PackageFeaturesKey>,\n    /// With -Zfeatures=itarget alone the feature namespace is shared,\n    /// but dependency edges must be expanded on each reachable platform.\n    shared_edges: HashMap<PackageId, (BTreeSet<FeaturesFor>, BTreeSet<FeatureValue>)>,\n"
+      },
+      {
+        "old": "            track_for_host,\n",
+        "new": "            track_for_host,\n            shared_edges: HashMap::default(),\n"
+      },
+      {
+        "old": "        let member_features = self.ws.members_with_features(specs, cli_features)?;\n",
+        "new": "        let member_features = self.opts.members_with_features(self.ws, specs, cli_features)?;\n"
+      },
+      {
+        "old": "            .entry((pkg_id, fk.apply_opts(&self.opts)))\n            .or_insert_with(BTreeSet::new);\n        for fv in fvs {\n            self.activate_fv(pkg_id, fk, fv)?;\n",
+        "new": "            .entry((pkg_id, fk.apply_opts(&self.opts)))\n            .or_insert_with(BTreeSet::new);\n        self.visit_shared_context(pkg_id, fk)?;\n        for fv in fvs {\n            self.activate_fv(pkg_id, fk, fv)?;\n"
+      },
+      {
+        "old": "    /// Activate a single `FeatureValue` for a package.\n    fn activate_fv(\n        &mut self,\n        pkg_id: PackageId,\n        fk: FeaturesFor,\n        fv: &FeatureValue,\n    ) -> CargoResult<()> {\n        tracing::trace!(\"activate_fv {} {} {}\", pkg_id.name(), fk, fv);\n",
+        "new": "    // Replay dependency requests when another platform joins a shared namespace.\n    fn visit_shared_context(&mut self, pkg_id: PackageId, fk: FeaturesFor) -> CargoResult<()> {\n        if self.opts.ignore_inactive_targets && !self.opts.decouple_host_deps {\n            let (contexts, edges) = self.shared_edges.entry(pkg_id).or_default();\n            if contexts.insert(fk) {\n                for edge in edges.clone() {\n                    self.activate_edge(pkg_id, fk, &edge)?;\n                }\n            }\n        }\n        Ok(())\n    }\n\n    /// Activate a single `FeatureValue` for a package.\n    fn activate_fv(\n        &mut self,\n        pkg_id: PackageId,\n        fk: FeaturesFor,\n        fv: &FeatureValue,\n    ) -> CargoResult<()> {\n        if self.opts.ignore_inactive_targets && !self.opts.decouple_host_deps {\n            self.visit_shared_context(pkg_id, fk)?;\n            if !matches!(fv, FeatureValue::Feature(_)) {\n                let (contexts, edges) = self.shared_edges.entry(pkg_id).or_default();\n                if edges.insert(fv.clone()) {\n                    for context in contexts.clone() {\n                        self.activate_edge(pkg_id, context, fv)?;\n                    }\n                }\n                return Ok(());\n            }\n        }\n        self.activate_edge(pkg_id, fk, fv)\n    }\n\n    fn activate_edge(\n        &mut self,\n        pkg_id: PackageId,\n        fk: FeaturesFor,\n        fv: &FeatureValue,\n    ) -> CargoResult<()> {\n        tracing::trace!(\"activate_fv {} {} {}\", pkg_id.name(), fk, fv);\n"
+      },
+      {
+        "old": "        let to_enable = self\n            .deferred_weak_dependencies\n            .remove(&(pkg_id, fk, dep_name));\n",
+        "new": "        let deferred_key = if self.opts.ignore_inactive_targets { fk } else { save_decoupled };\n        let to_enable = self\n            .deferred_weak_dependencies\n            .remove(&(pkg_id, deferred_key, dep_name));\n"
+      },
+      {
+        "old": "                        self.deferred_weak_dependencies\n                            .entry((pkg_id, fk, dep_name))\n",
+        "new": "                        let deferred_key = if self.opts.ignore_inactive_targets { fk } else { save_for_host };\n                        self.deferred_weak_dependencies\n                            .entry((pkg_id, deferred_key, dep_name))\n"
+      },
+      {
+        "old": "                        if self.opts.decouple_dev_deps && dep.kind() == DepKind::Development {\n                            return false;\n                        }\n",
+        "new": "                        if dep.kind() == DepKind::Development && !self.opts.dev_deps_enabled(pkg_id) {\n                            return false;\n                        }\n"
+      },
+      {
+        "old": "            let fk = if self.track_for_host && self.has_any_proc_macro(member.package_id()) {\n",
+        "new": "            let fk = if self.track_for_host && self.has_any_proc_macro(member.package_id())? {\n"
+      },
+      {
+        "old": "                                    CompileTarget::new(&host_triple, unstable_json_spec).unwrap()\n",
+        "new": "                                    CompileTarget::new(&host_triple, unstable_json_spec)?\n"
+      },
+      {
+        "old": "                            && (dep.is_build() || self.has_proc_macro_lib(dep_id))\n",
+        "new": "                            && (dep.is_build() || self.has_proc_macro_lib(dep_id)?)\n"
+      },
+      {
+        "old": "    fn has_any_proc_macro(&self, package_id: PackageId) -> bool {\n        self.package_set\n            .get_one(package_id)\n            .expect(\"packages downloaded\")\n            .proc_macro()\n    }\n",
+        "new": "    fn has_any_proc_macro(&self, package_id: PackageId) -> CargoResult<bool> {\n        Ok(self.package_set.get_one(package_id)?.proc_macro())\n    }\n"
+      },
+      {
+        "old": "    fn has_proc_macro_lib(&self, package_id: PackageId) -> bool {\n        self.package_set\n            .get_one(package_id)\n            .expect(\"packages downloaded\")\n            .library()\n            .map(|lib| lib.proc_macro())\n            .unwrap_or_default()\n    }\n",
+        "new": "    fn has_proc_macro_lib(&self, package_id: PackageId) -> CargoResult<bool> {\n        Ok(self.package_set.get_one(package_id)?\n            .library()\n            .is_some_and(|lib| lib.proc_macro()))\n    }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/mod.rs",
+    "sha256": "baccd41b605cf2cbdb71ea850081c530ae6e3cf8d711876bb32573098057a669",
+    "edits": [
+      {
+        "old": "            Err(ActivateError::Conflict(_, _)) => panic!(\"bad error from activate\"),\n",
+        "new": "            Err(ActivateError::Conflict(id, reason)) => anyhow::bail!(\n                \"failed to activate `{}`: conflict with `{id}` ({reason:?})\",\n                summary.package_id(),\n            ),\n"
+      },
+      {
+        "old": "        let (mut parent, (mut dep, candidates, mut features)) = frame;\n",
+        "new": "        let (mut parent, required_since, (mut dep, candidates, mut features)) = frame;\n"
+      },
+      {
+        "old": "            let next = remaining_candidates.next(&mut conflicting_activations, &resolver_ctx);\n",
+        "new": "            let next = remaining_candidates.next(&mut conflicting_activations, &resolver_ctx);\n            // A patch alias can be established later than the package it\n            // points to. Its presence is not implied by the package ID.\n            backtracked |= remaining_candidates.depends_on_alias;\n"
+      },
+      {
+        "old": "                if !just_here_for_the_error_messages && !backtracked {\n                    past_conflicting_activations.insert(&dep, &conflicting_activations);\n                    if let Some(c) = generalize_conflicting(\n                        &resolver_ctx,\n                        registry,\n                        past_conflicting_activations,\n                        &parent,\n                        &dep,\n                        &conflicting_activations,\n                    ) {\n                        generalize_conflicting_activations = Some(c);\n                    }\n                }\n",
+        "new": "                // The cache key is the declared dependency. Features forwarded by\n                // another activation and the direct-minimal candidate restriction\n                // aren't in that key; their failures aren't global facts.\n                if !just_here_for_the_error_messages\n                    && !backtracked\n                    && features.iter().all(|f| dep.features().contains(f))\n                    // Only the initial root activations use the restricted query.\n                    && (first_version.is_none() || required_since > summaries.len())\n                {\n                    past_conflicting_activations.insert(&dep, &conflicting_activations);\n                    // Generalization reuses a query keyed by (dependency, None).\n                    // Direct-minimal mode can have queried a different key.\n                    if first_version.is_none() {\n                        generalize_conflicting_activations = generalize_conflicting(\n                            &resolver_ctx,\n                            registry,\n                            past_conflicting_activations,\n                            &parent,\n                            &dep,\n                            &conflicting_activations,\n                        );\n                    }\n                }\n"
+      },
+      {
+        "old": "                match find_candidate(\n                    &resolver_ctx,\n                    &mut backtrack_stack,\n                    &parent,\n                    backtracked,\n",
+        "new": "                match find_candidate(\n                    &resolver_ctx,\n                    &mut backtrack_stack,\n                    &parent,\n                    required_since,\n                    backtracked,\n"
+      },
+      {
+        "old": "                            &dep,\n                            &conflicting_activations,\n                            &candidates,\n                            gctx,\n",
+        "new": "                            &dep,\n                            &conflicting_activations,\n                            remaining_candidates.remaining.all(),\n                            gctx,\n"
+      },
+      {
+        "old": "                                .filter(|(_, other_dep)| known_related_bad_deps.contains(other_dep))\n",
+        "new": "                                // An active parent need not enable its optional edge.\n                                .filter(|(_, other_dep)| {\n                                    !other_dep.is_optional()\n                                        && known_related_bad_deps.contains(other_dep)\n                                })\n"
+      },
+      {
+        "old": "                            find_candidate(\n                                &resolver_ctx,\n                                &mut backtrack_stack.clone(),\n                                &parent,\n                                backtracked,\n",
+        "new": "                            find_candidate(\n                                &resolver_ctx,\n                                &mut backtrack_stack.clone(),\n                                &parent,\n                                required_since,\n                                backtracked,\n"
+      },
+      {
+        "old": "                Err(ActivateError::Conflict(id, reason)) => {\n                    conflicting_activations.insert(id, reason);\n",
+        "new": "                Err(ActivateError::Conflict(id, reason)) => {\n                    if reason == ConflictReason::Semver && id.source_id() != dep.source_id() {\n                        // The previous claimant may itself be a patch alias.\n                        backtracked = true;\n                    }\n                    conflicting_activations.insert(id, reason);\n"
+      },
+      {
+        "old": "        parent: candidate,\n        just_for_error_messages: false,\n",
+        "new": "        required_since: cx.age,\n        parent: candidate,\n        just_for_error_messages: false,\n"
+      },
+      {
+        "old": "    remaining: RcVecIter<Summary>,\n",
+        "new": "    remaining: RcVecIter<Summary>,\n    depends_on_alias: bool,\n"
+      },
+      {
+        "old": "            remaining: RcVecIter::new(Rc::clone(candidates)),\n            has_another: None,\n",
+        "new": "            remaining: RcVecIter::new(Rc::clone(candidates)),\n            has_another: None,\n            depends_on_alias: false,\n"
+      },
+      {
+        "old": "                if a != b {\n                    conflicting_prev_active\n",
+        "new": "                if a != b {\n                    self.depends_on_alias |= a.source_id() != b.source_id();\n                    conflicting_prev_active\n"
+      },
+      {
+        "old": "            // We only want `first_version.is_some()` for direct dependencies of workspace\n            // members which isn't the case here as this has a `parent`\n            let first_version = None;\n",
+        "new": "            // An optional edge is not implied by its parent package alone.\n            if critical_parents_dep.is_optional() {\n                continue;\n            }\n            let first_version = None;\n"
+      },
+      {
+        "old": "    backtrack_stack: &mut Vec<BacktrackFrame>,\n    parent: &Summary,\n    backtracked: bool,\n    conflicting_activations: &ConflictMap,\n",
+        "new": "    backtrack_stack: &mut Vec<BacktrackFrame>,\n    parent: &Summary,\n    required_since: usize,\n    backtracked: bool,\n    conflicting_activations: &ConflictMap,\n"
+      },
+      {
+        "old": "        cx.is_conflicting(Some(parent.package_id()), conflicting_activations)\n",
+        "new": "        // A later feature request can add an optional dependency or forward\n        // features on an already active package. Rolling back that request\n        // may solve the conflict even while the package stays active.\n        cx.is_conflicting(Some(parent.package_id()), conflicting_activations)\n            .map(|age| age.max(required_since))\n"
+      },
+      {
+        "old": "            debug_assert!(\n                frame\n                    .context\n                    .is_conflicting(Some(parent.package_id()), conflicting_activations)\n                    == frame_too_new.then_some(age)\n            );\n",
+        "new": "            debug_assert!(\n                frame.context.age < required_since\n                    || frame\n                        .context\n                        .is_conflicting(Some(parent.package_id()), conflicting_activations)\n                        .map(|age| age.max(required_since))\n                        == frame_too_new.then_some(age)\n            );\n"
+      },
+      {
+        "old": "            let next = remaining_candidates.next(&mut conflicting_activations, &resolver_ctx);\n",
+        "new": "            let next = remaining_candidates.next(&mut conflicting_activations, &resolver_ctx, registry);\n"
+      },
+      {
+        "old": "                    &resolver_ctx,\n                    &mut backtrack_stack,\n",
+        "new": "                    &resolver_ctx,\n                    registry,\n                    &mut backtrack_stack,\n"
+      },
+      {
+        "old": "                                &resolver_ctx,\n                                &mut backtrack_stack.clone(),\n",
+        "new": "                                &resolver_ctx,\n                                registry,\n                                &mut backtrack_stack.clone(),\n"
+      },
+      {
+        "old": "    let activated = cx.flag_activated(&candidate, opts, parent)?;\n\n    let candidate = match registry.replacement_summary(candidate_pid) {\n",
+        "new": "    let replacement = registry.replacement_summary(candidate_pid);\n    let activated = cx.flag_activated(&candidate, opts, parent, replacement.is_some())?;\n\n    let candidate = match replacement {\n"
+      },
+      {
+        "old": "            if cx.flag_activated(&replace, opts, None)? && activated {\n",
+        "new": "            if cx.flag_activated(&replace, opts, None, false)? && activated {\n"
+      },
+      {
+        "old": "        conflicting_prev_active: &mut ConflictMap,\n        cx: &ResolverContext,\n",
+        "new": "        conflicting_prev_active: &mut ConflictMap,\n        cx: &ResolverContext,\n        registry: &RegistryQueryer<'_, impl Registry>,\n"
+      },
+      {
+        "old": "            if let Some(link) = b.links() {\n                if let Some(&a) = cx.links.get(&link) {\n                    if a != b_id {\n",
+        "new": "            // A [replace] node is still needed for the lockfile but only\n            // its replacement can conflict with another native library.\n            let replacement = registry.replacement_summary(b_id);\n            let linked = replacement.as_ref().unwrap_or(b);\n            if let Some(link) = linked.links() {\n                if let Some(&a) = cx.links.get(&link) {\n                    if a != linked.package_id() {\n"
+      },
+      {
+        "old": "fn find_candidate(\n    cx: &ResolverContext,\n",
+        "new": "fn find_candidate(\n    cx: &ResolverContext,\n    registry: &RegistryQueryer<'_, impl Registry>,\n"
+      },
+      {
+        "old": "            .next(&mut frame.conflicting_activations, &frame.context)\n",
+        "new": "            .next(&mut frame.conflicting_activations, &frame.context, registry)\n"
+      },
+      {
+        "old": "                let mut con = conflicting_activations.clone();\n                // It is always valid to combine previously inserted conflicts.\n                // A, B are both known bad states each that can never be activated.\n                // A + B is redundant but can't be activated, as if\n                // A + B is active then A is active and we know that is not ok.\n                for (_, other) in &others {\n                    con.extend(other.iter().map(|(&id, re)| (id, re.clone())));\n                }\n                // Now that we have this combined conflict, we can do a substitution:\n                // A dep is equivalent to one of the things it can resolve to.\n                // So we can remove all the things that it resolves to and replace with the parent.\n                for (other_id, _) in &others {\n                    con.remove(other_id);\n                }\n",
+        "new": "                // Each proof assumes its *own* candidate. An older, independently\n                // active major version can still be required by a different proof.\n                // Removing the union of candidates loses that condition.\n                let mut con = ConflictMap::new();\n                for (assumed, proof) in &others {\n                    for (&id, reason) in proof.iter() {\n                        if id != *assumed {\n                            con.insert(id, reason.clone());\n                        }\n                    }\n                }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/resolve.rs",
+    "sha256": "3aafbb11c64da59abd4586125198a79f5ac2ce2423a0c4298a8ca6f85b17c6b1",
+    "edits": [
+      {
+        "old": "    reverse_replacements: HashMap<PackageId, PackageId>,\n",
+        "new": "    reverse_replacements: HashMap<PackageId, HashSet<PackageId>>,\n"
+      },
+      {
+        "old": "        let reverse_replacements = replacements.iter().map(|(&p, &r)| (r, p)).collect();\n",
+        "new": "        let mut reverse_replacements = HashMap::default();\n        for (&original, &replacement) in &replacements {\n            reverse_replacements\n                .entry(replacement)\n                .or_insert_with(HashSet::default)\n                .insert(original);\n        }\n"
+      },
+      {
+        "old": "                    .map(|(dep_package, _)| *dep_package)\n",
+        "new": "                    .flat_map(|(dep_package, _)| {\n                        std::iter::once(*dep_package).chain(replacements.get(dep_package).copied())\n                    })\n"
+      },
+      {
+        "old": "        let empty_set: HashSet<Dependency> = HashSet::default();\n        let deps = if from == to {\n            &empty_set\n        } else {\n            self.dependencies_listed(from, to)\n        };\n\n        let target_crate_name = || (to_target.crate_name(), None);\n        let mut name_pairs = deps.iter().map(|d| {\n",
+        "new": "        if from == to {\n            return Ok((to_target.crate_name().into(), None));\n        }\n\n        let target_crate_name = || (to_target.crate_name(), None);\n        let mut name_pairs = self.dependencies_listed(from, to).map(|d| {\n"
+      },
+      {
+        "old": "        let (extern_crate_name, dep_name) = name_pairs.next().unwrap_or_else(target_crate_name);\n",
+        "new": "        let (extern_crate_name, dep_name) = name_pairs.next().ok_or_else(|| {\n            anyhow::anyhow!(\"no Dependency listed for `{}` => `{}`\", from, to)\n        })?;\n"
+      },
+      {
+        "old": "    fn dependencies_listed(&self, from: PackageId, to: PackageId) -> &HashSet<Dependency> {\n        // We've got a dependency on `from` to `to`, but this dependency edge\n        // may be affected by [replace]. If the `to` package is listed as the\n        // target of a replacement (aka the key of a reverse replacement map)\n        // then we try to find our dependency edge through that. If that fails\n        // then we go down below assuming it's not replaced.\n        //\n        // Note that we don't treat `from` as if it's been replaced because\n        // that's where the dependency originates from, and we only replace\n        // targets of dependencies not the originator.\n        if let Some(replace) = self.reverse_replacements.get(&to) {\n            if let Some(deps) = self.graph.edge(&from, replace) {\n                return deps;\n            }\n        }\n        match self.graph.edge(&from, &to) {\n            Some(ret) => ret,\n            None => panic!(\"no Dependency listed for `{}` => `{}`\", from, to),\n        }\n    }\n",
+        "new": "    fn dependencies_listed(\n        &self,\n        from: PackageId,\n        to: PackageId,\n    ) -> impl Iterator<Item = &Dependency> {\n        // Multiple source-specific replacements can share the same target.\n        // Check all of their incoming names, including direct dependencies.\n        self.reverse_replacements\n            .get(&to)\n            .into_iter()\n            .flatten()\n            .copied()\n            .chain(std::iter::once(to))\n            .filter_map(move |original| self.graph.edge(&from, &original))\n            .flatten()\n    }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/types.rs",
+    "sha256": "0e1a16db1aecadf87c1e42a5f34a20b1a563fb642c0d57173cfe8a5fb43981f3",
+    "edits": [
+      {
+        "old": "    pub parent: Summary,\n    pub just_for_error_messages: bool,\n",
+        "new": "    /// Age of the activation that requested these dependencies and features.\n    pub required_since: usize,\n    pub parent: Summary,\n    pub just_for_error_messages: bool,\n"
+      },
+      {
+        "old": "    pub fn pop_most_constrained(&mut self) -> Option<(bool, (Summary, DepInfo))> {\n",
+        "new": "    pub fn pop_most_constrained(&mut self) -> Option<(bool, (Summary, usize, DepInfo))> {\n"
+      },
+      {
+        "old": "            if let Some(sibling) = sibling {\n                let parent = Summary::clone(&deps_frame.parent);\n                self.data.insert((deps_frame, insertion_time));\n",
+        "new": "            if let Some(sibling) = sibling {\n                let parent = Summary::clone(&deps_frame.parent);\n                let required_since = deps_frame.required_since;\n                self.data.insert((deps_frame, insertion_time));\n"
+      },
+      {
+        "old": "                return Some((just_here_for_the_error_messages, (parent, sibling)));\n",
+        "new": "                return Some((just_here_for_the_error_messages, (parent, required_since, sibling)));\n"
+      },
+      {
+        "old": "    pub fn peek(&self) -> Option<&T> {\n        self.vec.get(self.offset)\n",
+        "new": "    /// All entries, including those already visited before backtracking.\n    pub fn all(&self) -> &[T] {\n        self.vec.as_slice()\n    }\n\n    pub fn peek(&self) -> Option<&T> {\n        self.vec.get(self.offset)\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/workspace.rs",
+    "sha256": "a36ab59e80623ba51a674e2725538f0cf3e7c0f06c7801bad4fc8b44860f436d",
+    "edits": [
+      {
+        "old": "                    let is_member = self.members().any(|member| {\n                        // Check if `dep_name` is member of the workspace, but isn't associated with current package.\n                        self.current_opt() != Some(member) && member.name() == *dep_name\n                    });\n                    if is_member && specs.iter().any(|spec| spec.name() == dep_name.as_str()) {\n",
+        "new": "                    let is_selected_member = self.members().any(|member| {\n                        self.current_opt() != Some(member)\n                            && member.name() == *dep_name\n                            && specs.iter().any(|spec| spec.matches(member.package_id()))\n                    });\n                    if is_selected_member {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/resolve.rs",
+    "sha256": "3302af07266100866626c029c3db04c9a99cb6ff708a64e7aa6a590344066ee8",
+    "edits": [
+      {
+        "old": "use std::rc::Rc;\n",
+        "new": ""
+      },
+      {
+        "old": "                let mut narrowed_features = cli_features.clone();\n                let enabled_features = members_with_features\n                    .iter()\n                    .filter_map(|(member, cli_features)| {\n                        package\n                            .matches(member.package_id())\n                            .then_some(cli_features.features.iter())\n                    })\n                    .flatten()\n                    .cloned()\n                    .collect();\n                narrowed_features.features = Rc::new(enabled_features);\n\n",
+        "new": "                // Preserve the feature ownership and defaults established by\n                // members_with_features, including the v1 current package.\n                let opts = FeatureOpts::new(ws, has_dev_units, force_all_targets)?\n                    .for_package(ws, package, &members_with_features);\n"
+      },
+      {
+        "old": "                        &narrowed_features,\n                        std::slice::from_ref(package),\n                        package_targets.as_deref().unwrap_or(requested_targets),\n                        FeatureOpts::new(ws, has_dev_units, force_all_targets)?,\n",
+        "new": "                        cli_features,\n                        std::slice::from_ref(package),\n                        package_targets.as_deref().unwrap_or(requested_targets),\n                        opts,\n"
+      },
+      {
+        "old": "                // If we match *anything* in the dependency graph then we consider\n                // ourselves all ok, and assume that we'll resolve to that.\n",
+        "new": "                // Match the same source identities that can actually satisfy\n                // this lock, including registered patches and legacy Git IDs.\n"
+      },
+      {
+        "old": "                if resolve\n                    .iter()\n                    .any(|id| dep.matches_ignoring_source(id, mode))\n                {\n",
+        "new": "                if resolve.iter().any(|id| {\n                    if dep.matches_id(id, mode) {\n                        return true;\n                    }\n                    if dep.package_name() != id.name() {\n                        return false;\n                    }\n                    let legacy = master_branch_git_source(id, resolve);\n                    legacy.is_some_and(|alt| dep.matches_id(alt, mode))\n                        || (dep.matches_ignoring_source(id, VersionReqMatchMode::Default)\n                            && registry.patches().get(dep.source_id().canonical_url())\n                                .is_some_and(|patches| patches.iter().any(|patch| {\n                                    let patched = patch.package_id();\n                                    patched == id || Some(patched) == legacy\n                                })))\n                }) {\n"
+      },
+      {
+        "old": "        debug!(\"ignoring any lock pointing directly at {}\", node);\n        for (dep, _) in resolve.deps_not_replaced(node) {\n",
+        "new": "        debug!(\"ignoring any lock pointing directly at {}\", node);\n        if let Some(replacement) = resolve.replacement(node) {\n            add_deps(resolve, replacement, set);\n        }\n        for (dep, _) in resolve.deps_not_replaced(node) {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_tree/graph.rs",
+    "sha256": "6d6e229340632adb2e6571f12d5ac9a2fd22a895524aaac4fc6f97b6db35e7b0",
+    "edits": [
+      {
+        "old": "    let mut members_with_features = ws.members_with_features(specs, cli_features)?;\n",
+        "new": "    let mut members_with_features =\n        resolved_features.opts.members_with_features(ws, specs, cli_features)?;\n"
+      },
+      {
+        "old": "                if !opts.edge_kinds.contains(&EdgeKind::Dep(dep.kind())) {\n",
+        "new": "                if !opts.edge_kinds.contains(&EdgeKind::Dep(dep.kind()))\n                    || (dep.kind() == DepKind::Development\n                        && !resolved_features.opts.dev_deps_enabled(package_id))\n                {\n"
+      },
+      {
+        "old": "            let dep_features_for = match dep\n                .artifact()\n                .and_then(|artifact| artifact.target())\n                .and_then(|target| target.to_resolved_compile_target(requested_kind))\n            {\n                // Dependency has a `{ …, target = <tuple> }`\n                Some(target) => FeaturesFor::ArtifactDep(target),\n",
+        "new": "            let dep_features_for = match dep.artifact().and_then(|artifact| artifact.target()) {\n                Some(crate::workspace::dependency::ArtifactTarget::Force(target)) => {\n                    FeaturesFor::ArtifactDep(target)\n                }\n                Some(crate::workspace::dependency::ArtifactTarget::BuildDependencyAssumeTarget) => {\n                    // Match the explicit host triple used by feature resolution.\n                    let target = match requested_kind {\n                        CompileKind::Host => crate::compiler::CompileTarget::new(\n                            &target_data.rustc.host,\n                            target_data.gctx.cli_unstable().json_target_spec,\n                        )?,\n                        CompileKind::Target(target) => target,\n                    };\n                    FeaturesFor::ArtifactDep(target)\n                }\n"
+      },
+      {
+        "old": "                // Get the information of the dependent crate from `features_for`.\n                // If a dependent crate is\n                //\n                // * specified as an artifact dep with a `target`, or\n                // * a host dep,\n                //\n                // its transitive deps, including build-deps, need to be built on that target.\n                None if features_for != FeaturesFor::default() => features_for,\n                // Dependent crate is a normal dep, then back to old rules:\n                //\n                // * normal deps, dev-deps -> inherited target\n                // * build-deps -> host\n                None => {\n                    if dep.is_build() || is_proc_macro(dep_pkg) {\n                        FeaturesFor::HostDep\n                    } else {\n                        features_for\n                    }\n                }\n",
+        "new": "                // Even beneath an artifact, build dependencies and\n                // procedural macros cross back to the host namespace.\n                None if dep.is_build() || is_proc_macro(dep_pkg) => FeaturesFor::HostDep,\n                None => features_for,\n"
+      },
+      {
+        "old": "                opts,\n            );\n            if opts.graph_features {\n",
+        "new": "                opts,\n            )?;\n            if opts.graph_features {\n"
+      },
+      {
+        "old": "    opts: &TreeOptions,\n) -> NodeId {\n",
+        "new": "    opts: &TreeOptions,\n) -> CargoResult<NodeId> {\n"
+      },
+      {
+        "old": "    if let Some(idx) = graph.index.get(&node) {\n        return *idx;\n    }\n",
+        "new": "    if let Some(idx) = graph.index.get(&node) {\n        return Ok(*idx);\n    }\n"
+      },
+      {
+        "old": "                opts,\n            );\n            let new_edge = Edge {\n",
+        "new": "                opts,\n            )?;\n            let new_edge = Edge {\n"
+      },
+      {
+        "old": "    from_index\n}\n",
+        "new": "    Ok(from_index)\n}\n"
+      },
+      {
+        "old": "                    None => {\n                        // --features bar?/feat where `bar` is not activated should be ignored.\n                        // If this wasn't weak, then this is a bug.\n                        if weak {\n                            continue;\n                        }\n                        panic!(\n                            \"missing dep graph connection for CLI feature `{}` for member {:?}\\n\\\n                             Please file a bug report at https://github.com/rust-lang/cargo/issues\",\n                            fv,\n                            graph.nodes.get(package_index.index)\n                        );\n                    }\n",
+        "new": "                    // The request was checked during resolution. Target,\n                    // dependency-kind and display filters can all hide it.\n                    None => continue,\n"
+      },
+      {
+        "old": "                    if is_optional {\n                        // Activate the optional dep on self.\n",
+        "new": "                    if is_optional && !weak && feature_map.contains_key(&dep_name) {\n                        // Only strong requests can enable an existing same-name feature.\n"
+      },
+      {
+        "old": "                    if is_optional && !weak {\n                        // Activate the optional dep on self.\n",
+        "new": "                    if is_optional && !weak && feature_map.contains_key(dep_name) {\n                        // Only strong requests can enable an existing same-name feature.\n"
+      },
+      {
+        "old": "                        add_feature(graph, *dep_name, Some(from), feature_edge);\n",
+        "new": "                        let (missing, index) = add_feature(graph, *dep_name, Some(from), feature_edge);\n                        if missing {\n                            add_feature_rec(graph, resolve, *dep_name, package_id, index, package_index);\n                        }\n"
+      }
+    ]
+  }
+]

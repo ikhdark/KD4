@@ -189,7 +189,7 @@ pub async fn resolve_command_launch_analysis(
                 && runners.iter().any(|runner| runner.matches(program, args)
                     && runner.admission_runner.as_deref() == Some("rust_build_status")
                     && runner.passthrough_after.as_deref() == Some("--"));
-            let supported = binary == "cargo" || managed_lane || binary == "just"
+            let supported = matches!(binary, "cargo" | "cargo-real") || managed_lane || binary == "just"
                 && args.first().is_some_and(|arg| arg == "check-lane")
                 && runners.iter().any(|runner| runner.matches(program, args)
                     && runner.admission_runner.as_deref() == Some("rust_build_status")

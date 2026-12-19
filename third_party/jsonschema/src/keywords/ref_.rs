@@ -176,9 +176,9 @@ impl<F: Json, T: Validate<F>> Validate<F> for DirectRefValidator<T> {
 fn extract_ref_target_base(alias: &referencing::Uri<String>) -> Location {
     if let Some(fragment) = alias.fragment() {
         let fragment = fragment.as_str();
-        if fragment.starts_with('/') {
-            // Fragment is URI percent-encoded (RFC 3986); Location stores JSON Pointers (RFC 6901).
-            let decoded = percent_encoding::percent_decode_str(fragment).decode_utf8_lossy();
+        // A fragment's leading slash can itself be percent-encoded.
+        let decoded = percent_encoding::percent_decode_str(fragment).decode_utf8_lossy();
+        if decoded.starts_with('/') {
             return Location::from_escaped(&decoded);
         }
     }
@@ -200,7 +200,8 @@ fn target_location(base: &Uri<String>, location: &Location) -> Option<Arc<Uri<St
 /// Whether `alias` names its target by an anchor rather than a JSON Pointer.
 fn is_named(alias: &referencing::Uri<String>) -> bool {
     alias.fragment().is_some_and(|fragment| {
-        !fragment.as_str().is_empty() && !fragment.as_str().starts_with('/')
+        !fragment.as_str().is_empty()
+            && percent_encoding::percent_decode_str(fragment.as_str()).next() != Some(b'/')
     })
 }
 
@@ -276,7 +277,12 @@ fn compile_reference_validator<'a, F: Json>(
 
     let ref_suffix = ctx.suffix().join(keyword);
 
-    let resolved = match ctx.lookup(reference) {
+    let lookup = if keyword == "$ref" {
+        ctx.resolver().lookup_static(reference)
+    } else {
+        ctx.lookup(reference)
+    };
+    let resolved = match lookup {
         Ok(resolved) => resolved,
         Err(error) => return Some(Err(ValidationError::from(error))),
     };
@@ -316,7 +322,14 @@ fn compile_reference_validator<'a, F: Json>(
         return None;
     }
 
-    match ctx.lookup_maybe_recursive(reference, resolved.resolver()) {
+    // Cache a rebound dynamic anchor under its actual resource. The same
+    // lexical URI can also occur as a static $ref in this scope.
+    let alias = if keyword == "$dynamicRef" && is_named(&alias) {
+        Arc::new(resolved.resolver().base_uri().with_fragment(alias.fragment()))
+    } else {
+        alias
+    };
+    match ctx.lookup_maybe_recursive(alias.as_str(), resolved.resolver()) {
         Ok(Some(validator)) => {
             return Some(Ok(Box::new(RefValidator {
                 inner: validator,
@@ -329,7 +342,7 @@ fn compile_reference_validator<'a, F: Json>(
         Err(error) => return Some(Err(error)),
     }
 
-    if let Err(error) = ctx.mark_seen(reference) {
+    if let Err(error) = ctx.mark_seen(alias.as_str()) {
         return Some(Err(ValidationError::from(error)));
     }
 

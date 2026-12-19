@@ -216,6 +216,7 @@ pub(super) fn send_result(
         && state.next_tool_call_id == 1
         && state.next_notification_id == 1
         && !state.storage_limit_rejected
+        && stored_value_writes.len() < super::MAX_STORED_WRITES
         && let Some(source) = &state.edit_source
         // A previously stored builder can fail inside its own anchor check.
         // The caller's source need not name a patch or storage operation.

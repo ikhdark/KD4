@@ -743,7 +743,13 @@ impl Tokens {
                         re.push_str("(?:/|/.*/)");
                         return true;
                     }
-                    re.push_str("/.*");
+                    if options.literal_separator && matches!(right, RightContext::Component) {
+                        // The closing brace is not the end of the component:
+                        // {src/**,lib/*}.rs has no recursive suffix.
+                        re.push_str("/[^/]*[^/]*");
+                    } else {
+                        re.push_str("/.*");
+                    }
                 }
                 Token::RecursiveZeroOrMore => {
                     re.push_str("(?:/|/.*/)");
@@ -1081,14 +1087,12 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
 
+        // A real branch delimiter leaves an empty branch, handled above.
+        // A preceding escaped comma or brace is literal, not a separator.
         if !prev.is_some_and(|c| self.is_pattern_separator(c)) {
-            if self.branches.len() <= 1
-                || (prev != Some(',') && prev != Some('{'))
-            {
-                self.push_token(Token::ZeroOrMore)?;
-                self.push_token(Token::ZeroOrMore)?;
-                return Ok(());
-            }
+            self.push_token(Token::ZeroOrMore)?;
+            self.push_token(Token::ZeroOrMore)?;
+            return Ok(());
         }
         let is_suffix = match self.peek() {
             None => {
@@ -1114,6 +1118,12 @@ impl<'a> Parser<'a> {
                 if is_suffix && !self.alternates_stack.is_empty() {
                     self.push_token(Token::RecursiveBranchEnd)?;
                 }
+            }
+            Token::RecursiveZeroOrMore if is_suffix && !self.alternates_stack.is_empty() => {
+                // As for **/** above, preserve the recursive part of
+                // dir/**/** when a component continues outside the brace.
+                self.push_token(Token::RecursiveZeroOrMore)?;
+                self.push_token(Token::RecursiveBranchEnd)?;
             }
             Token::RecursiveSuffix => {
                 self.push_token(Token::RecursiveSuffix)?;

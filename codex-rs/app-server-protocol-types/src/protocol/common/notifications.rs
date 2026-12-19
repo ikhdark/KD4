@@ -136,7 +136,11 @@ macro_rules! server_notification_definitions {
         pub fn export_server_notification_schemas(
         ) -> ::anyhow::Result<Vec<RawSchemaEntry>> {
             let mut schemas = Vec::new();
-            $(schemas.push(crate::schema_support::generate_raw_json_schema::<$payload>(stringify!($payload))?);)*
+            $(
+                if !notification_json_export_excluded!($($json_export)?) {
+                    schemas.push(crate::schema_support::generate_raw_json_schema::<$payload>(stringify!($payload))?);
+                }
+            )*
             Ok(schemas)
         }
     };

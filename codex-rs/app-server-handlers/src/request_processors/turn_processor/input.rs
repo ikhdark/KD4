@@ -26,10 +26,6 @@ const MAX_ADDITIONAL_CONTEXT_SOURCE_BYTES: usize = 256;
 const MAX_ADDITIONAL_CONTEXT_AGGREGATE_RAW_BYTES: usize = 128 * 1_024;
 const MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES: usize = 128 * 1_024;
 
-// Context fragments cap each escaped value at approximately 4,000 tokens.
-const MAX_ADDITIONAL_CONTEXT_VALUE_RENDERED_BYTES: usize = 16 * 1_024;
-const ESTIMATED_ADDITIONAL_CONTEXT_WRAPPER_BYTES: usize = 96;
-
 pub(super) fn validate_user_input_image_urls(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
     if let Some(error) = input.iter().find_map(|item| match item {
         V2UserInput::Image { url, .. } => image_url_error(url),
@@ -116,17 +112,7 @@ pub(super) fn map_additional_context(
         return Err(error);
     }
 
-    let estimated_rendered_bytes = additional_context
-        .iter()
-        .map(|(source, entry)| estimated_additional_context_rendered_bytes(source, entry))
-        .fold(0usize, usize::saturating_add);
-    if estimated_rendered_bytes > MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES {
-        return Err(invalid_request(format!(
-            "additionalContext may render to at most {MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES} bytes (estimated {estimated_rendered_bytes} bytes)"
-        )));
-    }
-
-    Ok(additional_context
+    let mapped = additional_context
         .into_iter()
         .map(|(key, entry)| {
             (
@@ -142,41 +128,15 @@ pub(super) fn map_additional_context(
                 },
             )
         })
-        .collect())
-}
-
-fn estimated_additional_context_rendered_bytes(
-    source: &str,
-    entry: &AdditionalContextEntry,
-) -> usize {
-    let source_bytes = source.chars().fold(0usize, |total, ch| {
-        let escaped = match ch {
-            '&' => "&amp;".len(),
-            '<' => "&lt;".len(),
-            '>' => "&gt;".len(),
-            '"' => "&quot;".len(),
-            '\'' => "&#39;".len(),
-            _ => ch.len_utf8(),
-        };
-        total.saturating_add(escaped)
-    });
-    let mut value_bytes = 0usize;
-    for ch in entry.value.chars() {
-        let escaped = match ch {
-            '&' => "&amp;".len(),
-            '<' => "&lt;".len(),
-            '>' => "&gt;".len(),
-            _ => ch.len_utf8(),
-        };
-        value_bytes += escaped;
-        if value_bytes >= MAX_ADDITIONAL_CONTEXT_VALUE_RENDERED_BYTES {
-            break;
-        }
+        .collect();
+    let estimated_rendered_bytes = codex_core::additional_context_rendered_bytes(&mapped)
+        .map_err(invalid_request)?;
+    if estimated_rendered_bytes > MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES {
+        return Err(invalid_request(format!(
+            "additionalContext may render to at most {MAX_ADDITIONAL_CONTEXT_AGGREGATE_RENDERED_BYTES} bytes (estimated {estimated_rendered_bytes} bytes)"
+        )));
     }
-
-    source_bytes
-        .saturating_add(value_bytes.min(MAX_ADDITIONAL_CONTEXT_VALUE_RENDERED_BYTES))
-        .saturating_add(ESTIMATED_ADDITIONAL_CONTEXT_WRAPPER_BYTES)
+    Ok(mapped)
 }
 
 impl TurnRequestProcessor {
@@ -228,17 +188,16 @@ impl TurnRequestProcessor {
             .into_iter()
             .enumerate()
             .map(|(index, value)| {
-                let Some(item_type) = value.get("type").and_then(serde_json::Value::as_str) else {
+                let Some(_) = value.get("type").and_then(serde_json::Value::as_str) else {
                     return Err(format!(
                         "items[{index}] must be an object with a string type"
                     ));
                 };
-                let explicit_other = item_type == "other";
                 let item = serde_json::from_value::<ResponseItem>(value)
                     .map_err(|err| format!("items[{index}] is not a valid response item: {err}"))?;
                 // ResponseItem's forward-compatible fallback is useful on read,
                 // but appending it would silently discard an unknown item's data.
-                if matches!(item, ResponseItem::Other) && !explicit_other {
+                if matches!(item, ResponseItem::Other | ResponseItem::CompactionTrigger {}) {
                     return Err(format!(
                         "items[{index}] has an unsupported response item type"
                     ));

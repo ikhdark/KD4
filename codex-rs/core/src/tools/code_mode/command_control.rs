@@ -282,7 +282,7 @@ pub(super) fn script_visible_nested_result(
     position: usize,
 ) -> JsonValue {
     if tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "write_stdin")
+        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
         && let Some(object) = value.as_object_mut()
     {
         for key in [

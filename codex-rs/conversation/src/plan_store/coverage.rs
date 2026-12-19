@@ -187,7 +187,7 @@ impl PlanStore {
             lineage: next.lineage.clone(),
             effect: PlanUpdateEffect::StructuralRevision,
         };
-        Ok((id, Some(StagedPlanUpdate::new(current, Some(next), update))))
+        Ok((id, Some(StagedPlanUpdate::host(current, next, update))))
     }
 
     /// Stage authentic steering with the existing obligation owner. The caller
@@ -197,10 +197,15 @@ impl PlanStore {
         inputs: PlanScopeInputs,
     ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
         let current = self.current.lock().await;
-        let plan = current.plan.clone().unwrap_or_else(|| UpdatePlanArgs {
-            explanation: None,
-            plan: Vec::new(),
-        });
+        // Steering is conversation input, not a request to create a checklist
+        // or restart a finished one. A later plan or delegation still anchors
+        // all accepted inputs for this turn via PlanScopeInputs::for_turn.
+        let Some(plan) = current.plan.as_ref() else {
+            return Ok(None);
+        };
+        if current.lineage.obligation_summary(plan).unresolved.is_empty() {
+            return Ok(None);
+        }
         let mut next = current.clone();
         for pin in inputs.initial_pins {
             if let Some(source) = pin.source {
@@ -210,7 +215,6 @@ impl PlanStore {
         if next.lineage == current.lineage {
             return Ok(None);
         }
-        next.plan = Some(plan.clone());
         next.derived = Default::default();
         next.sampling_owner = None;
         next.last_closure = None;
@@ -220,22 +224,18 @@ impl PlanStore {
         // are exactly as the caller read them, and the new pin stays open.
         // Keep the revision the caller holds usable for non-structural
         // updates instead of refusing its next write as stale.
-        if current.plan.is_some() {
-            let previous = current.revision().to_string();
-            if !next.delegation_predecessors.contains(&previous) {
-                if next.delegation_predecessors.len() >= MAX_DELEGATION_PREDECESSORS {
-                    next.delegation_predecessors.remove(1);
-                }
-                next.delegation_predecessors.push(previous);
+        let previous = current.revision().to_string();
+        if !next.delegation_predecessors.contains(&previous) {
+            if next.delegation_predecessors.len() >= MAX_DELEGATION_PREDECESSORS {
+                next.delegation_predecessors.remove(1);
             }
-        } else {
-            next.delegation_predecessors.clear();
+            next.delegation_predecessors.push(previous);
         }
         let update = PlanStoreUpdate {
-            current: plan,
+            current: plan.clone(),
             lineage: next.lineage.clone(),
             effect: PlanUpdateEffect::StructuralRevision,
         };
-        Ok(Some(StagedPlanUpdate::new(current, Some(next), update)))
+        Ok(Some(StagedPlanUpdate::host(current, next, update)))
     }
 }

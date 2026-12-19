@@ -18,6 +18,8 @@ use arguments::Arguments;
 
 pub(crate) struct FileSearchHandler;
 
+pub(crate) const FILE_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl FileSearchHandler {
     // Admission and dispatch must agree. Only a local publisher build pins a
     // flat bundle helper. Never trust PATH, a runtime variable or a loose receipt.
@@ -239,7 +241,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     cancelled_after_launch = true;
                     Err("file search cancelled after launch".to_owned())
                 },
-                result = tokio::time::timeout(Duration::from_secs(60), collect) => result.unwrap_or_else(|_| Err("file search timed out".to_owned())),
+                result = tokio::time::timeout(FILE_SEARCH_TIMEOUT, collect) => result.unwrap_or_else(|_| Err("file search timed out".to_owned())),
             };
             // Confirm custody settlement even after a successful root exit; a PATH
             // shim must not leave a descendant behind this read-only operation.

@@ -364,6 +364,7 @@ impl CatalogRequestProcessor {
         let effective_limit = limit.map_or(total, |limit| limit.max(1) as usize);
         let end = start.saturating_add(effective_limit).min(total);
 
+        let mut active = None;
         let config = match thread_id.as_deref() {
             Some(thread_id) => {
                 let thread_id = ThreadId::from_string(thread_id)
@@ -374,6 +375,7 @@ impl CatalogRequestProcessor {
                     .await
                     .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
                 let thread_config = thread.config().await;
+                active = Some(Arc::clone(&thread_config));
                 self.config_manager
                     .load_latest_config_for_thread(thread_config.as_ref())
                     .await
@@ -415,7 +417,10 @@ impl CatalogRequestProcessor {
                     display_name,
                     description,
                     announcement,
-                    enabled: config.features.enabled(spec.id),
+                    enabled: match (&active, spec.consumer) {
+                        (Some(thread), codex_features::FeatureConsumer::Runtime) => thread.features.enabled(spec.id),
+                        _ => config.features.enabled(spec.id),
+                    },
                     default_enabled: spec.default_enabled,
                     consumer: Some(match spec.consumer {
                         codex_features::FeatureConsumer::Runtime => {

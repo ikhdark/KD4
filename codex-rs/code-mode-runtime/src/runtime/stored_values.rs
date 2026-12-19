@@ -10,6 +10,8 @@ use serde_json::Value as JsonValue;
 use super::JsonByteCounter;
 
 pub(crate) const MAX_SESSION_STORED_VALUES: usize = 256;
+// One transaction can retire the entire previous store and fill it again.
+pub(crate) const MAX_STORED_WRITES: usize = 2 * MAX_SESSION_STORED_VALUES;
 pub(crate) const MAX_SESSION_STORED_VALUE_BYTES: usize = 8 * 1024 * 1024;
 /// Keys returned by one `listKeys` page when the caller does not ask.
 pub(crate) const DEFAULT_LIST_KEYS_LIMIT: u64 = 32;
@@ -96,7 +98,7 @@ pub(crate) fn stored_values_with_writes_within_limits(
         .filter(|key| !writes.contains_key(*key))
         .count()
         + writes.values().filter(|value| !value.deleted).count();
-    if entry_count > MAX_SESSION_STORED_VALUES {
+    if writes.len() > MAX_STORED_WRITES || entry_count > MAX_SESSION_STORED_VALUES {
         return false;
     }
 

@@ -301,7 +301,7 @@ fn print_committed_summary(
     writeln!(out, "Success. Updated the following files:")?;
     let mut printed = HashSet::new();
     for change in &delta.changes {
-        let path = requested.get(&change.path_uri).map_or(change.path.as_path(), |hunk| hunk.path());
+        let path = requested.get(&change.path_uri).map_or(change.path.as_path(), |hunk| hunk.source_path());
         match &change.change {
             AppliedPatchFileChange::Add { .. } => writeln!(out, "A {}", path.display())?,
             AppliedPatchFileChange::Delete { .. } => writeln!(out, "D {}", path.display())?,

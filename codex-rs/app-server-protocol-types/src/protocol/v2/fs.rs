@@ -387,6 +387,11 @@ pub struct FsChangedNotification {
     pub changed_paths: Vec<AbsolutePathBuf>,
 }
 
+/// Use the same interpretation for invalid-parameter diagnostics and decoding.
+pub fn is_absolute_fs_wire_path(path: &str) -> bool {
+    absolute_path_wire::from_wire::<serde::de::value::Error>(path.to_owned()).is_ok()
+}
+
 mod absolute_path_wire {
     use codex_utils_absolute_path::AbsolutePathBuf;
     use codex_utils_path_uri::PathUri;
@@ -406,7 +411,7 @@ mod absolute_path_wire {
         }
     }
 
-    fn from_wire<E: de::Error>(path: String) -> Result<AbsolutePathBuf, E> {
+    pub(super) fn from_wire<E: de::Error>(path: String) -> Result<AbsolutePathBuf, E> {
         // No absolute native spelling starts with a URI scheme. Do not
         // interpret percent escapes in native paths.
         const FILE_SCHEME: &str = "file:";

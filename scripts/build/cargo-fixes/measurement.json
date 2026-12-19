@@ -1,0 +1,344 @@
+[
+  {
+    "path": "src/ops/cargo_compile/mod.rs",
+    "sha256": "7162d543cf9448ac51fe7a5c41315f64e23fecc32890e9188111abeff8f75635",
+    "edits": [
+      {
+        "old": "    let result = compile_ws(ws, options, exec, retain_doc_locks, logger.as_ref(), validate);",
+        "new": "    let mut json_pending = json_build;\n    let result = compile_ws(ws, options, exec, retain_doc_locks, logger.as_ref(), &mut json_pending, validate);\n    if json_pending && let Err(error) = &result {\n        report_failure(error);\n    }"
+      },
+      {
+        "old": "    logger: Option<&BuildLogger>,\n    validate: impl FnOnce(&Compilation<'a>) -> CargoResult<()>,",
+        "new": "    logger: Option<&BuildLogger>,\n    json_pending: &mut bool,\n    validate: impl FnOnce(&Compilation<'a>) -> CargoResult<()>,"
+      },
+      {
+        "old": "        if options.build_config.emit_json() {\n            let run_id = logger.run_id().to_string();\n            let msg = machine_message::BuildStarted { run_id: &run_id }.to_json_string();\n            writeln!(ws.gctx().shell().out(), \"{msg}\")?;",
+        "new": "        if *json_pending {\n            let run_id = logger.run_id().to_string();\n            let msg = machine_message::BuildStarted { run_id: &run_id }.to_json_string();\n            // A failed write may have left a partial frame. Do not append to it.\n            *json_pending = false;\n            writeln!(ws.gctx().shell().out(), \"{msg}\")?;\n            *json_pending = true;"
+      },
+      {
+        "old": "        build_runner.compile_with_timing(exec, retain_doc_locks, validate)",
+        "new": "        *json_pending = false; // BuildRunner owns completion, including pre-queue errors.\n        build_runner.compile_with_timing(exec, retain_doc_locks, validate)"
+      },
+      {
+        "old": "    let parse_pass_output = crate::diagnostics::passes::emit_parse_diagnostics(\n        ws,\n        crate::diagnostics::rules::PARSE_PASS_RULES,\n    )?;\n    let logger = BuildLogger::maybe_new(ws, &options.build_config)?;",
+        "new": "    // Standalone unit graphs and dry runs do not open a machine build stream.\n    // Normal builds need a terminal record even without a timing logger.\n    let json_build = options.build_config.emit_json()\n        && !options.build_config.unit_graph && !options.build_config.dry_run;\n    let report_failure = |_: &anyhow::Error| {\n        if json_build {\n            // Reporting must not replace the original setup error.\n            let msg = machine_message::BuildFinished { success: false }.to_json_string();\n            let _ = writeln!(ws.gctx().shell().out(), \"{msg}\");\n        }\n    };\n    let parse_pass_output = crate::diagnostics::passes::emit_parse_diagnostics(\n        ws,\n        crate::diagnostics::rules::PARSE_PASS_RULES,\n    ).inspect_err(report_failure)?;\n    let logger = BuildLogger::maybe_new(ws, &options.build_config).inspect_err(report_failure)?;"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "edits": [
+      {
+        "old": "        if let Some(mut timings) = timings {",
+        "new": "        let send_completion = self.bcx.build_config.emit_json();\n        if let Some(mut timings) = timings {"
+      },
+      {
+        "old": "            // The terminal event covers warning policy and report generation,\n            // not just the scheduler's result.\n            if self.bcx.build_config.emit_json() {\n                let msg = machine_message::BuildFinished { success: error.is_none() }\n                    .to_json_string();\n                if let Err(e) = writeln!(self.bcx.gctx.shell().out(), \"{msg}\") {\n                    if error.is_none() {\n                        error = Some(e.into());\n                    }\n                }\n            }\n        }",
+        "new": "        }\n        // The terminal event covers warning policy and report generation,\n        // not just the scheduler's result.\n        if send_completion {\n            let msg = machine_message::BuildFinished { success: error.is_none() }\n                .to_json_string();\n            if let Err(e) = writeln!(self.bcx.gctx.shell().out(), \"{msg}\") {\n                if error.is_none() {\n                    error = Some(e.into());\n                }\n            }\n        }"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_report/timings.rs",
+    "sha256": "cb7a5820439899a18f4062fa196d8edbf778a7cfc7fbb76a9ec9a5ed18ea05d2",
+    "edits": [
+      {
+        "old": "use crate::compiler::timings::report::round_to_centisecond;\n",
+        "new": ""
+      },
+      {
+        "old": "    let mut unblocked_units = HashSet::default();\n    let validate_elapsed = |elapsed: f64| -> CargoResult<()> {\n        ensure!((0.0..=std::time::Duration::MAX.as_secs_f64()).contains(&elapsed),\n            \"invalid elapsed time {elapsed}\");\n        Ok(())\n    };",
+        "new": "    let mut unblocked_units = HashSet::default();\n    let mut fingerprinted = HashSet::default();\n    let mut ready_units = HashSet::default();\n    // Independent workers can report out of timestamp order, but the terminal\n    // event must cover every recorded event in the invocation.\n    let mut latest_elapsed = 0.0_f64;\n    let mut validate_elapsed = |elapsed: f64| -> CargoResult<f64> {\n        ensure!((0.0..=std::time::Duration::MAX.as_secs_f64()).contains(&elapsed),\n            \"invalid elapsed time {elapsed}\");\n        latest_elapsed = latest_elapsed.max(elapsed);\n        Ok(latest_elapsed)\n    };"
+      },
+      {
+        "old": "                validate_elapsed(elapsed)?;\n                ctx.success = Some(success);",
+        "new": "                ensure!(validate_elapsed(elapsed)? <= elapsed, \"build finished before its last event\");\n                ctx.success = Some(success);"
+      },
+      {
+        "old": "                ensure!(units.contains_key(&index), \"unregistered fingerprint unit {index}\");",
+        "new": "                ensure!(units.contains_key(&index), \"unregistered fingerprint unit {index}\");\n                ensure!(fingerprinted.insert(index), \"duplicate fingerprint for unit {index}\");"
+      },
+      {
+        "old": "                unit.data.ready = Some(elapsed);",
+        "new": "                ensure!(ready_units.insert(index), \"duplicate readiness for unit {index}\");\n                unit.data.ready = Some(elapsed);"
+      },
+      {
+        "old": "                unit.data.start = elapsed;",
+        "new": "                ensure!(unit.data.ready.is_none_or(|ready| ready <= elapsed),\n                    \"unit {index} started before it was ready\");\n                unit.data.start = elapsed;"
+      },
+      {
+        "old": "            _ => {} // skip non-timing logs",
+        "new": "            LogMessage::ResolutionStarted { elapsed } => {\n                validate_elapsed(elapsed)?;\n                ensure!(resolution_start.is_none() && graph_start.is_none(), \"unexpected resolution start\");\n                resolution_start = Some(elapsed);\n            }\n            LogMessage::ResolutionFinished { elapsed } => {\n                validate_elapsed(elapsed)?;\n                let start = resolution_start.context(\"resolution ended without a start\")?;\n                ensure!(coverage.resolution.is_none() && elapsed >= start, \"invalid resolution end\");\n                coverage.resolution = Some(elapsed - start);\n            }\n            LogMessage::UnitGraphStarted { elapsed } => {\n                ensure!(graph_start.is_none() && validate_elapsed(elapsed)? <= elapsed\n                    && (resolution_start.is_none() || coverage.resolution.is_some()), \"invalid unit graph start\");\n                graph_start = Some(elapsed);\n            }\n            LogMessage::UnitGraphFinished { elapsed } => {\n                validate_elapsed(elapsed)?;\n                let start = graph_start.context(\"unit graph ended without a start\")?;\n                ensure!(coverage.graph.is_none() && elapsed >= start, \"invalid unit graph end\");\n                coverage.graph = Some(elapsed - start);\n            }"
+      },
+      {
+        "old": "                data.start = round_to_centisecond(data.start);\n                data.duration = round_to_centisecond(data.duration);",
+        "new": "                // Keep the worker clock precision for ordering, overlap and phase ratios.\n                // Rounding each start and duration can erase a short unit or invent concurrency."
+      },
+      {
+        "old": "use crate::compiler::timings::report::aggregate_sections;\nuse crate::compiler::timings::report::compute_concurrency;\nuse crate::compiler::timings::report::write_html;",
+        "new": "use crate::compiler::timings::report::{TimingCoverage, aggregate_phase_events, compute_concurrency, write_html_with_coverage};"
+      },
+      {
+        "old": "    let ctx = read_log(&log, &run_id)",
+        "new": "    let (ctx, coverage) = read_log(&log, &run_id)"
+      },
+      {
+        "old": "    write_html(ctx, &mut out_file)?;",
+        "new": "    write_html_with_coverage(ctx, Some(coverage), &mut out_file)?;"
+      },
+      {
+        "old": ") -> CargoResult<RenderContext<'_>>",
+        "new": ") -> CargoResult<(RenderContext<'_>, TimingCoverage)>"
+      },
+      {
+        "old": "    let mut build_started = false;",
+        "new": "    let mut coverage = TimingCoverage::default();\n    let mut resolution_start: Option<f64> = None;\n    let mut graph_start: Option<f64> = None;\n    let mut build_started = false;"
+      },
+      {
+        "old": "    ctx.incomplete_units = units.values().filter(|u| u.started && !u.finished).count();",
+        "new": "    coverage.registered = units.len();\n    ctx.incomplete_units = units.values().filter(|u| u.started && !u.finished).count();"
+      },
+      {
+        "old": "                data.sections = aggregate_sections(sections, data.duration, rmeta_time);",
+        "new": "                data.sections = aggregate_phase_events(sections, data.duration, rmeta_time);\n                // Legacy readiness can be inferred. Only sum explicit dequeue events.\n                if ready_units.contains(&data.i) && let Some(ready) = data.ready {\n                    coverage.wait_count += 1;\n                    coverage.wait_sum += data.start - ready;\n                }"
+      },
+      {
+        "old": "    Ok(ctx)",
+        "new": "    Ok((ctx, coverage))"
+      },
+      {
+        "old": "/// Collects sections data for later post-processing through [`aggregate_sections`].",
+        "new": "/// Collects sections data for later post-processing through [`aggregate_phase_events`]."
+      },
+      {
+        "old": "                        sections: IndexMap::default(),",
+        "new": "                        sections: Vec::new(),"
+      },
+      {
+        "old": "    sections: IndexMap<String, CompilationSection>,",
+        "new": "    sections: Vec<(String, CompilationSection)>,"
+      },
+      {
+        "old": "                unit.sections.insert(section, CompilationSection {\n                    start: elapsed - unit.data.start,\n                    end: None,\n                });",
+        "new": "                unit.sections.push((section, CompilationSection {\n                    start: elapsed - unit.data.start,\n                    end: None,\n                }));"
+      },
+      {
+        "old": "                let phase = unit.sections.get_mut(&section)",
+        "new": "                let (_, phase) = unit.sections.iter_mut().rev()\n                    .find(|(name, phase)| name == &section && phase.end.is_none())"
+      },
+      {
+        "old": "                    && unit.sections.values().all(|phase| phase.end.unwrap_or(phase.start) <= duration),",
+        "new": "                    && unit.sections.iter().all(|(_, phase)| phase.end.unwrap_or(phase.start) <= duration),"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/timings/mod.rs",
+    "sha256": "4a850e5e0e9f7a144161d582b0b6fe8ec255bfeede52b56a1f22d5d445a34317",
+    "edits": [
+      {
+        "old": "    #[serde(skip)]\n    pub rmeta: Option<f64>,",
+        "new": "    // The dependency graph needs the actual metadata event, not a phase estimate.\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub rmeta: Option<f64>,"
+      },
+      {
+        "old": "            let mut ctx = prepare_context(logs.into_iter().map(Ok), run_id, false)?;",
+        "new": "            let (mut ctx, coverage) = prepare_context(logs.into_iter().map(Ok), run_id, false)?;"
+      },
+      {
+        "old": "            report::write_html(ctx, &mut f)?;",
+        "new": "            report::write_html_with_coverage(ctx, Some(coverage), &mut f)?;"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/timings/report.rs",
+    "sha256": "f02fcd4edb68cfa83c868490644485c00e6e06e963d69b50248e424e055087ef",
+    "edits": [
+      {
+        "old": "/// Render the summary table.",
+        "new": "// Avoid displaying a positive sub-tenth-second span as zero.\nfn format_seconds(duration: f64) -> String {\n    if duration > 0.0 && duration < 0.05 {\n        \"&lt;0.05s\".into()\n    } else {\n        format!(\"{duration:.1}s\")\n    }\n}\n\n/// Render the summary table."
+      },
+      {
+        "old": "            format!(\"{duration:.1}s\")",
+        "new": "            format_seconds(duration)"
+      },
+      {
+        "old": "    let max_concurrency = ctx.concurrency.iter().map(|c| c.active).max().unwrap_or(0);",
+        "new": "    let max_concurrency = ctx.concurrency.iter().map(|c| c.active).max()\n        .map_or_else(|| \"no measured units\".to_owned(), |n| n.to_string());"
+      },
+      {
+        "old": "    } = &ctx;\n\n    write!(",
+        "new": "    } = &ctx;\n    // A failed compiler probe can leave a terminal record without BuildStarted.\n    let jobs = if *jobs == 0 { \"n/a\".to_owned() } else { jobs.to_string() };\n\n    write!("
+      },
+      {
+        "old": "<td>Measured unit span:</td><td>{unit_span}</td>",
+        "new": "<td>Measured unit span:</td><td>{unit_span}</td>\n</tr>\n<tr>\n<td>Timing scope:</td><td>Completed unit intervals can overlap. They include Cargo work around the command, not just compiler or linker time. Waiting includes scheduling and worker setup. Dependency lines show what unblocked a unit, not a critical path.</td>\n</tr>\n<tr>\n<td>Phases:</td><td>Without explicit phase events, Frontend and Codegen are estimates split at metadata output. Missing phase ends are inferred. Phases can overlap.</td>"
+      },
+      {
+        "old": "                format!(\"{duration:.1}s ({:.0}%)\", pct)",
+        "new": "                format!(\"{} ({:.0}%)\", format_seconds(duration), pct)"
+      },
+      {
+        "old": "<td>{:.1}s</td>",
+        "new": "<td>{}</td>"
+      },
+      {
+        "old": "            unit.duration,\n        )?;",
+        "new": "            format_seconds(unit.duration),\n        )?;"
+      },
+      {
+        "old": "            // Adding rounded numbers may cause ready > start,\n            // so cap with unit.start here to be defensive.",
+        "new": "            // Keep legacy fallback estimates inside the unit's start boundary."
+      },
+      {
+        "old": "        let section_data = |start, end| SectionData {\n            start: round_to_centisecond(start),\n            end: round_to_centisecond(end),\n        };",
+        "new": "        let section_data = |start, end| SectionData { start, end };"
+      },
+      {
+        "old": "end: round_to_centisecond(rmeta),",
+        "new": "end: rmeta,"
+      },
+      {
+        "old": "start: round_to_centisecond(rmeta),\n                    end: round_to_centisecond(end),",
+        "new": "start: rmeta,\n                    end,"
+      },
+      {
+        "old": "/// Writes an HTML report.\npub fn write_html(ctx: RenderContext<'_>, f: &mut impl Write) -> CargoResult<()> {",
+        "new": "/// Extra observations available when rendering a live or persisted event stream.\n#[derive(Default)]\npub(crate) struct TimingCoverage {\n    pub registered: usize,\n    pub resolution: Option<f64>,\n    pub graph: Option<f64>,\n    pub wait_count: usize,\n    pub wait_sum: f64,\n}\n\n/// Writes an HTML report.\npub fn write_html(ctx: RenderContext<'_>, f: &mut impl Write) -> CargoResult<()> {\n    write_html_with_coverage(ctx, None, f)\n}\n\npub(crate) fn write_html_with_coverage(\n    ctx: RenderContext<'_>,\n    coverage: Option<TimingCoverage>,\n    f: &mut impl Write,\n) -> CargoResult<()> {"
+      },
+      {
+        "old": "    write_summary_table(&ctx, f, last_unit_end)?;",
+        "new": "    write_summary_table(&ctx, f, last_unit_end, coverage)?;"
+      },
+      {
+        "old": "    last_unit_end: f64,",
+        "new": "    last_unit_end: f64,\n    coverage: Option<TimingCoverage>,"
+      },
+      {
+        "old": "    let cpu_scope = if cfg!(windows) && !ctx.cpu_usage.is_empty() {\n        \"<tr><td>CPU sampling:</td><td>Calling thread's processor group on multi-group Windows; whole system on single-group Windows.</td></tr>\"\n    } else {\n        \"\"\n    };",
+        "new": "    let measured = ctx.unit_data.len();\n    let activity = if measured == 0 || ctx.concurrency.is_empty() {\n        \"not recorded\".into()\n    } else {\n        // Each concurrency row describes the state until the next event.\n        let active: f64 = ctx.concurrency.windows(2).filter(|pair| pair[0].active > 0)\n            .map(|pair| pair[1].t - pair[0].t).sum();\n        let work: f64 = ctx.unit_data.iter().map(|unit| unit.duration).sum();\n        format!(\"{} summed, {} with overlaps counted once\", format_time(work), format_time(active))\n    };\n    let coverage_rows = coverage.map_or_else(String::new, |coverage| {\n        let recorded = |span: Option<f64>| span.map_or_else(|| \"not recorded\".into(), format_time);\n        let wait = recorded((coverage.wait_count != 0).then_some(coverage.wait_sum));\n        format!(\"<tr><td>Unit records:</td><td>{} registered, {measured} completed intervals</td></tr>\n<tr><td>Workspace resolution:</td><td>{}</td></tr>\n<tr><td>Unit graph construction:</td><td>{}</td></tr>\n<tr><td>Dequeue to command:</td><td>{wait} summed ({} of {measured} intervals with explicit readiness)</td></tr>\",\n            coverage.registered, recorded(coverage.resolution), recorded(coverage.graph), coverage.wait_count)\n    });\n    let cpu_scope = match ctx.cpu_usage {\n        [] => \"No valid samples in this report.\".to_owned(),\n        [(_, usage)] => format!(\"One sample ({usage:.1}%); no trend to plot.\"),\n        samples => format!(\"{} samples; shaded area uses the full graph height for 100%.\", samples.len()),\n    };\n    let cpu_group = if cfg!(windows) && !ctx.cpu_usage.is_empty() {\n        \" Calling thread's processor group on multi-group Windows; whole system on single-group Windows.\"\n    } else {\n        \"\"\n    };"
+      },
+      {
+        "old": "<td>Total units:</td><td>{total_units}</td>",
+        "new": "<td>Fingerprint decisions:</td><td>{total_units} recorded (dirty includes new). Decisions are not execution counts or compiler cache hits.</td>"
+      },
+      {
+        "old": "<td>Measured unit span:</td><td>{unit_span}</td>\n</tr>\n<tr>\n<td>Timing scope:</td><td>Completed unit intervals can overlap. They include Cargo work around the command, not just compiler or linker time. Waiting includes scheduling and worker setup. Dependency lines show what unblocked a unit, not a critical path.</td>\n</tr>\n<tr>\n<td>Phases:</td><td>Without explicit phase events, Frontend and Codegen are estimates split at metadata output. Missing phase ends are inferred. Phases can overlap.</td>",
+        "new": "<td>Measured unit span:</td><td>{unit_span}</td>\n</tr>\n{coverage_rows}\n<tr>\n<td>Measured unit work:</td><td>{activity}</td>\n</tr>\n<tr>\n<td>Timing scope:</td><td>Completed intervals include Cargo work around the command, not just compiler or linker time. Waiting includes scheduling and worker setup. Legacy readiness may be inferred. Dependency lines show what unblocked a unit, not a critical path.</td>\n</tr>\n<tr>\n<td>Phases:</td><td>Without explicit phase events, Frontend and Codegen are estimates split at the metadata notification. Missing phase ends are inferred. Repeated intervals in a column count overlaps once; different columns can overlap.</td>"
+      },
+      {
+        "old": "{cpu_scope}",
+        "new": "<tr><td>CPU sampling:</td><td>{cpu_scope}{cpu_group}</td></tr>"
+      },
+      {
+        "old": "        let format_duration = |section: Option<&SectionData>| match section {\n            Some(section) => {\n                let duration = section.duration();\n                let pct = if unit.duration > 0.0 { (duration / unit.duration) * 100.0 } else { 0.0 };\n                format!(\"{} ({:.0}%)\", format_seconds(duration), pct)\n            }",
+        "new": "        let format_duration = |section: Option<(f64, f64)>| match section {\n            Some((duration, _)) if unit.duration > 0.0 => {\n                let pct = (duration / unit.duration) * 100.0;\n                format!(\"{} ({:.0}%)\", format_seconds(duration), pct)\n            }\n            Some((duration, _)) => format_seconds(duration),"
+      },
+      {
+        "old": "        // This is a bit complex, as we assume the most general option - we can have an\n        // arbitrary set of headers, and an arbitrary set of sections per unit, so we always\n        // initiate the cells to be empty, and then try to find a corresponding column for which\n        // we might have data.\n        let mut cells: HashMap<_, _> = aggregated_sections\n            .iter()\n            .flat_map(|sections| sections.iter().map(|s| (s.0.name(), &s.1)))\n            .collect();",
+        "new": "        // A phase can recur. Keep every interval on the graph and take\n        // the union by normalized column name in the table (sorted by start).\n        let mut cells: HashMap<_, (f64, f64)> = HashMap::default();\n        for (name, section) in aggregated_sections.into_iter().flatten() {\n            if matches!(name, SectionName::Other) {\n                continue;\n            }\n            let (duration, covered) = cells.entry(name.name()).or_default();\n            *duration += section.duration().min((section.end - *covered).max(0.0));\n            *covered = (*covered).max(section.end);\n        }"
+      },
+      {
+        "old": ") -> Option<Vec<(SectionName, SectionData)>> {\n    if !sections.is_empty() {\n        // Infer a missing end from the next phase, but keep explicit ends.\n        // Overlapping phases retain their measured durations; only uncovered\n        // gaps (including the tail) are counted as Other.\n        let mut phases: Vec<_> = sections.into_iter().collect();",
+        "new": ") -> Option<Vec<(SectionName, SectionData)>> {\n    aggregate_phase_events(sections.into_iter().collect(), end, rmeta_time)\n}\n\npub(crate) fn aggregate_phase_events(\n    mut phases: Vec<(String, CompilationSection)>,\n    end: f64,\n    rmeta_time: Option<f64>,\n) -> Option<Vec<(SectionName, SectionData)>> {\n    if !phases.is_empty() {\n        // Infer a missing end from the next phase, but keep explicit ends.\n        // Overlapping phases retain their measured durations; only uncovered\n        // gaps (including the tail) are counted as Other."
+      },
+      {
+        "old": "        let mut sections = vec![(SectionName::Frontend, section_data(0.0, covered_end))];",
+        "new": "        let initial = if phases.iter().any(|(name, _)| name.eq_ignore_ascii_case(\"frontend\")) {\n            SectionName::Other\n        } else {\n            SectionName::Frontend\n        };\n        let mut sections = Vec::new();\n        if covered_end > 0.0 || matches!(initial, SectionName::Frontend) {\n            sections.push((initial, section_data(0.0, covered_end)));\n        }"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/timings/timings.js",
+    "sha256": "fbef0fec5a0922e0aa71b3a6f11f4341ebb6e0fc6ea51d05b789d4eddcaf2a15",
+    "edits": [
+      {
+        "old": "    UNIT_COORDS[unit.i] = { x, y, width, sections };",
+        "new": "    // A minimum pixel width is for visibility only, not an event timestamp.\n    const end = px_per_sec * (unit.start + unit.duration);\n    const rmeta = unit.rmeta == null ? end : px_per_sec * unit.rmeta;\n    UNIT_COORDS[unit.i] = { x, y, width, sections, end, rmeta };"
+      },
+      {
+        "old": "        const label = `${labelName}: ${unit.duration}s`;",
+        "new": "        const seconds = Math.round(unit.duration * 100) / 100;\n        const label = `${labelName}: ${seconds === 0 && unit.duration > 0 ? \"≤0.005\" : seconds}s`;"
+      },
+      {
+        "old": "    const { x, y, sections } = UNIT_COORDS[unit_idx];\n    return unit.unblocked_units\n      .map((unblocked) => this._draw_one_dep_line(x, y, unblocked, unit_idx))\n      .concat(\n        unit.unblocked_rmeta_units.map((unblocked) => {\n          const codegen_x = get_codegen_section_x(sections);\n          return this._draw_one_dep_line(codegen_x, y, unblocked, unit_idx);\n        }),\n      )",
+        "new": "    const { end, rmeta, y } = UNIT_COORDS[unit_idx];\n    return unit.unblocked_units\n      .map((unblocked) => this._draw_one_dep_line(end, y, unblocked, unit_idx))\n      .concat(\n        unit.unblocked_rmeta_units.map((unblocked) =>\n          this._draw_one_dep_line(rmeta, y, unblocked, unit_idx)\n        ),\n      )"
+      },
+      {
+        "old": "    if (CONCURRENCY_DATA.length == 0) {",
+        "new": "    if (CONCURRENCY_DATA.length == 0 && CPU_USAGE.length < 2) {"
+      },
+      {
+        "old": "    let max_v = 0;",
+        "new": "    let max_v = CONCURRENCY_DATA.length ? 0 : 100;"
+      },
+      {
+        "old": "    const y_axis_label = `<text class=\"axis axis-label\" transform=\"translate(15, ${label_y}) rotate(270)\"># Units</text>`",
+        "new": "    const y_axis_label = `<text class=\"axis axis-label\" transform=\"translate(15, ${label_y}) rotate(270)\">${CONCURRENCY_DATA.length ? \"# Units\" : \"CPU %\"}</text>`"
+      },
+      {
+        "old": "      let first = CONCURRENCY_DATA[0];",
+        "new": "      if (CONCURRENCY_DATA.length === 0) return \"\";\n      let first = CONCURRENCY_DATA[0];"
+      },
+      {
+        "old": "    const legend = `\n<g class=\"legend\" transform=\"translate(${canvas_width-200},${MARGIN})\">\n${this._draw_legend(150, [{\n    name: \"Waiting\",\n    color: \"red\",\n    line: true\n  }, {\n    name: \"Inactive\",\n    color: \"blue\",\n    line: true\n  }, {\n    name: \"Active\",\n    color: \"green\",\n    line: true\n  }, {\n    name: \"CPU Usage\",\n    color: cpuFillStyle,\n    line: false\n}])}",
+        "new": "    const entries = [];\n    if (CONCURRENCY_DATA.length) {\n      entries.push(\n        { name: \"Waiting\", color: \"red\", line: true },\n        { name: \"Inactive\", color: \"blue\", line: true },\n        { name: \"Active\", color: \"green\", line: true }\n      );\n    }\n    if (cpu) entries.push({ name: \"CPU Usage\", color: cpuFillStyle, line: false });\n    const legend = `\n<g class=\"legend\" transform=\"translate(${canvas_width-200},${MARGIN})\">\n${this._draw_legend(150, entries)}"
+      },
+      {
+        "old": "// Gets the x-coordinate of the codegen section of a unit.\n//\n// This is for drawing rmeta dependency lines.\nfunction get_codegen_section_x(sections) {\n    const codegen_section = sections.find(s => s.name === \"codegen\")\n    if (!codegen_section) {\n        // This happens only when type-checking (e.g., `cargo check`)\n        return null;\n    }\n    return codegen_section.start;\n}\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_report/rebuilds.rs",
+    "sha256": "ae9c65d8afbe35e988812db9860c635061f66b192fdd67a6264026df30b2aaf0",
+    "edits": [
+      {
+        "old": "    reason: DirtyReason,",
+        "new": "    reason: Option<DirtyReason>,"
+      },
+      {
+        "old": "    let mut dirty_reasons: HashMap<UnitIndex, DirtyReason> = HashMap::default();",
+        "new": "    let mut fingerprinted = HashSet::default();\n    let mut dirty_reasons: HashMap<UnitIndex, Option<DirtyReason>> = HashMap::default();"
+      },
+      {
+        "old": "                if let Some(reason) = cause {\n                    dirty_reasons.insert(index, reason);\n                }\n                match status {\n                    FingerprintStatus::Fresh => {\n                        total_cached += 1;\n                    }\n                    FingerprintStatus::Dirty => {\n                        total_rebuilt += 1;\n                    }\n                    FingerprintStatus::New => {\n                        total_new += 1;\n                        dirty_reasons.insert(index, DirtyReason::FreshBuild);\n                    }",
+        "new": "                ensure!(fingerprinted.insert(index), \"duplicate fingerprint for unit {index} on log line {line}\");\n                match status {\n                    FingerprintStatus::Fresh => {\n                        ensure!(cause.is_none(), \"fresh unit {index} has a dirty reason on log line {line}\");\n                        total_cached += 1;\n                    }\n                    FingerprintStatus::Dirty => {\n                        total_rebuilt += 1;\n                        dirty_reasons.insert(index, cause);\n                    }\n                    FingerprintStatus::New => {\n                        total_new += 1;\n                        dirty_reasons.insert(index, Some(DirtyReason::FreshBuild));\n                    }"
+      },
+      {
+        "old": "        \"{header}Status:{header:#} {total_rebuilt} unit{rebuilt_plural} rebuilt, {total_cached} cached, {total_new} new\"",
+        "new": "        \"{header}Fingerprint decisions:{header:#} {total_rebuilt} dirty unit{rebuilt_plural}, {total_cached} fresh, {total_new} new ({} registered). These are not execution counts.\", units.len()"
+      },
+      {
+        "old": "    writeln!(stderr, \"{header}Rebuild impact:{header:#}\",)?;",
+        "new": "    writeln!(stderr, \"{header}Rebuild graph:{header:#} Dependency reachability, not proof of causation; root impacts may overlap.\")?;"
+      },
+      {
+        "old": "        let reason_str = format_dirty_reason(&root_rebuild.reason, &units, ws_root);",
+        "new": "        let reason_str = root_rebuild.reason.as_ref()\n            .map(|reason| format_dirty_reason(reason, &units, ws_root))\n            .unwrap_or_else(|| \"dirty reason not recorded\".into());"
+      },
+      {
+        "old": "                \"     impact: {count} dependent unit{plural} rebuilt\"",
+        "new": "                \"     impact: {count} dependent unit{plural} marked dirty or new\""
+      },
+      {
+        "old": "    // Root rebuilds: units that rebuilt but none of their dependencies rebuilt",
+        "new": "    // Roots have no dirty or new dependency in the observed graph."
+      },
+      {
+        "old": "/// Finds all units that were rebuilt as a cascading effect of the given root rebuild.",
+        "new": "/// Dirty or new units reachable through dirty or new dependent edges."
+      },
+      {
+        "old": "        let note = \"pass `-vv` to show all affected rebuilt unit lists\";",
+        "new": "        let note = \"pass `-vv` to show all affected unit lists\";"
+      },
+      {
+        "old": "                .get(unit)\n                .map(|u| format!(\"dependency rebuilt: {}\", unit_description(u)))\n                .unwrap_or_else(|| format!(\"dependency rebuilt: unit {unit}\")),\n            FsStatus::StaleDependency { unit, .. } => units\n                .get(unit)\n                .map(|u| format!(\"dependency rebuilt: {}\", unit_description(u)))\n                .unwrap_or_else(|| format!(\"dependency rebuilt: unit {unit}\")),",
+        "new": "                .get(unit)\n                .map(|u| format!(\"stale dependency fingerprint: {}\", unit_description(u)))\n                .unwrap_or_else(|| format!(\"stale dependency fingerprint: unit {unit}\")),\n            FsStatus::StaleDependency { unit, .. } => units\n                .get(unit)\n                .map(|u| format!(\"newer dependency output: {}\", unit_description(u)))\n                .unwrap_or_else(|| format!(\"newer dependency output: unit {unit}\")),"
+      }
+    ]
+  }
+]

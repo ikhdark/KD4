@@ -15,7 +15,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
     if (originals.has(key)) forget(key);
     while (originals.size >= 32 || originalBytes + s.canonical_bytes > 8388608)
       forget(originals.keys().next().value);
-    originals.set(key, {bytes:s.canonical_bytes, row, request:row.path, path:s.path,
+    originals.set(key, {bytes:s.canonical_bytes, row, relative:s.cwd_relative_path, path:s.path,
       uri:s.canonical_uri, env:s.environment_id, sha:s.source_sha256});
     originalBytes += s.canonical_bytes;
   };
@@ -168,7 +168,9 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
             file.remaining_changes = changed.remaining.length;
             file.recovery = "remaining_changes is a count. Use review_patch.sections(file) for all edits in order, or file.changed.remaining for omitted bodies only.";
           }
-          if (changed.preservation) file.preservation = changed.preservation;
+          if (initial?.cwd_relative_path) file.cwd_relative_path = initial.cwd_relative_path;
+          file.preservation = changed.preservation ?? (changed.complete
+            ? {relocated: []} : {unavailable: changed.reason ?? "incomplete change view"});
           return registerCommandEvidence.reviewView(file, "changed", changed, change.kind === "update" && changed.complete);
         });
         if (endpoints.size) throw new Error("unmatched publication endpoints");

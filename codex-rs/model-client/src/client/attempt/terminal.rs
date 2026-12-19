@@ -185,7 +185,7 @@ impl ModelAttemptGuard {
             .as_ref()
             .and_then(TokenUsage::known_non_cached_input);
         if let Some(cache_coverage_bps) = cache_coverage_below_matched_task_baseline(
-            self.measurements.matched_task_reuse_eligible(),
+            self.measurements.matched_task_reuse_eligible() && uncached_input_tokens.is_some(),
             outcome,
             self.measurements
                 .expected_reusable_input_tokens(input_tokens),
@@ -216,6 +216,7 @@ impl ModelAttemptGuard {
         // see that the cached prefix moved but not which context category paid
         // for it. These measurements are counts and domain-separated hashes, so
         // the record stays content-free.
+        let diagnostics_available = !self.measurements.prompt_context_categories.is_empty();
         tracing::info!(target: "codex_core::client",
             { event.name = if self.details_only { "codex.model_cache_details" } else { "codex.model_cache" },
             turn_id = self.turn_id.as_deref(),
@@ -224,7 +225,7 @@ impl ModelAttemptGuard {
             transport = "responses_websocket",
             outcome = ?outcome,
             input_representation = self.measurements.selected_representation.map(SelectedInputRepresentation::as_str),
-            diagnostics_available = !self.measurements.prompt_context_categories.is_empty(),
+            diagnostics_available,
             prompt_context_categories = %local_prompt_context_categories,
             prompt_token_accounting_basis = "full_logical_prompt",
             prompt_estimate_basis = "byte_div_4_image_budget_v1",
@@ -233,13 +234,13 @@ impl ModelAttemptGuard {
             usage_basis = "provider_reported_request_totals",
             cached_input_basis = "provider_reported_request_subset_not_additive",
             tool_result_attribution = %tool_result_attribution,
-            full_prompt_estimated_tokens = self.measurements.full_prompt_estimated_tokens,
-            fixed_prefix_reuse_eligible = self.measurements.fixed_prefix_reuse_eligible,
-            fixed_prefix_item_count = self.measurements.fixed_prefix_item_count,
-            tool_schemas_bytes = self.measurements.tool_schemas_bytes,
-            local_reused_bytes = self.measurements.local_reused_bytes,
-            local_constructed_bytes = self.measurements.local_constructed_bytes,
-            baseline_compared = self.measurements.prompt_context_baseline_compared,
+            full_prompt_estimated_tokens = diagnostics_available.then_some(self.measurements.full_prompt_estimated_tokens),
+            fixed_prefix_reuse_eligible = diagnostics_available.then_some(self.measurements.fixed_prefix_reuse_eligible),
+            fixed_prefix_item_count = diagnostics_available.then_some(self.measurements.fixed_prefix_item_count),
+            tool_schemas_bytes = diagnostics_available.then_some(self.measurements.tool_schemas_bytes),
+            local_reused_bytes = diagnostics_available.then_some(self.measurements.local_reused_bytes),
+            local_constructed_bytes = diagnostics_available.then_some(self.measurements.local_constructed_bytes),
+            baseline_compared = diagnostics_available.then_some(self.measurements.prompt_context_baseline_compared),
             provider_baseline = ?self.measurements.provider_baseline,
             previous_response_id_present = self.measurements.previous_response_id_present,
             history_items_previous = self.measurements.history_divergence.map(|value| value.items_previous),

@@ -1,5 +1,19 @@
 //! Thread startup, settings and history requests share the same v2 thread and turn records.
 
+// Provider reads tolerate unknown items. An explicit resume request must
+// not silently turn an unrecognized history record into a lossy placeholder.
+fn deserialize_resume_history<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<ResponseItem>>, D::Error> {
+    let items = Option::<Vec<ResponseItem>>::deserialize(deserializer)?;
+    if let Some(index) = items.as_ref().and_then(|rows| {
+        rows.iter().position(|item| matches!(item, ResponseItem::Other))
+    }) {
+        return Err(serde::de::Error::custom(format!("history[{index}] has an unsupported item type")));
+    }
+    Ok(items)
+}
+
 mod history;
 mod operations;
 mod queries;
@@ -120,6 +134,8 @@ pub struct ThreadStartParams {
     /// If true, opt into emitting raw Responses API items on the event stream.
     /// This is for internal use only (e.g. Codex Cloud).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(skip)]
+    #[ts(skip)]
     pub experimental_raw_events: bool,
 }
 
@@ -353,6 +369,7 @@ pub struct ThreadResumeParams {
     /// Use this history instead of loading from disk. Not allowed when
     /// `threadId` identifies a loaded thread.
     #[ts(optional = nullable)]
+    #[serde(default, deserialize_with = "deserialize_resume_history")]
     pub history: Option<Vec<ResponseItem>>,
 
     /// [UNSTABLE] Specify the rollout path to resume from.

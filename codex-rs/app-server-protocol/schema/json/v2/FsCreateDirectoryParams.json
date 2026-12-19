@@ -12,10 +12,24 @@
     "path": {
       "allOf": [
         {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            }
+          ],
+          "description": "Absolute directory path to create. Accepts a native path or a `file:` URI."
+        },
+        {
+          "anyOf": [
+            {
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            },
+            {
+              "pattern": "^[Ff][Ii][Ll][Ee]:"
+            }
+          ]
         }
-      ],
-      "description": "Absolute directory path to create. Accepts a native path or a `file:` URI."
+      ]
     },
     "recursive": {
       "description": "Whether parent directories should also be created. Defaults to `true`.",

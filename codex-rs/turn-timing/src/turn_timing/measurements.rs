@@ -5,11 +5,16 @@ use super::*;
 use serde_json::{Value, json};
 
 mod annotations;
+mod budgets;
+pub use budgets::BudgetDecision;
 mod runtime;
 mod snapshot;
+mod structural;
+pub use structural::structural_observer_for_source;
 
 const LIMIT: usize = 1024;
 const QUOTA_LIMIT: usize = 128;
+const LOGICAL_CONTEXT_BASIS: &str = "full_logical_prompt_v2_with_text_controls_before_transport_delta";
 
 // Context changes (including a first sighting or rollover) are useful, but
 // aren't comparable percentage transitions.
@@ -72,6 +77,8 @@ pub(super) struct Capture {
     pub(super) performance: super::performance::Capture,
     pub(super) operations: super::operations::Capture,
     enabled: bool,
+    budgets: budgets::Inventory,
+    structural: structural::Inventory,
     actual_quota_updates: u64,
     dropped_quota_transitions: u64,
     quota_updates: Vec<QuotaReading>,
@@ -500,9 +507,10 @@ impl TurnTimingState {
                 "model_logical_identity",
                 sampling_request_id,
                 json!({
+                    "sampling_request_id": sampling_request_id,
                     "physical_attempt_id": physical_attempt_id,
                     "logical_context_sha256": hash,
-                    "basis": "full_logical_prompt_v2_with_text_controls_before_transport_delta"
+                    "basis": LOGICAL_CONTEXT_BASIS
                 }),
             );
         }
@@ -520,7 +528,7 @@ impl TurnTimingState {
         drop(state);
         if self.runtime_async_observations_enabled() {
             self.observe_runtime_queued("model_logical_identity", identity.as_deref().unwrap_or_default(),
-                json!({"logical_context_sha256":hash, "basis":"full_logical_prompt_v2_with_text_controls_before_transport_delta"}));
+                json!({"sampling_request_id":identity, "logical_context_sha256":hash, "basis":LOGICAL_CONTEXT_BASIS}));
         }
     }
 
@@ -535,6 +543,12 @@ impl TurnTimingState {
         let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         let Some(elapsed_ns) = state.event_offset_ns(observed) else { return; };
+        // The transport can finish (including failure or cancellation) before
+        // core drains the response queue. Stop model activity at this physical
+        // attempt's endpoint, not on a later consumer poll or next dispatch.
+        if state.active_provider_attempt.as_ref().is_some_and(|(_, id)| id == attempt) {
+            state.end_provider_activity(observed);
+        }
         let at_ms = u128_to_u64_ms(elapsed_ns);
         let may_have_spilled = state.measurements.attempt_may_have_spilled(attempt);
         let late = if state.completed_snapshot.is_some() {

@@ -119,6 +119,7 @@ pub(crate) use unified_exec::validate_exec_command_arguments;
 pub use view_image::ViewImageHandler;
 pub(crate) use wait_for_environment::WaitForEnvironmentHandler;
 pub(crate) use wait_for_file::WaitForFileHandler;
+pub(crate) use file_search::FILE_SEARCH_TIMEOUT;
 pub(crate) use wait_processes::WaitProcessesHandler;
 
 tokio::task_local! {

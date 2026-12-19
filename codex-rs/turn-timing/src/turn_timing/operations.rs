@@ -9,6 +9,8 @@ const LIMIT: usize = 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Capture {
     actual: u64,
+    validations: Vec<Value>,
+    validation_count: u64,
     rows: BTreeMap<String, Value>,
     dropped: u64,
     actual_by_kind: BTreeMap<String, u64>,
@@ -16,6 +18,26 @@ pub(super) struct Capture {
 }
 
 impl Capture {
+    // Independent of result delivery: a yielded command may settle after
+    // its original tool result, or before that result reaches this owner.
+    pub(super) fn validation(&mut self, call: Option<&str>, duration_ns: u64, exit: Option<i32>) {
+        self.validation_count = self.validation_count.saturating_add(1);
+        if self.validations.len() < LIMIT {
+            self.validations.push(json!({
+                "callId":call, "durationNs":duration_ns, "exitCode":exit,
+            }));
+        }
+    }
+
+    pub(super) fn read_resource(&self, execution: &str, call: &str, hash: &str) -> Option<&str> {
+        let row = self.rows.get(execution)?;
+        if row["kind"] == "read" && row["callId"] == call && row["contentSha256"] == hash {
+            row["resourceId"].as_str()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn snapshot(&self, calls: &[TurnTimingToolCall], nested: &Value) -> Value {
         let mut calls_by_execution = BTreeMap::new();
         for call in calls {
@@ -90,6 +112,12 @@ impl Capture {
         json!({"schemaVersion":2, "complete":complete,
             "actualCount":self.actual, "rows":rows, "droppedRows":self.dropped,
             "readInventory":read_inventory, "commandInventory":command_inventory,
+            "executedValidations":{
+                "scope":"observed validation process exits before snapshot; not semantic acceptance",
+                "actualCount":self.validation_count,
+                "complete":self.validations.len() as u64 == self.validation_count,
+                "rows":self.validations,
+            },
             "scope":"native_command_launch_calls_and_immutable_snapshot_read_deliveries; not process child census",
             "unavailableReason":if complete { None } else { Some("exact_command_state_or_complete_immutable_read_extent_not_recorded") }})
     }

@@ -16,4 +16,4 @@ nextCursor: string | null,
 /**
  * Whether the retained bytes cover the whole command capture.
  */
-captureComplete: boolean | null, };
+captureComplete: boolean | null, } & ({ status: "available", dataBase64: string, captureComplete: boolean } | { status: "incomplete" | "unavailable", dataBase64: null, captureComplete: null, nextCursor: null });

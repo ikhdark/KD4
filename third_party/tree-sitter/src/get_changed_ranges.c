@@ -189,18 +189,20 @@ static Length iterator_end_position(Iterator *self) {
   }
 }
 
+static TSSymbol iterator_alias(const Iterator *self, uint32_t index) {
+  TreeCursorEntry entry = *array_get(&self->cursor.stack, index);
+  // Extras share the following structural child's index, not its alias.
+  if (index == 0 || ts_subtree_extra(*entry.subtree)) return 0;
+  const Subtree *parent = array_get(&self->cursor.stack, index - 1)->subtree;
+  return ts_language_alias_at(
+    self->language, parent->ptr->production_id, entry.structural_child_index
+  );
+}
+
 static bool iterator_tree_is_visible(const Iterator *self) {
   TreeCursorEntry entry = *array_back(&self->cursor.stack);
-  if (ts_subtree_visible(*entry.subtree)) return true;
-  if (self->cursor.stack.size > 1) {
-    Subtree parent = *array_get(&self->cursor.stack, self->cursor.stack.size - 2)->subtree;
-    return ts_language_alias_at(
-      self->language,
-      parent.ptr->production_id,
-      entry.structural_child_index
-    ) != 0;
-  }
-  return false;
+  return self->cursor.stack.size == 1 || ts_subtree_visible(*entry.subtree) ||
+    iterator_alias(self, self->cursor.stack.size - 1) != 0;
 }
 
 static void iterator_get_visible_state(
@@ -219,16 +221,8 @@ static void iterator_get_visible_state(
   for (; i + 1 > 0; i--) {
     TreeCursorEntry entry = *array_get(&self->cursor.stack, i);
 
-    if (i > 0) {
-      const Subtree *parent = array_get(&self->cursor.stack, i - 1)->subtree;
-      *alias_symbol = ts_language_alias_at(
-        self->language,
-        parent->ptr->production_id,
-        entry.structural_child_index
-      );
-    }
-
-    if (ts_subtree_visible(*entry.subtree) || *alias_symbol) {
+    *alias_symbol = iterator_alias(self, i);
+    if (i == 0 || ts_subtree_visible(*entry.subtree) || *alias_symbol) {
       *tree = *entry.subtree;
       *start_byte = entry.position.bytes;
       break;
@@ -357,11 +351,10 @@ static IteratorComparison iterator_compare(
   TSSymbol new_alias_symbol = 0;
   iterator_get_visible_state(old_iter, &old_tree, &old_alias_symbol, &old_start);
   iterator_get_visible_state(new_iter, &new_tree, &new_alias_symbol, &new_start);
-  TSSymbol old_symbol = ts_subtree_symbol(old_tree);
-  TSSymbol new_symbol = ts_subtree_symbol(new_tree);
-
   if (!old_tree.ptr && !new_tree.ptr) return IteratorMatches;
   if (!old_tree.ptr || !new_tree.ptr) return IteratorDiffers;
+  TSSymbol old_symbol = ts_subtree_symbol(old_tree);
+  TSSymbol new_symbol = ts_subtree_symbol(new_tree);
   if (old_alias_symbol != new_alias_symbol || old_symbol != new_symbol) return IteratorDiffers;
 
   uint32_t old_size = ts_subtree_size(old_tree).bytes;

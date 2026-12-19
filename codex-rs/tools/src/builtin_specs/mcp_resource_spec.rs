@@ -119,17 +119,15 @@ pub fn create_read_mcp_resource_tool() -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "server".to_string(),
-            JsonSchema::string(Some(
-                "MCP server name exactly as configured, supplied by the user, retained evidence, or resource discovery. Listing is not required for a known identity."
-                    .to_string(),
-            )),
+            nonblank_selector(
+                "MCP server name exactly as configured, supplied by the user, retained evidence, or resource discovery. Listing is not required for a known identity.",
+            ),
         ),
         (
             "uri".to_string(),
-            JsonSchema::string(Some(
-                "Resource URI supplied by the user, retained evidence, or resource discovery. For a known uriTemplate, fill every required variable to produce a concrete URI."
-                    .to_string(),
-            )),
+            nonblank_selector(
+                "Resource URI supplied by the user, retained evidence, or resource discovery. For a known uriTemplate, fill every required variable to produce a concrete URI.",
+            ),
         ),
     ]);
 

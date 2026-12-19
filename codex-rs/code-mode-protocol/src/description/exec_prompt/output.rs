@@ -18,6 +18,8 @@ pub(super) fn projections() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["extract_result", "emit_file_report", "format_tool_result"],
         "object": "output_projections",
+        "extract_result": "extract_result(receipt,{fields:[{name,pointer}],format,row?}) requires the unmodified native result. Select 1–64 unique named RFC 6901 pointers, optionally relative to one unique row:{pointer,where:[{pointer,value}]} matching all predicates. format: json, text (one field), csv or tsv; non-JSON formats require non-null scalars. Returns {text,values,provenance} (1 MiB limit).",
+        "format_tool_result": "format_tool_result(enabledToolName,serializableResult) returns display text, including for stored or cloned results; restores no provenance.",
         "emit_file_report": "await emit_file_report({path,pointer:'',fields:[{name,pointer}],format:'json'}) selects 1–64 named fields. Each field pointer is relative to the optional base JSON pointer (default root). Prints the rendered text and returns provenance. On rendering failure reuse error.evidence with extract_result instead of rereading.",
         "boundary": "Projections do not replace original receipts or grant coverage. In a cell, Object.keys(output_projections) lists available methods."
     })
@@ -26,6 +28,9 @@ pub(super) fn projections() -> serde_json::Value {
 pub(super) fn engineering() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["engineering_diff", "schema_fixture", "minimize_diagnostic"],
+        "engineering_diff": "engineering_diff(left,right) compares bounded JSON values and returns changes with pointer path, operation and applicable before/after values. With {names,windows?} as third argument, compare only those string-valued variables, returning {changes,absent_from_both} without values; windows:true folds ASCII name case.",
+        "schema_fixture": "schema_fixture(schema,{string:''}) derives a bounded JSON value for simple primitive, const, required object, minItems array and acyclic local pointer schemas. Unsupported constraints reject; not validation or authority to create a workload.",
+        "minimize_diagnostic": "Only for authorized repeatable observations: await minimize_diagnostic(groups,probe,{max_runs:64,seconds:30}) calls probe(subset,remainingMs) for a match (true), miss (false) or unknown (null). Returns {status,groups,runs}; incomplete is not a minimality result. Respect task limits; elapsed budget does not interrupt an active probe.",
         "boundary": "Supply explicit resolved values, a bounded schema, or a bounded probe; these helpers do not infer changes or grant authority."
     })
 }

@@ -66,6 +66,20 @@ impl<'r> Resolver<'r> {
     ///
     /// If the reference cannot be resolved or is invalid.
     pub fn lookup(&self, reference: &str) -> Result<Resolved<'r>, Error> {
+        self.lookup_reference(reference, true)
+    }
+
+    /// Resolve a plain `$ref`. A `$dynamicAnchor` also declares a static
+    /// anchor; only `$dynamicRef` searches the dynamic scope.
+    ///
+    /// # Errors
+    ///
+    /// If the reference cannot be resolved or is invalid.
+    pub fn lookup_static(&self, reference: &str) -> Result<Resolved<'r>, Error> {
+        self.lookup_reference(reference, false)
+    }
+
+    fn lookup_reference(&self, reference: &str, dynamic: bool) -> Result<Resolved<'r>, Error> {
         let (uri, fragment) = if let Some(reference) = reference.strip_prefix('#') {
             (self.base_uri.clone(), reference)
         } else {
@@ -86,14 +100,29 @@ impl<'r> Resolver<'r> {
             ));
         };
 
-        if fragment.starts_with('/') {
+        let decoded = crate::pointer::decode_fragment(fragment)?;
+        if decoded.starts_with('/') {
             let resolver = self.evolve(uri);
-            return retrieved.pointer(fragment, resolver);
+            return retrieved.pointer(&decoded, resolver);
         }
 
         if !fragment.is_empty() {
-            let retrieved = self.lookup_anchor(&uri, fragment)?;
+            // Draft 4-7 register plain-name fragments using the original
+            // spelling of id/$id. Keep those exact aliases addressable.
+            let retrieved = if fragment != decoded.as_ref()
+                && matches!(retrieved.draft(), Draft::Draft4 | Draft::Draft6 | Draft::Draft7)
+            {
+                self.lookup_anchor(&uri, fragment)
+                    .or_else(|_| self.lookup_anchor(&uri, &decoded))?
+            } else {
+                self.lookup_anchor(&uri, &decoded)?
+            };
             let resolver = self.evolve(uri);
+            if !dynamic {
+                if let Anchor::Dynamic { resource, .. } = retrieved {
+                    return Ok(Resolved::new(resource.contents(), resolver, resource.draft()));
+                }
+            }
             return retrieved.resolve(resolver);
         }
 

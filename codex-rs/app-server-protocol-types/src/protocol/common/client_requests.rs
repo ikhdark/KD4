@@ -91,6 +91,34 @@ fn normalize_desktop_params(
     let Some(Value::Object(fields)) = params else {
         return Ok(());
     };
+    if matches!(method, "thread/start" | "thread/settings/update" | "turn/start")
+        && let Some(value) = fields.remove("disabledPluginIds")
+        && !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
+    {
+        return Err(serde_json::Error::custom("KD4 cannot enforce per-thread plugin exclusions"));
+    }
+    if method == "mcpServer/resource/read"
+        && ["originCallId", "target", "connectorId"].iter()
+            .any(|key| fields.get(*key).is_some_and(|value| !value.is_null()))
+    {
+        return Err(serde_json::Error::custom("KD4 cannot authenticate scoped MCP resource references"));
+    }
+    if method == "thread/metadata/update" && fields.get("daybreakEnabled").is_some_and(|value| !value.is_null()) {
+        return Err(serde_json::Error::custom("KD4 does not support daybreak metadata"));
+    }
+    if matches!(method, "turn/start" | "thread/settings/update")
+        && let Some(mode) = fields.remove("collaborationMode").filter(|value| !value.is_null())
+    {
+        if mode["mode"] != "default" || !mode["settings"].is_object() {
+            return Err(serde_json::Error::custom("KD4 requires default collaboration mode with settings"));
+        }
+        let settings = &mode["settings"];
+        for (flat, nested) in [("model", "model"), ("effort", "reasoning_effort")] {
+            if fields.get(flat).is_none_or(Value::is_null) && !settings[nested].is_null() {
+                fields.insert(flat.to_owned(), settings[nested].clone());
+            }
+        }
+    }
     match method {
         "thread/start" | "thread/fork" => match fields.remove("ephemeral") {
             None | Some(Value::Null | Value::Bool(false)) => {}

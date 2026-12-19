@@ -14,7 +14,7 @@ cursor?: string | null,
 limit?: number | null,
 /**
  * Optional loaded thread id. Pass this when showing feature state for an
- * existing thread so enablement is computed from that thread's refreshed
- * config, including project-local config for the thread's cwd.
+ * existing thread to read its active runtime flags. Client flags use
+ * the latest layered configuration for that thread's working directory.
  */
 threadId?: string | null, };

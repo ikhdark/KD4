@@ -113,7 +113,7 @@ impl Session {
                 .is_empty();
         if turn_context.config.include_skill_instructions {
             let available_skills = turn_context.turn_skills.snapshot.available_skills(
-                default_skill_metadata_budget(turn_context.model_info.context_window),
+                default_skill_metadata_budget(turn_context.model_info.resolved_context_window()),
                 if estimate {
                     SkillRenderSideEffects::None
                 } else {

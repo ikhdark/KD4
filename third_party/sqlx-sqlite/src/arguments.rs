@@ -93,10 +93,16 @@ impl SqliteArguments {
                     return Err(err_protocol!("unsupported SQL parameter format: {}", name));
                 }
             } else {
-                arg_i += 1;
-                arg_i
+                arg_i + 1
             };
 
+            if n == 0 {
+                return Err(err_protocol!("SQL parameter indices start at 1"));
+            }
+
+            // A numbered slot also advances the next anonymous binding. Repeated
+            // references reuse their slot, including across virtual statements.
+            arg_i = arg_i.max(n.min(self.values.0.len()));
             if n > self.values.0.len() {
                 // SQLite treats unbound variables as NULL
                 // we reproduce this here
@@ -104,7 +110,8 @@ impl SqliteArguments {
                 // discuss configuring this somehow
                 // Note that the query macros have a different way of enforcing
                 // argument arity
-                break;
+                // A later numbered parameter may still have a bound value.
+                continue;
             }
 
             self.values.0[n - 1].bind(handle, param_i)?;

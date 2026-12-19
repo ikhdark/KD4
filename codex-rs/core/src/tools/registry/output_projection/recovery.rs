@@ -605,13 +605,18 @@ fn recovery_matches_section_identity(
     end == actual.end
 }
 
-// Only the owner-created, accepted drain enters here. Each delivered
-// range ID was verified against the section's exact byte coordinates.
+// Only the owner-created, accepted drain enters here. Complete rows were
+// authenticated against the section ranges or the canonical JSON index.
+// A delivered child pointer does not establish delivery of its parent.
 pub(super) fn mark_delivered_recovery_sections(envelope: &mut ToolProjectionV1, content: &[Value]) {
     for id in content.iter()
-        .filter_map(|record| record["predetermined_ranges"].as_array())
-        .flatten()
-        .filter_map(|range| range["id"].as_str())
+        .flat_map(|record| {
+            ["predetermined_ranges", "predetermined_json_pointers"]
+                .into_iter()
+                .filter_map(move |key| record[key].as_array())
+                .flatten()
+        })
+        .filter_map(|selector| selector["id"].as_str())
     {
         if let Some(section) = envelope.sections.iter_mut().find(|section| section.id == id) {
             section.inclusion = ToolProjectionInclusion::Included;

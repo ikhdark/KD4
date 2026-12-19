@@ -8,21 +8,6 @@ use std::sync::Arc;
 // Bound repeated report bodies while keeping membership and structural status inline.
 const INLINE_AGENT_REPORT_BUDGET_BYTES: usize = 32 * 1024;
 
-struct ReportBudget(usize);
-
-impl std::io::Write for ReportBudget {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
-            std::io::Error::other("inline agent report budget exceeded")
-        })?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(crate) struct Handler;
 
 impl ToolExecutor<ToolInvocation> for Handler {

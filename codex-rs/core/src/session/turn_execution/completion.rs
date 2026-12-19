@@ -282,9 +282,16 @@ impl SamplingRequestSignalCollector {
         {
             return None;
         }
+        let adapter = if state.code_mode_call_ordinals.is_empty()
+            && state.code_mode_cell_owners.is_empty()
+        {
+            "agent_receipt"
+        } else {
+            "code_mode_delivery"
+        };
         Some(AuthoritativeWaitOwnerResult {
             source_call_id: state.call_for_ordinal(*ordinal).cloned(),
-            adapter: "code_mode_delivery".to_string(),
+            adapter: adapter.to_string(),
             value: serde_json::json!({"message": message}),
             surfaceable_message: Some(message.clone()),
             surfaceable_text_tokens: Some(*text_tokens),

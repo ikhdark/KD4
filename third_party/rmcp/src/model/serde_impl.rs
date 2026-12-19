@@ -15,6 +15,8 @@ pub(crate) mod json_float {
     use serde::{Deserialize, Deserializer, de::Error};
     use serde_json::Number;
 
+    use crate::model::decimal::in_unit_interval;
+
     fn to_f64<E: Error>(number: Number) -> Result<f64, E> {
         // `None` only for a value beyond `f64`, which serde_json also rejects
         // without the feature.
@@ -38,11 +40,11 @@ pub(crate) mod json_float {
     pub(crate) fn option_unit_f32<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<f32>, D::Error> {
-        option_f64(deserializer)?
-            .map(|value| {
-                // Check before narrowing: rounding can put an invalid hint in range.
-                if (0.0..=1.0).contains(&value) {
-                    Ok(value as f32)
+        Option::<Number>::deserialize(deserializer)?
+            .map(|number| {
+                // Even the f64 projection can round onto either endpoint.
+                if in_unit_interval(&number) {
+                    Ok(to_f64::<D::Error>(number)? as f32)
                 } else {
                     Err(D::Error::custom("number must be between 0.0 and 1.0"))
                 }
@@ -102,7 +104,11 @@ pub(crate) mod json_float {
             field,
             reason: "not_finite_f64",
         })?;
-        check_sampling_number(field, value)
+        let narrowed = check_sampling_number(field, value)?;
+        if !in_unit_interval(number) {
+            return Err(SamplingNumberError { field, reason: "out_of_range" });
+        }
+        Ok(narrowed)
     }
 
     macro_rules! sampling_float {

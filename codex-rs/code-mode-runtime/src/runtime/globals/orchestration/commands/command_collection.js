@@ -84,7 +84,8 @@ function installCommandCollection({
       let unattended = max_wait_ms === undefined;
       const observations = [];
       const streamParts = [[], []], streamEnds = [0, 0];
-      let streamsExact = true, streamsObserved = false;
+      let streamsExact = true;
+      let displayReduced = false;
       // The evidence budget counts the unique observation representation.
       // Preserve the public terminal alias in JSON/storage; serializing both
       // fields can be larger than this explicitly scoped retained-byte budget.
@@ -152,6 +153,11 @@ function installCommandCollection({
       while (true) {
         arrayPush(observations, current);
         const evidence = { terminal: current, observations };
+        // A complete last chunk cannot undo a clipped earlier observation.
+        // This flag describes the rendered deltas, never exact stream custody.
+        displayReduced ||= current?.output_reduced === true ||
+          current?.current_chunk_display_complete === false;
+        if (displayReduced) evidence.output_reduced = true;
         // Keep the exact exit-code alias. The command evidence owner attaches
         // the lazy joined display output when settling or rejecting collection.
         defineProperty(evidence, "exit_code", {
@@ -160,8 +166,9 @@ function installCommandCollection({
         // Concatenate only attributed, contiguous producer bytes. Equal text
         // at later offsets is new output; gaps/unknown slices never certify a
         // complete stream. The terminal receipt itself remains a delta.
-        if (current?.stream_chunks_complete === true && Array.isArray(current.stream_ranges) &&
-            current.stream_ranges.length === 2) {
+        const hasChunks = current?.output_encoding == null && current?.stream_chunks_complete === true &&
+          Array.isArray(current.stream_ranges) && current.stream_ranges.length === 2;
+        if (hasChunks) {
           for (const [index, field] of ["stdout", "stderr"].entries()) {
             const range = current.stream_ranges[index], value = current[field];
             if (typeof value !== "string" || !Number.isSafeInteger(range?.start) ||
@@ -173,18 +180,15 @@ function installCommandCollection({
               streamEnds[index] = range.end;
             }
           }
-          streamsObserved = true;
         } else if (current?.stream_ranges?.some(range => range.end !== range.start) || current?.output) {
           streamsExact = false;
         }
         if (current?.execution_state === "exited" && current?.process_exited === true && current.session_id == null) {
-          if (current.completion_recovered === true) {
-            // After a handle retires, the command ledger may still own both
-            // whole streams. They replace the earlier observations; they
-            // cannot be appended as a delta or inferred from durable history.
-            if (current.output_drained === true && current.streams_complete === true &&
-                current.stream_chunks_complete === true && Array.isArray(current.stream_ranges) &&
-                current.stream_ranges.length === 2 &&
+          if (current.completion_recovered === true ||
+              (hasChunks && current.streams_complete === true && current.output_drained === true)) {
+            // Both live recover_streams and the retired ledger can return
+            // whole streams. Replace earlier deltas only with exact ranges.
+            if (current.output_drained === true && current.streams_complete === true && hasChunks &&
                 arrayEvery(["stdout", "stderr"], (field, index) =>
                   typeof current[field] === "string" && current.stream_ranges[index]?.start === 0 &&
                   current.stream_ranges[index]?.end === bytes(current[field]))) {
@@ -194,15 +198,17 @@ function installCommandCollection({
               evidence.stream_chunks_complete = true;
               evidence.stream_ranges = current.stream_ranges;
             }
-          } else if (current.output_drained === true && streamsExact && streamsObserved) {
+          } else if (current.output_drained === true && streamsExact && hasChunks) {
             evidence.stdout = streamParts[0].join("");
             evidence.stderr = streamParts[1].join("");
             evidence.streams_complete = true;
             evidence.stream_chunks_complete = true;
             evidence.stream_ranges = streamEnds.map(end => ({ start: 0, end }));
-          } else if (current.streams_complete === true && typeof current.stdout === "string" && typeof current.stderr === "string") {
-            // Compatibility with hosts whose terminal receipt owns both whole
-            // streams, rather than independent per-receipt ranges.
+          } else if (current.output_drained !== false && current.streams_complete === true &&
+              (current.output_encoding != null || current.stream_ranges == null || current.output_drained == null) &&
+              typeof current.stdout === "string" && typeof current.stderr === "string") {
+            // Explicitly decoded text and older whole-stream receipts are
+            // usable as text, never as original UTF-8 byte ranges.
             evidence.stdout = current.stdout;
             evidence.stderr = current.stderr;
             evidence.streams_complete = true;
@@ -389,8 +395,13 @@ function installCommandCollection({
         } catch (cause) {
           if (cause?.evidence === evidence) throw cause;
           evidence.cause = cause;
+          // A refused observation did not stop the earlier command. Keep
+          // the reason visible even to callers that print only error.message.
+          const refusal = cause?.tool_failure;
           reject(
-            "command observation failed; resume only the retained handle",
+            refusal?.code === "stale_input" && refusal.execution_state === "not_started"
+              ? `command observation refused (stale_input): ${refusal.message} Resume only the retained handle if still authorized.`
+              : "command observation failed; resume only the retained handle",
             evidence, "failed", cause,
           );
         }

@@ -229,17 +229,21 @@ where
         #[cfg(feature = "server")]
         if !self.state.h1_header_read_timeout_running {
             if let Some(h1_header_read_timeout) = self.state.h1_header_read_timeout {
-                let deadline = self.state.timer.now() + h1_header_read_timeout;
+                let deadline = self.state.timer.now().checked_add(h1_header_read_timeout);
                 self.state.h1_header_read_timeout_running = true;
-                match &mut self.state.h1_header_read_timeout_fut {
-                    Some(h1_header_read_timeout_fut) => {
+                match (deadline, &mut self.state.h1_header_read_timeout_fut) {
+                    (Some(deadline), Some(h1_header_read_timeout_fut)) => {
                         trace!("resetting h1 header read timeout timer");
                         self.state.timer.reset(h1_header_read_timeout_fut, deadline);
                     }
-                    None => {
+                    (Some(deadline), None) => {
                         trace!("setting h1 header read timeout timer");
                         self.state.h1_header_read_timeout_fut =
                             Some(self.state.timer.sleep_until(deadline));
+                    }
+                    (None, slot) => {
+                        // Let the timer handle an unrepresentable absolute deadline.
+                        *slot = Some(self.state.timer.sleep(h1_header_read_timeout));
                     }
                 }
             }

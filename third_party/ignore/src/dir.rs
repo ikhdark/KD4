@@ -135,7 +135,9 @@ struct IgnoreInner {
     /// Note that this is never used during matching, only when adding new
     /// parent directory matchers. This avoids needing to rebuild glob sets for
     /// parent directories if many paths are being searched.
-    compiled: Arc<RwLock<HashMap<OsString, Weak<IgnoreInner>>>>,
+    /// A shared parent can be inside one root's Git scope but above a
+    /// nested repository for another. Keep those two chains distinct.
+    compiled: Arc<RwLock<HashMap<OsString, [Weak<IgnoreInner>; 2]>>>,
     /// The path to the directory that this matcher was built from.
     dir: PathBuf,
     /// An override matcher (default is empty).
@@ -236,6 +238,24 @@ impl Ignore {
                 return (self.clone(), None);
             }
         };
+        // Never open a Git rule file above the nearest repository. Besides
+        // spurious parse errors, an irrelevant file could exhaust a bounded
+        // reader and abort the walk before reaching the selected directory.
+        // Keep all ancestors for .ignore, custom files and loop detection.
+        let opts = &self.inner.opts;
+        let mut git_parents = usize::MAX;
+        if opts.parents && opts.require_git && (opts.git_ignore || opts.git_exclude) {
+            git_parents = 0;
+            for (index, dir) in absolute_base.ancestors().enumerate() {
+                if let Err(err) = gitignore::check_reader(dir, opts.reader.as_deref()) {
+                    return (self.clone(), Some(err));
+                }
+                if dir.join(".git").exists() || dir.join(".jj").exists() {
+                    git_parents = index;
+                    break;
+                }
+            }
+        }
         // List of parents, from child to root.
         let mut parents = vec![];
         let mut path = &**absolute_base;
@@ -245,10 +265,12 @@ impl Ignore {
         }
         let mut errs = PartialErrorBuilder::default();
         let mut ig = self.clone();
-        for parent in parents.into_iter().rev() {
+        for (index, parent) in parents.into_iter().enumerate().rev() {
+            let load_git = index < git_parents;
+            let slot = usize::from(load_git);
             let mut compiled = self.inner.compiled.write().unwrap();
-            if let Some(weak) = compiled.get(parent.as_os_str()) {
-                if let Some(prebuilt) = weak.upgrade() {
+            if let Some(cached) = compiled.get(parent.as_os_str()) {
+                if let Some(prebuilt) = cached[slot].upgrade() {
                     ig = Ignore {
                         inner: prebuilt,
                         absolute_base: Some(absolute_base.clone()),
@@ -257,7 +279,7 @@ impl Ignore {
                 }
             }
             let (mut igtmp, err) =
-                ig.add_child_path(parent, self.inner.opts.parents);
+                ig.add_child_path(parent, opts.parents, load_git);
             let fatal = err.as_ref().is_some_and(Error::is_ignore_reader_failure);
             errs.maybe_push(err);
             if fatal {
@@ -274,10 +296,8 @@ impl Ignore {
                 inner: ig_arc.clone(),
                 absolute_base: Some(absolute_base.clone()),
             };
-            compiled.insert(
-                parent.as_os_str().to_os_string(),
-                Arc::downgrade(&ig_arc),
-            );
+            compiled.entry(parent.as_os_str().to_owned()).or_default()[slot] =
+                Arc::downgrade(&ig_arc);
         }
         (ig, errs.into_error_option())
     }
@@ -295,7 +315,7 @@ impl Ignore {
         &self,
         dir: P,
     ) -> (Ignore, Option<Error>) {
-        let (ig, err) = self.add_child_path(dir.as_ref(), true);
+        let (ig, err) = self.add_child_path(dir.as_ref(), true, true);
         (
             Ignore {
                 inner: Arc::new(ig),
@@ -312,7 +332,7 @@ impl Ignore {
         &self,
         dir: &Path,
     ) -> (Ignore, Option<Error>) {
-        let (ig, err) = self.add_child_path(dir, true);
+        let (ig, err) = self.add_child_path(dir, true, true);
         if !ig.has_git
             && ig.custom_ignore_matcher.is_empty()
             && ig.ignore_matcher.is_empty()
@@ -336,15 +356,22 @@ impl Ignore {
     }
 
     /// Discover rules using filesystem name resolution in both walker modes.
-    fn add_child_path(&self, dir: &Path, load_rules: bool) -> (IgnoreInner, Option<Error>) {
+    fn add_child_path(
+        &self,
+        dir: &Path,
+        load_rules: bool,
+        load_git: bool,
+    ) -> (IgnoreInner, Option<Error>) {
         let opts = &self.inner.opts;
-        let check_vcs_dir = opts.needs_vcs_dir();
-        let git_type = if check_vcs_dir || (load_rules && opts.git_exclude) {
+        let check_vcs_dir = load_git && opts.needs_vcs_dir();
+        let git_type = if check_vcs_dir || (load_git && load_rules && opts.git_exclude) {
             dir.join(".git").metadata().ok().map(|md| md.file_type())
         } else {
             None
         };
         let has_git = check_vcs_dir && (git_type.is_some() || dir.join(".jj").exists());
+        let load_git = load_git && load_rules && (opts.git_ignore || opts.git_exclude)
+            && (!opts.require_git || has_git || self.parents().any(|ig| ig.inner.has_git));
 
         let mut errs = PartialErrorBuilder::default();
         let mut custom_ig_matcher = Gitignore::empty();
@@ -372,10 +399,10 @@ impl Ignore {
             if complete && opts.ignore {
                 complete = add(&mut ig_matcher, load(dir, &[OsStr::new(".ignore")], false));
             }
-            if complete && opts.git_ignore {
+            if complete && load_git && opts.git_ignore {
                 complete = add(&mut gi_matcher, load(dir, &[OsStr::new(".gitignore")], true));
             }
-            if complete && opts.git_exclude {
+            if complete && load_git && opts.git_exclude {
                 complete = match resolve_git_commondir(dir, git_type, opts.reader.as_deref()) {
                     Ok(git_dir) => add(&mut gi_exclude_matcher,
                         load(&git_dir, &[OsStr::new("info/exclude")], false)),

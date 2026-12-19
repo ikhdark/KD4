@@ -19,6 +19,9 @@ use std::path::PathBuf;
 mod publication;
 mod recovery;
 
+pub(crate) use publication::MAX_LOCAL_PLUGIN_SOURCE_BYTES;
+pub(crate) use publication::MAX_LOCAL_PLUGIN_SOURCE_DEPTH;
+pub(crate) use publication::MAX_LOCAL_PLUGIN_SOURCE_ENTRIES;
 pub(crate) use publication::PendingPluginInstall;
 pub(crate) use publication::PendingPluginUninstall;
 use publication::replace_plugin_root_atomically;

@@ -221,21 +221,14 @@ impl CommandSearchSnapshot {
         Self { bytes, metadata }
     }
 
-    pub(crate) fn select(
-        &self,
-        selector: ToolOutputSelector,
-        max_bytes: usize,
-    ) -> ToolOutputSelectorResult {
-        self.select_cancellable(selector, max_bytes, None)
-    }
-
     pub(crate) fn select_cancellable(
         &self,
         selector: ToolOutputSelector,
-        max_bytes: usize,
+        wire_bytes: usize,
+        source_bytes: usize,
         cancellation: Option<&CancellationToken>,
     ) -> ToolOutputSelectorResult {
-        search_logical_artifact((&self.metadata, &self.bytes), selector, SearchBudget::SelectorBytes(max_bytes), usize::MAX, &[], None, cancellation)
+        search_logical_artifact((&self.metadata, &self.bytes), selector, SearchBudget::SelectorBytes(wire_bytes), source_bytes, &[], None, cancellation)
     }
 }
 
@@ -455,12 +448,13 @@ pub(crate) fn search_logical_artifact(
 
     // Item sections are retained with the immutable snapshot. Resolve each
     // discovered hit once, before fitting/presenting prefixes of this page.
-    let enrichment_available = !enclosing
-        || metadata
-            .sections
-            .iter()
-            .any(|section| (section.id == "_code_index" || section.id == "outline")
-                && section.value.as_ref().is_some_and(|value| value["parse_complete"] != false));
+    let code_index = metadata.sections.iter().find(|section| section.id == "_code_index");
+    let enrichment_available = !enclosing || match code_index {
+        Some(index) => index.value.as_ref().is_some_and(|value| value["parse_complete"] == true),
+        None => metadata.sections.iter().any(|section| section.id.starts_with("code:"))
+            && metadata.sections.iter().any(|section| section.id == "outline"
+                && section.value.as_ref().is_some_and(|value| value["parse_complete"] == true)),
+    };
     let contexts = indexed_matches.iter().map(|&(match_start, match_end)| {
         let line = metadata.line_starts.partition_point(|start| *start <= match_start as u64).max(1);
         let end_line = metadata.line_starts.partition_point(|start| *start <= match_end.saturating_sub(1) as u64).max(line);
@@ -468,7 +462,8 @@ pub(crate) fn search_logical_artifact(
         let mut end = end_line.saturating_add(context_lines).min(metadata.line_starts.len());
         let mut enclosing_item = None;
         if enclosing && let Some((section, range)) = metadata.sections.iter()
-            .filter(|section| section.id.starts_with("code:"))
+            .filter(|section| section.id.starts_with("code:") && (code_index.is_none()
+                || section.value.as_ref().is_some_and(|value| value.get("_code_identity").is_some())))
             .filter_map(|section| section.canonical_range.map(|range| (section, range)))
             .filter(|(_, range)| range.start <= match_start as u64 && match_end as u64 <= range.end)
             .min_by_key(|(_, range)| range.len())
@@ -581,7 +576,7 @@ pub(crate) fn search_logical_artifact(
             false => None,
         };
         if !enrichment_available {
-            result.message = Some("Enclosing enrichment unavailable: this snapshot has no retained item sections. Ordinary search evidence is returned; it is not a complete enclosing item.".into());
+            result.message = Some("Enclosing enrichment unavailable: this snapshot lacks a complete code index (absent or recovered syntax). Ordinary search evidence is returned; it is not a complete enclosing item.".into());
         }
         result
     };

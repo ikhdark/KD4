@@ -1,0 +1,410 @@
+[
+  {
+    "path": "src/workspace/workspace.rs",
+    "sha256": "a36ab59e80623ba51a674e2725538f0cf3e7c0f06c7801bad4fc8b44860f436d",
+    "edits": [
+      {
+        "old": "            ws.root_manifest = ws.find_root(manifest_path)?;\n",
+        "new": "            // A command can edit a root manifest and then reconstruct the workspace\n            // starting in an inheriting member. Never use the old root snapshot.\n            gctx.ws_roots().clear();\n            ws.root_manifest = ws.find_root(manifest_path)?;\n"
+      },
+      {
+        "old": "                                \"unexpected {btype} bracket `{literal}` in build.build-dir path `{raw_template}`\"\n",
+        "new": "                                \"unexpected {btype} bracket `{literal}` in resolver.lockfile-path `{raw_template}`\"\n"
+      },
+      {
+        "old": "            for (path, default_member_glob) in default {\n                let normalized_path = paths::normalize_path(&path);\n                let manifest_path = normalized_path.join(\"Cargo.toml\");\n",
+        "new": "            let mut seen = HashSet::default();\n            for (path, default_member_glob) in default {\n                let normalized_path = paths::normalize_path(&path);\n                let manifest_path = normalized_path.join(\"Cargo.toml\");\n                if !seen.insert(manifest_path.clone()) {\n                    continue;\n                }\n"
+      },
+      {
+        "old": "                    let exclude = members_paths.iter().any(|(m, _)| *m == normalized_path)\n",
+        "new": "                    let exclude = members_paths\n                        .iter()\n                        .any(|(m, _)| paths::normalize_path(m) == normalized_path)\n"
+      },
+      {
+        "old": "    fn collect_matching_features(\n        member: &Package,\n",
+        "new": "    fn collect_matching_features(\n        &self,\n        specs: &[PackageIdSpec],\n        member: &Package,\n"
+      },
+      {
+        "old": "        // Features that enable optional dependencies\n        let optional_dependency_names: BTreeSet<_> = dependencies\n            .iter()\n            .filter(|(_, dep)| dep.is_optional())\n            .map(|(name, _)| name)\n            .copied()\n            .collect();\n",
+        "new": "        // A name may be optional for only one target or dependency kind.\n        let optional_dependency_names: BTreeSet<_> = summary\n            .dependencies()\n            .iter()\n            .filter(|dep| dep.is_optional())\n            .map(|dep| dep.name_in_toml())\n            .collect();\n"
+      },
+      {
+        "old": "                    if summary_or_opt_dependency_feature(f) {\n",
+        "new": "                    // Keep the resolver's detailed hidden-dependency error when no\n                    // selected package actually exposes the requested feature.\n                    if summary_features.contains_key(f)\n                        || (optional_dependency_names.contains(f)\n                            && !self.members().any(|other| {\n                                other.summary().features().contains_key(f)\n                                    && specs.iter().any(|spec| spec.matches(other.package_id()))\n                            }))\n                    {\n"
+      },
+      {
+        "old": "        let mut dependencies_features: BTreeMap<InternedString, &[InternedString]> =\n            Default::default();\n\n        // Keeps track of `member` optional dependencies names (which can be enabled with feature) to suggest similar features in error\n        let mut optional_dependency_names: Vec<InternedString> = Default::default();\n\n",
+        "new": "        let mut dependencies_features: Vec<(InternedString, &[InternedString])> = Vec::new();\n\n"
+      },
+      {
+        "old": "        // Keeps track of `member` optional dependencies (which can be enabled with feature) to suggest similar features in error\n        let mut optional_dependency_names_per_member: BTreeMap<&Package, BTreeSet<InternedString>> =\n            Default::default();\n\n",
+        "new": ""
+      },
+      {
+        "old": "            // Dependency name -> dependency\n            let dependencies: BTreeMap<InternedString, &Dependency> = summary\n                .dependencies()\n                .iter()\n                .map(|dep| (dep.name_in_toml(), dep))\n                .collect();\n\n            dependencies_features.extend(\n                dependencies\n                    .iter()\n                    .map(|(name, dep)| (*name, dep.features())),\n            );\n\n            // Features that enable optional dependencies\n            let optional_dependency_names_raw: BTreeSet<_> = dependencies\n                .iter()\n                .filter(|(_, dep)| dep.is_optional())\n                .map(|(name, _)| name)\n                .copied()\n                .collect();\n\n            optional_dependency_names.extend(optional_dependency_names_raw.iter());\n            optional_dependency_names_per_member.insert(member, optional_dependency_names_raw);\n",
+        "new": "            // The summary already includes implicit features, but excludes hidden\n            // optional dependencies. Keep all target-specific dependency features.\n            dependencies_features.extend(\n                summary.dependencies().iter().map(|dep| (dep.name_in_toml(), dep.features())),\n            );\n"
+      },
+      {
+        "old": "                // Simple feature, check if any of the optional dependency features or member features are close enough\n                FeatureValue::Feature(typo) => {\n                    // Finds member features which are similar to the requested feature.\n                    let summary_features = summary_features\n                        .iter()\n                        .filter(move |feature| edit_distance_test(**feature, *typo));\n\n                    // Finds optional dependencies which name is similar to the feature\n                    let optional_dependency_features = optional_dependency_names\n                        .iter()\n                        .filter(move |feature| edit_distance_test(**feature, *typo));\n\n                    summary_features\n                        .chain(optional_dependency_features)\n                        .map(|s| s.to_string())\n                        .collect::<Vec<_>>()\n                }\n                FeatureValue::Dep { .. } => panic!(\"unexpected dep: syntax {}\", feature),\n",
+        "new": "                FeatureValue::Feature(typo) => summary_features\n                    .iter()\n                    .filter(|feature| edit_distance_test(**feature, *typo))\n                    .map(|s| s.to_string())\n                    .collect::<Vec<_>>(),\n                FeatureValue::Dep { .. } => panic!(\"unexpected dep: syntax {}\", feature),\n"
+      },
+      {
+        "old": "                        .filter(|(name, _)| edit_distance_test(**name, *dep_name))\n",
+        "new": "                        .filter(|(name, _)| edit_distance_test(*name, *dep_name))\n"
+      },
+      {
+        "old": "                    // Finds set of `member/optional_dep` features which name is similar to current `pkg/feat`.\n                    let optional_dependency_features = optional_dependency_names_per_member\n                        .iter()\n                        .filter(|(package, _)| edit_distance_test(package.name(), *dep_name))\n                        .map(|(package, optional_dependencies)| {\n                            optional_dependencies\n                                .into_iter()\n                                .filter(|optional_dependency| {\n                                    edit_distance_test(**optional_dependency, *dep_name)\n                                })\n                                .map(move |optional_dependency| {\n                                    format!(\"{}/{}\", package.name(), optional_dependency)\n                                })\n                        })\n                        .flatten();\n\n",
+        "new": ""
+      },
+      {
+        "old": "                    pkg_feat_similar\n                        .chain(optional_dependency_features)\n                        .chain(summary_features)\n",
+        "new": "                    pkg_feat_similar\n                        .chain(summary_features)\n"
+      },
+      {
+        "old": "                    Workspace::collect_matching_features(m, cli_features, &mut found_features),\n",
+        "new": "                    self.collect_matching_features(specs, m, cli_features, &mut found_features),\n"
+      },
+      {
+        "old": "            .any(|ex| manifest_path.starts_with(self.root_dir.join(ex)));\n",
+        "new": "            .any(|ex| manifest_path.starts_with(normalize_path(&self.root_dir.join(ex))));\n        // Explicit membership only overrides an exclusion. In the common\n        // case, do not normalize every member for every discovered path.\n        if !excluded {\n            return false;\n        }\n"
+      },
+      {
+        "old": "                .any(|mem| manifest_path.starts_with(self.root_dir.join(mem))),\n",
+        "new": "                .any(|mem| {\n                    let path = self.root_dir.join(mem);\n                    manifest_path.starts_with(&path)\n                        || (!mem.contains(['*', '?', '['])\n                            && manifest_path.starts_with(normalize_path(&path)))\n                }),\n"
+      },
+      {
+        "old": "            let expanded_paths = Self::expand_member_path(&pathbuf)?;\n",
+        "new": "            // Only the member expression is a glob. In particular, brackets\n            // in the checkout directory must not select a sibling checkout.\n            let escaped;\n            let pattern = if let Some(root) = self.root_dir.to_str().filter(|s| s.contains(['[', ']'])) {\n                escaped = Path::new(&glob::Pattern::escape(root)).join(glob);\n                &escaped\n            } else {\n                &pathbuf\n            };\n            let expanded_paths = Self::expand_member_path(pattern)?;\n"
+      },
+      {
+        "old": "                    if expanded_path.is_dir() {\n                        expanded_list.push((expanded_path, glob));\n                    }\n",
+        "new": "                    match expanded_path.metadata() {\n                        Ok(meta) if meta.is_dir() => expanded_list.push((expanded_path, glob)),\n                        Ok(_) => {}\n                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}\n                        Err(err) => return Err(err).with_context(|| {\n                            format!(\"failed to inspect workspace member `{}`\", expanded_path.display())\n                        }),\n                    }\n"
+      },
+      {
+        "old": "    loader: impl FnMut(&Path) -> CargoResult<Option<PathBuf>>,\n) -> CargoResult<Option<PathBuf>> {\n    // Check if there are any workspace roots that have already been found that would work\n    {\n        let roots = gctx.ws_roots();\n        // Iterate through the manifests parent directories until we find a workspace\n        // root. Note we skip the first item since that is just the path itself\n        for current in manifest_path.ancestors().skip(1) {\n            if let Some(ws_config) = roots.get(current) {\n                if !ws_config.is_excluded(manifest_path) {\n                    // Add `Cargo.toml` since ws_root is the root and not the file\n                    return Ok(Some(current.join(\"Cargo.toml\")));\n                }\n            }\n        }\n    }\n\n    search_workspace_ancestors(manifest_path, gctx, loader)\n",
+        "new": "    mut loader: impl FnMut(&Path) -> CargoResult<Option<PathBuf>>,\n) -> CargoResult<Option<PathBuf>> {\n    // Check the cache in discovery order. A cached outer root says nothing\n    // about intervening manifests, exclusions, or the traversal boundaries.\n    search_workspace_ancestors(manifest_path, gctx, |path| {\n        if let Some(root) = gctx.ws_roots().get(path.parent().unwrap()) {\n            return Ok((!root.is_excluded(manifest_path)).then(|| path.to_path_buf()));\n        }\n        loader(path)\n    })\n"
+      },
+      {
+        "old": "    for ances_manifest_path in find_root_iter(manifest_path, gctx) {\n",
+        "new": "    for ances_manifest_path in find_root_iter(manifest_path, gctx) {\n        if !ances_manifest_path.try_exists().with_context(|| {\n            format!(\"failed to check workspace manifest `{}`\", ances_manifest_path.display())\n        })? {\n            continue;\n        }\n"
+      },
+      {
+        "old": "    LookBehind::new(paths::ancestors(manifest_path, None).skip(2))\n",
+        "new": "    LookBehind::new(paths::ancestors(manifest_path, None))\n        .skip(2)\n"
+      },
+      {
+        "old": "        .filter(|ances_manifest_path| ances_manifest_path.exists())\n",
+        "new": ""
+      },
+      {
+        "old": "        let mut ws = Workspace::new_default(manifest_path.to_path_buf(), gctx);\n",
+        "new": "        // Callers such as vendor --sync may join a path containing '..'.\n        // Use the same lexical identity for the entry manifest and its members.\n        let manifest_path = &paths::normalize_path(manifest_path);\n        let mut ws = Workspace::new_default(manifest_path.to_path_buf(), gctx);\n"
+      },
+      {
+        "old": "        if !excluded {\n            return false;\n        }\n\n        let explicit_member = match self.members {\n",
+        "new": "        if !excluded {\n            return false;\n        }\n\n        // A broad exclusion can filter descendants, but not the root\n        // itself: discovery and validation must agree on the root manifest.\n        if manifest_path.parent() == Some(self.root_dir.as_path())\n            && manifest_path.ends_with(\"Cargo.toml\")\n        {\n            return false;\n        }\n\n        let explicit_member = match self.members {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/parser/mod.rs",
+    "sha256": "20f01c6677756a8d6249260f8baedee5d0b3bf32d2f544b560bb921d67019ad8",
+    "edits": [
+      {
+        "old": ") -> CargoResult<EitherManifest> {\n    let mut warnings = Default::default();\n",
+        "new": ") -> CargoResult<EitherManifest> {\n    read_manifest_inner(path, source_id, gctx, false)\n}\n\nfn read_manifest_inner(\n    path: &Path,\n    source_id: SourceId,\n    gctx: &GlobalContext,\n    require_workspace_root: bool,\n) -> CargoResult<EitherManifest> {\n    let mut warnings = Default::default();\n"
+      },
+      {
+        "old": "        if let WorkspaceConfig::Root(ws_root_config) = &workspace_config {\n            let package_root = path.parent().unwrap();\n            gctx.ws_roots()\n                .insert(package_root.to_owned(), ws_root_config.clone());\n        }\n",
+        "new": "        // Reject a non-root before resolving any of its own inherited fields:\n        // a self-reference or a cycle of package.workspace pointers cannot be a root.\n        if require_workspace_root && !matches!(workspace_config, WorkspaceConfig::Root(_)) {\n            bail!(\"root of a workspace inferred but wasn't a root: {}\", path.display());\n        }\n"
+      },
+      {
+        "old": "    for warning in warnings {\n        manifest.warnings_mut().add_warning(warning);\n",
+        "new": "    if !is_embedded && let WorkspaceConfig::Root(root) = manifest.workspace_config() {\n        gctx.ws_roots().insert(path.parent().unwrap().to_owned(), root.clone());\n    }\n\n    for warning in warnings {\n        manifest.warnings_mut().add_warning(warning);\n"
+      },
+      {
+        "old": "            .as_ref(),\n    )\n",
+        "new": "            .as_ref(),\n    )?\n"
+      },
+      {
+        "old": ") -> Option<String> {\n    match &readme {\n        None => default_readme_from_package_root(package_root),\n",
+        "new": ") -> CargoResult<Option<String>> {\n    Ok(match &readme {\n        None => try_default_readme_from_package_root(package_root)?,\n"
+      },
+      {
+        "old": "            manifest::StringOrBool::String(v) => Some(v.clone()),\n        },\n    }\n}\n",
+        "new": "            manifest::StringOrBool::String(v) => Some(v.clone()),\n        },\n    })\n}\n"
+      },
+      {
+        "old": "    for &readme_filename in DEFAULT_README_FILES.iter() {\n        if package_root.join(readme_filename).is_file() {\n            return Some(readme_filename.to_string());\n        }\n    }\n\n    None\n}\n",
+        "new": "    // Lint advice is optional; do not suggest removing an explicit field\n    // when discovery would fail.\n    try_default_readme_from_package_root(package_root).ok().flatten()\n}\n\nfn try_default_readme_from_package_root(package_root: &Path) -> CargoResult<Option<String>> {\n    for &readme_filename in DEFAULT_README_FILES.iter() {\n        if inferred_file(&package_root.join(readme_filename))? {\n            return Ok(Some(readme_filename.to_string()));\n        }\n    }\n    Ok(None)\n}\n\nfn inferred_file(path: &Path) -> CargoResult<bool> {\n    match path.metadata() {\n        Ok(metadata) => Ok(metadata.is_file()),\n        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),\n        Err(err) => Err(err).with_context(|| format!(\"failed to inspect `{}`\", path.display())),\n    }\n}\n"
+      },
+      {
+        "old": "            *path = new_path.to_str().unwrap().to_string();\n",
+        "new": "            *path = new_path.into_os_string().into_string().map_err(|_| {\n                anyhow!(\"dependency path resolved from base `{base}` cannot be represented as UTF-8\")\n            })?;\n"
+      },
+      {
+        "old": "    let man = read_manifest(&workspace_path, source_id, gctx)?;\n    match man.workspace_config() {\n        WorkspaceConfig::Root(root) => {\n            gctx.ws_roots().insert(workspace_path, root.clone());\n            Ok(root.inheritable().clone())\n        }\n",
+        "new": "    let man = read_manifest_inner(&workspace_path, source_id, gctx, true)?;\n    match man.workspace_config() {\n        WorkspaceConfig::Root(root) => Ok(root.inheritable().clone()),\n"
+      },
+      {
+        "old": "        let Some(readme) = normalize_package_readme(\n            self._ws_root.as_path(),\n            self.package.as_ref().and_then(|p| p.readme.as_ref()),\n        ) else {\n",
+        "new": "        let field = self.package.as_ref().and_then(|p| p.readme.as_ref());\n        if matches!(field, Some(StringOrBool::Bool(false))) {\n            return Ok(StringOrBool::Bool(false));\n        }\n        let Some(readme) = normalize_package_readme(self._ws_root.as_path(), field)? else {\n"
+      },
+      {
+        "old": "    let replace = replace(&normalized_toml, &mut manifest_ctx, &features)?;\n    let patch = patch(&normalized_toml, &mut manifest_ctx, &features)?;\n",
+        "new": "    // Top-level replacements and patches are not tied to the last target table.\n    manifest_ctx.platform = None;\n    let replace = replace(&normalized_toml, &mut manifest_ctx, &features)?;\n    let patch = patch(&normalized_toml, &mut manifest_ctx, &features)?;\n"
+      },
+      {
+        "old": "        todo!(\"SourceKind::Builtin\");\n",
+        "new": "        bail!(\"builtin dependency `{name_in_toml}` is not yet supported\");\n"
+      },
+      {
+        "old": "                license_path\n                    .file_name()\n                    .unwrap()\n                    .to_str()\n                    .unwrap()\n                    .to_string(),\n",
+        "new": "                license_path\n                    .file_name()\n                    .and_then(OsStr::to_str)\n                    .context(\"expected a file name in `package.license-file`\")?\n                    .to_string(),\n"
+      },
+      {
+        "old": "                                    anyhow::format_err!(\"non-UTF8 `package.license-file`\")\n",
+        "new": "                                    anyhow::format_err!(\"non-UTF8 `package.readme`\")\n"
+      },
+      {
+        "old": "                            readme_path\n                                .file_name()\n                                .unwrap()\n                                .to_str()\n                                .unwrap()\n                                .to_string(),\n",
+        "new": "                            readme_path\n                                .file_name()\n                                .and_then(OsStr::to_str)\n                                .context(\"expected a file name in `package.readme`\")?\n                                .to_string(),\n"
+      },
+      {
+        "old": "mod embedded;\nmod targets;\n",
+        "new": "mod embedded;\nmod targets;\n\npub(crate) fn embedded_manifest_contents(contents: &str) -> CargoResult<String> {\n    Ok(embedded::expand_manifest(contents)?)\n}\n"
+      },
+      {
+        "old": "        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),\n",
+        "new": "        Err(err) if matches!(\n            err.kind(),\n            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory\n        ) => Ok(false),\n"
+      },
+      {
+        "old": "    let default_features = default_features.or(*default_features2);\n",
+        "new": "    // Validate the member's spelling before merging it into the root's fields.\n    deprecated_underscore(\n        default_features2,\n        default_features,\n        \"default-features\",\n        name,\n        \"dependency\",\n        edition,\n        warnings,\n    )?;\n    let default_features = default_features.or(*default_features2);\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/parser/targets.rs",
+    "sha256": "161f7e20249978100a4be60c453b945f8a412fc546ca4ed3201893265ed3a1ab",
+    "edits": [
+      {
+        "old": "        let inferred = inferred_lib(package_root)?;\n",
+        "new": "        let inferred = if original_lib.is_some_and(|lib| lib.path.is_some()) {\n            None\n        } else {\n            inferred_lib(package_root)?\n        };\n"
+      },
+      {
+        "old": "            let target_path =\n                |target: &TomlTarget| target.path.clone().map(|p| package_root.join(p.0));\n",
+        "new": "            let target_path = |target: &TomlTarget| {\n                target.path.as_ref().map(|p| paths::normalize_path(&package_root.join(&p.0)))\n            };\n"
+      },
+      {
+        "old": "            if build_rs.is_file() {\n",
+        "new": "            if super::inferred_file(&build_rs)? {\n"
+      },
+      {
+        "old": "    path.try_exists()\n        .with_context(|| format!(\"failed to check target path `{}`\", path.display()))\n",
+        "new": "    super::inferred_file(path)\n"
+      },
+      {
+        "old": "        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),\n",
+        "new": "        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {\n            return Ok(Vec::new());\n        }\n"
+      },
+      {
+        "old": "    } else if entry.path().extension().and_then(|p| p.to_str()) == Some(\"rs\") {\n        Ok(infer_file(package_root, entry))\n",
+        "new": "    } else if entry.path().extension().and_then(|p| p.to_str()) == Some(\"rs\")\n        && (file_type.is_file() || target_exists(&entry.path())?)\n    {\n        Ok(infer_file(package_root, entry))\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/editor/dependency.rs",
+    "sha256": "2f3e10ea436b53fc2a0ede5797c7dce558748dc163abfbca38f94d0525780491",
+    "edits": [
+      {
+        "old": "impl RegistrySource {\n",
+        "new": "// Build metadata belongs to one comparator, not the rest of the requirement.\nfn version_without_metadata(version: &str) -> String {\n    if !version.contains('+') {\n        return version.to_owned();\n    }\n    version.split(',')\n        .map(|part| part.split_once('+').map_or(part, |(req, _)| req))\n        .collect::<Vec<_>>()\n        .join(\",\")\n}\n\nimpl RegistrySource {\n"
+      },
+      {
+        "old": "        let version = version.as_ref().split('+').next().unwrap();\n        Self {\n            version: version.to_owned(),\n        }\n",
+        "new": "        Self {\n            version: version_without_metadata(version.as_ref()),\n        }\n"
+      },
+      {
+        "old": "        let version = version.as_ref().split('+').next().unwrap();\n        self.version = Some(version.to_owned());\n        self\n    }\n\n    /// Get the `SourceID` for this dependency.\n    pub fn source_id(&self) -> CargoResult<SourceId> {\n        SourceId::for_path(&self.path)\n    }\n",
+        "new": "        self.version = Some(version_without_metadata(version.as_ref()));\n        self\n    }\n\n    /// Get the `SourceID` for this dependency.\n    pub fn source_id(&self) -> CargoResult<SourceId> {\n        SourceId::for_path(&self.path)\n    }\n"
+      },
+      {
+        "old": "        let version = version.as_ref().split('+').next().unwrap();\n        self.version = Some(version.to_owned());\n        self\n    }\n}\n",
+        "new": "        self.version = Some(version_without_metadata(version.as_ref()));\n        self\n    }\n}\n"
+      },
+      {
+        "old": "        _key: &mut KeyMut<'k>,\n",
+        "new": "        key: &mut KeyMut<'k>,\n"
+      },
+      {
+        "old": "        } else if let Some(table) = item.as_table_like_mut() {\n            match &self.source {\n",
+        "new": "        } else if let Some(table) = item.as_table_like_mut() {\n            // Features are additive only for the same package, not a\n            // different package occupying a formerly renamed key.\n            let previous = if table.get(\"workspace\").and_then(|v| v.as_bool()) == Some(true) {\n                key.get()\n            } else {\n                table.get(\"package\").and_then(|v| v.as_str()).unwrap_or(key.get())\n            };\n            if previous != self.name.as_str() {\n                table.remove(\"features\");\n            }\n            match &self.source {\n"
+      },
+      {
+        "old": "                        \"package\",\n                        \"default-features\",\n                        \"base\",\n",
+        "new": "                        \"package\",\n                        \"base\",\n"
+      },
+      {
+        "old": "            if self.rename.is_some() {\n                overwrite_value(table, \"package\", self.name.as_str());\n            }\n            match self.default_features {\n",
+        "new": "            if self.rename.is_some() {\n                overwrite_value(table, \"package\", self.name.as_str());\n            } else {\n                table.remove(\"package\");\n            }\n            match self.default_features {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/editor/manifest.rs",
+    "sha256": "09e1198b0e21879a268ae9c403d22e2ddf3f14af1313c47573b5e93338d355ca",
+    "edits": [
+      {
+        "old": "            for (_feature, mut feature_values) in feature_table.iter_mut() {\n                if let toml_edit::Item::Value(toml_edit::Value::Array(feature_values)) =\n                    &mut feature_values\n                {\n",
+        "new": "            for (_, feature) in feature_table.iter_mut() {\n                if let Some(feature_values) = feature_enables_mut(feature) {\n"
+      },
+      {
+        "old": "                .map(|(_, a)| a)\n                .filter_map(|i| i.as_value())\n                .filter_map(|v| v.as_array())\n",
+        "new": "                .filter_map(|(_, item)| item.as_array().or_else(|| item.get(\"enables\")?.as_array()))\n"
+      },
+      {
+        "old": "fn fix_feature_activations(\n",
+        "new": "/// Both ordinary features and feature-metadata tables contain an activation array.\npub(crate) fn feature_enables_mut(feature: &mut toml_edit::Item) -> Option<&mut toml_edit::Array> {\n    if feature.is_table_like() {\n        feature.get_mut(\"enables\")?.as_array_mut()\n    } else {\n        feature.as_array_mut()\n    }\n}\n\nfn fix_feature_activations(\n"
+      },
+      {
+        "old": "    /// Construct the `LocalManifest` corresponding to the `Path` provided..\n    pub fn try_new(path: &Path) -> CargoResult<Self> {\n",
+        "new": "    /// Edit the manifest that passed workspace validation. The write\n    /// guard then covers changes after this snapshot.\n    pub(crate) fn try_new_checked(path: &Path, expected: Option<&str>) -> CargoResult<Self> {\n        let manifest = Self::try_new(path)?;\n        if let Some(expected) = expected {\n            let expanded;\n            let current = if manifest.embedded.is_some() {\n                expanded = crate::workspace::parser::embedded_manifest_contents(&manifest.raw)?;\n                expanded.as_str()\n            } else {\n                manifest.raw.as_str()\n            };\n            if current != expected {\n                anyhow::bail!(\n                    \"manifest `{}` changed after workspace validation; rerun the command\",\n                    path.display()\n                );\n            }\n        }\n        Ok(manifest)\n    }\n\n    /// Construct the `LocalManifest` corresponding to the `Path` provided..\n    pub fn try_new(path: &Path) -> CargoResult<Self> {\n"
+      },
+      {
+        "old": "            .map(move |(table_path, dep_key, dep_item)| {\n                let dep = Dependency::from_toml(\n",
+        "new": "            .map(move |(table_path, dep_key, mut dep_item)| {\n                // In a member, workspace = true takes precedence over unused\n                // source keys. Project the editable copy, not the user's TOML.\n                if let Some(table) = dep_item.as_table_like_mut()\n                    && table.get(\"workspace\").and_then(|v| v.as_bool()) == Some(true)\n                {\n                    for key in [\"package\", \"version\", \"registry\", \"path\", \"git\"] {\n                        table.remove(key);\n                    }\n                }\n                let dep = Dependency::from_toml(\n"
+      },
+      {
+        "old": "    ) -> Result<(), MissingDependencyError> {\n        let parent_table = self\n            .get_table_mut(table_path)\n            .expect(\"manifest validated, path should be to a table\");\n",
+        "new": "    ) -> Result<(), MissingDependencyError> {\n        // Follow the parser's precedence, including target-scoped sections.\n        // Never reactivate a shadowed legacy section by removing its override.\n        let legacy = table_path.last().and_then(|kind| {\n            if !matches!(kind.as_str(), \"build-dependencies\" | \"dev-dependencies\") {\n                return None;\n            }\n            let mut path = table_path.to_owned();\n            *path.last_mut().unwrap() = kind.replace('-', \"_\");\n            self.get_table(&path).map(|_| path)\n        });\n        let preserve_empty = legacy.is_some() && self.get_table(table_path).is_some();\n        let table_path = if preserve_empty {\n            table_path\n        } else {\n            legacy.as_deref().unwrap_or(table_path)\n        };\n        let parent_table = self\n            .get_table_mut(table_path)\n            .expect(\"manifest validated, path should be to a table\");\n"
+      },
+      {
+        "old": "                // remove table if empty\n                if parent_table.as_table_like().unwrap().is_empty() {\n                    *parent_table = toml_edit::Item::None;\n                }\n",
+        "new": "                if parent_table.as_table_like().unwrap().is_empty() {\n                    if !preserve_empty {\n                        *parent_table = toml_edit::Item::None;\n                    } else if let Some(table) = parent_table.as_table_mut() {\n                        table.set_implicit(false);\n                        table.set_dotted(false);\n                    } else if let Some(table) = parent_table.as_inline_table_mut() {\n                        table.set_dotted(false);\n                    }\n                }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_add/mod.rs",
+    "sha256": "cd01843bf866b475bc6760fb5d60ae93389346e871e4725318e2e422d5fc07c4",
+    "edits": [
+      {
+        "old": "                    let values = feature.as_array_mut().expect(\"manifest feature validated\");\n",
+        "new": "                    let values = crate::workspace::editor::manifest::feature_enables_mut(feature)\n                        .context(\"expected a feature array or feature metadata with an `enables` array\")?;\n"
+      },
+      {
+        "old": "    let mut manifest = LocalManifest::try_new(&manifest_path)?;\n",
+        "new": "    let mut manifest =\n        LocalManifest::try_new_checked(&manifest_path, options.spec.manifest().contents())?;\n"
+      },
+      {
+        "old": "    let manifest = LocalManifest::try_new(root_manifest)?;\n",
+        "new": "    let manifest = LocalManifest::try_new_checked(root_manifest, ws.root_maybe().contents())?;\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_metadata.rs",
+    "sha256": "61c9420ea79cae0149faf8cecb4c6a01cb6c4b83e1b2f9fc3902200c4ac8b4a5",
+    "edits": [
+      {
+        "old": "        let iter = resolve.deps(pkg_id).filter(|(_dep_id, deps)| {\n            if requested_kinds == [CompileKind::Host] {\n                true\n            } else {\n                requested_kinds.iter().any(|kind| {\n                    deps.iter()\n                        .any(|dep| target_data.dep_platform_activated(dep, *kind))\n                })\n            }\n        });\n        for (dep_id, deps) in iter {\n",
+        "new": "        for (dep_id, deps) in resolve.deps(pkg_id) {\n            // One resolved package can have several dependency kinds and target\n            // predicates. Filter the declarations before reporting any of them.\n            let mut deps = deps.iter().filter(|dep| {\n                requested_kinds == [CompileKind::Host]\n                    || requested_kinds.iter().any(|kind| target_data.dep_platform_activated(dep, *kind))\n            }).peekable();\n            if deps.peek().is_none() {\n                continue;\n            }\n"
+      },
+      {
+        "old": "            for dep in deps.iter() {\n",
+        "new": "            for dep in deps {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/source_id.rs",
+    "sha256": "7e09015351dea6644a9c075060aa8e5b0050649d86f509564e6bd87b2cb2be46",
+    "edits": [
+      {
+        "old": "use std::cmp::{self, Ordering};\n",
+        "new": "use std::cmp::Ordering;\n"
+      },
+      {
+        "old": "            \"path\" => {\n                let url = url.into_url()?;\n                SourceId::new(SourceKind::Path, url, None)\n",
+        "new": "            \"path\" => {\n                let url = url.into_url()?;\n                if url.scheme() != \"file\" || url.to_file_path().is_err() {\n                    anyhow::bail!(\"invalid local path source `{string}`\");\n                }\n                SourceId::new(SourceKind::Path, url, None)\n"
+      },
+      {
+        "old": "// Custom comparison defined as source kind and canonical URL equality,\n// ignoring the `precise` and `name` fields.\n",
+        "new": "impl SourceIdInner {\n    fn cmp_url(&self, other: &Self) -> Ordering {\n        // Git URL aliases (notably the .git suffix) need not denote the\n        // same directory. Disambiguate local sources without changing the\n        // canonical keys used for remote sources or URL-based patches.\n        self.canonical_url.cmp(&other.canonical_url).then_with(|| {\n            match self.kind {\n                SourceKind::Path | SourceKind::Directory | SourceKind::LocalRegistry => {\n                    self.url.as_str().trim_end_matches('/').cmp(other.url.as_str().trim_end_matches('/'))\n                }\n                _ => Ordering::Equal,\n            }\n        })\n    }\n}\n\n// Compare source kind and URL identity, ignoring the `precise` and `name` fields.\n"
+      },
+      {
+        "old": "        ord_kind.then_with(|| self.inner.canonical_url.cmp(&other.inner.canonical_url))\n",
+        "new": "        ord_kind.then_with(|| self.inner.cmp_url(other.inner))\n"
+      },
+      {
+        "old": "                    let len = cmp::min(s.len(), 8);\n                    write!(f, \"#{}\", &s[..len])?;\n",
+        "new": "                    write!(f, \"#{s:.8}\")?;\n"
+      },
+      {
+        "old": "            && self.canonical_url == other.canonical_url\n",
+        "new": "            && self.cmp_url(other) == Ordering::Equal\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_compile/packages.rs",
+    "sha256": "7c34ea07d73470d262b11cbfe06cb9537cd821541579e96f9dd04cdb67af15e9",
+    "edits": [
+      {
+        "old": "        if specs.is_empty() {\n            if ws.is_virtual() {\n                bail!(\n                    \"manifest path `{}` contains no package: The manifest is virtual, \\\n                     and the workspace has no members.\",\n                    ws.root().display()\n                )\n",
+        "new": "        if specs.is_empty() {\n            if ws.is_virtual() && ws.members().next().is_none() {\n                bail!(\n                    \"manifest path `{}` contains no package: The manifest is virtual, \\\n                     and the workspace has no members.\",\n                    ws.root_manifest().display()\n                )\n"
+      }
+    ]
+  },
+  {
+    "path": "src/util/important_paths.rs",
+    "sha256": "02b6920cdbff812c62491c7c5db2eef3f104cf10c1ba4b056660e7c43e1c3f9c",
+    "edits": [
+      {
+        "old": "use crate::util::errors::CargoResult;\n",
+        "new": "use anyhow::Context as _;\nuse crate::util::errors::CargoResult;\n"
+      },
+      {
+        "old": "/// Finds the root `Cargo.toml`.\n",
+        "new": "fn manifest_exists(path: &Path) -> CargoResult<bool> {\n    path.try_exists()\n        .with_context(|| format!(\"failed to check manifest `{}`\", path.display()))\n}\n\n/// Finds the root `Cargo.toml`.\n"
+      },
+      {
+        "old": "        if manifest.exists() {\n            return Ok(manifest);\n",
+        "new": "        if manifest_exists(&manifest)? {\n            return Ok(manifest);\n"
+      },
+      {
+        "old": "        if current.join(invalid_cargo_toml_file_name).exists() {\n            invalid_cargo_toml_path_exists = true;\n",
+        "new": "        if manifest_exists(&current.join(invalid_cargo_toml_file_name))? {\n            invalid_cargo_toml_path_exists = true;\n"
+      },
+      {
+        "old": "    if manifest.exists() {\n        Ok(manifest)\n",
+        "new": "    if manifest_exists(&manifest)? {\n        Ok(manifest)\n"
+      }
+    ]
+  },
+  {
+    "path": "src/util/command_prelude.rs",
+    "sha256": "9270786f2ee3aafcfff45892fbfdfb8b5f39871adf8cc7ced26f20fe0c49585a",
+    "edits": [
+      {
+        "old": "use anyhow::bail;\n",
+        "new": "use anyhow::{Context as _, bail};\n"
+      },
+      {
+        "old": "        let path = paths::normalize_path(&path);\n        if !path.exists() {\n            anyhow::bail!(\"manifest path `{}` does not exist\", manifest_path.display())\n        } else if path.is_dir() {\n",
+        "new": "        let path = paths::normalize_path(&path);\n        if !path.try_exists().with_context(|| {\n            format!(\"failed to check manifest `{}`\", path.display())\n        })? {\n            anyhow::bail!(\"manifest path `{}` does not exist\", manifest_path.display())\n        } else if path.is_dir() {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_remove.rs",
+    "sha256": "73cb55a50ddbed2c1b3af1999802d61f750e13db529030aa18f6f224c60f011e",
+    "edits": [
+      {
+        "old": "    let mut manifest = LocalManifest::try_new(&manifest_path)?;\n",
+        "new": "    let mut manifest =\n        LocalManifest::try_new_checked(&manifest_path, options.spec.manifest().contents())?;\n"
+      }
+    ]
+  }
+]

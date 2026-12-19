@@ -21,9 +21,10 @@ use std::task::{Context, Poll};
 ///
 /// The `SendStream` instance is also used to manage outbound flow control.
 ///
-/// If a `SendStream` is dropped without explicitly closing the send stream, a
-/// `RST_STREAM` frame will be sent. This essentially cancels the request /
-/// response exchange.
+/// Dropping an unfinished `SendStream` cancels the exchange, even when a
+/// response handle is still waiting. Unsent requests are discarded locally;
+/// opened streams are reset. A CONNECT response already being read can
+/// finish without its write half.
 ///
 /// The ways to explicitly close the send stream are:
 ///
@@ -283,8 +284,8 @@ impl<B: Buf> SendStream<B> {
     /// See [Flow control](struct.SendStream.html#flow-control) for an overview
     /// of how send flow control works.
     pub fn reserve_capacity(&mut self, capacity: usize) {
-        // TODO: Check for overflow
-        self.inner.reserve_capacity(capacity as WindowSize)
+        self.inner
+            .reserve_capacity(capacity.min(WindowSize::MAX as usize) as WindowSize)
     }
 
     /// Returns the stream's current send capacity.
@@ -379,6 +380,12 @@ impl<B: Buf> SendStream<B> {
     /// If the lock on the stream store has been poisoned.
     pub fn stream_id(&self) -> StreamId {
         StreamId::from_internal(self.inner.stream_id())
+    }
+}
+
+impl<B> Drop for SendStream<B> {
+    fn drop(&mut self) {
+        self.inner.drop_send();
     }
 }
 

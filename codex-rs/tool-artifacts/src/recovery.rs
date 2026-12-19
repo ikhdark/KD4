@@ -248,16 +248,21 @@ impl RecoveryContinuationState {
         });
     }
 
+    fn original_selections(&self) -> impl Iterator<Item = &ToolOutputSelectorResult> {
+        self.output.results[..self.initial_result_count]
+            .iter()
+            .zip(&self.reconstructed)
+            .map(|(owner, cached)| cached.as_ref().map_or(owner, |page| &page.result))
+    }
+
     // Describe every unfinished original owner, not just the page which hit a
     // limit. Subtract delivered fragments without widening the original range;
     // unrelated siblings must survive cancellation and output-budget stops.
     fn remaining_selectors(&self) -> Vec<ToolOutputSelector> {
         let delivered = self.output.delivered_ranges();
         let mut remaining = Vec::new();
-        for (index, owner) in self.output.results[..self.initial_result_count].iter().enumerate() {
-            if self.reconstructed[index].is_some()
-                || (owner.status == ToolOutputSelectorStatus::Ok && owner.complete)
-            {
+        for owner in self.original_selections() {
+            if owner.status == ToolOutputSelectorStatus::Ok && owner.complete {
                 continue;
             }
             if let Some(range) = owner.canonical_range {
@@ -306,7 +311,10 @@ impl RecoveryContinuationState {
             .chain(0..self.initial_result_count)
             .find_map(|index| {
                 let result = &self.output.results[index];
-                if selector_stop_reason(result.status).is_some() || result.complete {
+                if self.reconstructed[self.result_owners[index]]
+                    .as_ref().is_some_and(|cached| cached.result.complete)
+                    || selector_stop_reason(result.status).is_some() || result.complete
+                {
                     None
                 } else if result.status == ToolOutputSelectorStatus::Ok && result.selector.is_search() {
                     shortened_search_cursor(result)
@@ -318,12 +326,23 @@ impl RecoveryContinuationState {
     }
 
     fn next_step(&self) -> ContinuationStep {
+        // Accepted pages have already passed the reconstruction budget check.
+        // Initial overlap alone can duplicate a large body beyond that budget;
+        // do not suppress the overflow stop in that case.
+        let reconstruction_fits = !self.checkpoints.is_empty()
+            || !self.reconstructed.iter().any(Option::is_some)
+            || self.projected_size(None).tokens() <= self.token_ceiling;
         // Drain an unfinished child before advancing its parent's next range.
         // Otherwise a bounded child can leave a gap ahead of later source bytes.
         for result_index in (self.initial_result_count..self.output.results.len())
             .rev()
             .chain(0..self.initial_result_count)
         {
+            // Overlapping results may already cover this owner. Neither its
+            // old cursor nor a nested subdivision is pending work anymore.
+            if reconstruction_fits && self.reconstructed[self.result_owners[result_index]].is_some() {
+                continue;
+            }
             let result = &self.output.results[result_index];
             if selector_stop_reason(result.status).is_some() {
                 // A selector-local failure remains in results, but must not
@@ -542,8 +561,8 @@ impl RecoveryContinuationState {
         if self.continuation_stop.is_none() {
             let mut terminal = None;
             let delivered = self.output.delivered_ranges();
-            for (index, owner) in self.output.results[..self.initial_result_count].iter().enumerate() {
-                if owner.complete || self.reconstructed[index].is_some() {
+            for owner in self.original_selections() {
+                if owner.complete {
                     continue;
                 }
                 let search = owner.status == ToolOutputSelectorStatus::Ok && owner.selector.is_search();
@@ -551,7 +570,12 @@ impl RecoveryContinuationState {
                     shortened_search_cursor(owner)
                         .or_else(|| pending_search_context(owner, &delivered).into_iter().next())
                 } else {
-                    owner.continuation.clone().or_else(|| owner.child_selectors.first().cloned())
+                    owner.continuation.clone().or_else(|| match owner.canonical_range {
+                        Some(range) => Some(ToolOutputSelector::Bytes {
+                            start: range.start, end: range.end,
+                        }),
+                        None => owner.child_selectors.first().cloned(),
+                    })
                 };
                 if let Some(selector) = pending {
                     // A terminal enrichment miss cannot strand a different
@@ -646,7 +670,27 @@ impl RecoveryContinuationState {
             .iter()
             .enumerate()
         {
-            if owner.status == ToolOutputSelectorStatus::Ok {
+            if owner.status == ToolOutputSelectorStatus::Ok || selector_stop_reason(owner.status).is_some() {
+                continue;
+            }
+            // An omitted search/structured page can fit on its own. Its
+            // cursor belongs to that delivered page, not to the old omission.
+            // Preserve partial search context and the caller's page boundary.
+            if owner.selector.is_paged() {
+                if self.reconstructed[index].is_none()
+                    && let Some((page_index, page)) = self.output.results.iter().enumerate()
+                        .skip(self.initial_result_count)
+                        .find(|(child, page)| self.result_owners[*child] == index
+                            && page.selector == owner.selector
+                            && page.status == ToolOutputSelectorStatus::Ok)
+                {
+                    self.reconstructed[index] = Some(ReconstructedSelection {
+                        result: page.clone(),
+                        cost: self.result_costs[page_index],
+                        source_length: page_index + 1,
+                        direct_index: Some(page_index),
+                    });
+                }
                 continue;
             }
             let direct_index = self.output.results.iter().position(|page| {

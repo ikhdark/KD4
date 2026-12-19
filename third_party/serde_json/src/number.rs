@@ -479,22 +479,17 @@ impl<'de> de::Deserialize<'de> for NumberKey {
                 formatter.write_str("a valid number field")
             }
 
-            fn visit_str<E>(self, s: &str) -> Result<(), E>
-            where
-                E: de::Error,
-            {
-                if s == TOKEN {
-                    Ok(())
-                } else {
-                    Err(de::Error::custom("expected field with custom name"))
-                }
-            }
-
             fn visit_newtype_struct<D>(self, deserializer: D) -> Result<(), D::Error>
             where
                 D: Deserializer<'de>,
             {
-                deserializer.deserialize_str(self)
+                // An ordinary object member with the same spelling is not
+                // the parser's private number representation.
+                if tri!(<&str>::deserialize(deserializer)) == TOKEN {
+                    Ok(())
+                } else {
+                    Err(de::Error::custom("expected field with custom name"))
+                }
             }
         }
 
@@ -562,13 +557,18 @@ macro_rules! deserialize_any {
             if let Some(u) = self.as_u64() {
                 return visitor.visit_u64(u);
             } else if let Some(i) = self.as_i64() {
-                return visitor.visit_i64(i);
+                // Unsigned parsing already handled 0. Keep -0 in the
+                // private representation rather than erasing its sign.
+                if i != 0 {
+                    return visitor.visit_i64(i);
+                }
             } else if let Some(u) = self.as_u128() {
                 return visitor.visit_u128(u);
             } else if let Some(i) = self.as_i128() {
                 return visitor.visit_i128(i);
             } else if let Some(f) = self.as_f64() {
-                if zmij::Buffer::new().format_finite(f) == self.n || f.to_string() == self.n {
+                // A Value visitor re-encodes floats using zmij, not Display.
+                if zmij::Buffer::new().format_finite(f) == self.n {
                     return visitor.visit_f64(f);
                 }
             }
@@ -589,7 +589,7 @@ macro_rules! deserialize_any {
 }
 
 macro_rules! deserialize_number {
-    ($deserialize:ident => $visit:ident) => {
+    ($deserialize:ident => $visit:ident $(, $float:ty)?) => {
         #[cfg(not(feature = "arbitrary_precision"))]
         fn $deserialize<V>(self, visitor: V) -> Result<V::Value, Error>
         where
@@ -603,7 +603,13 @@ macro_rules! deserialize_number {
         where
             V: de::Visitor<'de>,
         {
-            visitor.$visit(tri!(self.n.parse().map_err(|_| invalid_number())))
+            let value = tri!(self.n.parse().map_err(|_| invalid_number()));
+            $(
+                if !<$float>::is_finite(value) {
+                    return Err(Error::syntax(ErrorCode::NumberOutOfRange, 0, 0));
+                }
+            )?
+            visitor.$visit(value)
         }
     };
 }
@@ -623,8 +629,8 @@ impl<'de> Deserializer<'de> for Number {
     deserialize_number!(deserialize_u32 => visit_u32);
     deserialize_number!(deserialize_u64 => visit_u64);
     deserialize_number!(deserialize_u128 => visit_u128);
-    deserialize_number!(deserialize_f32 => visit_f32);
-    deserialize_number!(deserialize_f64 => visit_f64);
+    deserialize_number!(deserialize_f32 => visit_f32, f32);
+    deserialize_number!(deserialize_f64 => visit_f64, f64);
 
     forward_to_deserialize_any! {
         bool char str string bytes byte_buf option unit unit_struct
@@ -648,8 +654,8 @@ impl<'de> Deserializer<'de> for &Number {
     deserialize_number!(deserialize_u32 => visit_u32);
     deserialize_number!(deserialize_u64 => visit_u64);
     deserialize_number!(deserialize_u128 => visit_u128);
-    deserialize_number!(deserialize_f32 => visit_f32);
-    deserialize_number!(deserialize_f64 => visit_f64);
+    deserialize_number!(deserialize_f32 => visit_f32, f32);
+    deserialize_number!(deserialize_f64 => visit_f64, f64);
 
     forward_to_deserialize_any! {
         bool char str string bytes byte_buf option unit unit_struct

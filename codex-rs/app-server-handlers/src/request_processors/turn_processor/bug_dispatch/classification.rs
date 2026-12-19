@@ -110,11 +110,14 @@ struct ValidatedBugClassification {
     required_repair: Option<String>,
 }
 
+const CLASSIFIER_EFFORT: ReasoningEffort = ReasoningEffort::Low;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BugClassificationFailure {
     Cancelled,
     DeadlineExceeded,
     InputTooLarge,
+    UnsupportedEffort,
     Provider,
     ProviderContextUnavailable,
     MalformedOutput,
@@ -130,7 +133,7 @@ impl BugClassificationFailure {
             // schema; the immutable attempt receipt records the exact outcome.
             Self::DeadlineExceeded => BugFailureCategory::Provider,
             Self::InputTooLarge => BugFailureCategory::Schema,
-            Self::Provider | Self::ProviderContextUnavailable => BugFailureCategory::Provider,
+            Self::UnsupportedEffort | Self::Provider | Self::ProviderContextUnavailable => BugFailureCategory::Provider,
             Self::MalformedOutput => BugFailureCategory::MalformedOutput,
             Self::Schema => BugFailureCategory::Schema,
             Self::Grounding => BugFailureCategory::Grounding,
@@ -175,6 +178,7 @@ pub(super) async fn classify_bug_claim(
         Err(BugClassificationFailure::Cancelled) => "cancelled",
         Err(BugClassificationFailure::DeadlineExceeded) => "deadline_exceeded",
         Err(BugClassificationFailure::InputTooLarge) => "input_too_large",
+        Err(BugClassificationFailure::UnsupportedEffort) => "unsupported_effort",
         Err(BugClassificationFailure::Provider) => "provider_error",
         Err(BugClassificationFailure::ProviderContextUnavailable) => "provider_context_unavailable",
         Err(BugClassificationFailure::MalformedOutput) => "malformed_output",
@@ -194,7 +198,7 @@ pub(super) async fn classify_bug_claim(
             classifier_provider_id: OPENAI_PROVIDER_ID,
             classifier_requested_model: &context.requested_model,
             classifier_resolved_model: Some(context.model_info.slug.as_str()),
-            classifier_reasoning_effort: "low",
+            classifier_reasoning_effort: CLASSIFIER_EFFORT.as_str(),
             classifier_schema_version: BUG_CLASSIFIER_SCHEMA_VERSION,
             classifier_prompt_version: BUG_CLASSIFIER_PROMPT_VERSION,
         })
@@ -285,9 +289,10 @@ async fn classify_bug_report(
     // Bytes conservatively upper-bound text tokens; reserve at least half of
     // the known context for instructions/schema/output. Never excerpt raw
     // evidence: grounded offsets continue to address the unchanged report.
-    let input_budget = context.model_info.context_window
+    let input_budget = context.model_info.resolved_context_window()
+        .map(|window| (window / 2).min(context.model_info.effective_context_window().unwrap_or(window)))
         .and_then(|window| usize::try_from(window).ok())
-        .map(|window| window / 2).unwrap_or(4096).min(128 * 1024);
+        .unwrap_or(4096).min(128 * 1024);
     if raw_text.len() > input_budget {
         return Err(BugClassificationFailure::InputTooLarge);
     }
@@ -337,6 +342,8 @@ async fn classify_bug_report(
     if context.shutdown.is_cancelled() {
         return Err(BugClassificationFailure::Cancelled);
     }
+    codex_core::validate_request_effort_for_model(&context.model_info, Some(&CLASSIFIER_EFFORT))
+        .map_err(|_| BugClassificationFailure::UnsupportedEffort)?;
     // Stream setup may fail after send; absence of a response is not evidence
     // of no dispatch or no provider spend.
     receipt.dispatched = None;
@@ -346,7 +353,7 @@ async fn classify_bug_report(
             &prompt,
             &context.model_info,
             &telemetry,
-            Some(ReasoningEffort::Low),
+            Some(CLASSIFIER_EFFORT),
             ReasoningSummary::None,
             None,
             &responses_metadata,

@@ -44,24 +44,78 @@ const_string!(ArrayTypeConst = "array");
 /// According to MCP 2025-06-18 specification, elicitation schemas must have
 /// properties of primitive types only (string, number, integer, boolean, enum).
 ///
-/// Note: Put Enum as the first variant to avoid ambiguity during deserialization.
-/// This is due to the fact that EnumSchema can contain StringSchema internally and serde
-/// uses first match wins strategy when deserializing untagged enums.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// An explicit choice schema must not fall back to an unconstrained
+/// string when its choices are malformed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum PrimitiveSchemaDefinition {
     /// Enum property (explicit enum schema)
     Enum(EnumSchema),
-    /// String property (with optional enum constraint)
+    /// String property
     String(StringSchema),
-    /// Number property (with optional enum constraint)
+    /// Number property
     Number(NumberSchema),
-    /// Integer property (with optional enum constraint)
+    /// Integer property
     Integer(IntegerSchema),
     /// Boolean property
     Boolean(BooleanSchema),
+}
+
+impl<'de> Deserialize<'de> for PrimitiveSchemaDefinition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        // Keep the duplicate-field rejection of the typed schemas while
+        // inspecting the discriminator. A plain Value map would overwrite it.
+        struct Property;
+        impl<'de> serde::de::Visitor<'de> for Property {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an elicitation property schema")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some((key, value)) = map.next_entry()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(A::Error::custom("duplicate elicitation schema field"));
+                    }
+                }
+                Ok(Value::Object(fields))
+            }
+        }
+        let wire = deserializer.deserialize_map(Property)?;
+        let choices = |schema: &Value| {
+            ["enum", "oneOf", "anyOf"].into_iter()
+                .filter(|key| schema.get(*key).is_some())
+                .count()
+        };
+        let count = choices(&wire);
+        if count > 1 || wire.get("items").is_some_and(|items| choices(items) > 1) {
+            return Err(D::Error::custom("ambiguous elicitation choices"));
+        }
+        let kind = wire.get("type").and_then(Value::as_str);
+        if count != 0 || kind == Some("array") {
+            if count != 0 && (kind != Some("string")
+                || ["minLength", "maxLength", "format"].iter().any(|key| wire.get(*key).is_some()))
+            {
+                return Err(D::Error::custom("unsupported elicitation choice constraints"));
+            }
+            return EnumSchema::deserialize(wire).map(Self::Enum).map_err(D::Error::custom);
+        }
+        match kind {
+            Some("string") => StringSchema::deserialize(wire).map(Self::String),
+            Some("number") => NumberSchema::deserialize(wire).map(Self::Number),
+            Some("integer") => IntegerSchema::deserialize(wire).map(Self::Integer),
+            Some("boolean") => BooleanSchema::deserialize(wire).map(Self::Boolean),
+            _ => return Err(D::Error::custom("unsupported elicitation property type")),
+        }
+        .map_err(D::Error::custom)
+    }
 }
 
 impl PrimitiveSchemaDefinition {
@@ -83,7 +137,20 @@ impl PrimitiveSchemaDefinition {
                 schema.max_length,
                 "minLength must be <= maxLength",
             ),
-            Self::Number(schema) => check(schema.minimum, schema.maximum, "minimum must be <= maximum"),
+            Self::Number(schema) => {
+                let message = "minimum must be <= maximum";
+                if schema.minimum != schema.maximum || schema.minimum.is_none() {
+                    return check(schema.minimum, schema.maximum, message);
+                }
+                // The f64 projections can tie even though the wire bounds do
+                // not. Compare what the public fields would actually emit.
+                let wire = serde_json::to_value(schema).ok()?;
+                let min = wire.get("minimum")?.as_number()?.to_string();
+                let max = wire.get("maximum")?.as_number()?.to_string();
+                let lower = super::decimal::Decimal::parse(&min)?;
+                let upper = super::decimal::Decimal::parse(&max)?;
+                lower.cmp(&upper).is_gt().then(|| (message, format!("{min} > {max}")))
+            }
             Self::Integer(schema) => check(schema.minimum, schema.maximum, "minimum must be <= maximum"),
             Self::Enum(EnumSchema::Multi(MultiSelectEnumSchema::Untitled(schema))) => {
                 check(schema.min_items, schema.max_items, "minItems must be <= maxItems")
@@ -1908,9 +1975,13 @@ impl ElicitationSchemaBuilder {
     /// Returns an error if:
     /// - Required fields reference non-existent properties
     /// - A property's minimum exceeds its maximum
-    pub fn build(self) -> Result<ElicitationSchema, &'static str> {
+    pub fn build(mut self) -> Result<ElicitationSchema, &'static str> {
         // Validate that all required fields exist in properties
         if !self.required.is_empty() {
+            // Replacing a property or marking it twice must not generate
+            // duplicate names, which are invalid in JSON Schema's required.
+            let mut seen = std::collections::HashSet::new();
+            self.required.retain(|name| seen.insert(name.clone()));
             for field_name in &self.required {
                 if !self.properties.contains_key(field_name) {
                     return Err("Required field does not exist in properties");

@@ -346,6 +346,7 @@ impl Session {
         let rollout_reconstruction::RolloutReconstruction {
             mut history,
             reasoning_generations,
+            reasoning_estimates,
             plan,
             plan_lineage,
             previous_turn_settings,
@@ -400,19 +401,6 @@ impl Session {
             .plan_store
             .restore_reconstructed(plan, plan_lineage)
             .await;
-        let prefix_tokens = if matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
-            AutoCompactTokenLimitScope::BodyAfterPrefix
-        ) {
-            let base_instructions = self.get_base_instructions().await;
-            ContextManager::estimate_prefix_tokens_for_modalities(
-                &history,
-                &base_instructions,
-                &turn_context.model_info.input_modalities,
-            )
-        } else {
-            None
-        };
         if let Some(source_snapshot) = world_state_baseline
             .as_ref()
             .and_then(|snapshot| snapshot.section("agents_md"))
@@ -431,9 +419,10 @@ impl Session {
             let mut state = self.state.lock().await;
             state.additional_context = additional_context;
             state.replace_history(history, reference_context_item);
-            for generation in reasoning_generations {
-                state.history.note_reasoning_generation(generation);
+            for (generation, usage) in reasoning_generations {
+                state.history.restore_reasoning_generation(generation, usage.as_ref());
             }
+            state.history.restore_reasoning_estimates(reasoning_estimates);
             if let Some(world_state) = world_state_baseline {
                 state.history.set_world_state_baseline(world_state);
             }
@@ -449,7 +438,17 @@ impl Session {
             );
             state.set_previous_turn_settings(previous_turn_settings.clone());
         }
-        if let Some(prefix_tokens) = prefix_tokens {
+        // Price the installed sampling view, including restored retirement pins
+        // and reasoning boundaries, just like subsequent local usage updates.
+        if matches!(
+            turn_context.config.model_auto_compact_token_limit_scope,
+            AutoCompactTokenLimitScope::BodyAfterPrefix
+        ) && let Some(prefix_tokens) = self.clone_history().await
+            .estimate_prepared_token_count_with_base_instructions(
+                &turn_context.model_info.input_modalities,
+                &turn_context.base_instructions,
+            )
+        {
             self.set_auto_compact_window_estimated_prefill_for_scope(turn_context, prefix_tokens)
                 .await;
         }

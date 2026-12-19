@@ -282,8 +282,11 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         self.read.next()
     }
 
-    fn next_char_or_null(&mut self) -> Result<u8> {
-        Ok(tri!(self.next_char()).unwrap_or(b'\x00'))
+    fn next_number_char(&mut self) -> Result<u8> {
+        match tri!(self.next_char()) {
+            Some(b) => Ok(b),
+            None => Err(self.error(ErrorCode::EofWhileParsingValue)),
+        }
     }
 
     /// Error caused by a byte from next_char().
@@ -466,7 +469,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     }
 
     fn scan_integer128(&mut self, buf: &mut String) -> Result<()> {
-        match tri!(self.next_char_or_null()) {
+        match tri!(self.next_number_char()) {
             b'0' => {
                 buf.push('0');
                 // There can be only one leading '0'.
@@ -1005,13 +1008,9 @@ impl<'de, R: Read<'de>> Deserializer<R> {
 
     #[cfg(feature = "arbitrary_precision")]
     fn scan_or_eof(&mut self, buf: &mut String) -> Result<u8> {
-        match tri!(self.next_char()) {
-            Some(b) => {
-                buf.push(b as char);
-                Ok(b)
-            }
-            None => Err(self.error(ErrorCode::EofWhileParsingValue)),
-        }
+        let b = tri!(self.next_number_char());
+        buf.push(b as char);
+        Ok(b)
     }
 
     #[cfg(feature = "arbitrary_precision")]
@@ -1119,6 +1118,22 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
     }
 
+    fn finish_container<T>(
+        &mut self,
+        result: Result<T>,
+        end: fn(&mut Self) -> Result<()>,
+    ) -> Result<T> {
+        // Do not read again while unwinding an interrupted or partial input.
+        // Keep consuming the closing delimiter on visitor data errors.
+        if matches!(&result, Err(err) if err.is_io() || err.is_eof()) {
+            return result;
+        }
+        match (result, end(self)) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        }
+    }
+
     fn end_seq(&mut self) -> Result<()> {
         match tri!(self.parse_whitespace()) {
             Some(b']') => {
@@ -1127,9 +1142,10 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             }
             Some(b',') => {
                 self.eat_char();
-                match self.parse_whitespace() {
-                    Ok(Some(b']')) => Err(self.peek_error(ErrorCode::TrailingComma)),
-                    _ => Err(self.peek_error(ErrorCode::TrailingCharacters)),
+                match tri!(self.parse_whitespace()) {
+                    Some(b']') => Err(self.peek_error(ErrorCode::TrailingComma)),
+                    Some(_) => Err(self.peek_error(ErrorCode::TrailingCharacters)),
+                    None => Err(self.peek_error(ErrorCode::EofWhileParsingList)),
                 }
             }
             Some(_) => Err(self.peek_error(ErrorCode::TrailingCharacters)),
@@ -1265,7 +1281,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     }
 
     fn ignore_integer(&mut self) -> Result<()> {
-        match tri!(self.next_char_or_null()) {
+        match tri!(self.next_number_char()) {
             b'0' => {
                 // There can be only one leading '0'.
                 if let b'0'..=b'9' = tri!(self.peek_or_null()) {
@@ -1299,7 +1315,10 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
 
         if !at_least_one_digit {
-            return Err(self.peek_error(ErrorCode::InvalidNumber));
+            match tri!(self.peek()) {
+                Some(_) => return Err(self.peek_error(ErrorCode::InvalidNumber)),
+                None => return Err(self.peek_error(ErrorCode::EofWhileParsingValue)),
+            }
         }
 
         match tri!(self.peek_or_null()) {
@@ -1317,7 +1336,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
 
         // Make sure a digit follows the exponent place.
-        match tri!(self.next_char_or_null()) {
+        match tri!(self.next_number_char()) {
             b'0'..=b'9' => {}
             _ => {
                 return Err(self.error(ErrorCode::InvalidNumber));
@@ -1424,6 +1443,7 @@ macro_rules! check_recursion {
         if_checking_recursion_limit! {
             $this.remaining_depth -= 1;
             if $this.remaining_depth == 0 {
+                $this.remaining_depth += 1;
                 return Err($this.peek_error(ErrorCode::RecursionLimitExceeded));
             }
         }
@@ -1486,10 +1506,7 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
                     let ret = visitor.visit_seq(SeqAccess::new(self));
                 }
 
-                match (ret, self.end_seq()) {
-                    (Ok(ret), Ok(())) => Ok(ret),
-                    (Err(err), _) | (_, Err(err)) => Err(err),
-                }
+                self.finish_container(ret, Deserializer::end_seq)
             }
             b'{' => {
                 check_recursion! {
@@ -1497,10 +1514,7 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
                     let ret = visitor.visit_map(MapAccess::new(self));
                 }
 
-                match (ret, self.end_map()) {
-                    (Ok(ret), Ok(())) => Ok(ret),
-                    (Err(err), _) | (_, Err(err)) => Err(err),
-                }
+                self.finish_container(ret, Deserializer::end_map)
             }
             _ => Err(self.peek_error(ErrorCode::ExpectedSomeValue)),
         };
@@ -1802,10 +1816,7 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
                     let ret = visitor.visit_seq(SeqAccess::new(self));
                 }
 
-                match (ret, self.end_seq()) {
-                    (Ok(ret), Ok(())) => Ok(ret),
-                    (Err(err), _) | (_, Err(err)) => Err(err),
-                }
+                self.finish_container(ret, Deserializer::end_seq)
             }
             _ => Err(self.peek_invalid_type(&visitor)),
         };
@@ -1853,10 +1864,7 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
                     let ret = visitor.visit_map(MapAccess::new(self));
                 }
 
-                match (ret, self.end_map()) {
-                    (Ok(ret), Ok(())) => Ok(ret),
-                    (Err(err), _) | (_, Err(err)) => Err(err),
-                }
+                self.finish_container(ret, Deserializer::end_map)
             }
             _ => Err(self.peek_invalid_type(&visitor)),
         };
@@ -1890,10 +1898,7 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
                     let ret = visitor.visit_seq(SeqAccess::new(self));
                 }
 
-                match (ret, self.end_seq()) {
-                    (Ok(ret), Ok(())) => Ok(ret),
-                    (Err(err), _) | (_, Err(err)) => Err(err),
-                }
+                self.finish_container(ret, Deserializer::end_seq)
             }
             b'{' => {
                 check_recursion! {
@@ -1901,10 +1906,7 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
                     let ret = visitor.visit_map(MapAccess::new(self));
                 }
 
-                match (ret, self.end_map()) {
-                    (Ok(ret), Ok(())) => Ok(ret),
-                    (Err(err), _) | (_, Err(err)) => Err(err),
-                }
+                self.finish_container(ret, Deserializer::end_map)
             }
             _ => Err(self.peek_invalid_type(&visitor)),
         };
@@ -2233,14 +2235,16 @@ macro_rules! deserialize_numeric_key {
 
             match tri!(self.de.peek()) {
                 Some(b'0'..=b'9' | b'-') => {}
-                _ => return Err(self.de.error(ErrorCode::ExpectedNumericKey)),
+                Some(_) => return Err(self.de.error(ErrorCode::ExpectedNumericKey)),
+                None => return Err(self.de.peek_error(ErrorCode::EofWhileParsingString)),
             }
 
             let value = tri!(self.de.$delegate(visitor));
 
             match tri!(self.de.peek()) {
                 Some(b'"') => self.de.eat_char(),
-                _ => return Err(self.de.peek_error(ErrorCode::ExpectedDoubleQuote)),
+                Some(_) => return Err(self.de.peek_error(ErrorCode::ExpectedDoubleQuote)),
+                None => return Err(self.de.peek_error(ErrorCode::EofWhileParsingString)),
             }
 
             Ok(value)
@@ -2295,28 +2299,12 @@ where
         V: de::Visitor<'de>,
     {
         self.de.eat_char();
-
-        let peek = match tri!(self.de.next_char()) {
-            Some(b) => b,
-            None => {
-                return Err(self.de.peek_error(ErrorCode::EofWhileParsingValue));
-            }
-        };
-
-        let value = match peek {
-            b't' => {
-                tri!(self.de.parse_ident(b"rue\""));
-                visitor.visit_bool(true)
-            }
-            b'f' => {
-                tri!(self.de.parse_ident(b"alse\""));
-                visitor.visit_bool(false)
-            }
-            _ => {
-                self.de.scratch.clear();
-                let s = tri!(self.de.read.parse_str(&mut self.de.scratch));
-                Err(de::Error::invalid_type(Unexpected::Str(&s), &visitor))
-            }
+        self.de.scratch.clear();
+        let key = tri!(self.de.read.parse_str(&mut self.de.scratch));
+        let value = match &*key {
+            "true" => visitor.visit_bool(true),
+            "false" => visitor.visit_bool(false),
+            _ => Err(de::Error::invalid_type(Unexpected::Str(&key), &visitor)),
         };
 
         match value {
@@ -2508,7 +2496,9 @@ where
         // values are handled for us.
         match self.de.parse_whitespace() {
             Ok(None) => {
-                self.offset = self.de.read.byte_offset();
+                if !self.failed {
+                    self.offset = self.de.read.byte_offset();
+                }
                 None
             }
             Ok(Some(b)) => {
@@ -2520,16 +2510,17 @@ where
                     _ => false,
                 };
                 self.offset = self.de.read.byte_offset();
-                let result = de::Deserialize::deserialize(&mut self.de);
+                let result = de::Deserialize::deserialize(&mut self.de).and_then(|value| {
+                    if !self_delineated_value {
+                        tri!(self.peek_end_of_value());
+                    }
+                    Ok(value)
+                });
 
                 Some(match result {
                     Ok(value) => {
                         self.offset = self.de.read.byte_offset();
-                        if self_delineated_value {
-                            Ok(value)
-                        } else {
-                            self.peek_end_of_value().map(|()| value)
-                        }
+                        Ok(value)
                     }
                     Err(e) => {
                         self.de.read.set_failed(&mut self.failed);

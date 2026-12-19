@@ -1,0 +1,194 @@
+[
+  {
+    "path": "src/bin/cargo/main.rs",
+    "sha256": "4169ab35d2125dfe0dad07dfc606ac2fb6840e4d38462b500a0b1a0e04a0dc81",
+    "edits": [
+      {
+        "old": "fn main() {\n    let _guard = setup_logger();\n",
+        "new": "fn main() {\n    cargo::util::kd4_event(100, 0, 0, 0, 0);\n    let _guard = setup_logger();\n    cargo::util::kd4_event(101, 0, 0, 0, 0);\n"
+      },
+      {
+        "old": "    let nightly_features_allowed = matches!(&*features::channel(), \"nightly\" | \"dev\");\n",
+        "new": "    cargo::util::kd4_event(102, 0, 0, 0, 0);\n    let nightly_features_allowed = matches!(&*features::channel(), \"nightly\" | \"dev\");\n"
+      },
+      {
+        "old": "            return;\n        }\n    }\n",
+        "new": "            cargo::util::kd4_event(109, 0, 0, 1, 0);\n            return;\n        }\n    }\n"
+      },
+      {
+        "old": "    let result = if let Some(lock_addr) = cargo::ops::fix_get_proxy_lock_addr() {\n",
+        "new": "    let result = if let Some(lock_addr) = cargo::ops::fix_get_proxy_lock_addr() {\n        cargo::util::kd4_event(107, 0, 0, 0, 0);\n"
+      },
+      {
+        "old": "        let _token = cargo::util::job::setup();\n",
+        "new": "        let _token = cargo::util::job::setup();\n        cargo::util::kd4_event(103, 0, 0, 0, 0);\n"
+      },
+      {
+        "old": "        Ok(()) => {}\n",
+        "new": "        Ok(()) => cargo::util::kd4_event(109, 0, 0, 0, 0),\n"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/cli.rs",
+    "sha256": "cd88b7b4f5eb8f3cb41310615aa6250f175150e63006918eec677ebb10e52a98",
+    "edits": [
+      {
+        "old": "    let args = cli(gctx).try_get_matches()?;\n",
+        "new": "    let args = cli(gctx).try_get_matches()?;\n    cargo::util::kd4_event(104, 0, 0, 0, 0);\n"
+      },
+      {
+        "old": "    let (expanded_args, global_args) = expand_aliases(gctx, args, vec![])?;\n",
+        "new": "    let (expanded_args, global_args) = expand_aliases(gctx, args, vec![])?;\n    cargo::util::kd4_event(105, 0, 0, 0, 0);\n"
+      },
+      {
+        "old": "        super::init_git();\n",
+        "new": "        super::init_git();\n        let dispatch = match &exec {\n            Exec::Builtin(_) => 1,\n            Exec::Manifest(_) => 2,\n            Exec::External(_) => 3,\n        };\n        cargo::util::kd4_event(106, 0, dispatch, 0, 0);\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_compile/mod.rs",
+    "sha256": "7162d543cf9448ac51fe7a5c41315f64e23fecc32890e9188111abeff8f75635",
+    "edits": [
+      {
+        "old": "    let parse_pass_output = crate::diagnostics::passes::emit_parse_diagnostics(\n",
+        "new": "    crate::util::kd4_event(\n        130, 0, options.build_config.jobs as u64,\n        options.build_config.unit_graph as u64, options.build_config.dry_run as u64,\n    );\n    let kd4_compile = std::time::Instant::now();\n    let parse_pass_output = crate::diagnostics::passes::emit_parse_diagnostics(\n"
+      },
+      {
+        "old": "    if let Some(logger) = logger {\n        logger.log(LogMessage::BuildFinished {\n",
+        "new": "    crate::util::kd4_event(149, 0, kd4_compile.elapsed().as_micros() as u64, result.is_ok() as u64, 0);\n    if let Some(logger) = logger {\n        logger.log(LogMessage::BuildFinished {\n"
+      },
+      {
+        "old": "    let interner = UnitInterner::new();\n",
+        "new": "    crate::util::kd4_event(131, 0, 0, 0, 0);\n    let interner = UnitInterner::new();\n"
+      },
+      {
+        "old": "    let bcx = create_bcx(ws, options, &interner, logger)?;\n",
+        "new": "    crate::util::kd4_event(132, 0, 0, 0, 0);\n    let kd4_plan = std::time::Instant::now();\n    let bcx = create_bcx(ws, options, &interner, logger);\n    crate::util::kd4_event(137, 0, kd4_plan.elapsed().as_micros() as u64, bcx.is_ok() as u64, 0);\n    let bcx = bcx?;\n    if crate::util::kd4_connected() {\n        record_kd4_plan(&bcx);\n    }\n"
+      },
+      {
+        "old": "    let build_runner = BuildRunner::new(&bcx)?;\n",
+        "new": "    crate::util::kd4_event(138, 0, 0, 0, 0);\n    let build_runner = BuildRunner::new(&bcx)?;\n    crate::util::kd4_event(139, 0, 0, 0, 0);\n"
+      },
+      {
+        "old": "}\n\n/// Executes `rustc --print <VALUE>`.\n///\n/// * `print_opt_value` is the VALUE passed through.\npub fn print<'a>(\n",
+        "new": "}\n\nfn record_kd4_plan(bcx: &BuildContext<'_, '_>) {\n    use crate::compiler::CompileMode;\n    use crate::util::{kd4_event, kd4_unit};\n\n    // Record the final, shared graph, not the temporary units before rebuilding.\n    let start = std::time::Instant::now();\n    let mut edges = 0u64;\n    for (unit, deps) in &bcx.unit_graph {\n        let id = kd4_unit(unit);\n        let index = bcx.unit_to_index.get(unit).map_or(u64::MAX, |i| i.0);\n        let mode = match unit.mode {\n            CompileMode::Build => 1,\n            CompileMode::Check { test: false } => 2,\n            CompileMode::Check { test: true } => 3,\n            CompileMode::Test => 4,\n            CompileMode::Doc => 5,\n            CompileMode::Doctest => 6,\n            CompileMode::Docscrape => 7,\n            CompileMode::RunCustomBuild => 8,\n        };\n        kd4_event(140, id, index, mode, deps.len() as u64);\n        let flags = (unit.kind.is_host() as u64) | ((unit.target.proc_macro() as u64) << 1)\n            | ((unit.target.is_custom_build() as u64) << 2);\n        let name = unit.pkg.name();\n        kd4_event(144, id, flags, unit.features.len() as u64, name.len() as u64);\n        // Package name only, never a SourceId, path, arguments or URL.\n        for (part, bytes) in name.as_bytes().chunks(16).enumerate() {\n            let mut label = [0u8; 16];\n            label[..bytes.len()].copy_from_slice(bytes);\n            let bits = u128::from_le_bytes(label);\n            kd4_event(145, id, part as u64, bits as u64, (bits >> 64) as u64);\n        }\n        for (ordinal, dep) in deps.iter().enumerate() {\n            kd4_event(141, id, kd4_unit(&dep.unit), ordinal as u64, 0);\n        }\n        edges = edges.saturating_add(deps.len() as u64);\n    }\n    for (kind, roots) in [(1, &bcx.roots), (2, &bcx.scrape_units)] {\n        for (ordinal, unit) in roots.iter().enumerate() {\n            kd4_event(142, kd4_unit(unit), kind, ordinal as u64, 0);\n        }\n    }\n    kd4_event(143, 0, start.elapsed().as_micros() as u64, bcx.unit_graph.len() as u64, edges);\n}\n\n/// Executes `rustc --print <VALUE>`.\n///\n/// * `print_opt_value` is the VALUE passed through.\npub fn print<'a>(\n"
+      },
+      {
+        "old": "    let mut target_data = RustcTargetData::new(ws, &build_config.requested_kinds)?;\n",
+        "new": "    let mut target_data = RustcTargetData::new(ws, &build_config.requested_kinds)?;\n    crate::util::kd4_event(133, 0, build_config.requested_kinds.len() as u64, 0, 0);\n"
+      },
+      {
+        "old": "    let mut selected_dep_kinds = DepKindSet::default();\n",
+        "new": "    crate::util::kd4_event(134, 0, to_builds.len() as u64, specs_and_features.len() as u64, 0);\n    let mut selected_dep_kinds = DepKindSet::default();\n"
+      },
+      {
+        "old": "    let (root_units, scrape_units, unit_graph) = rebuild_unit_graph_shared(\n",
+        "new": "    crate::util::kd4_event(135, 0, unit_graph.len() as u64, root_units.len() as u64, scrape_units.len() as u64);\n    let (root_units, scrape_units, unit_graph) = rebuild_unit_graph_shared(\n"
+      },
+      {
+        "old": "    let units: Vec<_> = unit_graph.keys().sorted().collect();\n",
+        "new": "    crate::util::kd4_event(136, 0, unit_graph.len() as u64, root_units.len() as u64, scrape_units.len() as u64);\n    let units: Vec<_> = unit_graph.keys().sorted().collect();\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/resolve.rs",
+    "sha256": "3302af07266100866626c029c3db04c9a99cb6ff708a64e7aa6a590344066ee8",
+    "edits": [
+      {
+        "old": "pub fn resolve_ws<'a>(ws: &Workspace<'a>, dry_run: bool) -> CargoResult<(PackageSet<'a>, Resolve)> {\n",
+        "new": "pub fn resolve_ws<'a>(ws: &Workspace<'a>, dry_run: bool) -> CargoResult<(PackageSet<'a>, Resolve)> {\n    crate::util::kd4_event(110, 0, dry_run as u64, 0, 0);\n    let kd4_ws = std::time::Instant::now();\n"
+      },
+      {
+        "old": "    Ok((packages, resolve))\n",
+        "new": "    crate::util::kd4_event(111, 0, kd4_ws.elapsed().as_micros() as u64, resolve.len() as u64, 0);\n    Ok((packages, resolve))\n"
+      },
+      {
+        "old": ") -> CargoResult<WorkspaceResolve<'gctx>> {\n",
+        "new": ") -> CargoResult<WorkspaceResolve<'gctx>> {\n    crate::util::kd4_event(112, 0, specs.len() as u64, requested_targets.len() as u64, dry_run as u64);\n    let kd4_ws = std::time::Instant::now();\n"
+      },
+      {
+        "old": "    pkg_set.download_accessible(\n",
+        "new": "    crate::util::kd4_event(113, 0, resolved_with_overrides.len() as u64, member_ids.len() as u64, 0);\n    pkg_set.download_accessible(\n"
+      },
+      {
+        "old": "    let specs_and_features = match feature_unification {\n",
+        "new": "    crate::util::kd4_event(114, 0, 0, 0, 0);\n    let specs_and_features = match feature_unification {\n"
+      },
+      {
+        "old": "    pkg_set.warn_no_lib_packages_and_artifact_libs_overlapping_deps(\n",
+        "new": "    crate::util::kd4_event(115, 0, specs_and_features.len() as u64, 0, 0);\n    pkg_set.warn_no_lib_packages_and_artifact_libs_overlapping_deps(\n"
+      },
+      {
+        "old": "    Ok(WorkspaceResolve {\n",
+        "new": "    crate::util::kd4_event(116, 0, kd4_ws.elapsed().as_micros() as u64, 0, 0);\n    Ok(WorkspaceResolve {\n"
+      },
+      {
+        "old": "    let _lock = ws\n        .gctx()\n        .acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;\n",
+        "new": "    crate::util::kd4_event(\n        117, 0, previous.map_or(0, |r| r.len() as u64),\n        previous.is_some() as u64, register_patches as u64,\n    );\n    let kd4_previous = std::time::Instant::now();\n    let _lock = ws\n        .gctx()\n        .acquire_package_cache_lock(CacheLockMode::DownloadExclusive)?;\n    crate::util::kd4_event(118, 0, kd4_previous.elapsed().as_micros() as u64, 0, 0);\n"
+      },
+      {
+        "old": "    Ok(resolved)\n",
+        "new": "    crate::util::kd4_event(119, 0, kd4_previous.elapsed().as_micros() as u64, resolved.len() as u64, 0);\n    Ok(resolved)\n"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/mod.rs",
+    "sha256": "baccd41b605cf2cbdb71ea850081c530ae6e3cf8d711876bb32573098057a669",
+    "edits": [
+      {
+        "old": "    let first_version = gctx\n",
+        "new": "    crate::util::kd4_event(120, 0, summaries.len() as u64, replacements.len() as u64, 0);\n    let kd4_solver = std::time::Instant::now();\n    let mut kd4_round = 0u64;\n    let first_version = gctx\n"
+      },
+      {
+        "old": "    let resolver_ctx = loop {\n",
+        "new": "    let resolver_ctx = loop {\n        kd4_round = kd4_round.saturating_add(1);\n        crate::util::kd4_event(121, 0, kd4_round, 0, 0);\n"
+      },
+      {
+        "old": "        if registry.wait()? {\n",
+        "new": "        crate::util::kd4_event(122, 0, kd4_round, resolver_ctx.activations.len() as u64, 0);\n        let ready = registry.wait()?;\n        crate::util::kd4_event(123, 0, kd4_round, ready as u64, 0);\n        if ready {\n"
+      },
+      {
+        "old": "    trace!(\"resolved: {:?}\", resolve);\n",
+        "new": "    trace!(\"resolved: {:?}\", resolve);\n    crate::util::kd4_event(124, 0, kd4_solver.elapsed().as_micros() as u64, resolve.len() as u64, kd4_round);\n"
+      }
+    ]
+  },
+  {
+    "path": "src/lib.rs",
+    "sha256": "2e4664fdff085b1f9e3ca0998c5392c5328544ff1d523a07f395c3a25b39ab9e",
+    "edits": [
+      {
+        "old": "            std::process::exit(exit_code)\n",
+        "new": "            crate::util::kd4_event(109, 0, exit_code as u32 as u64, 3, 0);\n            std::process::exit(exit_code)\n"
+      },
+      {
+        "old": "\n    std::process::exit(exit_code)\n}\n",
+        "new": "    crate::util::kd4_event(109, 0, exit_code as u32 as u64, 2, 0);\n\n    std::process::exit(exit_code)\n}\n"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/verify_project.rs",
+    "sha256": "72b663f17b22ee22d67c29e6234d5aa8b4a0c0a05f307af93d510e6d6cc3d271",
+    "edits": [
+      {
+        "old": "        process::exit(1)\n",
+        "new": "        cargo::util::kd4_event(109, 0, 1, 4, 0);\n        process::exit(1)\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_fix/mod.rs",
+    "sha256": "90900ad73f670bcfbb92d2e3aed16b549a74b38bb91fba37716ea40aa4af7fc3",
+    "edits": [
+      {
+        "old": "    process::exit(status.code().unwrap_or(3));\n",
+        "new": "    let code = status.code().unwrap_or(3);\n    crate::util::kd4_event(109, 0, code as u32 as u64, 5, 0);\n    process::exit(code);\n"
+      }
+    ]
+  }
+]

@@ -142,7 +142,9 @@ impl LocalAgentTaskStore {
         if attempt.attempt_id != target.attempt_id {
             return Err(StoreError::AttemptNotActive(target.attempt_id));
         }
-        if attempt.state != AttemptState::Completed {
+        if attempt.state != AttemptState::Completed
+            || gates::has_negative_verdict_tx(transaction, attempt.attempt_id).await?
+        {
             return Err(StoreError::InvalidAssignment(
                 "plan worker proof requires a completed current attempt".into(),
             ));

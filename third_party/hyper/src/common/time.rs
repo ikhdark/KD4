@@ -30,7 +30,10 @@ impl fmt::Debug for Time {
 }
 
 impl Time {
-    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    #[cfg(any(
+        all(any(feature = "client", feature = "server"), feature = "http2"),
+        all(feature = "server", feature = "http1"),
+    ))]
     pub(crate) fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
         match &self {
             #[allow(clippy::panic)]

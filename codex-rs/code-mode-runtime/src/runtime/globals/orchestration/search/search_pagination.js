@@ -220,6 +220,8 @@ const __codex_paginate_search = (search) => {
         ? { ...options, hydrate: true } : options;
       return present(await search(pattern, effective), pattern);
     }
+    if (options.path === null || options.glob === null)
+      throw new TypeError("invalid paged search paths or globs");
     const validPageSize = size => Number.isInteger(size) && size >= 1 && size <= 1000;
     if (options.page_size !== undefined && !validPageSize(options.page_size))
       throw new TypeError("page_size must be from 1 through 1000");

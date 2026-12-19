@@ -43,14 +43,15 @@ impl Capture {
             };
             if let Some(context) = context {
                 row["contextSha256"] = json!(context);
-                row["contextBasis"] = json!(if direct_context { "full_logical_prompt_v1" }
+                row["contextBasis"] = json!(if direct_context { super::LOGICAL_CONTEXT_BASIS }
                     else { "full_logical_prompt_section_hashes_v1" });
                 if let Some((prior, before)) = &previous {
                     if prior.completed_ms.zip(request.dispatch_ms).is_some_and(|(end, start)| end <= start) {
                         row["contextChange"] = if before == &context { Value::Null } else { json!({
                             "previousRequestId":prior.sampling_request_id, "beforeSha256":before,
                             "afterSha256":context, "reason":"logical_prompt_components_changed",
-                            "evidenceRef":format!("native:prompt_section_sha256:{id}")
+                            "evidenceRef":if direct_context { format!("native:logical_context_sha256:{id}") }
+                                else { format!("native:prompt_section_sha256:{id}") }
                         }) };
                     }
                 } else if annotations.is_empty() {
@@ -63,6 +64,11 @@ impl Capture {
             annotations.push(row);
         }
         let mut attempts = self.attempts.values().cloned().collect::<Vec<_>>();
+        // IDs index observations, not their order. Use the native turn clock
+        // for both inventories, including decisions without a matching retry.
+        let by_start = |a: &Value, b: &Value| a["start_time"].as_f64()
+            .partial_cmp(&b["start_time"].as_f64()).unwrap_or(std::cmp::Ordering::Equal);
+        attempts.sort_by(by_start);
         let mut events = Vec::new();
         let mut physical_retry_events = BTreeMap::new();
         for attempt in &mut attempts {
@@ -157,6 +163,7 @@ impl Capture {
                 }
             }
         }
+        events.sort_by(by_start);
         // Retry decisions and attempts share the same turn clock. Do not
         // truncate the enclosing scope before projecting their exact offsets.
         let mut recovery = json!({
@@ -206,20 +213,30 @@ impl Capture {
         }
         // A caller's completeness assertion cannot substitute for native
         // inventory coverage or a reference on each explicit assessment.
+        let attempt_inventory_complete = recovery["scope_complete"] == true
+            && recovery["counter_saturated"] == false
+            && recovery["attempts"].as_array().is_some_and(|rows| rows.len() as u64 == self.actual_attempts);
         let necessity_complete = self.recovery_evidence.as_ref()
             .is_none_or(|evidence| evidence["necessity_complete"] != false)
-            && recovery["scope_complete"] == true
-            && recovery["counter_saturated"] == false
+            && attempt_inventory_complete
             && recovery["events_complete"] == true
-            && recovery["attempts"].as_array().is_some_and(|rows| {
-                rows.len() as u64 == self.actual_attempts
-                    && rows.iter().all(referenced_necessity_label)
-            })
+            && recovery["attempts"].as_array().is_some_and(|rows| rows.iter().all(referenced_necessity_label))
             && recovery["events"].as_array().is_some_and(|rows| rows.iter().all(referenced_necessity_label));
         recovery["necessity_complete"] = json!(necessity_complete);
-        if recovery["attempts"].as_array().is_some_and(|rows| rows.iter()
-            .all(|row| row["model_time_attribution"]["complete"] == true)) {
+        // A vacuous or truncated retained set cannot establish turn-wide attribution.
+        let attribution_complete = attempt_inventory_complete
+            && self.actual_attempts != 0
+            && recovery["attempts"].as_array().is_some_and(|rows| rows.iter().all(|row| {
+                row["retention_status"] == "complete" && row["model_time_attribution"]["complete"] == true
+            }));
+        if attribution_complete && recovery["model_time_attribution_complete"] != false {
             recovery["model_time_attribution_complete"] = json!(true);
+        } else {
+            for key in ["model_time_attribution_complete", "model_time_components_complete"] {
+                if recovery[key] == true {
+                    recovery[key] = json!(false);
+                }
+            }
         }
         (Some(json!({
             "schemaVersion":1,
@@ -251,6 +268,7 @@ impl Capture {
             "toolHandlerLifecycleOmissions":{"byExecutionId": self.tool_handler_lifecycle_omissions},
             "causalAgents":{"complete":self.dropped_causal_records == 0,
                 "rows":self.causal_agents},
+            "budgetDecisions": self.budgets.snapshot(),
             "providerQuotaWindows": {"schemaVersion":1,
                 "complete":self.quota_updates.len() as u64 == self.actual_quota_updates,
                 "actualCount":self.actual_quota_updates,

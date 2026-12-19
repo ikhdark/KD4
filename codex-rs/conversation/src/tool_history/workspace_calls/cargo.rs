@@ -11,25 +11,15 @@ pub(super) fn cargo_test_dependencies(
     arguments: &serde_json::Value,
     cwd: &Path,
 ) -> BTreeSet<SourceDependencyV1> {
-    if arguments
-        .get("cargo_args")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|args| {
-            args.iter()
-                .filter_map(serde_json::Value::as_str)
-                .take_while(|arg| *arg != "--")
-                .any(|arg| arg == "--config" || arg.starts_with("--config="))
-        })
-    {
-        // CLI configuration may replace sources outside the discovered graph.
-        return BTreeSet::new();
+    let mut args = Vec::new();
+    if let Some(package) = arguments.get("package").and_then(serde_json::Value::as_str) {
+        args.push("--package".to_string());
+        args.push(package.to_string());
     }
-    let package = arguments
-        .get("package")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .or_else(|| cargo_test_package_from_args(arguments));
-    cargo_package_dependencies(package.as_deref(), cwd)
+    if let Some(values) = arguments.get("cargo_args").and_then(serde_json::Value::as_array) {
+        args.extend(values.iter().filter_map(serde_json::Value::as_str).map(str::to_string));
+    }
+    cargo_argv_dependencies(&args, cwd)
 }
 
 fn cargo_package_dependencies<'a>(
@@ -162,21 +152,6 @@ fn cargo_has_local_source_overrides(value: &toml::Value) -> bool {
             .into_iter()
             .flat_map(|dependencies| dependencies.values())
             .any(|dependency| dependency.get("path").is_some())
-}
-
-fn cargo_test_package_from_args(arguments: &serde_json::Value) -> Option<String> {
-    let args = arguments.get("cargo_args")?.as_array()?;
-    let args = args
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect::<Vec<_>>();
-    args.windows(2)
-        .find(|pair| matches!(pair[0], "-p" | "--package"))
-        .map(|pair| pair[1].to_string())
-        .or_else(|| {
-            args.iter()
-                .find_map(|arg| arg.strip_prefix("--package=").map(str::to_string))
-        })
 }
 
 struct CargoWorkspaceRoot {
@@ -552,6 +527,10 @@ fn inline_dependency_string<'a>(specification: &'a str, key: &str) -> Option<&'a
         })
 }
 
+fn cargo_short_options(arg: &str) -> Option<&str> {
+    arg.strip_prefix('-').map(|flags| flags.trim_start_matches(['v', 'q', 'r', 'n', 'l']))
+}
+
 pub(super) fn cargo_argv_dependencies(args: &[String], cwd: &Path) -> BTreeSet<SourceDependencyV1> {
     let end = args
         .iter()
@@ -563,7 +542,7 @@ pub(super) fn cargo_argv_dependencies(args: &[String], cwd: &Path) -> BTreeSet<S
         matches!(
             arg.as_str(),
             "-C" | "--manifest-path" | "--workspace" | "--all" | "--exclude" | "--config"
-        ) || arg.starts_with("-C")
+        ) || cargo_short_options(arg).is_some_and(|flags| flags.starts_with(['C', 'm']))
             || arg.starts_with("--manifest-path=")
             || arg.starts_with("--exclude=")
             || arg.starts_with("--config=")
@@ -574,7 +553,8 @@ pub(super) fn cargo_argv_dependencies(args: &[String], cwd: &Path) -> BTreeSet<S
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if matches!(arg.as_str(), "-p" | "--package") {
+        let short = cargo_short_options(arg).and_then(|flags| flags.strip_prefix('p'));
+        if arg == "--package" || short == Some("") {
             index += 1;
             let Some(package) = args.get(index) else {
                 return BTreeSet::new();
@@ -582,7 +562,7 @@ pub(super) fn cargo_argv_dependencies(args: &[String], cwd: &Path) -> BTreeSet<S
             packages.insert(package.clone());
         } else if let Some(package) = arg
             .strip_prefix("--package=")
-            .or_else(|| arg.strip_prefix("-p"))
+            .or_else(|| short.map(|value| value.strip_prefix('=').unwrap_or(value)))
         {
             packages.insert(package.to_string());
         }

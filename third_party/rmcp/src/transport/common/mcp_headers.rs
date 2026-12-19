@@ -15,7 +15,7 @@ use super::http_header::{
     BASE64_HEADER_PREFIX, BASE64_HEADER_SUFFIX, HEADER_MCP_METHOD, HEADER_MCP_NAME,
     HEADER_MCP_PARAM_PREFIX,
 };
-use crate::model::JsonObject;
+use crate::model::{JsonObject, decimal::safe_integer as safe_mirrored_integer};
 
 /// Methods whose `Mcp-Name` is sourced from `params.name`.
 const NAME_FROM_NAME: &[&str] = &["tools/call", "prompts/get"];
@@ -53,54 +53,6 @@ fn primitive_to_string(value: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
-}
-
-/// Parse an exact decimal integer without rounding an unsafe or fractional value through f64.
-fn safe_mirrored_integer(text: &str) -> Option<i64> {
-    const MAX: i64 = (1_i64 << 53) - 1;
-    let (negative, text) = match text.strip_prefix('-') {
-        Some(unsigned) => (true, unsigned),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        None => (text, 0_i128),
-        Some((mantissa, exponent)) => (mantissa, exponent.parse().ok()?),
-    };
-    let (integer, fraction) = match mantissa.split_once('.') {
-        Some((integer, fraction)) if !fraction.is_empty() => (integer, fraction),
-        Some(_) => return None,
-        None => (mantissa, ""),
-    };
-    if integer.is_empty() {
-        return None;
-    }
-    let digits = || integer.bytes().chain(fraction.bytes());
-    let mut first = None;
-    let mut last = 0;
-    for (index, digit) in digits().enumerate() {
-        if !digit.is_ascii_digit() {
-            return None;
-        }
-        if digit != b'0' {
-            first.get_or_insert(index);
-            last = index;
-        }
-    }
-    let Some(first) = first else {
-        return Some(0);
-    };
-    let zeros = exponent.saturating_add(integer.len() as i128 - 1 - last as i128);
-    if !(0..=15).contains(&zeros) || (last - first + 1) as i128 + zeros > 16 {
-        return None;
-    }
-    let mut value = digits()
-        .skip(first)
-        .take(last - first + 1)
-        .fold(0, |n, b| n * 10 + i64::from(b - b'0'));
-    for _ in 0..zeros {
-        value *= 10;
-    }
-    (value <= MAX).then_some(if negative { -value } else { value })
 }
 
 fn mirrored_value(

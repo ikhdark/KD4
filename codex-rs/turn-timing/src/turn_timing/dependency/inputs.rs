@@ -28,6 +28,7 @@ pub(in crate::turn_timing) struct Inputs<'a> {
     tools: Unique<'a, &'a str, Value>,
     attempts: Unique<'a, &'a str, Value>,
     duplicate_attempt_ids: HashSet<&'a str>,
+    requires_physical_attempts: bool,
 }
 
 pub(super) fn nested_key(call: &TurnTimingToolCall) -> Option<(&str, &str)> {
@@ -48,6 +49,8 @@ impl<'a> Inputs<'a> {
             nested_calls: HashMap::new(), legacy_parents: HashMap::new(),
             requests: HashMap::new(), tools: HashMap::new(), attempts: HashMap::new(),
             duplicate_attempt_ids: HashSet::new(),
+            requires_physical_attempts: timing.measurement_evidence.as_ref()
+                .is_some_and(|evidence| evidence["modelExecutionBasis"] == "physical_attempts_v1"),
         };
         let mut seen_attempts = HashSet::new();
         for attempt in timing.model_requests.iter().flat_map(|request| &request.physical_attempt_ids) {
@@ -212,7 +215,8 @@ impl<'a> Inputs<'a> {
             return None;
         }
         if ids.is_empty() || (ids.len() == 1 && !self.attempts.contains_key(ids[0].as_str())) {
-            return legacy();
+            // A dropped transport row is a gap, not a legacy logical envelope.
+            return if self.requires_physical_attempts { None } else { legacy() };
         }
         let mut physical: Vec<Attempt<'_>> = Vec::with_capacity(ids.len());
         for (index, physical_id) in ids.iter().enumerate() {

@@ -61,6 +61,8 @@ fn completed_item_schema(
 pub struct RawResponseItemCompletedNotification {
     pub thread_id: String,
     pub turn_id: String,
+    #[schemars(with = "crate::protocol::v2::InjectedResponseItem")]
+    #[ts(as = "crate::protocol::v2::InjectedResponseItem")]
     pub item: ResponseItem,
 }
 

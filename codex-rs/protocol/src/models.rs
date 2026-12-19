@@ -125,7 +125,7 @@ pub enum ResponseItem {
         #[ts(optional)]
         id: Option<ResponseItemId>,
         summary: Vec<ReasoningItemReasoningSummary>,
-        #[serde(default, skip_serializing_if = "should_serialize_reasoning_content")]
+        #[serde(default)]
         #[ts(optional = nullable)]
         content: Option<Vec<ReasoningItemContent>>,
         encrypted_content: Option<String>,
@@ -364,7 +364,7 @@ impl ResponseItem {
         }
     }
 
-    /// Serialize the same JSON bytes as a metadata-cleared clone, borrowing the
+    /// Serialize the same provider bytes as a metadata-cleared clone, borrowing the
     /// model-visible fields. Keep field order and omission rules aligned with
     /// `ResponseItem` because prepared-history fingerprints include those bytes.
     pub fn serialize_without_internal_chat_message_metadata_passthrough<S>(
@@ -375,7 +375,7 @@ impl ResponseItem {
         S: Serializer,
     {
         if self.internal_chat_message_metadata_passthrough().is_none() {
-            return self.serialize(serializer);
+            return ProviderItem(self).serialize(serializer);
         }
         macro_rules! serialize_item {
             ($tag:literal, $($field:ident $(if $include:expr)?),* $(,)?) => {{
@@ -406,7 +406,7 @@ impl ResponseItem {
                 internal_chat_message_metadata_passthrough: _,
             } => serialize_item!(
                 "reasoning", id if id.is_some(), summary,
-                content if !should_serialize_reasoning_content(content), encrypted_content,
+                content if !omit_provider_content(content), encrypted_content,
             ),
             Self::FunctionCall { id, name, namespace, arguments, call_id,
                 internal_chat_message_metadata_passthrough: _,
@@ -692,7 +692,33 @@ fn write_command_prefix(mut out: impl io::Write, prefix: &[String]) -> io::Resul
     out.write_all(b"]")
 }
 
-pub(crate) fn should_serialize_reasoning_content(content: &Option<Vec<ReasoningItemContent>>) -> bool {
+/// Provider-only projection. Keep legacy text-only reasoning out of model
+/// requests while retaining the accepted items for local history and replay.
+pub struct ProviderItem<'a>(pub &'a ResponseItem);
+
+impl Serialize for ProviderItem<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let ResponseItem::Reasoning { id, summary, content, encrypted_content,
+            internal_chat_message_metadata_passthrough } = self.0
+            && omit_provider_content(content)
+        {
+            let mut item = serializer.serialize_map(None)?;
+            item.serialize_entry("type", "reasoning")?;
+            if id.is_some() {
+                item.serialize_entry("id", id)?;
+            }
+            item.serialize_entry("summary", summary)?;
+            item.serialize_entry("encrypted_content", encrypted_content)?;
+            if internal_chat_message_metadata_passthrough.is_some() {
+                item.serialize_entry("internal_chat_message_metadata_passthrough", internal_chat_message_metadata_passthrough)?;
+            }
+            return item.end();
+        }
+        self.0.serialize(serializer)
+    }
+}
+
+fn omit_provider_content(content: &Option<Vec<ReasoningItemContent>>) -> bool {
     match content {
         Some(content) => !content
             .iter()

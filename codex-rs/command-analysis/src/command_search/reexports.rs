@@ -9,10 +9,23 @@ use std::path::PathBuf;
 
 use super::SearchDiagnosticBudget;
 
+// A Windows junction can be a directory without being a symlink.
+fn ordinary(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 == 0
+    }
+    #[cfg(not(windows))]
+    {
+        !meta.file_type().is_symlink()
+    }
+}
+
 fn read_small(path: &Path, budget: &mut SearchDiagnosticBudget) -> Option<String> {
     const LIMIT: u64 = 32 * 1024;
     let meta = budget.metadata(path)?;
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !ordinary(&meta) || !meta.is_file() || meta.len() > LIMIT {
         return None;
     }
     budget.check().ok()?;
@@ -38,8 +51,63 @@ pub struct RustModuleResolution {
 }
 
 enum Binding<'a> {
-    Module,
+    Module { public: bool },
     Export(&'a str, &'a str),
+}
+
+fn declares_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "mod_item" | "struct_item" | "enum_item" | "union_item" | "trait_item" | "type_item"
+    )
+}
+
+fn identifier<'a>(node: tree_sitter::Node<'_>, source: &'a str) -> Option<&'a str> {
+    let name = source.get(node.byte_range())?;
+    Some(name.strip_prefix("r#").unwrap_or(name))
+}
+
+// A grouped import is not a route, but its visible names can invalidate one.
+// An explicit binding wins over a glob; an extern-prelude name might not.
+fn import_may_bind(
+    argument: tree_sitter::Node<'_>,
+    source: &str,
+    wanted: &str,
+    include_globs: bool,
+    budget: &SearchDiagnosticBudget,
+) -> Option<bool> {
+    let mut pending = vec![argument];
+    while let Some(node) = pending.pop() {
+        if !budget.has_capacity() {
+            return None;
+        }
+        let name = match node.kind() {
+            "line_comment" | "block_comment" => continue,
+            "use_list" => {
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+                continue;
+            }
+            "scoped_use_list" => {
+                pending.push(node.child_by_field_name("list")?);
+                continue;
+            }
+            "use_wildcard" if !include_globs => continue,
+            "use_wildcard" => return Some(true),
+            "self" => {
+                let path = node.parent()?.parent()?.child_by_field_name("path")?;
+                path.child_by_field_name("name").unwrap_or(path)
+            }
+            _ => node
+                .child_by_field_name("alias")
+                .or_else(|| node.child_by_field_name("name"))
+                .unwrap_or(node),
+        };
+        if identifier(name, source)? == wanted {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 // Keep the visible alias separate from the module's actual name. Accept
@@ -90,13 +158,25 @@ fn binding<'a>(
         }
         let skip = std::mem::take(&mut attributed);
         let line = item.start_position().row + 1;
-        if item.kind() == "mod_item"
-            && source.get(item.child_by_field_name("name")?.byte_range())? == wanted
-        {
-            if skip || found.is_some() || item.child_by_field_name("body").is_some() {
+        if declares_type(item.kind()) || item.kind() == "extern_crate_declaration" {
+            let name = item
+                .child_by_field_name("alias")
+                .or_else(|| item.child_by_field_name("name"))?;
+            if identifier(name, source)? != wanted {
+                continue;
+            }
+            if item.kind() != "mod_item"
+                || skip
+                || found.is_some()
+                || item.child_by_field_name("body").is_some()
+            {
                 return None;
             }
-            found = Some((Binding::Module, line));
+            let public = item.named_child(0).is_some_and(|visibility| {
+                visibility.kind() == "visibility_modifier"
+                    && source.get(visibility.byte_range()) == Some("pub")
+            });
+            found = Some((Binding::Module { public }, line));
             continue;
         }
         if item.kind() != "use_declaration" {
@@ -110,20 +190,13 @@ fn binding<'a>(
             argument
         };
         if path.kind() != "scoped_identifier" {
-            // A grouped binding for this name is outside the supported proof.
-            let group = argument.child_by_field_name("list").unwrap_or(argument);
-            if path.kind() != "use_wildcard"
-                && source
-                    .get(group.byte_range())?
-                    .split(|c: char| c != '_' && !c.is_alphanumeric())
-                    .any(|token| token == wanted)
-            {
+            if import_may_bind(argument, source, wanted, false, budget)? {
                 return None;
             }
             continue;
         }
         let name = path.child_by_field_name("name")?;
-        if source.get(alias.unwrap_or(name).byte_range())? != wanted {
+        if identifier(alias.unwrap_or(name), source)? != wanted {
             continue;
         }
         let owner = path.child_by_field_name("path")?;
@@ -136,12 +209,35 @@ fn binding<'a>(
             return None;
         }
         found = Some((
-            Binding::Export(
-                source.get(owner.byte_range())?,
-                source.get(name.byte_range())?,
-            ),
+            Binding::Export(identifier(owner, source)?, identifier(name, source)?),
             line,
         ));
+    }
+    if let Some((Binding::Export(owner, _), _)) = &found {
+        // The first segment can refer to a local module, type or import,
+        // even when Cargo declares a dependency with exactly that spelling.
+        for item in root.named_children(&mut cursor) {
+            if !budget.has_capacity() {
+                return None;
+            }
+            let name = match item.kind() {
+                "use_declaration" => {
+                    let argument = item.child_by_field_name("argument")?;
+                    if import_may_bind(argument, source, owner, true, budget)? {
+                        return None;
+                    }
+                    continue;
+                }
+                "extern_crate_declaration" => item.child_by_field_name("alias"),
+                kind if declares_type(kind) => item.child_by_field_name("name"),
+                _ => continue,
+            };
+            if let Some(name) = name
+                && identifier(name, source)? == *owner
+            {
+                return None;
+            }
+        }
     }
     found
 }
@@ -165,7 +261,7 @@ pub(super) fn module(
             return None;
         };
         dir.push(part);
-        if !budget.metadata(&dir)?.is_dir() {
+        if !exists(&dir, true, budget)? {
             return None;
         }
     }
@@ -202,6 +298,16 @@ fn dependency_module(
     let inherited;
     let mut spec = dependency;
     let sibling = if dependency.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        // Workspace inheritance is only attributable to the sibling parent
+        // when the member does not declare a different workspace owner.
+        if manifest.get("workspace").is_some()
+            || manifest
+                .get("package")?
+                .get("workspace")
+                .is_some_and(|path| path.as_str().map(Path::new) != Some(Path::new("..")))
+        {
+            return None;
+        }
         inherited =
             toml::from_str::<toml::Value>(&read_small(&workspace.join("Cargo.toml"), budget)?)
                 .ok()?;
@@ -221,9 +327,9 @@ fn dependency_module(
     }
     let target = workspace.join(part);
     if target == package
-        || !budget.metadata(&target)?.is_dir()
-        || !budget.metadata(&target.join("Cargo.toml"))?.is_file()
-        || !budget.metadata(&target.join("src"))?.is_dir()
+        || !exists(&target, true, budget)?
+        || !exists(&target.join("Cargo.toml"), false, budget)?
+        || !exists(&target.join("src"), true, budget)?
     {
         return None;
     }
@@ -249,14 +355,11 @@ fn dependency_module(
 }
 
 fn standard_lib(manifest: &toml::Value) -> bool {
+    let Some(package) = manifest.get("package").filter(|p| p.get("name").is_some()) else {
+        return false;
+    };
     manifest.get("lib").map_or_else(
-        || {
-            manifest
-                .get("package")
-                .and_then(|p| p.get("autolib"))
-                .and_then(toml::Value::as_bool)
-                != Some(false)
-        },
+        || package.get("autolib").and_then(toml::Value::as_bool) != Some(false),
         |lib| {
             lib.get("path")
                 .is_none_or(|path| path.as_str() == Some("src/lib.rs"))
@@ -269,14 +372,13 @@ fn standard_lib(manifest: &toml::Value) -> bool {
 fn exists(path: &Path, directory: bool, budget: &mut SearchDiagnosticBudget) -> Option<bool> {
     budget.check().ok()?;
     match std::fs::symlink_metadata(path) {
-        Ok(meta)
-            if if directory {
+        Ok(meta) if ordinary(&meta) => {
+            let expected = if directory {
                 meta.is_dir()
             } else {
                 meta.is_file()
-            } =>
-        {
-            Some(true)
+            };
+            expected.then_some(true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
         _ => None,
@@ -316,7 +418,8 @@ pub fn resolve_rust_module(missing: &Path, cwd: &Path) -> Option<RustModuleResol
     if missing.file_name()? == "mod.rs" {
         exists(&module, true, budget)?;
     }
-    if exists(missing, false, budget)? {
+    // The declaration check needs the manifest or a sibling of this parent.
+    if parent == cwd || exists(missing, false, budget)? {
         return None;
     }
     let root = parent.file_name()? == "src";
@@ -335,15 +438,12 @@ pub fn resolve_rust_module(missing: &Path, cwd: &Path) -> Option<RustModuleResol
         {
             return None;
         }
-        if parent == cwd {
-            return None;
-        }
         unique_file(parent, budget)?
     };
     let source = read_small(&declaration, budget)?;
     let (kind, line) = binding(&source, wanted, budget)?;
     let (resolved_path, declaration, declaration_line, reexport) = match kind {
-        Binding::Module => (unique_file(&module, budget)?, declaration, line, None),
+        Binding::Module { .. } => (unique_file(&module, budget)?, declaration, line, None),
         Binding::Export(owner, name) if root => {
             // A competing local file is not evidence for a re-export.
             if exists(&module.with_extension("rs"), false, budget)?
@@ -360,7 +460,9 @@ pub fn resolve_rust_module(missing: &Path, cwd: &Path) -> Option<RustModuleResol
             let target = dependency_module(package, workspace, owner, name, budget, true)?;
             let decl = target.parent()?.join("lib.rs");
             let target_source = read_small(&decl, budget)?;
-            let (Binding::Module, target_line) = binding(&target_source, name, budget)? else {
+            let (Binding::Module { public: true }, target_line) =
+                binding(&target_source, name, budget)?
+            else {
                 return None;
             };
             (

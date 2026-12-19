@@ -408,6 +408,7 @@ impl PlanStore {
         if !std::sync::Arc::ptr_eq(&current.derived, &guard.derived) {
             // Earlier revisions no longer describe this checklist.
             current.delegation_predecessors.clear();
+            current.host_pins = None;
             if update.effect != PlanUpdateEffect::ExplanationOnly {
                 current.checklist_observation = std::sync::Arc::new(());
             }

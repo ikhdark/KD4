@@ -96,6 +96,12 @@
         "null"
       ]
     },
+    "ephemeral": {
+      "enum": [
+        false,
+        null
+      ]
+    },
     "excludeTurns": {
       "description": "When true, return only thread metadata and live fork state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after forking.",
       "type": "boolean"

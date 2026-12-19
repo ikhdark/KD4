@@ -77,7 +77,11 @@ fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, Functio
         serde_json::Value::Array(items) => items,
         _ => Vec::new(),
     };
-    let frontier_count = frontier.len();
+    // A synthetic root marker is not itself a displaced walk stop.
+    let known = frontier.iter().filter(|row| row["reason"] != "frontier_limit").count();
+    let frontier_count = value.get("unexplored_omitted")
+        .map_or(Some(0), serde_json::Value::as_u64)
+        .map(|prior| prior.saturating_add(known as u64));
     value["unexplored_omitted"] = json!(frontier_count);
     value["entries"] = json!([]);
     value["errors"] = json!([]);
@@ -118,14 +122,15 @@ fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, Functio
             break;
         }
         for (key, item) in [("unexplored", next_frontier), ("errors", next_error)] {
-            if let Some(item) = item
-                && append_listing_row(&mut value[key], item, &mut remaining)
-            {
-                kept_frontier += usize::from(key == "unexplored");
+            if let Some(item) = item {
+                let actual_stop = key == "unexplored" && item["reason"] != "frontier_limit";
+                if append_listing_row(&mut value[key], item, &mut remaining) && actual_stop {
+                    kept_frontier += 1_u64;
+                }
             }
         }
     }
-    value["unexplored_omitted"] = json!(frontier_count - kept_frontier);
+    value["unexplored_omitted"] = json!(frontier_count.map(|count| count.saturating_sub(kept_frontier)));
     if let serde_json::Value::Array(items) = entries {
         for item in items {
             if !append_listing_row(&mut value["entries"], item, &mut remaining) {
@@ -444,6 +449,11 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 "continuation_policy": "Cutoffs are re-examination scopes, not stable pages. A partially examined directory has no offset.",
                 "complete": complete,
             });
+            if outcome.unexplored_omitted.is_some_and(|n| n > 0)
+                || (outcome.unexplored_omitted.is_none() && outcome.truncated)
+            {
+                value["unexplored_omitted"] = json!(outcome.unexplored_omitted);
+            }
             if args.path_style == PathStyle::RootRelative {
                 value["path_style"] = json!("root_relative");
             }

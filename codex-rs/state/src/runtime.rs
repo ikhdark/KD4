@@ -528,6 +528,7 @@ async fn open_sqlite(
     telemetry_override: Option<&dyn DbTelemetry>,
 ) -> anyhow::Result<SqlitePool> {
     let started = Instant::now();
+    recovery::require_complete_backup(path).await?;
     let pool_result = open_runtime_sqlite_pool(path, started).await;
     crate::telemetry::record_init_result(
         telemetry_override,

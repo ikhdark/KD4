@@ -174,6 +174,21 @@ pub(crate) struct SearchResult {
 }
 
 impl SearchResult {
+    fn from_summary<M: Matcher, W: WriteColor>(
+        searcher: &grep::searcher::Searcher,
+        sink: &grep::printer::SummarySink<'_, '_, M, W>,
+    ) -> SearchResult {
+        // The summary printer suppresses a binary file in quit mode and
+        // resets its match count to zero. That is not a completed negative
+        // search for --files-without-match (including its quiet variant).
+        let skipped = sink.binary_byte_offset().is_some()
+            && searcher.binary_detection().quit_byte().is_some();
+        SearchResult {
+            has_match: !skipped && sink.has_match(),
+            stats: sink.stats().cloned(),
+        }
+    }
+
     /// Whether the search found a match or not.
     pub(crate) fn has_match(&self) -> bool {
         self.has_match
@@ -438,10 +453,7 @@ fn search_path<M: Matcher, W: WriteColor>(
         Printer::Summary(ref mut p) => {
             let mut sink = p.sink_with_path(&matcher, path);
             searcher.search_path(&matcher, path, &mut sink)?;
-            Ok(SearchResult {
-                has_match: sink.has_match(),
-                stats: sink.stats().cloned(),
-            })
+            Ok(SearchResult::from_summary(searcher, &sink))
         }
         Printer::JSON(ref mut p) => {
             let mut sink = p.sink_with_path(&matcher, path);
@@ -475,10 +487,7 @@ fn search_reader<M: Matcher, R: io::Read, W: WriteColor>(
         Printer::Summary(ref mut p) => {
             let mut sink = p.sink_with_path(&matcher, path);
             searcher.search_reader(&matcher, &mut rdr, &mut sink)?;
-            Ok(SearchResult {
-                has_match: sink.has_match(),
-                stats: sink.stats().cloned(),
-            })
+            Ok(SearchResult::from_summary(searcher, &sink))
         }
         Printer::JSON(ref mut p) => {
             let mut sink = p.sink_with_path(&matcher, path);

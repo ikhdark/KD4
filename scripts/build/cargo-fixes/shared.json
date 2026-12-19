@@ -1,0 +1,278 @@
+[
+  {
+    "path": "crates/cargo-platform/src/cfg.rs",
+    "sha256": "f0fa5f12226c9358e4838d228f647a1efce72a84c3ae2d4310ce204ddcc21e95",
+    "edits": [
+      {
+        "old": "    fn expr(&mut self) -> Result<CfgExpr, ParseError> {\n        match self.peek() {",
+        "new": "    fn expr(&mut self) -> Result<CfgExpr, ParseError> {\n        // all, any and not are also legal configuration option names.\n        let head = self.peek();\n        let has_arguments = || matches!(self.t.clone().nth(1), Some(Ok(Token::LeftParen)));\n        match head {"
+      },
+      {
+        "old": "            | Some(Ok(Token::Ident(false, op @ \"any\"))) => {",
+        "new": "            | Some(Ok(Token::Ident(false, op @ \"any\"))) if has_arguments() => {"
+      },
+      {
+        "old": "            Some(Ok(Token::Ident(false, \"not\"))) => {",
+        "new": "            Some(Ok(Token::Ident(false, \"not\"))) if has_arguments() => {"
+      },
+      {
+        "old": "                let e = self.expr()?;\n                self.eat(&Token::RightParen)?;\n                Ok(CfgExpr::Not(Box::new(e)))",
+        "new": "                let e = self.expr()?;\n                self.r#try(&Token::Comma);\n                self.eat(&Token::RightParen)?;\n                Ok(CfgExpr::Not(Box::new(e)))"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util-schemas/src/core/package_id_spec.rs",
+    "sha256": "86aac55339ee2c8f512aa73ccbf6e2ea9a13ec9ea143416e271b5d1d0b344d34",
+    "edits": [
+      {
+        "old": "                        if f.is_alphabetic() {",
+        "new": "                        if f.is_alphabetic() || f == '_' || f == '%' {"
+      },
+      {
+        "old": "        PackageName::new(&name)?;\n        Ok(PackageIdSpec {\n            name,\n            version,\n            url: Some(url),",
+        "new": "        // URL path segments and fragments are percent encoded, even when\n        // the original package ID contained a literal Unicode name. Decode\n        // only the name, never the source URL, version or query. Form\n        // delimiters are invalid in names; keep them for validation.\n        let name = if name.contains('%') && !name.contains(['&', '=', '+']) {\n            url::form_urlencoded::parse(name.as_bytes())\n                .next()\n                .expect(\"nonempty component without separators\")\n                .0\n                .into_owned()\n        } else {\n            name\n        };\n        PackageName::new(&name)?;\n        Ok(PackageIdSpec {\n            name,\n            version,\n            url: Some(url),"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util-schemas/src/core/partial_version.rs",
+    "sha256": "fe796cd12bac41396ca66dd6c093fe0ccd281f186764912057f81d1b112127a0",
+    "edits": [
+      {
+        "old": "    fn from_str(value: &str) -> Result<Self, Self::Err> {\n        match semver::Version::parse(value) {\n            Ok(ver) => Ok(ver.into()),",
+        "new": "    fn from_str(value: &str) -> Result<Self, Self::Err> {\n        // VersionReq accepts surrounding spaces but discards build metadata.\n        // Parse complete versions first with the same whitespace handling.\n        let value = value.trim_matches(' ');\n        match semver::Version::parse(value) {\n            Ok(ver) => Ok(ver.into()),"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/process_builder.rs",
+    "sha256": "6793dd4834f3a8de28c03f3e95f4aa6c33a28ab5d6b54fc25ff13f098e95ff3d",
+    "edits": [
+      {
+        "old": "    env: BTreeMap<String, Option<OsString>>,",
+        "new": "    env: BTreeMap<String, Option<OsString>>,\n    // Most Cargo-generated keys are ASCII uppercase. Keep the other spellings\n    // separately so setting every generated key needn't scan all previous keys.\n    #[cfg(windows)]\n    env_aliases: Vec<String>,"
+      },
+      {
+        "old": "            env: BTreeMap::new(),",
+        "new": "            env: BTreeMap::new(),\n            #[cfg(windows)]\n            env_aliases: Vec::new(),"
+      },
+      {
+        "old": "    /// (chainable) Sets an environment variable for the process.",
+        "new": "    /// Compare environment names with the same semantics as the child command.\n    pub fn env_key_eq(a: &str, b: &str) -> bool {\n        if !cfg!(windows) {\n            return a == b;\n        }\n        if a.is_ascii() && b.is_ascii() {\n            return a.eq_ignore_ascii_case(b);\n        }\n        if a == b {\n            return true;\n        }\n        if a.encode_utf16().count() != b.encode_utf16().count() {\n            return false;\n        }\n        // Unicode uppercasing can merge distinct keys (e.g. expanding a\n        // character to two letters). Defer to std's native key comparison.\n        let mut cmd = Command::new(\"\");\n        cmd.env_remove(a).env_remove(b);\n        cmd.get_envs().count() == 1\n    }\n\n    fn env_key<'a>(&'a self, key: &'a str) -> &'a str {\n        #[cfg(windows)]\n        {\n            if !key.is_ascii() {\n                return self.env.keys()\n                    .find(|name| Self::env_key_eq(name, key))\n                    .map_or(key, String::as_str);\n            }\n            if key.bytes().any(|b| b.is_ascii_lowercase()) {\n                if let Some((name, _)) = self.env.get_key_value(&key.to_ascii_uppercase()) {\n                    return name;\n                }\n            }\n            if let Some(name) = self.env_aliases.iter().find(|name| Self::env_key_eq(name, key)) {\n                return name;\n            }\n        }\n        key\n    }\n\n    fn set_env(&mut self, key: &str, value: Option<OsString>) {\n        let name = self.env_key(key).to_owned();\n        #[cfg(windows)]\n        if (!name.is_ascii() || name.bytes().any(|b| b.is_ascii_lowercase()))\n            && !self.env.contains_key(&name)\n        {\n            self.env_aliases.push(name.clone());\n        }\n        self.env.insert(name, value);\n    }\n\n    /// Whether the command explicitly sets or removes this environment variable.\n    pub fn has_env(&self, key: &str) -> bool {\n        self.env.contains_key(self.env_key(key))\n    }\n\n    /// (chainable) Sets an environment variable for the process."
+      },
+      {
+        "old": "        self.env\n            .insert(key.to_string(), Some(val.as_ref().to_os_string()));",
+        "new": "        self.set_env(key, Some(val.as_ref().to_os_string()));"
+      },
+      {
+        "old": "        self.env.insert(key.to_string(), None);",
+        "new": "        self.set_env(key, None);"
+      },
+      {
+        "old": "            .get(var)",
+        "new": "            .get(self.env_key(var))"
+      },
+      {
+        "old": "        // Just execute the process as normal.\n        process_builder.exec()",
+        "new": "        // The handler is process-wide, but only this child should receive\n        // Ctrl-C on our behalf. Restore normal handling on every exit path.\n        struct HandlerGuard;\n        impl Drop for HandlerGuard {\n            fn drop(&mut self) {\n                if unsafe { SetConsoleCtrlHandler(Some(ctrlc_handler), FALSE) } == FALSE {\n                    tracing::warn!(\"failed to remove Ctrl-C handler: {}\", io::Error::last_os_error());\n                }\n            }\n        }\n        let _guard = HandlerGuard;\n        process_builder.exec()"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/read2.rs",
+    "sha256": "568409ef9a454d00938867d518df89b3285d6e6a6190d43c18c6f5e621234346",
+    "edits": [
+      {
+        "old": "                Ok(0) => self.done = true,",
+        "new": "                // ReadFile succeeds with zero bytes for a zero-length pipe\n                // write. Only a broken pipe or handle EOF ends the stream.\n                Ok(0) => {}"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "edits": [
+      {
+        "old": "        if cmd.get_envs().contains_key(key) {",
+        "new": "        if cmd.has_env(key) {"
+      }
+    ]
+  },
+  {
+    "path": "src/util/errors.rs",
+    "sha256": "5f695e8187640175a0c24f0cfeb2d704c4824cd66630f6eae290179f2e5335d9",
+    "edits": [
+      {
+        "old": "            .into_iter()\n            .filter_map(|(k, v)| Some(format!(\"{}: {}\", k?.as_str(), v.to_str().ok()?)))",
+        "new": "            .iter()\n            .filter_map(|(k, v)| Some(format!(\"{}: {}\", k.as_str(), v.to_str().ok()?)))"
+      }
+    ]
+  },
+  {
+    "path": "src/util/graph.rs",
+    "sha256": "238123cc4c8300921008db5bcec1bbdf0946a023e0acafe9997e6917b5fada51",
+    "edits": [
+      {
+        "old": "        for child in self.nodes[node].keys() {",
+        "new": "        for (child, _) in self.edges(node) {"
+      },
+      {
+        "old": "        while let Some(iter) = stack.pop().and_then(|p| self.nodes.get(p)) {\n            for p in iter.keys() {",
+        "new": "        while let Some(node) = stack.pop() {\n            for (p, _) in self.edges(node) {"
+      },
+      {
+        "old": "            if out_edges {\n                break;",
+        "new": "            if out_edges {\n                // A cycle back to the starting node is not part of the\n                // shortest path to a leaf. Preserve the no-leaf fallback.\n                back_link.remove(pkg);\n                break;"
+      },
+      {
+        "old": "                assert!(std::ptr::eq(\n                    self.edge(n1, n2).or(self.edge(n2, n1)).unwrap(),\n                    *e12\n                ));",
+        "new": "                assert!(fn_edge(self, *n2).any(|(child, edge)| {\n                    child == *n1 && std::ptr::eq(edge, *e12)\n                }));"
+      }
+    ]
+  },
+  {
+    "path": "src/util/restricted_names.rs",
+    "sha256": "680d58a5daeef3ac3312433800779c64f8b84eb74604b4b10642b083e9352da1",
+    "edits": [
+      {
+        "old": "pub fn is_windows_reserved(name: &str) -> bool {\n    [",
+        "new": "pub fn is_windows_reserved(name: &str) -> bool {\n    let stem = name.split('.').next().unwrap().trim_end_matches(' ');\n    ["
+      },
+      {
+        "old": "        \"com9\", \"lpt1\", \"lpt2\", \"lpt3\", \"lpt4\", \"lpt5\", \"lpt6\", \"lpt7\", \"lpt8\", \"lpt9\",\n    ]\n    .contains(&name.to_ascii_lowercase().as_str())",
+        "new": "        \"com9\", \"lpt1\", \"lpt2\", \"lpt3\", \"lpt4\", \"lpt5\", \"lpt6\", \"lpt7\", \"lpt8\", \"lpt9\",\n        \"com¹\", \"com²\", \"com³\", \"lpt¹\", \"lpt²\", \"lpt³\",\n    ]\n    .contains(&stem.to_ascii_lowercase().as_str())"
+      },
+      {
+        "old": "        .any(|component| {\n            let stem = component.split('.').next().unwrap();\n            is_windows_reserved(stem)\n        })",
+        "new": "        .any(is_windows_reserved)"
+      }
+    ]
+  },
+  {
+    "path": "src/util/semver_eval_ext.rs",
+    "sha256": "49d93e6907b452ac732f559aeb4a96a7eca720c3a33240be7e23d47686bcd0c5",
+    "edits": [
+      {
+        "old": "    let mut upper = Comparator {\n        op: Op::Less,\n        pre: Prerelease::new(\"0\").unwrap(),\n        ..cmp.clone()\n    };\n\n    match (upper.minor.is_some(), upper.patch.is_some()) {\n        (true, true) => {\n            upper.patch = Some(upper.patch.unwrap() + 1);\n        }\n        (true, false) => {\n            // Partial Exact VersionReq eg. =0.24\n            upper.minor = Some(upper.minor.unwrap() + 1);\n            upper.patch = Some(0);\n        }\n        (false, false) => {\n            // Partial Exact VersionReq eg. =0\n            upper.major += 1;\n            upper.minor = Some(0);\n            upper.patch = Some(0);\n        }\n        _ => {}\n    }\n\n    matches_less(&upper, ver)",
+        "new": "    // Above the lower bound, being below the next component's -0\n    // prerelease is equivalent to sharing this prefix. Computing the\n    // successor would overflow for valid u64::MAX version components.\n    ver.major == cmp.major\n        && cmp.minor.is_none_or(|minor| ver.minor == minor)\n        && cmp.patch.is_none_or(|patch| ver.patch == patch)"
+      },
+      {
+        "old": "    let mut upper = Comparator {\n        op: Op::Less,\n        pre: Prerelease::new(\"0\").unwrap(),\n        ..cmp.clone()\n    };\n\n    match (upper.minor.is_some(), upper.patch.is_some()) {\n        (true, _) => {\n            upper.minor = Some(upper.minor.unwrap() + 1);\n            upper.patch = Some(0);\n        }\n        (false, false) => {\n            upper.major += 1;\n            upper.minor = Some(0);\n            upper.patch = Some(0);\n        }\n        _ => {}\n    }\n\n    matches_less(&upper, ver)",
+        "new": "    ver.major == cmp.major && cmp.minor.is_none_or(|minor| ver.minor == minor)"
+      },
+      {
+        "old": "    let mut upper = Comparator {\n        op: Op::Less,\n        pre: Prerelease::new(\"0\").unwrap(),\n        ..cmp.clone()\n    };\n\n    match (\n        upper.major > 0,\n        upper.minor.is_some(),\n        upper.patch.is_some(),\n    ) {\n        (true, _, _) | (_, false, false) => {\n            upper.major += 1;\n            upper.minor = Some(0);\n            upper.patch = Some(0);\n        }\n        (_, true, false) => {\n            upper.minor = Some(upper.minor.unwrap() + 1);\n            upper.patch = Some(0);\n        }\n        (_, true, _) if upper.minor.unwrap() > 0 => {\n            upper.minor = Some(upper.minor.unwrap() + 1);\n            upper.patch = Some(0);\n        }\n        (_, true, _) if upper.minor.unwrap() == 0 => {\n            if upper.patch.is_none() {\n                upper.patch = Some(1);\n            } else {\n                upper.patch = Some(upper.patch.unwrap() + 1);\n            }\n        }\n        _ => {}\n    }\n\n    matches_less(&upper, ver)",
+        "new": "    // Caret fixes the prefix through the first nonzero component.\n    ver.major == cmp.major\n        && (cmp.major != 0\n            || cmp.minor.is_none_or(|minor| {\n                ver.minor == minor && (minor != 0 || cmp.patch.is_none_or(|patch| ver.patch == patch))\n            }))"
+      }
+    ]
+  },
+  {
+    "path": "crates/crates-io/lib.rs",
+    "sha256": "a6c772f054f0d176bb5927b640c3ae4bf667da894c5b6a98bb1549da2de97696",
+    "edits": [
+      {
+        "old": "        let mut body = Vec::new();\n        Cursor::new(header).chain(tarball).read_to_end(&mut body)?;",
+        "new": "        let expected_len = header.len() as u64 + tarball_len;\n        let mut body = Vec::new();\n        // The open file can change after the seek. Read at most one extra\n        // byte to detect growth and never send a mismatched length prefix.\n        Cursor::new(header)\n            .chain(tarball.take(tarball_len + 1))\n            .read_to_end(&mut body)?;\n        if body.len() as u64 != expected_len {\n            return Err(std::io::Error::other(\"archive length changed during upload preparation\").into());\n        }"
+      },
+      {
+        "old": "        \"token contains invalid characters.\\nOnly printable ISO-8859-1 characters \\\n             are allowed as it is sent in a HTTPS header.\"",
+        "new": "        \"token contains invalid characters.\\nOnly printable ASCII characters and tabs \\\n             are allowed in the HTTP header.\""
+      }
+    ]
+  },
+  {
+    "path": "crates/build-rs/src/ident.rs",
+    "sha256": "cdd274dc7d6df272b476535187c66252ef6023f2ad0edfaa6db953632862d391",
+    "edits": [
+      {
+        "old": "pub(crate) fn is_ascii_ident(s: &str) -> bool {\n    let mut cs = s.chars();\n    cs.next()\n        .is_some_and(|ch| ch.is_ascii_alphabetic() || matches!(ch, '_'))\n        && cs.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_'))\n}\n\npub(crate) fn is_crate_name(s: &str) -> bool {\n    let mut cs = s.chars();\n    cs.next()\n        .is_some_and(|ch| is_xid_start(ch) || matches!(ch, '-' | '_'))\n        && cs.all(|ch| is_xid_continue(ch) || matches!(ch, '-'))\n}",
+        "new": "// Cargo maps links and metadata keys to DEP_<LINKS>_<KEY> environment\n// variables. They need not be Rust identifiers (e.g. \"include-dir\").\npub(crate) fn is_metadata_component(s: &str) -> bool {\n    !s.is_empty() && !s.contains(['=', '\\0', '\\n', '\\r']) && !s.ends_with(char::is_whitespace)\n}"
+      }
+    ]
+  },
+  {
+    "path": "crates/build-rs/src/input.rs",
+    "sha256": "1d847964a762729aac2d219a2b5efc873b945b66985ba7b5f261984fd5beebbf",
+    "edits": [
+      {
+        "old": "use crate::ident::{is_ascii_ident, is_crate_name, is_feature_name};",
+        "new": "use crate::ident::{is_feature_name, is_ident, is_metadata_component};"
+      },
+      {
+        "old": "    if !is_ascii_ident(cfg) {",
+        "new": "    if !is_ident(cfg) {"
+      },
+      {
+        "old": "    if !is_crate_name(name) {",
+        "new": "    if !is_metadata_component(name) {"
+      },
+      {
+        "old": "    if !is_ascii_ident(key) {",
+        "new": "    if !is_metadata_component(key) {"
+      }
+    ]
+  },
+  {
+    "path": "crates/build-rs/src/output.rs",
+    "sha256": "2f6ad972a6638830ce5bb87db07044ba26932698351b836704591cffa8b2c131",
+    "edits": [
+      {
+        "old": "use crate::ident::{is_ascii_ident, is_ident};",
+        "new": "use crate::ident::{is_ident, is_metadata_component};"
+      },
+      {
+        "old": "    if !is_ascii_ident(key) {",
+        "new": "    if !is_metadata_component(key) {"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util-schemas/src/restricted_names.rs",
+    "sha256": "6d3869b64e61f4de029e5ac69f4257c34b3dc6010e4cf39554880b13d15b1950",
+    "edits": [
+      {
+        "old": "pub(crate) fn validate_profile_name(name: &str) -> Result<()> {",
+        "new": "pub(crate) fn validate_profile_name(name: &str) -> Result<()> {\n    if name.is_empty() {\n        return Err(ErrorKind::Empty(\"profile name\").into());\n    }"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util-schemas/src/manifest/mod.rs",
+    "sha256": "5fe745e9ce35ef5d22eb959b761527a6d68b43ff7b309195b5b40d64d11974a3",
+    "edits": [
+      {
+        "old": "        if let Ok(w) = TomlInheritedDependency::deserialize(serde_value::ValueDeserializer::<\n            D::Error,\n        >::new(value.clone()))\n        {",
+        "new": "        // A malformed workspace marker must not silently select a local\n        // dependency declaration instead of the inherited one.\n        if matches!(&value, serde_value::Value::Map(fields)\n            if fields.contains_key(&serde_value::Value::String(\"workspace\".into())))\n        {\n            let w = TomlInheritedDependency::deserialize(\n                serde_value::ValueDeserializer::<D::Error>::new(value),\n            )?;"
+      },
+      {
+        "old": "            .i64(|value| Ok(TomlOptLevel(value.to_string())))",
+        "new": "            .i64(|value| match value {\n                0..=3 => Ok(TomlOptLevel(value.to_string())),\n                _ => Err(serde_untagged::de::Error::custom(format!(\n                    \"must be `0`, `1`, `2`, `3`, `s` or `z`, but found the integer: {value}\"\n                ))),\n            })"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/package_id.rs",
+    "sha256": "fcbd81b400a340ec47438a486391f42abf58b798cd795f22c6e752e1f01c8c3c",
+    "edits": [
+      {
+        "old": "            self.inner.source_id.as_url()",
+        "new": "            self.inner.source_id.as_serialized_url()"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/source_id.rs",
+    "sha256": "7e09015351dea6644a9c075060aa8e5b0050649d86f509564e6bd87b2cb2be46",
+    "edits": [
+      {
+        "old": "    /// Like [`Self::as_url`] but with URL parameters encoded.",
+        "new": "    // Serde reads Git refs via query_pairs(). Preserve the spelling of\n    // ordinary refs, but escape delimiters that would change their identity.\n    // Explicit legacy lockfile formatting still uses as_url().\n    pub(crate) fn as_serialized_url(&self) -> SourceIdAsUrl<'_> {\n        match self.git_reference() {\n            Some(GitReference::Branch(s) | GitReference::Tag(s) | GitReference::Rev(s))\n                if s.contains(['+', '&', '#', '%', ' ', '\\r', '\\n', '\\t']) =>\n            {\n                self.as_encoded_url()\n            }\n            _ => self.as_url(),\n        }\n    }\n\n    /// Like [`Self::as_url`] but with URL parameters encoded."
+      },
+      {
+        "old": "            s.collect_str(&self.as_url())",
+        "new": "            s.collect_str(&self.as_serialized_url())"
+      }
+    ]
+  }
+]

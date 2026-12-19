@@ -102,7 +102,14 @@ fn constrain_thread_contract(name: &str, object: &mut Map<String, Value>) {
                 "properties": {"status": {"not": {"const": "available"}}}
             }));
             object.insert("then".into(), json!({
-                "properties": {"dataBase64": {"type": "null"}}
+                "properties": {
+                    "dataBase64": {"type": "null"}, "nextCursor": {"type": "null"},
+                    "captureComplete": {"type": "null"}
+                }
+            }));
+            object.insert("else".into(), json!({
+                "required": ["dataBase64", "captureComplete"],
+                "properties": {"dataBase64": {"type": "string"}, "captureComplete": {"type": "boolean"}}
             }));
         }
         "Turn" => {
@@ -184,6 +191,29 @@ fn constrain_path_contract(name: &str, object: &mut Map<String, Value>) {
             }));
             return;
         }
+        "FsCopyParams" | "FsCreateDirectoryParams" | "FsGetMetadataParams"
+        | "FsReadDirectoryParams" | "FsReadFileParams" | "FsReadFileRangeParams"
+        | "FsRemoveParams" | "FsWatchParams" | "FsWriteFileParams" => {
+            for field in ["sourcePath", "destinationPath", "path"] {
+                wrap_property(object, field, json!({"anyOf": [
+                    {"pattern": ABSOLUTE}, {"pattern": "^[Ff][Ii][Ll][Ee]:"}
+                ]}));
+            }
+            return;
+        }
+        "PluginInstallParams" | "PluginReadParams" | "PluginShareSaveParams"
+        | "SkillsConfigWriteParams" | "ProcessSpawnParams" => {
+            for field in ["marketplacePath", "pluginPath", "path", "cwd"] {
+                wrap_property(object, field, json!({"pattern": ABSOLUTE}));
+            }
+            return;
+        }
+        "PluginInstalledParams" | "PluginListParams" | "SkillsExtraRootsSetParams" => {
+            for field in ["cwds", "extraRoots"] {
+                wrap_property(object, field, json!({"items": {"pattern": ABSOLUTE}}));
+            }
+            return;
+        }
         "SelectedCapabilityRoot" => &["path"],
         "InitializeResponse" => &["codexHome"],
         "ServerPackageLayout" => &["packageDir", "binDir", "resourcesDir", "pathDir"],
@@ -239,6 +269,102 @@ fn reject_mismatched_output_tags(object: &mut Map<String, Value>) {
             variant.insert("if".into(), check);
             variant.insert("else".into(), Value::Bool(false));
         }
+    }
+}
+
+// Constraints on submitted values must not narrow provider output or history.
+fn constrain_submission(name: &str, object: &mut Map<String, Value>) {
+    use serde_json::json;
+    if matches!(name, "ThreadStartParams" | "ThreadSettingsUpdateParams" | "TurnStartParams") {
+        object["properties"]["disabledPluginIds"] = json!({"type": ["null", "array"], "maxItems": 0});
+    }
+    if matches!(name, "TurnStartParams" | "ThreadSettingsUpdateParams") {
+        object["properties"]["collaborationMode"] = json!({
+            "type": ["null", "object"], "required": ["mode", "settings"],
+            "properties": {
+                "mode": {"const": "default"},
+                "settings": {"type": "object", "properties": {
+                    "model": {"type": ["string","null"]},
+                    "reasoning_effort": object["properties"]["effort"].clone()
+                }}
+            }
+        });
+    }
+    if name == "ThreadMetadataUpdateParams" {
+        object["properties"]["daybreakEnabled"] = json!({"type":"null"});
+    }
+    if name == "McpResourceReadParams" {
+        for key in ["originCallId", "target", "connectorId"] {
+            object["properties"][key] = json!({"type":"null"});
+        }
+    }
+    if matches!(name, "TurnStartParams" | "TurnSteerParams" | "ThreadQueueAddParams"
+        | "ThreadQueueUpdateParams" | "ThreadQueueReplaceParams")
+    {
+        wrap_property(object, "input", json!({"items": {
+            "if": {"properties": {"type": {"const": "image"}}},
+            "then": {"properties": {"url": {"pattern": "^[Dd][Aa][Tt][Aa]:"}}}
+        }}));
+    }
+    match name {
+        "TurnStartParams" | "TurnSteerParams" => {
+            wrap_property(object, "additionalContext", json!({
+                "maxProperties": 64, "propertyNames": {"maxLength": 256}
+            }));
+            object["properties"]["toolOutput"] = json!({"type": "null"});
+        }
+        "ThreadStartParams" | "ThreadForkParams" => {
+            object["properties"]["ephemeral"] = json!({"enum": [false, null]});
+        }
+        "ThreadResumeParams" => wrap_property(object, "history", json!({
+            "items": {"not": {"properties": {"type": {"const": "other"}}}}
+        })),
+        "ThreadInjectItemsParams" => {
+            let images = json!({"items": {
+                "if": {"properties": {"type": {"const": "input_image"}}},
+                "then": {"properties": {"image_url": {"pattern": "^[Dd][Aa][Tt][Aa]:"}}}
+            }});
+            wrap_property(object, "items", json!({"items": {
+                "allOf": [
+                    {"if": {"properties": {"type": {"const": "message"}}},
+                     "then": {"properties": {"content": &images}}},
+                    {"if": {"properties": {"type": {"enum": ["function_call_output", "custom_tool_call_output"]}}},
+                     "then": {"properties": {"output": &images}}}
+                ],
+                "not": {"properties": {"type": {"enum": ["other", "compaction_trigger"]}}},
+                "if": {"properties": {"type": {"enum": ["message", "additional_tools"]}}},
+                "then": {"properties": {"role": {"not": {"pattern":
+                    "^(?:[Ss][Yy][Ss][Tt][Ee][Mm]|[Dd][Ee][Vv][Ee][Ll][Oo][Pp][Ee][Rr])$"}}}}
+            }}));
+        }
+        "ClientOutputObservation" => {
+            for field in ["observationId", "clientClockId", "threadId", "turnId",
+                "outputId", "revision", "displayedThreadId", "uiId"]
+            {
+                wrap_property(object, field, json!({"pattern": r"\S", "maxLength": 256}));
+            }
+            object.insert("if".into(), json!({"required": ["paintedAtNs"],
+                "properties": {"paintedAtNs": {"type": "integer"}}}));
+            object.insert("then".into(), json!({"required": ["displayedThreadId"],
+                "properties": {"displayedThreadId": {"type": "string"}}}));
+        }
+        "CommandExecParams" => wrap_property(object, "processId", json!({"maxLength": 8192})),
+        "ThreadSettingsUpdateParams" => {
+            wrap_property(object, "updateId", json!({"pattern": r"\S", "maxLength": 128}));
+            let mut settings = vec![json!({"required": ["serviceTier"]})];
+            for key in ["cwd", "approvalPolicy", "permissions", "model", "effort", "summary", "personality"] {
+                settings.push(json!({"required": [key], "properties": {(key): {"not":{"type":"null"}}}}));
+            }
+            settings.push(json!({"required":["collaborationMode"],"properties":{"collaborationMode":{
+                "type":"object","properties":{"settings":{"anyOf":[
+                    {"required":["model"],"properties":{"model":{"type":"string"}}},
+                    {"required":["reasoning_effort"],"properties":{"reasoning_effort":{"type":"string"}}}
+                ]}}
+            }}}));
+            object.insert("if".into(), json!({"required":["updateId"],"properties":{"updateId":{"type":"string"}}}));
+            object.insert("then".into(), json!({"anyOf": settings}));
+        }
+        _ => {}
     }
 }
 
@@ -313,6 +439,7 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
     };
     constrain_thread_contract(name, object);
     constrain_path_contract(name, object);
+    constrain_submission(name, object);
     constrain_embedded_schema(name, object);
     constrain_mcp_contract(name, object);
     use serde_json::json;

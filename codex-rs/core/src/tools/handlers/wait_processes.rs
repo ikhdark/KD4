@@ -345,12 +345,20 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     })
                 })
                 .collect();
-            Ok(boxed_tool_output(JsonToolOutput::new(json!({
+            let result = JsonToolOutput::new(json!({
                 "mode": args.mode,
                 "status": status,
                 "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "outcomes": outcomes,
-            }))))
+            }));
+            // A completed group (including an any winner) is an observation,
+            // not command collection. Keep elapsed time out of repeat identity.
+            let result = if status == "completed" {
+                result.with_sampling_request_signal(json!({"settled_process_wait": outcomes}))
+            } else {
+                result
+            };
+            Ok(boxed_tool_output(result))
         })
     }
 }

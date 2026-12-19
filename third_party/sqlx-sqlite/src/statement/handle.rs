@@ -25,7 +25,7 @@ use std::str::from_utf8;
 use std::sync::Arc;
 
 #[derive(Debug)]
-pub(crate) struct StatementHandle(NonNull<sqlite3_stmt>);
+pub(crate) struct StatementHandle(NonNull<sqlite3_stmt>, c_int);
 
 // access to SQLite3 statement handles are safe to send and share between threads
 // as long as the `sqlite3_step` call is serialized.
@@ -56,7 +56,7 @@ macro_rules! check_col_idx {
 #[allow(dead_code)]
 impl StatementHandle {
     pub(super) fn new(ptr: NonNull<sqlite3_stmt>) -> Self {
-        Self(ptr)
+        Self(ptr, 0)
     }
 
     #[inline]
@@ -64,6 +64,19 @@ impl StatementHandle {
         // O(c) access to the connection handle for this statement handle
         // https://sqlite.org/c3ref/db_handle.html
         sqlite3_db_handle(self.0.as_ptr())
+    }
+
+    pub(crate) fn was_reprepared(&mut self) -> bool {
+        // SAFETY: the worker exclusively owns this live statement. Observe the
+        // cumulative count without resetting the driver's diagnostics.
+        let count = unsafe {
+            libsqlite3_sys::sqlite3_stmt_status(
+                self.0.as_ptr(),
+                libsqlite3_sys::SQLITE_STMTSTATUS_REPREPARE,
+                0,
+            )
+        };
+        std::mem::replace(&mut self.1, count) != count
     }
 
     pub(crate) fn read_only(&self) -> bool {

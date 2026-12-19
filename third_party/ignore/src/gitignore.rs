@@ -378,7 +378,10 @@ pub trait IgnoreFileReader: Send + Sync + std::fmt::Debug {
     fn check(&self) -> io::Result<()>;
 }
 
-fn check_reader(path: &Path, reader: Option<&dyn IgnoreFileReader>) -> Result<(), Error> {
+pub(crate) fn check_reader(
+    path: &Path,
+    reader: Option<&dyn IgnoreFileReader>,
+) -> Result<(), Error> {
     if let Some(reader) = reader {
         reader.check().map_err(|err| Error::ignore_reader_failure(err).with_path(path))?;
     }

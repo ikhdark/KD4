@@ -104,6 +104,11 @@ impl Session {
         let receipt = self.receipt_db()?.input_receipt(self.thread_id, "start", "", client_id)
             .await.map_err(std::io::Error::other)?;
         if let Some(receipt) = receipt {
+            if receipt.fingerprint.is_empty() {
+                return Err(CodexErr::InvalidRequest(
+                    "clientUserMessageId was previously admitted but its request fingerprint could not be recovered; inspect the existing turn before submitting new work".into(),
+                ));
+            }
             if receipt.fingerprint != fingerprint {
                 return Err(CodexErr::InvalidRequest("clientUserMessageId was already used with different turn/start contents".into()));
             }
@@ -238,6 +243,21 @@ impl Session {
         completed: &mut Vec<(InputReceipt, String)>,
     ) -> std::io::Result<Vec<(String, Vec<TurnInput>)>> {
         let db = self.receipt_db()?;
+        // The state DB may have been replaced after corruption. Match the
+        // original start identity, not a steer, copied fork or arbitrary client ID.
+        // The rollout proves admission, not the full submission fingerprint.
+        let mut starts = Vec::new();
+        for item in history {
+            let RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) = item else { continue };
+            let TurnItem::UserMessage(user) = &event.item else { continue };
+            let Some(client_id) = &user.client_id else { continue };
+            if event.thread_id != self.thread_id { continue }
+            let suffix = fingerprint(&(self.thread_id.to_string(), "start", "", client_id))?;
+            if user.id == ResponseItemId::with_suffix(crate::event_mapping::USER_INPUT_ITEM_ID_BASE, &suffix).to_string() {
+                starts.push((client_id.as_str(), event.turn_id.as_str()));
+            }
+        }
+        db.fence_recovered_starts(self.thread_id, &starts).await.map_err(std::io::Error::other)?;
         let recorded = history.iter().filter_map(|item| match item {
             RolloutItem::ResponseItem(item) => item.id().map(ToString::to_string), _ => None,
         }).collect::<HashSet<_>>();
@@ -253,6 +273,38 @@ impl Session {
         for receipt in db.pending_input_receipts(self.thread_id).await.map_err(std::io::Error::other)? {
             let payload = receipt.payload.as_deref().map(serde_json::from_str::<ReceiptInput>)
                 .transpose().map_err(std::io::Error::other)?;
+            // A crash between recording model input and completing its UI
+            // item must not consume the only remaining copy of text spans.
+            // Recovered steering can belong to a later turn than admission.
+            if let Some(input) = payload.as_ref() {
+                let id = ResponseItemId::with_suffix(
+                    crate::event_mapping::USER_INPUT_ITEM_ID_BASE, &input.item_id_suffix,
+                ).to_string();
+                if recorded.contains(&id)
+                    && let Some(owner) = history.iter().find_map(|entry| match entry {
+                        RolloutItem::ResponseItem(item @ ResponseItem::Message { role, .. })
+                            if role == "user" && item.id().is_some_and(|value| value.to_string() == id) =>
+                                Some(item.turn_id().unwrap_or(&receipt.turn_id)),
+                        _ => None,
+                    })
+                    && !history.iter().any(|entry| matches!(entry,
+                        RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                            if event.turn_id == owner && matches!(&event.item, TurnItem::UserMessage(user) if user.id == id)
+                    ))
+                {
+                    let mut user = UserMessageItem::new(&input.input);
+                    user.id = id;
+                    user.client_id = Some(receipt.client_id.clone());
+                    self.persist_rollout_items_ordered(&[RolloutItem::EventMsg(
+                        EventMsg::ItemCompleted(ItemCompletedEvent {
+                            thread_id: self.thread_id,
+                            turn_id: owner.to_owned(),
+                            item: TurnItem::UserMessage(user),
+                            completed_at_ms: now_unix_timestamp_ms(),
+                        }),
+                    )]).await?;
+                }
+            }
             if receipt.kind == "start" {
                 if let Some(payload) = payload.as_ref() {
                     let id = ResponseItemId::with_suffix(crate::event_mapping::USER_INPUT_ITEM_ID_BASE, &payload.item_id_suffix);

@@ -192,7 +192,7 @@ function installFileReads({
           // Wait outside the native scheduler so a waiting branch never
           // occupies a call slot needed by the reads that can unblock it.
           const scriptPage = full && readFileFullSnapshot && await reserveScriptPage();
-          let initial;
+          let initial, unchanged = false;
           try {
             initial = await schedule(() => read({
               path, revision, ...(scriptPage ? { full_snapshot: true } : {}),
@@ -201,9 +201,15 @@ function installFileReads({
               ...(selectors ? { selectors } : {}),
               ...(prior === undefined ? {} : { if_source_hash: prior }),
             }), branch);
+            unchanged = prior !== undefined && initial?.unchanged === true &&
+              initial.source_sha256 === prior && initial.file_complete === false &&
+              initial.retained_bytes === 0 && !initial.artifact_id &&
+              Array.isArray(initial.results) && initial.results.length === 0;
           } finally {
             if (scriptPage) {
-              const size = initial?.canonical_bytes;
+              // A matching refresh reports the source size but delivers no
+              // content. Keep the full page available for changed siblings.
+              const size = unchanged ? 0 : initial?.canonical_bytes;
               if (Number.isSafeInteger(size) && size >= 0 && size < scriptPageBytes)
                 firstPageCredits += scriptPageBytes - size;
               --firstPagesPending;
@@ -243,10 +249,7 @@ function installFileReads({
           if (prior !== undefined && initial.unchanged === true) {
             // This is a freshness observation, not newly acquired content.
             // Only the caller can establish prior coverage for the same scope.
-            if (initial.source_sha256 !== prior || initial.file_complete !== false ||
-                initial.retained_bytes !== 0 || initial.artifact_id ||
-                !Array.isArray(initial.results) || initial.results.length !== 0)
-              fail("invalid unchanged read receipt", evidence);
+            if (!unchanged) fail("invalid unchanged read receipt", evidence);
             if (line_ranges !== undefined && (totalLines === undefined ||
                 selectors.some(({ start }) => start > totalLines)))
               fail("incomplete file selection: no native coverage for a requested line window", evidence);

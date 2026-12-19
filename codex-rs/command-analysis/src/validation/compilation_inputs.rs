@@ -118,7 +118,7 @@ pub fn compilation_cargo_cwd(command: &[String], cwd: &std::path::Path) -> Optio
     {
         return None;
     }
-    if binary == "cargo" { return Some(cwd.to_path_buf()); }
+    if matches!(binary.as_str(), "cargo" | "cargo-real") { return Some(cwd.to_path_buf()); }
     let runners = repository_runners(cwd);
     let owner = runners.iter().find(|runner| runner.admission_runner.as_deref() == Some("rust_build_status")
         && runner.matches(program, args))?;
@@ -143,7 +143,7 @@ pub fn compilation_source_selection(selection: &str) -> String {
         return selection.to_owned();
     };
     for command in &mut commands {
-        if command.first().is_some_and(|program| program == "cargo")
+        if command.first().is_some_and(|program| matches!(program.as_str(), "cargo" | "cargo-real"))
             && let Some(canonical) = canonical_cargo_source_selection(command)
         {
             *command = canonical;
@@ -163,23 +163,29 @@ fn canonical_cargo_source_selection(command: &[String]) -> Option<Vec<String>> {
         if arg == "--" {
             break;
         }
-        let (flag, inline) = if let Some(value) = arg.strip_prefix("-F").filter(|v| !v.is_empty()) {
-            ("--features", Some(value.strip_prefix('=').unwrap_or(value)))
-        } else if let Some(value) = arg.strip_prefix("-p").filter(|v| !v.is_empty()) {
-            ("--package", Some(value.strip_prefix('=').unwrap_or(value)))
-        } else if let Some(value) = arg.strip_prefix("-j").filter(|v| !v.is_empty()) {
-            ("--jobs", Some(value.strip_prefix('=').unwrap_or(value)))
-        } else {
-            let (flag, value) = arg.split_once('=').map_or((arg.as_str(), None), |(flag, value)| {
-                (flag, Some(value))
-            });
-            let flag = match flag {
-                "-p" => "--package",
-                "-F" => "--features",
-                "-j" => "--jobs",
-                other => other,
-            };
-            (flag, value)
+        // Decode the same short option boundary as admission. Only the
+        // prefix consists of switches: e.g. -qrpfoo selects a release check
+        // of foo, while the r in -prfoo is part of the package name.
+        if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty() && !s.starts_with('-')) {
+            let rest = short.trim_start_matches(['v', 'q', 'r']);
+            let switches = &short[..short.len() - rest.len()];
+            if switches.contains('r') {
+                groups.push(vec!["--release".to_owned()]);
+            }
+            if rest.is_empty() {
+                index += 1;
+                continue;
+            }
+            if !rest.starts_with(['m', 'p', 'F', 'j']) {
+                return None;
+            }
+        }
+        let (flag, inline) = codex_shell_command::validation::cargo_option(arg);
+        let flag = match flag {
+            "-p" => "--package",
+            "-F" => "--features",
+            "-j" => "--jobs",
+            other => other,
         };
         index += 1;
         match flag {
@@ -206,13 +212,9 @@ fn canonical_cargo_source_selection(command: &[String]) -> Option<Vec<String>> {
             }
             // Do not let a malformed value on a switch reserve the same
             // unchanged-input key as a valid command without that switch.
-            "--quiet" | "-q" | "--verbose" | "--keep-going" | "--future-incompat-report"
+            "--quiet" | "--verbose" | "--keep-going" | "--future-incompat-report"
             | "--locked" | "--offline" | "--frozen" if inline.is_none() => {}
             "--timings" => {}
-            flag if inline.is_none() && flag.strip_prefix('-').is_some_and(|flags| {
-                !flags.is_empty() && flags.bytes().all(|flag| flag == b'v')
-            }) => {}
-            "-r" if inline.is_none() => groups.push(vec!["--release".to_owned()]),
             "check" | "--release" | "--lib" | "--bins" | "--examples" | "--tests"
             | "--benches" | "--all-targets" | "--all-features" | "--no-default-features"
                 if inline.is_none() =>
@@ -241,7 +243,7 @@ fn canonical_cargo_source_selection(command: &[String]) -> Option<Vec<String>> {
         })
     });
     Some(
-        std::iter::once("cargo".to_owned())
+        std::iter::once(command[0].clone())
             .chain(toolchain.cloned())
             .chain(groups.into_iter().flatten())
             .chain(command[index..].iter().cloned())

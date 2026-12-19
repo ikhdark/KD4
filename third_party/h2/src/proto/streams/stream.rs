@@ -51,6 +51,9 @@ pub(super) struct Stream {
     /// Task tracking additional send capacity (i.e. window updates).
     send_task: Option<Waker>,
 
+    /// A SendRequest can wait for opening independently of its body producer.
+    pub open_task: Option<Waker>,
+
     /// Frames pending for this stream being sent to the socket
     pub pending_send: buffer::Deque,
 
@@ -175,6 +178,7 @@ impl Stream {
             requested_send_capacity: 0,
             buffered_send_data: 0,
             send_task: None,
+            open_task: None,
             pending_send: buffer::Deque::new(),
             is_pending_send_capacity: false,
             next_pending_send_capacity: None,
@@ -565,6 +569,8 @@ impl store::Next for NextOpen {
             // ensure that stream is not queued for being sent
             // if it's being put into queue for opening the stream
             debug_assert!(!stream.is_pending_send);
+        } else if let Some(task) = stream.open_task.take() {
+            task.wake();
         }
         stream.is_pending_open = val;
     }

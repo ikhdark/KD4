@@ -24,6 +24,7 @@ use crate::responses_retry::ResponsesRecoveryWait;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_retryable_response_stream_error;
+use crate::responses_retry::response_stream_failure;
 use crate::responses_retry::wait_for_account_change;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -66,7 +67,7 @@ fn enforce_terminal_prompt_contract(
 #[derive(Default)]
 pub(super) struct StreamInterruptionRecovery {
     used: bool,
-    // Move the abandoned response's accepted identities into its successor.
+    // Retain abandoned responses' accepted identities until a successor completes.
     // This is not a ledger keyed by arguments or by provider call ID alone.
     accepted_tool_items: HashMap<ResponseItemId, ResponseItem>,
 }
@@ -219,8 +220,7 @@ pub(super) fn run_sampling_request<'a>(
         let mut accepted_attempt_input = prepared_input.shared_items();
         // Keep provider item identities across physical attempts. Ordered
         // delivery and call ID remapping still belong to each response.
-        let mut accepted_tool_items =
-            std::mem::take(&mut stream_interruption_recovery.accepted_tool_items);
+        let accepted_tool_items = &mut stream_interruption_recovery.accepted_tool_items;
         // Set once a tool-free terminal request still produced a tool call.
         let mut provider_enforced_tool_ban = false;
         let prompt_construction_guard = turn_context
@@ -294,7 +294,7 @@ pub(super) fn run_sampling_request<'a>(
                 Arc::clone(&pending_tool_manifest),
                 step_context.user_intent_epoch,
                 cancellation_token.child_token(),
-                &mut accepted_tool_items,
+                accepted_tool_items,
                 !stream_interruption_recovery.used && !terminal_completion_only,
                 &mut attempt_progress,
             ))
@@ -325,7 +325,10 @@ pub(super) fn run_sampling_request<'a>(
                 Ok(output) => {
                     if attempt_progress.continued_after_interruption {
                         stream_interruption_recovery.used = true;
-                        stream_interruption_recovery.accepted_tool_items = accepted_tool_items;
+                    } else if attempt_progress.response_completed {
+                        // A steer or a pre-dispatch context refusal can return to the
+                        // turn loop without consuming the interrupted checkpoint.
+                        accepted_tool_items.clear();
                     }
                     return Ok((output, accepted_attempt_input));
                 }
@@ -333,7 +336,12 @@ pub(super) fn run_sampling_request<'a>(
                     return Err(err);
                 }
                 Err(CodexErr::ContextWindowExceeded) => {
-                    sess.set_total_tokens_full(&turn_context).await;
+                    // A local refusal describes the proposed prompt, not
+                    // consumed context. Only a provider overflow forces the
+                    // live window full. The turn loop owns the refusal.
+                    if turn_context.extension_data.get::<super::AdmissionRefusedProjection>().is_none() {
+                        sess.set_total_tokens_full(&turn_context).await;
+                    }
                     return Err(CodexErr::ContextWindowExceeded);
                 }
                 Err(CodexErr::Fatal(message))
@@ -357,6 +365,15 @@ pub(super) fn run_sampling_request<'a>(
                     let rate_limits = e.rate_limits.clone();
                     if let Some(rate_limits) = rate_limits {
                         sess.update_rate_limits(&turn_context, *rate_limits).await;
+                    }
+                    // A late quota frame is not a pre-acceptance rejection.
+                    // Keep its snapshot, but do not resend after a reset or login.
+                    if attempt_progress.response_started {
+                        client_session.replace_websocket_for_recovery();
+                        return Err(response_stream_failure(
+                            CodexErr::UsageLimitReached(e),
+                            attempt_progress.response_started,
+                        ));
                     }
                     // An account switch or limit reset makes the same request
                     // succeed; it does not spend the stream retry budget.

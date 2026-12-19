@@ -89,7 +89,8 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
         }));
     }
     output["properties"]["file_bytes"] = json!({"type":"integer", "minimum":0});
-    output["properties"]["snapshot_original_utf8"] = json!({"const":true, "description":"The Code Mode full_snapshot represents original filesystem UTF-8 bytes, not decoded or rendered text. Does not certify whole-file delivery; check file_complete or finish immutable recovery."});
+    output["properties"]["snapshot_original_utf8"] = json!({"const":true, "description":"The Code Mode preview or full_snapshot represents original filesystem UTF-8 bytes, not decoded or rendered text. Does not certify whole-file delivery; check file_complete or finish immutable recovery."});
+    output["properties"]["cwd_relative_path"] = json!({"type":"string", "description":"Exact path below the selected cwd for an absolute Code Mode snapshot. Navigation only, not authority for another read or write."});
     output["properties"]["readback_sha256"] = json!({"type":"string", "pattern":"^[0-9a-f]{64}$", "description":"Digest of original bytes delivered by a single complete byte range from zero through EOF. Omitted for partial, decoded, rendered, or non-byte selections. The digest alone is not a retention receipt."});
     output["properties"]["classification_scope"] = json!({"enum":["complete_file","prefix"], "description":"Bytes inspected for a non-display classification, not a format guarantee. Per-result live-page classification covers only canonical_range."});
     output["properties"]["inspected_bytes"] = json!({"type":"integer", "minimum":0});
@@ -136,7 +137,7 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
     );
     output["properties"]["file_complete"] = json!({"type": "boolean", "description": "The returned exact bytes and hydrated ranges cover the whole selected source representation in this tool result. This is acquisition coverage, not proof that enclosing script output displayed every byte or that the model semantically reviewed it. Retention, match coordinates, and recovery selectors alone do not establish coverage."});
     output["properties"]["selector_bindings"] = json!({"type":"array", "maxItems":64,
-        "description":"Successful symbol/enclosing requests bound by their original zero-based selector index to exact snapshot ranges, before result sorting/merging. Resolution is not delivery: check results and completeness separately. Bound to canonical_sha256 (decoded UTF-8 for UTF-16); no source is duplicated. qualified_name and kind are the bound item's parser-derived identity (owner included), not type resolution.",
+        "description":"Successful symbol/enclosing requests bound by their original zero-based selector index to exact snapshot ranges, before result sorting/merging. Resolution is not delivery: check results and completeness separately. Bound to canonical_sha256 (decoded UTF-8 for UTF-16); no source is duplicated. kind and optional qualified_name describe parser identity, not type resolution. Enclosure-only items and names over 1024 UTF-8 bytes omit qualified_name.",
         "items":{"type":"object", "properties":{
             "selector_index":{"type":"integer","minimum":0},
             "qualified_name":{"type":"string"},
@@ -148,13 +149,13 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
             "resolved_selectors":{"type":"array","minItems":1,"maxItems":1,"items":file_selector_schema()}},
             "required":["selector_index","resolved_selectors"],"additionalProperties":false}});
     output["properties"]["selector_errors"] = json!({"type":"array", "maxItems":64,
-        "description":"Per-selector structural failures; successful results share this snapshot. Candidate line selectors are exact, not guesses.",
+        "description":"Per-selector structural failures; successful results share this snapshot. Candidate selectors address exact source ranges or the outline; they do not establish symbol identity or enclosure.",
         "items":{"type":"object", "properties":{
             "selector_index":{"type":"integer","minimum":0}, "selector":{"type":"object","description":"Original selector when it fits; an excerpt otherwise. Use selector_index to retry the original."},
             "selector_excerpt":{"const":true},
             "parse_complete":{"type":"boolean","description":"Whether the parser completed without syntax recovery."},
             "status":{"const":"invalid_selector"}, "complete":{"const":false}, "message":{"type":"string"},
-            "source_sha256":{"type":"string", "description":"Compatibility field for this diagnostic's canonical snapshot hash, not the original UTF-16 byte hash."}, "omitted_candidates":{"type":"integer","minimum":0},
+            "source_sha256":{"type":"string", "description":"Compatibility field for this diagnostic's canonical snapshot hash, not the original UTF-16 byte hash."}, "omitted_candidates":{"type":["integer","null"],"minimum":0,"description":"Undelivered candidates, or null if the scan was incomplete."},
             "candidates":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
                 "qualified_name":{"type":"string"}, "selector":file_selector_schema()},
                 "required":["qualified_name","selector"],"additionalProperties":false}}},

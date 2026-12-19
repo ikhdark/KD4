@@ -1,4 +1,5 @@
 mod additional_context;
+pub use additional_context::additional_context_rendered_bytes;
 mod auto_compact_window;
 mod service;
 mod session;
@@ -9,6 +10,7 @@ pub(crate) use auto_compact_window::AutoCompactWindowIds;
 pub(crate) use auto_compact_window::AutoCompactWindowSnapshot;
 pub(crate) use service::SessionServices;
 pub(crate) use session::ContextBaselineCandidate;
+pub(crate) use session::PromptTokenCalibration;
 pub(crate) use session::SessionState;
 pub(crate) use turn::ActiveTurn;
 pub(crate) use turn::ElicitationReply;

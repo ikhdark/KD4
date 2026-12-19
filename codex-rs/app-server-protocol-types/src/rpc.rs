@@ -267,6 +267,31 @@ enum EnvelopeVisitor {
     Error,
 }
 
+// Require an object without first materializing a Value, so duplicate
+// fields are still detected by the typed struct visitor.
+struct NamedObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NamedObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = NamedObject<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an object with named fields")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(NamedObject)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
 impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
     type Value = JSONRPCMessage;
 
@@ -304,14 +329,14 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
                 "method" => method = Some(map.next_value::<String>()?),
                 "params" if bit != 0 => params = map.next_value::<Option<serde_json::Value>>()?,
                 "trace" if matches!(self, Self::Request) => {
-                    typed_trace = map.next_value::<Option<W3cTraceContext>>()?;
+                    typed_trace = map.next_value::<Option<NamedObject<W3cTraceContext>>>()?.map(|value| value.0);
                 }
                 "trace" if bit != 0 => {
                     // The union interprets the trace only after selecting a request.
                     raw_trace = map.next_value::<Option<serde_json::Value>>()?;
                 }
                 "result" => result = Some(map.next_value::<serde_json::Value>()?),
-                "error" => error = Some(map.next_value::<JSONRPCErrorError>()?),
+                "error" => error = Some(map.next_value::<NamedObject<JSONRPCErrorError>>()?.0),
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
@@ -323,7 +348,7 @@ impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
                 method,
                 params,
                 trace: match raw_trace {
-                    Some(trace) => Some(serde_json::from_value(trace).map_err(A::Error::custom)?),
+                    Some(trace) => Some(serde_json::from_value::<NamedObject<W3cTraceContext>>(trace).map_err(A::Error::custom)?.0),
                     None => typed_trace,
                 },
             })),

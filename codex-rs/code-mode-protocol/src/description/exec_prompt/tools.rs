@@ -7,6 +7,9 @@ pub(super) const HELPERS: &str = r#"Helpers (for an on-demand capability index, 
 const LAZY_NESTED_TOOL_SCHEMA_GUIDANCE: &str = r#"Stable built-in contracts may follow; external and omitted contracts remain lazy. Omission is not deactivation: resolve known exact names locally; calls still pass current authorization."#;
 
 pub(super) fn append_contracts(description: &mut String, direct_only_tool_names: &[String]) {
+    description.push_str(r#"
+- In `context:exec-reference` use json_pointer under /workflows: declared_workflows for run_graph/plan, batch_workflows for settled recipes, processes for finish_stdin.
+- For a native group use `const fn = resolve_tool(name,{operation})` to check that operation, not just the group. If callable, use its listed `.section(operation)` for the branch; still pass {operation,arguments}. An unknown section returns an index or notice, not a contract. Check numbered continuations. For update_plan proof fields use its inventory section."#);
     if !direct_only_tool_names.is_empty() {
         description.push_str("\n\nDirect-only tools omitted from `ALL_TOOLS`: ");
         for (index, name) in direct_only_tool_names.iter().enumerate() {

@@ -210,8 +210,8 @@ pub(super) async fn record_convergence_decision(
             .turn_timing_state
             .record_proven_loop_activation();
     }
-    // Guard notices carry their own cadence (re-armed assessment, one-shot
-    // advice); exact-text deduplication would drop a due repeat assessment.
+    // Guards own their cadence (assessments and batching can re-arm,
+    // wait advice is one-shot); text deduplication would hide due notices.
     // A proven-loop notice is already limited to one per relevant-state
     // epoch by the repeated-cycle owner; an authoritative wait starts a new
     // epoch, so its re-proven notice is delivered rather than deduplicated.

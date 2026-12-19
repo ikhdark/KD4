@@ -11,6 +11,7 @@ mod parser;
 mod placeholder;
 mod preflight;
 mod provenance;
+mod rust_macro;
 mod seek_sequence;
 mod source_hash;
 mod streaming_parser;

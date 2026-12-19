@@ -77,6 +77,15 @@ pub async fn read_command_log_cancellable(
     selectors: &[ToolOutputSelector], max_bytes: usize,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
+    read_command_log_with_limits(home, thread_id, artifact_id, selectors, max_bytes, max_bytes, cancellation).await
+}
+
+/// Search metadata shares the delivery envelope, not the source-byte quota.
+pub async fn read_command_log_with_limits(
+    home: &Path, thread_id: &str, artifact_id: &str,
+    selectors: &[ToolOutputSelector], max_bytes: usize, wire_bytes: usize,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
     let id = artifact_id.parse::<ToolOutputArtifactId>()
         .map_err(|_| super::ReadToolOutputError::InvalidArtifactId)?;
     if id.to_string() != artifact_id { return Err(super::ReadToolOutputError::InvalidArtifactId); }
@@ -144,6 +153,7 @@ pub async fn read_command_log_cancellable(
             ), gap.get("limit_bytes").and_then(serde_json::Value::as_u64))
         });
         let mut remaining = max_bytes;
+        let mut search_wire_remaining = wire_bytes;
         let mut results = Vec::new();
         // Selector-local errors must not discard independent retained evidence.
         // Reuse the snapshot owner's invalid-result contract for command logs.
@@ -237,16 +247,13 @@ pub async fn read_command_log_cancellable(
                     let snapshot = search_snapshot.as_ref().ok_or_else(|| {
                         super::ReadToolOutputError::Io("command log search snapshot unavailable".into())
                     })?;
-                    if cancellation.is_some() {
-                        snapshot.select_cancellable(selector.clone(), remaining, cancellation)
-                    } else {
-                        snapshot.select(selector.clone(), remaining)
-                    }
+                    snapshot.select_cancellable(selector.clone(), search_wire_remaining, remaining, cancellation)
                 };
                 check_cancelled()?;
                 let bytes = serde_json::to_vec(&selected)
                     .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
-                remaining = remaining.saturating_sub(bytes.len());
+                search_wire_remaining = search_wire_remaining.saturating_sub(bytes.len());
+                remaining = remaining.saturating_sub(super::recovery_source_charge(&selected) as usize);
                 results.push(serde_json::to_value(selected)
                     .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?);
                 continue;
@@ -263,7 +270,7 @@ pub async fn read_command_log_cancellable(
                     frame.value.as_ref().map_or(remaining, |value| serde_json::to_vec(value)
                         .map_or(0, |bytes| remaining.saturating_sub(bytes.len())))
                 };
-                let selected = if matches!(selector, ToolOutputSelector::Structured {
+                let mut selected = if matches!(selector, ToolOutputSelector::Structured {
                     format: super::structured::Format::Jsonl, ..
                 }) {
                     let (file, observed) = open_command_log(&path).map_err(io_error)?;
@@ -298,9 +305,16 @@ pub async fn read_command_log_cancellable(
                 };
                 check_cancelled()?;
                 // Like the snapshot owner, charge only a delivered (ok) page.
-                remaining = remaining.saturating_sub(selected.value.as_ref()
-                    .filter(|_| selected.status == super::ToolOutputSelectorStatus::Ok)
-                    .and_then(|value| serde_json::to_vec(value).ok()).map_or(0, |bytes| bytes.len()));
+                let charge = super::recovery_source_charge(&selected) as usize;
+                if charge > remaining {
+                    selected.status = super::ToolOutputSelectorStatus::SelectorTooLarge;
+                    selected.complete = false;
+                    selected.value = None;
+                    selected.continuation = None;
+                    selected.message = Some("Structured page exceeds remaining max_bytes; request separately with more space.".into());
+                } else {
+                    remaining -= charge;
+                }
                 results.push(serde_json::to_value(selected)
                     .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?);
                 continue;

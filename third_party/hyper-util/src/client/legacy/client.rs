@@ -437,12 +437,11 @@ where
         let mut checkout = self.pool.checkout(pool_key.clone());
         let mut connect_key = Some(pool_key);
         let mut connect = None;
-        let is_ver_h2 = self.config.ver == Ver::Http2;
 
         // Poll checkout first, as select did. Don't clone the connector and
         // builders until checkout needs to wait.
         let selected = poll_fn(|cx| {
-            if let Poll::Ready(result) = checkout.poll_unpin(cx) {
+            if let Poll::Ready(result) = checkout.poll_checkout(cx, true) {
                 return Poll::Ready(Either::Left(result));
             }
             connect
@@ -474,35 +473,15 @@ where
             }
             // Connect won, checkout can just be dropped.
             Either::Right(Ok(connected)) => Ok(connected),
-            // Either checkout or connect could get canceled:
-            //
-            // 1. Connect is canceled if this is HTTP/2 and there is
-            //    an outstanding HTTP/2 connecting task.
-            // 2. Checkout is canceled if the pool cannot deliver an
-            //    idle connection reliably.
-            //
-            // In both cases, we should just wait for the other future.
-            Either::Left(Err(err)) => {
-                if matches!(err, pool::Error::ConnectingAbandoned) {
-                    let connecting = connect.unwrap_or_else(|| self.connect_to(connect_key.take().expect("first connect attempt")));
-                    return match connecting.await {
-                        Err(err) if err.is_canceled() => Err(ClientConnectError::ConnectingAbandoned),
-                        result => result.map_err(ClientConnectError::Normal),
-                    };
-                }
-                if err.is_canceled() {
-                    let connecting = connect.unwrap_or_else(|| self.connect_to(connect_key.take().expect("first connect attempt")));
-                    connecting.await.map_err(ClientConnectError::Normal)
-                } else {
-                    Err(ClientConnectError::Normal(e!(Connect, err)))
-                }
-            }
+            Either::Left(Err(err)) => Err(ClientConnectError::Normal(e!(Connect, err))),
+            // Another HTTP/2 connector owns the slot, either by explicit
+            // version or ALPN. Only its checkout is left to wait on now.
             Either::Right(Err(err)) => {
                 if err.is_canceled() {
                     checkout.await.map_err(move |err| {
                         match err {
                             pool::Error::ConnectingAbandoned => ClientConnectError::ConnectingAbandoned,
-                            err if is_ver_h2 && err.is_canceled() => ClientConnectError::CheckoutIsClosed(err),
+                            err if err.is_canceled() => ClientConnectError::CheckoutIsClosed(err),
                             err => ClientConnectError::Normal(e!(Connect, err)),
                         }
                     })
@@ -680,10 +659,15 @@ where
                         }
                     };
 
-                    Ok(PoolClient { conn_info: connected, tx })
+                    // Publish a shared handoff before releasing the permit
+                    // that can wake the next dialer for the same origin.
+                    Ok((PoolClient { conn_info: connected, tx }, _permit))
                 }.await;
                 match result {
-                    Ok(client) => Ok(pool.pooled(connecting.expect("successful connection owns its guard"), client)),
+                    Ok((client, _permit)) => Ok(pool.pooled(
+                        connecting.expect("successful connection owns its guard"),
+                        client,
+                    )),
                     Err(err) => {
                         if let Some(connecting) = connecting {
                             connecting.failed();

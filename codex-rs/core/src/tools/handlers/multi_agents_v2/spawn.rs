@@ -581,6 +581,9 @@ async fn spawn_agent_with_coverage(
             let telemetry = turn.session_telemetry.clone();
             let failure_reason = error.to_string();
             let cleanup = async move {
+                // The tracked cleanup now owns the launch fence. A dropped caller must
+                // not start a second rollback alongside it.
+                let mut launch = admitted_launch_guard;
                 if let Some(child_thread_id) = child_thread_id
                     && let Err(error) = control.wait_for_agent_termination(child_thread_id).await
                 {
@@ -617,6 +620,10 @@ async fn spawn_agent_with_coverage(
                                 %cleanup_error,
                                 "failed to remove typed task binding after spawn failure"
                             );
+                        } else {
+                            // Terminal state and binding cleanup were confirmed. Keep the
+                            // guard armed on errors for its normal recovery path.
+                            drop(launch.launch_lease.take());
                         }
                         coordinator
                             .maybe_emit_terminal_metrics(assignment_id, &telemetry)
@@ -649,6 +656,10 @@ async fn spawn_agent_with_coverage(
             "child_thread_id":new_thread_id, "assignment_id":typed_task.0.assignment_id.to_string(),
             "agent_path":new_agent_path.to_string()}));
     }
+    // Publish the parent coverage link before optional metadata can suspend.
+    if let Some(coverage_id) = coverage_id.as_deref() {
+        session.record_delegation_dispatch(&turn, &call_id, coverage_id, typed_task.0.assignment_id);
+    }
     let agent_snapshot = session
         .services
         .agent_control
@@ -658,9 +669,6 @@ async fn spawn_agent_with_coverage(
         .as_ref()
         .and_then(|snapshot| snapshot.session_source.get_nickname())
         .or(spawned_agent.metadata.agent_nickname);
-    if let Some(coverage_id) = coverage_id.as_deref() {
-        session.record_delegation_dispatch(&turn, &call_id, coverage_id, typed_task.0.assignment_id);
-    }
     emit_sub_agent_activity(
         &session,
         &turn,

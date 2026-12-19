@@ -25,6 +25,26 @@ $overlays = @(
     'unicode-cfg.json'
     'diagnostics.json'
     'source-correctness.json'
+    'artifacts.json'
+    'commands.json'
+    'graph.json'
+    'manifest.json'
+    'measurement.json'
+    'output.json'
+    'build-script.json'
+    'paths.json'
+    'probes.json'
+    'queue.json'
+    'resolver.json'
+    'settings.json'
+    'shared.json'
+    'sources.json'
+    'observation.json'
+    'performance.json'
+    'freshness.json'
+    'scheduling.json'
+    'process-events.json'
+    'invalidation.json'
 )
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $files = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -79,6 +99,11 @@ foreach ($name in $overlays) {
     }
 }
 # Do not write anything until every required overlay and exact edit has matched.
+# src/util/mod.rs and its ancestors passed the guarded overlay checks above.
+# This production-only module does not replace an upstream file.
+$module = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'cargo-fixes/kd4_observation.rs'))
+$dest = [IO.File]::Open((Join-Path $Source 'src/util/kd4_observation.rs'), 'CreateNew', 'Write', 'None')
+try { $dest.Write($module) } finally { $dest.Dispose() }
 foreach ($entry in $files.Values) {
     $stream = [IO.File]::Open($entry.Path, 'Open', 'ReadWrite', 'None')
     try {

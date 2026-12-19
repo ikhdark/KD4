@@ -37,7 +37,7 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "query_structured".into(),
-            description: "Native derived projections over 1-64 local files or artifact:<own authenticated id>. query:{format:jsonl|json|csv|tsv,select:{alias:pointer or {op:byte_len|char_len|line_count|sha256|prefix|num_sub|coalesce,pointer,other?:pointer,n?:prefix chars}},filter?:{pointer,op:eq|ne|lt|le|gt|ge|contains|exists|missing,value?} or {pointer,regex} or {pointer,in:[...]} or {all:[...]}|{any:[...]}|{not:...},group_by?:aliases[],measures?:aliases[] (finite f64 stats/nearest-rank quantiles),correlate_by?:pointer (previous matching projection per key per file),top_k?:{field:alias,k:1..100},limit?:0..1000 (default 20),malformed_rows?:error|skip|report,after?:prior pins (new rows only; lag resets)}. JSON array elements or one value; delimited files require header. LF pins exclude incomplete tails except JSON. File order then byte order. Up to 512 MiB total, 8 MiB/row. Locators reference pins[source], not edit guards or inspection evidence. Returns pins:object keyed by path, groups:array of {key,count,stats}, rows:array of {fields,locator,previous?}, scanned: number, matched: number, pairs: number, top:array of [score,event]. Check malformed count, tail_bytes and rows_omitted.".into(),
+            description: "Native derived projections over 1-64 local files or artifact:<own authenticated id>. query:{format:jsonl|json|csv|tsv,select:{alias:pointer or {op:byte_len|char_len|line_count|sha256|prefix|num_sub|coalesce,pointer,other?:pointer,n?:prefix chars}},filter?:{pointer,op:eq|ne|lt|le|gt|ge|contains|exists|missing,value?} or {pointer,regex} or {pointer,in:[...]} or {all:[...]}|{any:[...]}|{not:...},group_by?:aliases[],measures?:aliases[] (finite f64 stats/nearest-rank quantiles),correlate_by?:pointer (previous matching projection per key per file),top_k?:{field:alias,k:1..100},limit?:0..1000 (default 20),malformed_rows?:error|skip|report,after?:prior pins (new rows only; lag resets)}. JSON array elements or one value; delimited files require header. LF pins exclude incomplete tails except JSON. File order then byte order. Up to 512 MiB total, 8 MiB/row (JSONL excludes LF/CRLF). Measures, top_k and num_sub accept finite numbers and numeric strings. Locators reference pins[source], not edit guards or inspection evidence. Returns pins:object keyed by path, groups:array of {key,count,stats}, rows:array of {fields,locator,previous?}, scanned: number, matched: number, pairs: number, top:array of [score,event]. Check malformed count, tail_bytes and rows_omitted.".into(),
             strict:false,defer_loading:None,
             parameters:JsonSchema::object(BTreeMap::from([
                 ("paths".into(),JsonSchema::array(JsonSchema::string(None),None)),
@@ -100,10 +100,16 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
             }
             let cancel = token.child_token();
             let _guard = cancel.clone().drop_guard();
+            let requested = args.query.requested_row_limit();
             let value = tokio::task::spawn_blocking(move || args.query.execute(sources, cancel))
                 .await
                 .map_err(|e| fail(e.to_string()))?
                 .map_err(fail)?;
+            if let Some(decision) = crate::turn_timing::BudgetDecision::structured_rows(requested, &value) {
+                turn.turn_timing_state.record_budget_decisions(
+                    &turn.model_info.slug, turn.model_context_window(), Some(&invocation.call_id), &[decision],
+                );
+            }
             let result = JsonToolOutput::new(value);
             crate::tools::context::ensure_exact_model_delivery(&result, &invocation)?;
             Ok(boxed_tool_output(result))

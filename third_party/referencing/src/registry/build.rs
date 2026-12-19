@@ -1041,12 +1041,14 @@ fn record_refs<'doc>(
         }
         if reference.starts_with('#') {
             if record_local_ref_visit(visited, base, reference) {
-                let pointer_path = reference.trim_start_matches('#');
-                if let Some(referenced) = pointer(root, pointer_path) {
+                let Ok(pointer_path) = crate::pointer::decode_fragment(&reference[1..]) else {
+                    continue;
+                };
+                if let Some(referenced) = pointer(root, &pointer_path) {
                     let schema_ptr = std::ptr::from_ref::<Value>(referenced) as usize;
                     crawl.deferred_refs.push(PendingLocalRef {
                         document_root_uri: Arc::clone(doc_key),
-                        pointer: pointer_path.to_string(),
+                        pointer: pointer_path.into_owned(),
                         schema_ptr,
                     });
                 }
@@ -1160,12 +1162,15 @@ fn enqueue_fragment_entry(
         let Some(document) = documents.get(key) else {
             return;
         };
-        if let Some(resolved) = pointer(document.contents(), fragment.as_str()) {
+        let Ok(path) = crate::pointer::decode_fragment(fragment.as_str()) else {
+            return;
+        };
+        if let Some(resolved) = pointer(document.contents(), &path) {
             let fragment_draft = default_draft.detect(resolved);
             queue.push_back(CrawlTask {
                 base_uri: Arc::clone(key),
                 document_root_uri: Arc::clone(key),
-                pointer_path: fragment.as_str().to_string(),
+                pointer_path: path.into_owned(),
                 draft: fragment_draft,
             });
         }
@@ -1289,14 +1294,7 @@ fn resolve_deferred_target<'a>(
     };
 
     for segment in &pointer.segments {
-        let Some(next) = (match segment {
-            ParsedPointerSegment::Key(key) => current
-                .as_object()
-                .and_then(|object| object.get(key.as_ref())),
-            ParsedPointerSegment::Index(index) => {
-                current.as_array().and_then(|array| array.get(*index))
-            }
-        }) else {
+        let Some(next) = segment.lookup(current) else {
             return Ok(None);
         };
         current = next;

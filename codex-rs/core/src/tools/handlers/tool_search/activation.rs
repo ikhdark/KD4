@@ -43,11 +43,7 @@ impl ToolSearchHandler {
         'results: while let Some(result_id) = results.next() {
             let result = &result_id.info(&self.search_infos).entry;
             let exact_match = exact_query.is_none_or(|raw_query| {
-                let identity_list = query.source_qualifiers.is_empty()
-                    && raw_query.split_whitespace().all(|term| {
-                        self.exact_name_index.contains_key(term)
-                            || (term.contains('_') && !term.starts_with('+'))
-                    });
+                let identity_list = query.source_qualifiers.is_empty() && self.is_identity_list(raw_query);
                 std::iter::once(raw_query)
                     .chain(raw_query.split_whitespace().filter(|_| identity_list))
                     .chain(identity_terms.iter().map(String::as_str).filter(|_| identity_list))

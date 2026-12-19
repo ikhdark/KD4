@@ -10,6 +10,7 @@ use super::{RawOutputArtifact, ToolOutputArtifactId};
 
 pub use super::command_log_read::read_command_log;
 pub use super::command_log_read::read_command_log_cancellable;
+pub use super::command_log_read::read_command_log_with_limits;
 
 /// Plain command logs are separate from indexed source snapshots. Writes apply
 /// disk backpressure instead of retaining an unbounded queue or dropping a prefix.

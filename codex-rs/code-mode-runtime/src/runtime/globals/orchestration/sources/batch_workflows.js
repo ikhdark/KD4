@@ -15,7 +15,12 @@ function installBatchWorkflows(walkStructured) {
     check(names.every(string) && new Set(names).size === names.length, "expected distinct nonempty names");
     return names;
   };
-  const settle = (items, fn) => Promise.allSettled(items.map(async item => fn(item)));
+  // Match the graph's indexed settled rows. Promise resolution alone must
+  // not release a dependent when an individual operation was rejected.
+  const settle = async (items, fn) => {
+    const rows = await Promise.allSettled(items.map(async item => fn(item)));
+    return rows.map((row, input_index) => ({ ...row, input_index }));
+  };
 
   // Only descendants of the supplied instruction boundary. Don't walk the
   // repository, infer that an inaccessible file is absent, or mix siblings.
@@ -25,9 +30,28 @@ function installBatchWorkflows(walkStructured) {
     const safe = part => string(part) && !/[\\/:*?"<>|]/.test(part) && !/[. ]$/.test(part);
     check(names.every(safe), "invalid guidance filename");
     const dirs = new Map();
-    const paths = distinct(targets, 32).map(target => {
-      const parts = target.split(/[\\/]/);
-      check(parts.every(safe), "use root-relative file targets without dot segments");
+    const files = distinct(targets, 32);
+    const absolute = /^[a-zA-Z]:[\\/]/;
+    let prefix;
+    if (files.some(target => absolute.test(target))) {
+      const boundary = await tools.inspect_files({ operation: "paths", arguments: { paths: [root] } });
+      const entry = boundary.results?.[0];
+      check(boundary.results?.length === 1 && entry?.path === root && entry.status === "resolved" &&
+        string(entry.absolute_path) && absolute.test(entry.absolute_path),
+        "could not establish the guidance root", boundary);
+      prefix = entry.absolute_path.replaceAll("\\", "/").replace(/\/$/, "") + "/";
+    }
+    const paths = files.map(target => {
+      let relative = target;
+      if (absolute.test(target)) {
+        const path = target.replaceAll("\\", "/");
+        // Use the owner's exact lexical root, not a case-folded string or a
+        // resolved alias that could skip guidance on the requested path.
+        check(path.startsWith(prefix), "absolute target is outside the guidance root: " + target);
+        relative = path.slice(prefix.length);
+      }
+      const parts = relative.split(/[\\/]/);
+      check(parts.every(safe), "use file targets below the guidance root without dot segments");
       const ancestors = [];
       let base = root.replace(/[\\/]$/, "");
       for (const part of parts.slice(0, -1)) {
@@ -139,7 +163,7 @@ function installBatchWorkflows(walkStructured) {
   define("command_json", async function command_json(args, fields) {
     const names = fields === undefined ? null : distinct(fields, 64);
     const command = await run_command(args);
-    check(command.exit_code === 0 && command.streams_complete === true &&
+    check(command.ok === true && command.streams_complete === true &&
       typeof command.stdout === "string", "expected complete stdout and exit 0", command);
     try {
       const value = JSON.parse(command.stdout, (_, v) => {
@@ -177,6 +201,7 @@ function installBatchWorkflows(walkStructured) {
       options && !options.summary_only, "expected a listing scope and 1–1000 results");
     const listing = await tools.inspect_files({ operation: "list",
       arguments: { ...options, include_metadata: true } });
+    check(listing.exists !== false && listing.status !== "not_found", "listing root not found", listing);
     check(listing.complete === true && listing.truncated === false && !listing.errors?.length,
       "cannot rank an incomplete listing", listing);
     const files = listing.entries.filter(e => e.kind === "file");

@@ -95,6 +95,9 @@ pub(super) fn sections(
                     _ => continue,
                 };
                 let heading = &mut headings[index];
+                if heading.title_truncated {
+                    continue;
+                }
                 let end = text.floor_char_boundary(512 - heading.title.len());
                 heading.title.push_str(&text[..end]);
                 heading.title_truncated |= end < text.len();

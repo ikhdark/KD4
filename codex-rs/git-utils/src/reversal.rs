@@ -256,7 +256,10 @@ fn exact_latest_reversals(
                 return Vec::new();
             }
             let deadline = (Instant::now() + EXACT_DIFF_BUDGET).min(control.deadline());
-            let diff = TextDiff::configure().deadline(deadline).diff_lines(old, new);
+            // Git hunk positions count LF records, not embedded carriage returns.
+            let old_lines = old.split_inclusive('\n').collect::<Vec<_>>();
+            let new_lines = new.split_inclusive('\n').collect::<Vec<_>>();
+            let diff = TextDiff::configure().deadline(deadline).diff_slices(&old_lines, &new_lines);
             // Similar may approximate on timeout; never use that result as
             // evidence of an exact inverse. Loose hints can still proceed.
             if Instant::now() >= deadline || control.check().is_err() {
@@ -303,7 +306,7 @@ fn exact_latest_reversals(
 }
 
 fn snapshot_lines_fit(text: &str) -> bool {
-    // Count the same line boundaries as similar: LF, CRLF and bare CR.
+    // Keep the conservative snapshot bound, including bare CR as well as LF and CRLF.
     let mut lines = usize::from(!text.is_empty() && !text.ends_with(['\r', '\n']));
     let mut bytes = text.bytes().peekable();
     while let Some(byte) = bytes.next() {

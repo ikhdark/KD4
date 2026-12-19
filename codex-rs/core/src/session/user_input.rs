@@ -113,7 +113,7 @@ impl Session {
                             .await
                             .map_err(std::io::Error::other)?;
                         let bytes = fs
-                            .read_file_bounded(&uri, MAX_PROMPT_IMAGE_SOURCE_BYTES, None)
+                            .read_file_bounded(&uri, metadata.size as usize, None)
                             .await?
                             .ok_or_else(|| {
                                 std::io::Error::new(

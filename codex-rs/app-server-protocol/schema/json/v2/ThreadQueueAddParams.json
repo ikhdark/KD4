@@ -232,12 +232,34 @@
       ]
     },
     "input": {
-      "description": "Must contain usable input. Text and inline local-path content share a 1,048,576-character limit. The durable queue is limited to 100 entries and 16 MiB of serialized state, including any sealed local image data.",
-      "items": {
-        "$ref": "#/definitions/UserInput"
-      },
-      "minItems": 1,
-      "type": "array"
+      "allOf": [
+        {
+          "description": "Must contain usable input. Text and inline local-path content share a 1,048,576-character limit. The durable queue is limited to 100 entries and 16 MiB of serialized state, including any sealed local image data.",
+          "items": {
+            "$ref": "#/definitions/UserInput"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "items": {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "image"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "url": {
+                  "pattern": "^[Dd][Aa][Tt][Aa]:"
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "threadId": {
       "minLength": 1,

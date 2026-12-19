@@ -43,6 +43,7 @@ fn checkpoint_records(
             "recorded_status": entry["status"],
             "terminal_receipt": (entry["status"] == "exited").then(|| json!({
                 "source": "durable_process_checkpoint", "exit_code": entry["exit_code"],
+                "execution_state": "exited", "process_exited": true,
                 "raw_output_artifact_id": entry["raw_output_artifact_id"], "output_drained": null,
             })),
             "raw_output_artifact_id": entry["raw_output_artifact_id"],
@@ -116,6 +117,7 @@ pub(super) fn observe_command_record(
             "recorded_status": command.status,
             "terminal_receipt": metadata.filter(|metadata| metadata.process_exited).map(|metadata|
                 json!({"source": "durable_command_lifecycle", "exit_code": command.exit_code,
+                    "execution_state": "exited", "process_exited": true,
                     "output_drained": metadata.output_drained,
                     "search_no_match": metadata.search_no_match,
                     "outcome":metadata.outcome,
@@ -179,6 +181,34 @@ fn durable_process_order(record: &Value) -> (bool, Option<u64>) {
         record["terminal_receipt"]["source"] == "durable_command_lifecycle",
         record["rollout_item_index"].as_u64(),
     )
+}
+
+/// Prefer command lifecycle evidence over a less detailed checkpoint for
+/// the same incarnation. Recency is rollout order, not execution order.
+pub(super) fn recent_terminals(operations: &Value) -> Vec<Value> {
+    let mut by_handle = BTreeMap::new();
+    for (index, record) in operations.as_array().into_iter().flatten().enumerate() {
+        let Some(key) = durable_process_key(record) else { continue };
+        let entry = by_handle.entry(key).or_insert((index, record));
+        if durable_process_order(record) > durable_process_order(entry.1) {
+            *entry = (index, record);
+        }
+    }
+    let mut records = by_handle.into_values().collect::<Vec<_>>();
+    records.sort_unstable_by_key(|(index, record)| {
+        std::cmp::Reverse((record["rollout_item_index"].as_u64(), *index))
+    });
+    records.into_iter().take(4).map(|(index, record)| {
+        let receipt = &record["terminal_receipt"];
+        json!({
+            "pointer": format!("/operations/{index}"),
+            "rollout_item_index": record["rollout_item_index"],
+            "session_id": record["session_id"], "incarnation": record["incarnation"],
+            "call_id": record["call_id"], "source": receipt["source"],
+            "exit_code": receipt["exit_code"], "output_drained": receipt["output_drained"],
+            "outcome": receipt["outcome"], "raw_output_artifact_id": receipt["raw_output_artifact_id"],
+        })
+    }).collect()
 }
 
 impl DurableProcessRecords {

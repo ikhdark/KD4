@@ -26,6 +26,26 @@ use super::function_tool_response;
 use super::successful_command_evidence;
 use super::windows_abnormal_exit_notice;
 
+impl ExecCommandToolOutput {
+    /// Only a definitive collection settles a validation launch. Successful
+    /// termination acknowledges cancellation, not a passing check.
+    pub(crate) fn collected_command_passed(&self) -> Option<bool> {
+        let shutdown_confirmed = self.session_capabilities.as_ref()
+            .and_then(|capabilities| capabilities.shutdown)
+            == Some(ExecShutdownStatus::ShutdownConfirmed);
+        (self.process_exited
+            && self.process_id.is_none()
+            && (self.exit_code.is_some()
+                || self.error.is_some()
+                || self.sandbox_denied
+                || shutdown_confirmed))
+            .then_some(self.exit_code == Some(0)
+                && self.error.is_none()
+                && !self.sandbox_denied
+                && !shutdown_confirmed)
+    }
+}
+
 /// A validated negative-search receipt, not a newly executed process or retained streams.
 impl ToolOutput for ExecCommandToolOutput {
     fn tool_failure(&self) -> Option<ToolFailure> {
@@ -98,23 +118,8 @@ impl ToolOutput for ExecCommandToolOutput {
             serde_json::json!(!self.raw_output.is_empty() || self.process_exited);
         signal["empty_output"] = serde_json::json!(self.raw_output.is_empty());
         signal["command_evidence"] = serde_json::json!(true);
-        let shutdown_confirmed = self.session_capabilities.as_ref()
-            .and_then(|capabilities| capabilities.shutdown)
-            == Some(ExecShutdownStatus::ShutdownConfirmed);
-        if self.process_exited
-            && self.process_id.is_none()
-            && (self.exit_code.is_some()
-                || self.error.is_some()
-                || self.sandbox_denied
-                || shutdown_confirmed)
-        {
-            // Successful termination acknowledges cancellation, not validation.
-            signal["collected_command_passed"] = serde_json::json!(
-                self.exit_code == Some(0)
-                    && self.error.is_none()
-                    && !self.sandbox_denied
-                    && !shutdown_confirmed
-            );
+        if let Some(passed) = self.collected_command_passed() {
+            signal["collected_command_passed"] = serde_json::json!(passed);
         }
         // Capture completeness is independent of the exit result and of
         // display reduction. Missing or pending artifacts do not imply loss.

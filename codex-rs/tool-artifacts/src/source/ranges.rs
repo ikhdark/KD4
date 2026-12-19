@@ -132,7 +132,13 @@ pub async fn read_ranges(
             let len = (planned_end - start).min(bytes.len().saturating_sub(offset) as u64) as usize;
             let bytes = &bytes[offset..offset + len];
             let size = file_bytes.ok_or_else(|| error("missing byte-range file size".into()))?;
-            let selected_end = end.min(size).max(start);
+            // A merged read can begin before EOF even when one of its
+            // original selectors starts beyond it. Preserve the standalone
+            // range refusal; only the end may clamp to EOF.
+            if start > size {
+                return Err(error("unable to read byte range: byte range starts past end of file".into()));
+            }
+            let selected_end = end.min(size);
             let row = range_row(
                 selector_index, (start, end), bytes, selected_end, args.encoding,
                 path, revision.as_deref(),
@@ -204,9 +210,8 @@ pub async fn read_ranges(
     }
 
     if let Some(first) = output["results"].get(0) {
-        let start = requested[0].0;
         let size = file_bytes.ok_or_else(|| error("missing byte-range file size".into()))?;
-        let selected_end = requested[0].1.min(size).max(start);
+        let selected_end = requested[0].1.min(size);
         let bytes = if let Some(body) = first["text"].as_str() {
             body.as_bytes().to_vec()
         } else if let Some(body) = first["data_hex"].as_str() {

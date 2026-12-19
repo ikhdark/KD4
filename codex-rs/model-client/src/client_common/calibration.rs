@@ -12,6 +12,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::Prompt;
+use crate::client::websocket_history_items_match;
 
 impl Prompt {
     pub fn set_output_schema(&mut self, schema: Option<Value>) {
@@ -50,12 +51,19 @@ impl Prompt {
             .saturating_add(schema_tokens)
     }
 
+    pub fn estimate_history_item_tokens(&self, item: &ResponseItem) -> i64 {
+        self.replay_snapshot.as_ref().map_or_else(
+            || codex_conversation::context_manager::estimate_item_token_count(item),
+            |snapshot| snapshot.estimate_history_item_tokens(item),
+        )
+    }
+
     fn budget_tokens_without_output_schema<'a>(
         &self,
         input: impl Iterator<Item = &'a ResponseItem>,
     ) -> i64 {
         let history = input
-            .map(codex_conversation::context_manager::estimate_item_token_count)
+            .map(|item| self.estimate_history_item_tokens(item))
             .fold(0i64, i64::saturating_add);
         history
             .saturating_add(
@@ -271,8 +279,12 @@ impl PromptCalibrationBasis {
         let previous_len = previous.input.len() - previous.input_start;
         let prefix_matches = settings_match
             && self.input.len() - self.input_start >= previous_len
-            && self.input.iter().skip(self.input_start).take(previous_len)
-                .eq(previous.input.iter().skip(previous.input_start));
+            && previous
+                .input
+                .iter()
+                .skip(previous.input_start)
+                .zip(self.input.iter().skip(self.input_start))
+                .all(|(previous, current)| websocket_history_items_match(previous, current));
         settings_match && prefix_matches
     }
 }

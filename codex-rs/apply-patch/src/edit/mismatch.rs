@@ -257,7 +257,9 @@ fn already_applied_start(original_lines: &[&str], chunk: &UpdateFileChunk) -> Op
         .new_lines
         .iter()
         .any(|line| !line.trim().is_empty() && !old_lines.contains(line));
-    if !adds_text || patch_mismatch_budget_exceeded(original_lines, /*passes*/ 1) {
+    // A missing textual anchor is not evidence that the same replacement
+    // elsewhere in the file belongs to this site.
+    if chunk.change_context.is_some() || !adds_text || patch_mismatch_budget_exceeded(original_lines, /*passes*/ 1) {
         return None;
     }
     seek_sequence::seek_sequence(
@@ -269,6 +271,9 @@ fn already_applied_start(original_lines: &[&str], chunk: &UpdateFileChunk) -> Op
     )
     .ok()
     .flatten()
+    // Normalization can locate context, but cannot establish that requested
+    // replacement bytes (including indentation and punctuation) are present.
+    .filter(|&start| original_lines[start..start + chunk.new_lines.len()] == chunk.new_lines)
 }
 
 /// The one current region whose code equals the code of `expected` apart from

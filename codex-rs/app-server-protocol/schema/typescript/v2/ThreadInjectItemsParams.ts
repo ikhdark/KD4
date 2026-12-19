@@ -9,4 +9,4 @@ export type ThreadInjectItemsParams = { threadId: string,
  * Submitting the same items in a new request appends them again. Do not retry
  * blindly when the first request may have committed.
  */
-items: Array<InjectedResponseItem>, } & { items: [InjectedResponseItem, ...InjectedResponseItem[]] };
+items: Array<InjectedResponseItem>, } & { items: [Exclude<InjectedResponseItem, { type: "other" | "compaction_trigger" }>, ...Exclude<InjectedResponseItem, { type: "other" | "compaction_trigger" }>[]] };

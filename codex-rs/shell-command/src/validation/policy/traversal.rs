@@ -267,14 +267,14 @@ fn policy_argv_inner(
         }
     }
     let mut canonical_args = args.to_vec();
-    if binary == "cargo" && let Ok(Some(index)) = cargo_subcommand_index(args) {
+    if matches!(binary.as_str(), "cargo" | "cargo-real") && let Ok(Some(index)) = cargo_subcommand_index(args) {
         canonical_args[index] = match args[index].as_str() {
             "c" => "check", "t" => "test", "b" => "build", "r" => "run", other => other,
         }.to_owned();
     }
     leaves.push(std::iter::once(binary.clone()).chain(canonical_args).collect(),
     );
-    if binary == "cargo" {
+    if matches!(binary.as_str(), "cargo" | "cargo-real") {
         return policy_cargo(args);
     }
     if let Some(subcommand) = binary.strip_prefix("cargo-")

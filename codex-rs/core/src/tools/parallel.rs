@@ -308,19 +308,15 @@ impl ToolCallRuntime {
         let post_dispatch_state = Arc::clone(&dispatch_state);
         let dispatch_call = call.clone();
         let dispatch_tool_name = call.tool_name.name.clone();
-        let evidence_call = call.clone();
-        let native_additions = router.native_addition_paths(&evidence_call);
+        let native_additions = router.native_addition_paths(&call);
         let workspace_capable = crate::tool_history::tool_observes_workspace(
             router
-                .semantic_tool_name(&evidence_call.tool_name)
+                .semantic_tool_name(&call.tool_name)
                 .name
                 .as_str(),
         ) || native_additions.is_some();
         let canonical_workspace_resources = Arc::clone(&self.canonical_workspace_resources);
         let code_mode_user_intent = self.code_mode_user_intent.clone();
-        let tracks_workspace = workspace_capable
-            || !supports_parallel
-            || router.delegates_workspace_admission(&evidence_call);
         let evidence_tracker = Arc::clone(&tracker);
 
         let dispatch_span = trace_span!(
@@ -481,17 +477,25 @@ impl ToolCallRuntime {
                 } else {
                     native_additions
                 };
+                let delegates_admission = router.delegates_workspace_admission(&evidence_call);
+                let bypass_outer_gate = delegates_admission || router.is_workspace_independent(&evidence_call);
                 timing.record_boundary(ToolLifecycleBoundary::ResourceResolutionStart);
-                let resource_key = workspace_resource_key_for_admission(
-                    &workspace_admission_classification,
-                    &canonical_workspace_resources,
-                    supports_parallel,
-                    workspace_capable,
-                    native_workspace_analysis_cwd(&step_context, &dispatch_call.payload).is_some()
-                        || (native_additions.as_ref().is_some_and(|paths| !paths.is_empty())
-                            && native_footprint_custody(&step_context, &dispatch_call.payload)),
-                )
-                .await;
+                // Delegated calls never consume a repository lease. In particular,
+                // do not queue process control behind a blocking Git root probe.
+                let resource_key = if bypass_outer_gate {
+                    None
+                } else {
+                    workspace_resource_key_for_admission(
+                        &workspace_admission_classification,
+                        &canonical_workspace_resources,
+                        supports_parallel,
+                        workspace_capable,
+                        native_workspace_analysis_cwd(&step_context, &dispatch_call.payload).is_some()
+                            || (native_additions.as_ref().is_some_and(|paths| !paths.is_empty())
+                                && native_footprint_custody(&step_context, &dispatch_call.payload)),
+                    )
+                    .await
+                };
                 let additions = if let (Some(root), Some(paths), Some(environment)) = (
                     resource_key.as_ref(),
                     native_additions.as_ref(),
@@ -527,7 +531,7 @@ impl ToolCallRuntime {
                 });
                 let hook_lease = if post_hook_may_run
                     && !passive_poll
-                    && !router.delegates_workspace_admission(&evidence_call)
+                    && !delegates_admission
                 {
                     Some(Arc::new(session.services.elicitations.acquire_while_dispatch_clear(
                         &mut pending_dispatch,
@@ -540,15 +544,16 @@ impl ToolCallRuntime {
                 } else {
                     None
                 };
+                let read_only_command = read_only
+                    && router.semantic_capabilities(&evidence_call.tool_name).native_command;
+                let shared_observation = router.permits_shared_workspace_observation(&evidence_call);
                 let mut workspace_admission = workspace_admission_plan(
-                    router.delegates_workspace_admission(&evidence_call)
-                        || router.is_workspace_independent(&evidence_call),
-                    router.permits_shared_workspace_observation(&evidence_call)
+                    bypass_outer_gate,
+                    shared_observation
                         // Reuse the shell-aware proof already needed for eager
                         // dispatch. A public name alone cannot opt a custom
                         // handler into shared execution.
-                        || (read_only
-                            && router.semantic_capabilities(&evidence_call.tool_name).native_command),
+                        || read_only_command,
                     &workspace_admission_classification,
                     resource_key,
                     supports_parallel,
@@ -566,12 +571,13 @@ impl ToolCallRuntime {
                         evidence_call.tool_name.name.as_str(),
                         "read_file" | "list_files"
                     )
-                    && router.permits_shared_workspace_observation(&evidence_call)
+                    && shared_observation
                     && workspace_admission_classification.source_scope_complete
                     && !workspace_admission_classification.source_dependencies.is_empty())
-                    || (read_only
-                        && router.semantic_capabilities(&evidence_call.tool_name).native_command));
-                if tracks_workspace {
+                    || read_only_command);
+                // This lock only publishes the command proof. All workspace
+                // baselines still read the revision under the admitted lease.
+                if read_only_command {
                     // Like the gates: an uncontended acquisition is not
                     // contention, even when Tokio's coop budget defers lock().
                     let immediate = tracker.try_lock();
@@ -584,13 +590,7 @@ impl ToolCallRuntime {
                             "resource:diff_tracker", tracker.lock(),
                         ).await
                     };
-                    if read_only
-                        && router
-                            .semantic_capabilities(&evidence_call.tool_name)
-                            .native_command
-                    {
-                        guard.record_read_only_command_call(&evidence_call.call_id);
-                    }
+                    guard.record_read_only_command_call(&evidence_call.call_id);
                     drop(guard);
                     timing.record_boundary_with_live_gate(ToolLifecycleBoundary::DiffTrackerWaitEnd, waits);
                 }

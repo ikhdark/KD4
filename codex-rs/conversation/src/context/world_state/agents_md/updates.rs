@@ -171,7 +171,11 @@ fn line_diff(
     // then selects the complete body.
     config.timeout(DIFF_DEADLINE);
     let started = std::time::Instant::now();
-    let diff = config.diff_lines(old, new);
+    // Hunk coordinates count LF records, including when a bare CR occurs
+    // outside the emitted context.
+    let old_lines = old.split_inclusive('\n').collect::<Vec<_>>();
+    let new_lines = new.split_inclusive('\n').collect::<Vec<_>>();
+    let diff = config.diff_slices(&old_lines, &new_lines);
     *elapsed = started.elapsed();
     let mut output = String::new();
     for group in diff.grouped_ops(1) {
@@ -199,7 +203,7 @@ fn line_diff(
                 .value()
                 .strip_suffix('\n')
                 .ok_or(LineDiffRefusal::LineTerminators)?;
-            if line.ends_with('\r') {
+            if line.contains('\r') {
                 return Err(LineDiffRefusal::LineTerminators);
             }
             allowance = allowance

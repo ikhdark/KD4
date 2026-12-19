@@ -128,13 +128,49 @@ static void ts_lexer__get_lookahead(Lexer *self) {
 
   self->lookahead_size = decode(chunk, size, &self->data.lookahead);
 
-  // If this chunk ended in the middle of a multi-byte character,
-  // try again with a fresh chunk.
-  if (self->data.lookahead == TS_DECODE_ERROR && size < 4) {
+  // A fresh chunk at the character's start often contains all its bytes.
+  // A UTF-16 lead at a chunk boundary isn't a decoding error, but may
+  // still be the first half of a surrogate pair.
+  bool utf16 = self->input.encoding == TSInputEncodingUTF16LE ||
+    self->input.encoding == TSInputEncodingUTF16BE;
+  if (size < 4 && (self->data.lookahead == TS_DECODE_ERROR ||
+                   (utf16 && U16_IS_LEAD(self->data.lookahead)))) {
     ts_lexer__get_chunk(self);
     chunk = (const uint8_t *)self->chunk;
     size = self->chunk_size;
+    if (!size) {
+      self->lookahead_size = 1;
+      self->data.lookahead = '\0';
+      return;
+    }
     self->lookahead_size = decode(chunk, size, &self->data.lookahead);
+
+    // Fixed-size callbacks can still split a character. Copy before the
+    // next read: it may invalidate the preceding callback's entire buffer.
+    while (size < 4 && self->input.encoding != TSInputEncodingCustom &&
+           (self->data.lookahead == TS_DECODE_ERROR ||
+            (utf16 && U16_IS_LEAD(self->data.lookahead)))) {
+      uint32_t needed = utf16 ? (size < 2 ? 2 : 4) : 1 + U8_COUNT_TRAIL_BYTES(chunk[0]);
+      if (size >= needed || self->current_position.bytes > UINT32_MAX - size) break;
+
+      if (chunk != (const uint8_t *)self->partial_character) {
+        memcpy(self->partial_character, chunk, size);
+        self->chunk = self->partial_character;
+        chunk = (const uint8_t *)self->chunk;
+      }
+      TSPoint position = self->current_position.extent;
+      position.column += size;
+      uint32_t count = 0;
+      const char *next = self->input.read(
+        self->input.payload, self->current_position.bytes + size, position, &count
+      );
+      if (!count) break;
+      if (count > needed - size) count = needed - size;
+      memcpy(self->partial_character + size, next, count);
+      size += count;
+      self->chunk_size = size;
+      self->lookahead_size = decode(chunk, size, &self->data.lookahead);
+    }
   }
 
   if (self->data.lookahead == TS_DECODE_ERROR) {
@@ -456,15 +492,14 @@ void ts_lexer_finish(Lexer *self, uint32_t *lookahead_end_byte) {
     self->token_start_position = self->token_end_position;
   }
 
-  uint32_t current_lookahead_end_byte = self->current_position.bytes + 1;
-
-  // In order to determine that a byte sequence is invalid UTF8 or UTF16,
-  // the character decoding algorithm may have looked at the following byte.
-  // Therefore, the next byte *after* the current (invalid) character
-  // affects the interpretation of the current character.
-  if (self->data.lookahead == TS_DECODE_ERROR) {
-    current_lookahead_end_byte += 4; // the maximum number of bytes read to identify an invalid code point
-  }
+  // A byte edit can change a continuation byte without touching its lead.
+  // Track the entire decoded character, preserving the extra invalid-input
+  // lookahead and the one-byte dependency at EOF.
+  uint32_t width = self->data.lookahead == TS_DECODE_ERROR ? 5 :
+    self->lookahead_size ? self->lookahead_size : 1;
+  uint32_t current_lookahead_end_byte = self->current_position.bytes > UINT32_MAX - width
+    ? UINT32_MAX
+    : self->current_position.bytes + width;
 
   if (current_lookahead_end_byte > *lookahead_end_byte) {
     *lookahead_end_byte = current_lookahead_end_byte;

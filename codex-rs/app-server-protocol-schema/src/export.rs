@@ -190,6 +190,11 @@ fn generate_ts_files(out_dir: &Path, options: GenerateTsOptions) -> Result<()> {
     ensure_dir(&v2_out_dir)?;
 
     let config = ts_rs::Config::from_env().with_out_dir(out_dir).with_large_int("number");
+    types::JSONRPCMessage::export_all(&config)?;
+    types::JSONRPCRequest::export_all(&config)?;
+    types::JSONRPCNotification::export_all(&config)?;
+    types::JSONRPCResponse::export_all(&config)?;
+    types::JSONRPCError::export_all(&config)?;
     ClientRequest::export_all(&config)?;
     export_client_responses(out_dir)?;
     ClientNotification::export_all(&config)?;
@@ -376,34 +381,34 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
                 &method_types,
             );
         }
-        // Filtering and the normalization overrides can disconnect private
-        // definitions from these standalone roots. Keep bundle entry points.
-        for path in [
-            "ClientRequest.json",
-            "ServerNotification.json",
-            "CommandExecutionRequestApprovalParams.json",
-            "ServerRequest.json",
-            "v2/ConfigRequirementsReadResponse.json",
-            "v2/ConfigReadResponse.json",
-            "v2/ThreadStartParams.json",
-            "v2/ThreadStartResponse.json",
-            "v2/ThreadForkResponse.json",
-            "v2/ThreadResumeResponse.json",
-            "v2/ThreadMetadataUpdateResponse.json",
-            "v2/ThreadStartedNotification.json",
-            "v2/ThreadUnarchiveResponse.json",
-            "v2/ThreadListResponse.json",
-            "v2/ThreadSearchResponse.json",
-            "v2/ThreadReadResponse.json",
-            "v2/ThreadRollbackResponse.json",
-        ] {
-            if let Some(schema) = tree.get_mut(Path::new(path)) {
-                prune_unreachable_local_definitions(schema);
-            }
+        for schema in tree.values_mut() {
+            prune_unreachable_local_definitions(schema);
         }
         for type_name in &method_types {
             for directory in ["", "v1", "v2"] {
                 tree.remove(&Path::new(directory).join(format!("{type_name}.json")));
+            }
+        }
+    }
+    // Responses are independent roots, not reachable from the request
+    // union. Use all retained documents and their transitive dependencies.
+    // Both the mixed and flat bundle must publish the same filtered graph.
+    if !experimental_api {
+        let mut exported = HashSet::new();
+        for (path, schema) in &tree {
+            if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                exported.insert(name);
+            }
+            for key in ["definitions", "$defs"] {
+                if let Some(defs) = schema.get(key).and_then(Value::as_object) {
+                    exported.extend(defs.keys().map(String::as_str));
+                }
+            }
+        }
+        if let Some(defs) = bundle.get_mut("definitions").and_then(Value::as_object_mut) {
+            defs.retain(|name, _| name == "v2" || exported.contains(name.as_str()));
+            if let Some(v2) = defs.get_mut("v2").and_then(Value::as_object_mut) {
+                v2.retain(|name, _| exported.contains(name.as_str()));
             }
         }
     }
@@ -452,6 +457,10 @@ fn collect_experimental_type_names(entries: &[&str], out: &mut HashSet<String>) 
         let name = trimmed.rsplit("::").next().unwrap_or(trimmed);
         if !name.is_empty() {
             out.insert(name.to_string());
+            // Option aliases have no declaration of their own in either export.
+            if matches!(name, "NullableRemoteControlEnableParams" | "NullableRemoteControlDisableParams") {
+                out.insert(name.trim_start_matches("Nullable").to_owned());
+            }
         }
     }
 }

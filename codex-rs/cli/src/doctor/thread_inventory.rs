@@ -62,7 +62,6 @@ impl RolloutScan {
             return;
         }
         self.malformed_names.push(path);
-        self.reached_scan_cap = self.reached_candidate_cap();
     }
 
     fn record_scan_error(&mut self, message: String) {
@@ -71,7 +70,6 @@ impl RolloutScan {
             return;
         }
         self.scan_errors.push(message);
-        self.reached_scan_cap = self.reached_candidate_cap();
     }
 
     fn traversal_complete(&self) -> bool {

@@ -18,8 +18,11 @@ use super::configuration::read_config_override;
 use super::configuration::read_discovered_config;
 use super::configuration::read_toml_with_limits;
 use super::configuration::resolved;
+use super::configuration::workspace_excluded;
+use super::configuration::workspace_paths;
 use super::configuration::workspace_root;
-use crate::command_syntax::program_name;
+use super::cargo_option;
+use super::is_cargo_program;
 
 pub struct CargoCompilationSources {
     pub manifests: Vec<PathBuf>,
@@ -39,18 +42,19 @@ pub fn compilation_sources(
     let commands = serde_json::from_str::<Vec<Vec<String>>>(selection).ok()?;
     let [command] = commands.as_slice() else { return None; };
     let (program, args) = command.split_first()?;
-    if !program_name(program).eq_ignore_ascii_case("cargo") { return None; }
+    if !is_cargo_program(program) { return None; }
     let mut cwd = cwd.to_path_buf();
     let mut manifest = None;
     let mut packages = Vec::new();
     let mut config_overrides = Vec::new();
+    let mut target_specs = Vec::new();
     let mut targets = CargoTargetSelection::default();
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         if arg == "--" {
             break;
         }
-        let (key, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(key, value)| (key, Some(value)));
+        let (key, inline) = cargo_option(arg);
         if matches!(key, "--manifest-path" | "-p" | "--package" | "-C" | "--config"
             | "--bin" | "--example" | "--test" | "--bench" | "-F" | "--features"
             | "--target" | "--target-dir" | "--profile" | "-j" | "--jobs" | "--color"
@@ -62,6 +66,7 @@ pub fn compilation_sources(
                 "--manifest-path" => manifest = Some(value),
                 "-C" => cwd = cwd.join(value),
                 "--config" => config_overrides.push(value),
+                "--target" if value.ends_with(".json") => target_specs.push(value),
                 "-p" | "--package" => packages.push(value),
                 "--bin" => targets.bins.add(value)?,
                 "--example" => targets.examples.add(value)?,
@@ -69,10 +74,6 @@ pub fn compilation_sources(
                 "--bench" => targets.benches.add(value)?,
                 _ => {}
             }
-        } else if let Some(value) = arg.strip_prefix("-p").filter(|value| !value.is_empty()) {
-            packages.push(value);
-        } else if let Some(value) = arg.strip_prefix("-C").filter(|value| !value.is_empty()) {
-            cwd = cwd.join(value);
         } else {
             match key {
                 "--lib" => targets.library = true,
@@ -121,9 +122,7 @@ pub fn compilation_sources(
             let members = workspace_paths(workspace_table, "members")?;
             let exclusions = workspace_paths(workspace_table, "exclude")?;
             let excluded = |manifest: &Path| {
-                exclusions.iter().any(|path| manifest.starts_with(workspace.join(path)))
-                    // Cargo's literal members take precedence over exclusions.
-                    && !members.iter().any(|path| manifest.starts_with(workspace.join(path)))
+                workspace_excluded(&workspace, manifest, &members, &exclusions)
             };
             // Preserve the shortcut for named workspace path dependencies, but
             // do not mistake a renamed or excluded dependency for this package.
@@ -156,6 +155,11 @@ pub fn compilation_sources(
     }
     if packages.is_empty() { pending.push_back((direct_manifest, true)); }
     let mut manifests = BTreeSet::from([workspace_manifest, workspace.join("Cargo.lock")]);
+    for value in target_specs {
+        let spec = cwd.join(value);
+        charge(&spec)?;
+        manifests.insert(spec);
+    }
     let mut roots = BTreeSet::new();
     let mut target_enumeration_errors = 0;
     let mut seen = BTreeSet::new();
@@ -235,13 +239,6 @@ pub fn compilation_sources(
 
 fn package_name(doc: &toml::Value) -> Option<&str> {
     doc.get("package")?.get("name")?.as_str()
-}
-
-fn workspace_paths<'a>(workspace: &'a toml::Value, key: &str) -> Option<Vec<&'a str>> {
-    match workspace.get(key) {
-        Some(paths) => paths.as_array()?.iter().map(toml::Value::as_str).collect(),
-        None => Some(Vec::new()),
-    }
 }
 
 enum MemberComponent<'a> {

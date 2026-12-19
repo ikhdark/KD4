@@ -7,7 +7,217 @@ listed overlays. The audit's historical tree is not a build input.
 
 [Windows build and provenance](SOURCE.md)
 
-## Disposition
+## Second Windows integration, 2026-12-18 (local time)
+
+This pass uses the pin in [SOURCE.md](SOURCE.md). The following inventory
+supersedes next actions only where it gives new evidence. A = correctness,
+B = unnecessary work, C = measured bottleneck, D = needs measurement,
+E = unsupported and F = preserved behavior. Source checks include exact
+composition plus inspection of owner and consumer paths. They are not
+runtime passes. The isolated release exercised 32 overlays, 1,936 exact
+edits to 175 upstream files, and the create-only observation module. No
+tests ran. The earlier release is the comparison arm, not the installation.
+
+### Integration inventory
+
+| # | Production path and disposition | Verification boundary |
+|---|---|---|
+| 1 | A [Freshness](invalidation.json): track package membership and newest ties, lexical dep-info and unit environment, compiler/wrapper identity, forced roots reached through dependencies, merge flags and pending work. | Integrated with 4/5/9. Older fingerprints require a rebuild. No universal protection against deliberately restored timestamps or opaque wrapper inputs. |
+| 2 | A [Graph](graph.json): scope effective targets to feature partitions, propagate artifact root through host units, hash normalized children, track dev-only edges and keep documentation per output layout. | Merged target filtering with 6. Host proc macros and Windows targets compiled; nightly cross-target permutations not exercised. |
+| 3 | A [Queue](queue.json): disconnect bounded sends and pending replies before scoped joins on coordinator unwind; propagate diagnostic-server launch failures. | F jobserver, pipelining and queue priority preserved. No forced panic. D COMP-28–30. |
+| 4 | A [Probes](probes.json): distinguish compiler, wrappers, unstable controls, shell argument files and cache eligibility. | Warm feature-tree trace: three compiler info cache hits. No arbitrary wrapper validity claim. |
+| 5 | A [Scripts](build-script.json): bind parsed output and generated-tree signature to the same generation, propagate script metadata and host paths, avoid committing a failed rewind. | Missing staged file recovered by script plus consumer, below. Signature uses names, types, sizes and mtimes, not full content. D traversal cost for large generated trees. |
+| 6 | A [Resolver](resolver.json): preserve candidate-specific conflict proofs, native links after replacement, modern checksums, dev/default/weak feature activation and package identity. | Feature trees matched for both sandbox states. F retained WR03/14. No registry refresh. |
+| 7 | A [Manifests](manifest.json): lexical workspace and exclusion handling, discovery errors, inherited and target-specific fields, editor preservation. | 102-package metadata identical; WR11 still partial. |
+| 8 | A [Windows paths](paths.json): include link timestamps, resolve relative writes through junction parents, use native long-path handles and deduplicate cleanup entries. | Combined last-hardlink counting with 13. No destructive clean, exotic reparse chain or kernel operation count. |
+| 9 | A [Artifacts](artifacts.json): profile aliases, shared output and rustdoc ownership, retained merge parts, collect same-path depfile rules before publication. | Retained 1's merge-input identity. Cross-invocation same-stem routing and concurrent full clean remain unresolved. |
+| 10 | A [Sources](sources.json): separate local extractions by checksum, verify incomplete cache recovery, preserve usable offline records, cancellation and Git/registry failure distinctions. | Local registry entries need a first extraction in the new layout. Frozen checks used private caches. No online/provider operation. |
+| 11 | A [Settings](settings.json): layered config precedence, includes, install reload, environment casing and explicit empty target flags. | Windows workspace config loaded; not every override combination exercised. |
+| 12 | A [Output](output.json): preserve worker error on auxiliary failure, prevent incomplete diagnostic caches from validating a unit, retain report history and correct rename advice. | JSON and HTML consumers exercised. COMP-26 and short/full cache presentation remain partial. |
+| 13 | A [Commands](commands.json): install inventory and mixed options, cleanup accounting, new workspace membership, vendor, fix and GC size arithmetic. | R05/18/23 still partial. No destructive operations against user data. |
+| 14 | A [Utilities](shared.json): metadata names, child control handling, schema validation, package identity and archive framing. | Checked build-rs with unstable feature and optional 1Password executable separately, without running either. ION-29 unchanged. |
+| 15 | A [Dispatcher](../cargo_dispatch.rs): guard recursive probe and keep job armed on abnormal wait/I/O failure. | Local dispatcher implicit and explicit 1.99.1; no forced process termination or machine installation. |
+| 16 | A [Leases](../cargo-lane-launch-lease.ps1) and [cleanup](../cargo-lane-trash-cleanup.ps1): validate generation fields and indirect paths; record retry backoff only after acceptance. | PowerShell parsing and source inspection. F reserves unchanged. Python admission gaps below. |
+| 17 | A [Direct compiler](../common-rust-env.ps1) and [publisher](../../install/publish-local-codex.ps1): distinguish real cache wrappers, bind selected wrapper/linker and Cargo dispatcher, payload and locator bytes. | Import-only input snapshot succeeded. F release, PGO, stack, CRT, CPU constraints and user overrides retained. No deployment. |
+| 18 | A Publisher skip key v7 includes ignored bundled skill inputs and empty directories without changing the file-only receipt. F workspace settings; corrected obsolete dependency comments. | Snapshot counted 55 sample files. Independent Python mirror still incomplete. No crate split or dependency upgrade. |
+| 19 | A/B KD4 command-analysis and shell-command: classify resolved alias restrictions, config and Cargo home, literal workspace prefixes, target specs, clustered flags, cargo-real completion and short errors. | Libraries compiled. No live harness replacement, broad proof reuse or inference savings inferred. |
+| 20 | A [Measurement](measurement.json): separate fingerprint decisions from observed work, graph impact from causation, include phase coverage and terminal failures. | HTML and JSON read back. Overlapping waits are sums, not elapsed or spare capacity. COMP-24 remains group scoped. |
+
+### Historical disposition and limits
+
+All 144 original rows below retain their history. The 89 source-patched rows
+retain their guards and the eight exclusions are not new passes. R38's editor
+repair stands. The other 31 benchmark-only rows remain D, not proven savings:
+R17/19/20/24/26/30/35, WR15–25, COMP-28–37 and ION-40–42. B: dequeue
+still scans the remaining map; neither a heap nor new priority policy has
+a measured end-to-end advantage. E: don't infer a win from extra jobs,
+skipping freshness, dropping features or reducing release quality.
+
+COMP-02/06/07/11/27 have source repairs across both passes, not exhaustive
+runtime coverage. Remaining limits include crash-safe paired legacy install
+records (R05), locks outside deleted trees (R18), synchronous providers
+(R23, ION-18), noncooperating writers (WR11), CPU groups (COMP-24),
+first automatic online advice without a bounded cache-only API (COMP-26),
+legacy credential target case migration (ION-23), cooked cfg escape
+compatibility (ION-29) and localized Git retries (ION-36). No silent
+credential migration, protocol change or forced helper timeout.
+
+No Python added or changed. The previous admission findings (config names
+containing equals, inline includes, directory scan errors, CPU floor and
+mixed cold limits) are not closed. The lane recognizer still distinguishes
+only cargo, not direct cargo-real. The managed source mirror has different
+exclusions from bundled skills. The optional spool qualifier does not
+recognize build-started; absence of qualified retention is not zero work.
+
+### Measurements and provenance
+
+- Verified SHA-256 of the pinned archive and compared the actual second
+  build stage with an independent composition: 3,051 matching files/link
+  targets including the new module, plus the expected git-commit-info.
+  88 production files differed from the initial composition. The initial
+  scratch payload matched ff531206… below; installed cargo-real.exe was
+  9f765e38… despite the same upstream version. The new locked all-static
+  x86_64 MSVC release was
+  `f17b6c1591f99cb9595b0e03d2cfaf14db512e562722e9fa528ab4b9f880b547`.
+  The isolated dispatcher was
+  `43959405a169342f4ba9f27417a020dda2ff2a814070def0c2a4b9efb817726a`.
+  Bootstrap: 43.79 s Cargo time, 32 jobs, 7.3 ms resource wait,
+  3,001 MiB peak job commit, 20.0% average host CPU. The cold admission
+  label does not imply an empty bootstrap target.
+- Initial composition exposed overlapping hardlink, target and rustdoc
+  edits. The first release compile found a tracing binding collision,
+  an ambiguous stable hasher finish and dependency lifetimes. Corrected
+  those inputs before rebuilding. The KD4-only offline cache lacked an
+  upstream locked dependency; the private bootstrap cache resolved it.
+- Frozen KD4 checks used the dispatcher, rustc 1.99.1, lld-link and
+  16 jobs. Of 819 workspace lock entries, 48 names had multiple versions.
+  Potential local non-dev reverse reach: 81 packages for absolute-path,
+  60 direct dependents for protocol. One initial cold command-analysis
+  check took 31.48 s, 527 dirty units. Its observed last-release chain
+  included syn, serde_derive, jsonschema, protocol (10.89 s), file-system,
+  file-watcher, git-utils, prompts, tools and command-analysis. Not a
+  critical-path estimate. A real protocol edit preceded 13 dirty units;
+  a later no-op reused all 527. Concurrent edits included tree-sitter
+  inputs. Do not compare those times to the new three-library selection.
+- The integrated command-analysis, shell-command and skills check ran
+  532 units including 57 scripts, 20.38 s; resolution 0.4 s and graph
+  construction under 0.05 s. After the admission-path repair the check
+  reused 525 of 532, 2.65 s. It emitted 475 artifact messages for 395
+  distinct package IDs plus 57 script messages. Unchanged check repeats
+  were refused, not counted. Release skills library: 64 dirty units,
+  4.90 s. A single warm tree trace showed 204 root-manifest candidate
+  visits for codex-rs, not 204 parses. Workspace discovery, resolution,
+  fingerprint reads, generated-tree checks, diagnostics and publication
+  still apply to fresh invocations.
+- Matched frozen skills library builds: ABBA twice then BAAB twice with
+  crossed binary directories, eight per arm. New targets, populated
+  offline home, then warm no-ops. Every cold run had 64 dirty units;
+  every warm run had 64 fresh, zero executed scripts despite ten script
+  messages. Median Cargo seconds, initial → integrated: cold 4.965 →
+  4.800, warm 0.305 → 0.300. The first cold block regressed (5.34 →
+  5.865); the second did not (4.49 → 4.425). Background contention,
+  varying compiler durations and overlapping ranges preclude a speed claim.
+  With one generated license moved out of each disposable target, the
+  baseline rebuilt the library alone and left 54 of 55 files. The new
+  build reran the script and library; all 55 files matched source hashes
+  and all 24 subdirectories were present.
+- Tool-inclusive elapsed ms for frozen no-deps metadata and normal/build
+  command-analysis tree, same dispatcher: initial ABBA ×3 medians 203 →
+  468.5 and 597.5 → 1,034. Version-only probes also showed startup delay.
+  Repeating with both directory placements (eight per arm) gave 203.5 →
+  203 and 524 → 550, overlapping ranges. Outputs matched within each
+  series. Cause of the transient latency not established. Runtime feature
+  trees matched between builds both with and without sandbox; enabling it
+  selected v8_enable_sandbox. No calibrated subscription or model time
+  comparison.
+- In the 2026-12-18 LOCAL-KD session directory, inline completed direct
+  cargo check items from codex-rs had 112 distinct thread/execution IDs,
+  49 exits 0 and 63 exits 101. 76 records belonged to 26 repeated
+  thread/turn/argv groups. Not proof of unchanged source or waste.
+  Separately, of 207 local check resource receipts, 154 warm-class and
+  53 cold-class, median admission waits were 112 and 107 ms and median
+  peak job commits 2,531 and 3,555 MiB. One warm reservation was exceeded.
+  Includes failures; active reservations are not throughput. No isolated
+  linker duration, filesystem syscall census or causal model-time estimate.
+
+## Windows integration, 2026-12-18
+
+The 144 numbered rows below are the historical dispositions, not a current
+pass count. This follow-up supersedes their next actions where noted. A =
+correctness, B = unnecessary work, C = measured bottleneck, D = needs
+measurement, E = unsupported, F = retained behavior. Coverage is by owner;
+a guarded source change and a successful release build are not runtime proof
+of every branch. All 20 assignments used the same authenticated base.
+
+| # | Owner / source evidence | Result and limits |
+|---|---|---|
+| 1 | [Fingerprinting](invalidation.json) | A: COMP-02 orders fine-grained reservations, retries with cleared observations and selects freshness under retained guards. COMP-11 ties require witnesses or a conservative rebuild. Strict dep-info decoding, tracked environment, short hash committed last and pending rustdoc merges. Depends on shared Windows environment semantics and build scripts. Same-tick mutation, contention and crash recovery not exercised. |
+| 2 | [Unit graph](graph.json) | A: partition feature resolution until dependency identity is known; select packages by full ID, match target filters across partitions and use host predicates for build dependencies. F: preserve final sharing, profile separation and SBOM edges. |
+| 3 | [Job queue](queue.json) | A: single metadata notification, fallible worker spawn, keep-going recovery, preserve actual errors over warning denial and distinguish optional scrapes from required work. F: jobserver and pipelining retained. D: COMP-28–30. |
+| 4 | [Compiler](probes.json) | A/B: COMP-06 bypasses persistent wrapper probes without a validity contract; empty wrapper overrides are not files. COMP-07 checks builtin precedence and named target content; response file inputs and malformed probe results tracked. Custom target and arbitrary wrapper behavior not exhaustively verified. |
+| 5 | [Build scripts](build-script.json) | A: COMP-27 requests a package fingerprint from the coordinator only on transition to implicit tracking. Track lost output, metadata, generated inputs, host tools and proc-macro search paths. No deliberate interruption or rerun-directive transition measured. |
+| 6 | [Resolution](resolver.json) and [caller](commands.json) | A: activation ages, patch aliases, replacement edges, lock decoding and optional path dependencies. F: WR03/14 eligibility guards remain; no live registry operation. |
+| 7 | [Manifests](manifest.json) | A: nested/excluded roots, inheritance cycles, literal glob roots, discovery errors, target-specific declarations and editor preservation. B: only check explicit membership when an exclusion matched. WR11 remains partial for noncooperating writers. |
+| 8 | [Windows paths](paths.json) | A: lookup extensions, link timestamps, long temp names, root link traversal and overlapping dry-run accounting. No claim for arbitrary reparse chains or measured system-wide stat counts. |
+| 9 | [Artifacts](artifacts.json) | A: distinguish shared outputs, sidecars and locks; stage Windows replacements. F: explicit roots retained. External same-stem depfiles and full-clean coordination still need compatible ownership. |
+| 10 | [Sources](sources.json) | A: cache marker/checksum, sparse errors and cancellation, replacement, Git and credential handling. ION-18/23/36 remain limited by interactive providers, legacy case-insensitive identities and localized failures respectively. No credential migration or online exercise. |
+| 11 | [Configuration](settings.json) and [CLI](source-correctness.json) | A: source priority, empty overrides, per-element target bases, reload invalidation, Rustup proxy identity and nested aliases. Alias metadata now honors the intermediate target directory. |
+| 12 | [Diagnostics](output.json) | A: clear stale output in dirty worker, preserve non-summary diagnostics, failed-process context, future-report history and manifest advice. COMP-26 first online lookup and short/full cache presentation remain open. |
+| 13 | [Operations](commands.json) | A: install records, clean, GC, fix, new, vendor and lock preservation. R05 write-error recovery is not crash-atomic; R18 needs stable locks outside deleted trees; R23 synchronous providers still lack a bounded cancellation contract. No destructive commands run. |
+| 14 | [Utilities](shared.json) | A: cfg operators, package URL decoding, Windows child environment, graph and semver edge cases. ION-29 cooked escape compatibility still unresolved. |
+| 15 | [Dispatcher](../cargo_dispatch.rs) | A: distinguish implicit and explicit Rustup provenance, protect child lifetime on abnormal launcher exit and preserve exit status on closed stderr. Nested job assignment is best effort. |
+| 16 | [Admission](../cargo_resources.py) | F: keep safety reserves. A: config operands containing equals, inline includes, suppression of directory scan errors, sub-percent CPU allocation floor and mixed cold-limit fairness need Python-owner work. No Python added. |
+| 17 | [Publisher](../../install/publish-local-codex.ps1) | A: shared direct-compiler policy preserves explicit wrappers with or without sccache installed. Import-only check preserved a custom wrapper and masked workspace sccache. F: no change to PGO, release, CRT, stack, AVX-512 or linker defaults. |
+| 18 | KD4 manifests and build.rs | F: no demonstrated justification for crate splits or dependency upgrades. A: mirror/stamp exclusions can omit staged skills assets or empty directories. No present sample mismatch observed; Python-owner work remains. |
+| 19 | KD4 command-analysis, shell-command, conversation and Code Mode | A: share option decoding, include -m and cargo-real, preserve forwarded arguments, distinguish install options and Cargo home layering, and route cargo_workspace receipts through command retention, timeout and projection. Compiled; no live harness replacement or model-time claim. |
+| 20 | [Measurement](measurement.json) | A: terminal JSON, log integrity, worker precision, rmeta anchors and unavailable timing samples. COMP-24 remains processor-group scoped. KD4's Python spool recognizer lacks build-started. |
+
+The 89 previously source-patched rows retain their original overlay chain;
+the eight platform/workflow exclusions are not Windows passes. The 32
+benchmark-only rows remain proposals, not savings. R38 unchanged writes
+were already addressed by the editor follow-up. E: no blanket dependency
+removal, forced job increase, timestamp shortcut or lower release quality.
+The 2026-12-11 follow-ups and the limitations below still apply unless
+explicitly superseded here.
+
+### Evidence and populations
+
+- Verified the archive digest, 32 overlays against 161 files plus the
+  create-only observation module. This includes five concurrently introduced
+  observation overlays, not authored by this audit. Compared 3,050 upstream
+  file entries against the prior composed staging tree including symlink
+  targets. Final all-static MSVC release SHA-256:
+  `ff531206d29217da0683d679023d747bcc4662df47d8eb20736eebc7a614872c`.
+  The installed payload had a different hash. Nothing was installed.
+- The 102-member metadata graph has 60 direct local non-dev dependents of
+  codex-protocol; 81 packages are reachable in reverse from
+  codex-utils-absolute-path. These are possible, not guaranteed, rebuilds.
+  A final frozen core + Code Mode runtime library check with rustc 1.99.1,
+  lld-link and 16 jobs reused 916 of 926 units. Ten checks took 49.91 s
+  elapsed, including 41.34 s in the last core unit (C). No script ran.
+  An earlier isolated cold command-analysis check had 527 dirty units,
+  then 527 fresh. Switching to the expanded script fingerprints required
+  56 script executions and 267 dirty units in total in a changing checkout.
+  Do not compare these as matched build times.
+- Warm frozen command-analysis tree, same dispatcher, empty wrapper
+  overrides and identical tree bytes, ABBA four times: 24 rustc probes
+  across eight base calls versus zero across eight integrated calls (24
+  hits). The final revision also hit all three probes. Tool-inclusive
+  medians 528.5 and 524.5 ms overlap; no wall-time speedup inferred.
+  For frozen no-deps metadata the initial integrated build regressed.
+  Interleaved ABC/BCA/CBA/ACB/BAC/CAB, six per binary, 434,180 bytes
+  identical: baseline 198.5 ms, intermediate 217 ms, final 200.5 ms.
+  The final change skips the irrelevant member scan and updates a
+  deprecated atomic method. Elapsed observations include tool transport,
+  not model time. An unchanged check repeat was denied, not counted.
+- Of 205 historical check receipts, 153 warm-class and 52 cold-class
+  had median resource waits of 112 and 108 ms and median job-tree peak
+  commit of 2,512 and 3,548 MiB respectively. These include failures;
+  classes are admission labels, not measured cache state. One warm job
+  exceeded its reservation without exhausting system commit. No change
+  to sizing inferred. No calibrated model cost or A/B compile speed claim.
+
+## Historical disposition
 
 - Source patched: 89. This is not a per-finding runtime pass.
 - Partial: 11; open without a patch: 4. See the remaining work in each row.

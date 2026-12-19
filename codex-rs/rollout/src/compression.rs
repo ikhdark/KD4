@@ -283,12 +283,12 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
         std::fs::create_dir_all(parent)?;
     }
     let result: io::Result<()> = (|| {
-        let compressed_metadata = std::fs::metadata(compressed_path.as_path())?;
+        let input = open_rollout_duplicate(&compressed_path)?;
+        let compressed_metadata = input.metadata()?;
         let modified = compressed_metadata.modified()?;
         let permissions = compressed_metadata.permissions();
         {
-            let input = File::open(compressed_path.as_path())?;
-            let mut decoder = zstd::stream::read::Decoder::new(input)?;
+            let mut decoder = zstd::stream::read::Decoder::new(&input)?;
             let mut output = create_file_with_permissions(temp_path.as_path(), &permissions)?;
             io::copy(&mut decoder, &mut output)?;
             output.flush()?;
@@ -302,7 +302,7 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
         };
         let _ = std::fs::remove_file(&temp_path);
         if published_plain {
-            remove_compressed_append_source(&compressed_path)
+            remove_owned_rollout_file(&compressed_path, &input)
         } else {
             reconcile_append_representations(&plain_path, &compressed_path)
         }
@@ -326,39 +326,21 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
 // An interrupted cleanup can leave an identical pair. Never make an
 // ambiguous pair diverge, and never discard bytes from a conflicting pair.
 fn reconcile_append_representations(plain: &Path, compressed: &Path) -> io::Result<()> {
-    let compressed_file = match codex_file_system::open_regular_file_for_read(compressed) {
-        Ok((file, _)) => file,
+    let compressed_file = match open_rollout_duplicate(compressed) {
+        Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    let (plain_file, _) = codex_file_system::open_regular_file_for_read(plain)?;
-    let mut plain_reader = io::BufReader::new(plain_file);
-    let mut decoder = io::BufReader::new(zstd::stream::read::Decoder::new(compressed_file)?);
-    loop {
-        let left = io::BufRead::fill_buf(&mut plain_reader)?;
-        let right = io::BufRead::fill_buf(&mut decoder)?;
-        let count = left.len().min(right.len());
-        if left[..count] != right[..count] || (left.is_empty() != right.is_empty()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "conflicting rollout representations; both copies retained",
-            ));
-        }
-        if count == 0 {
-            break;
-        }
-        io::BufRead::consume(&mut plain_reader, count);
-        io::BufRead::consume(&mut decoder, count);
+    let plain_file = open_rollout_duplicate(plain)?;
+    if !rollouts_have_identical_bytes((plain, &plain_file), (compressed, &compressed_file))?
+        || !rollout_handles_same_identity(&open_rollout_duplicate(plain)?, &plain_file)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "conflicting rollout representations; both copies retained",
+        ));
     }
-    drop(decoder);
-    remove_compressed_append_source(compressed)
-}
-
-fn remove_compressed_append_source(compressed: &Path) -> io::Result<()> {
-    match std::fs::remove_file(compressed) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+    remove_owned_rollout_file(compressed, &compressed_file)
 }
 
 fn persist_temp_file_noclobber(temp_path: &Path, destination: &Path) -> io::Result<bool> {

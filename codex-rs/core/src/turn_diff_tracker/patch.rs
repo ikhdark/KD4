@@ -10,6 +10,7 @@ impl TurnDiffTracker {
         delta: &AppliedPatchDelta,
         call_id: Option<&str>,
         agent_id: Option<&str>,
+        workspace_bridges: &[crate::tools::handlers::workspace::Bridge],
     ) {
         for original in delta.changes() {
             let change = delta.endpoint_change(original);
@@ -18,7 +19,6 @@ impl TurnDiffTracker {
                 self.observed_patch_paths.insert(path.clone());
             }
         }
-        let workspace_bridges = std::mem::take(&mut self.workspace_bridges);
         self.retain_owned_operation(environment_id, delta, call_id, agent_id);
         if !delta.is_empty() {
             self.observed_patch_mutation = true;

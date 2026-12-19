@@ -197,28 +197,94 @@ impl RolloutWriterState {
         self.write_pending_with_recovery("flush").await
     }
 
-    async fn flush_durable(&mut self) -> std::io::Result<()> {
+    async fn flush_durable(
+        &mut self,
+        requested_at: Option<std::time::Instant>,
+        ack: &tokio::sync::oneshot::Sender<std::io::Result<()>>,
+    ) -> std::io::Result<()> {
         use codex_protocol::timing::observations;
+        use std::time::Instant;
 
-        let observation = if observations::terminal_enabled() {
-            observations::TerminalSpan::start_durable_rollout(
-                &self.thread_id.map(|id| id.to_string()).unwrap_or_default(),
+        let wait_ns = requested_at.map(|start| start.elapsed().as_nanos());
+        let thread = self.thread_id.map(|id| id.to_string()).unwrap_or_default();
+        let observation = observations::TerminalSpan::start_durable_rollout(&thread);
+        let detail = observations::runtime_async_enabled().then(|| {
+            observations::Span::start_queued(
+                "rollout_writer_barrier", &thread, "", "writer_barrier",
+                serde_json::json!({
+                    "store_id": crate::diagnostic_revision::store_id(&self.rollout_path),
+                    "admission_and_queue_wait_ns": wait_ns,
+                    "pending_items": self.pending_items.len(),
+                    "recovering": self.last_logged_error.is_some(),
+                }),
             )
-        } else {
-            None
-        };
-        self.flush().await?;
-        crate::payload_artifact::sync_payload_artifacts(&self.rollout_path).await?;
-        if let Some(writer) = self.writer.as_mut() {
-            writer.sync_data_unless_covered().await?;
-            if self.namespace_sync_pending {
-                let path = self.rollout_path.clone();
-                tokio::task::spawn_blocking(move || sync_rollout_namespace(&path))
-                    .await
-                    .map_err(IoError::other)??;
-                // Failure or cancellation leaves the namespace charged for retry.
-                self.namespace_sync_pending = false;
+        });
+        let clock = || detail.as_ref().map(|_| Instant::now());
+        let mut phase = "flush";
+        let mut flush_ns = None;
+        let mut payload_ns = None;
+        let mut data_ns = None;
+        let mut namespace_ns = None;
+        let mut payloads = None;
+        let mut data = None;
+        let result: std::io::Result<()> = async {
+            let start = clock();
+            let flush = self.flush().await;
+            flush_ns = start.map(|start| start.elapsed().as_nanos());
+            flush?;
+
+            phase = "payload_sync";
+            let start = clock();
+            let sync = crate::payload_artifact::sync_payload_artifacts(&self.rollout_path).await;
+            payload_ns = start.map(|start| start.elapsed().as_nanos());
+            payloads = Some(sync?);
+            if let Some(writer) = self.writer.as_mut() {
+                phase = "index_sync";
+                let start = clock();
+                let sync = writer.sync_data_unless_covered().await;
+                data_ns = start.map(|start| start.elapsed().as_nanos());
+                data = Some(sync?);
+                if self.namespace_sync_pending {
+                    phase = "namespace_sync";
+                    let path = self.rollout_path.clone();
+                    let start = clock();
+                    let sync = tokio::task::spawn_blocking(move || sync_rollout_namespace(&path)).await;
+                    namespace_ns = start.map(|start| start.elapsed().as_nanos());
+                    sync.map_err(IoError::other)??;
+                    // Failure or cancellation leaves the namespace charged for retry.
+                    self.namespace_sync_pending = false;
+                }
             }
+            Ok(())
+        }.await;
+        if let Some(detail) = detail {
+            let checkpoint = crate::diagnostic_revision::checkpoint(
+                result.is_ok(), self.writer.is_some(), data.and_then(|(len, _)| len),
+                self.writer.as_ref().and_then(|writer| writer.index_checkpoint.as_ref()),
+            );
+            detail.finish(if result.is_ok() { "synced" } else { "error" }, serde_json::json!({
+                "checkpoint": checkpoint,
+                "materialized": !self.is_deferred(),
+                "pending_items": self.pending_items.len(),
+                "namespace_sync_pending": self.namespace_sync_pending,
+                "waiter_closed_before_reply": ack.is_closed(),
+                "failed_phase": result.as_ref().err().map(|_| phase),
+                "error_kind": result.as_ref().err().map(|error| format!("{:?}", error.kind())),
+                "flush_ns": flush_ns,
+                "payload_sync_ns": payload_ns,
+                "payload_enrollments_covered": payloads.map(|(n, _)| n),
+                "payload_body_syncs": payloads.map(|(_, n)| n),
+                "index_sync_ns": data_ns,
+                "prior_index_sync_covered": data.map(|(_, covered)| covered),
+                "namespace_sync_ns": namespace_ns,
+                "scope": "ordered_writer_only; namespace_best_effort; not_payload_integrity_or_client_ack",
+            }));
+        }
+        if let Err(error) = result {
+            if let Some(observation) = observation {
+                observation.fail();
+            }
+            return Err(error);
         }
         if let Some(observation) = observation {
             observation.finish(
@@ -330,7 +396,7 @@ impl RolloutWriterState {
                     .read(true)
                     .append(true)
                     .open(&path)?;
-                ensure_rollout_is_newline_terminated(&mut file)?;
+                let _ = ensure_rollout_is_newline_terminated(&mut file)?;
                 Ok::<_, IoError>(file)
             })
             .await
@@ -340,6 +406,7 @@ impl RolloutWriterState {
                 file: tokio::fs::File::from_std(file),
                 settled_end: None,
                 synced_end: None,
+                index_checkpoint: None,
                 _payload_sync_owner: Arc::clone(&self.payload_sync_owner),
                 _append_lock: Arc::clone(append_lock),
                 _payload_retention: Arc::clone(payload_retention),
@@ -528,7 +595,13 @@ pub(super) async fn rollout_writer(
     thread_id: Option<ThreadId>,
     tool_manifests: crate::ToolManifestDictionary,
     writer_task: Arc<RolloutWriterTask>,
-) -> Result<(), Arc<IoError>> {
+    lifecycle: &mut Option<codex_protocol::timing::observations::Span>,
+) -> Result<&'static str, Arc<IoError>> {
+    // A shutdown acknowledgement can immediately trigger process-wide journal
+    // drain. Enqueue the disposition before publishing any terminal signal.
+    let mut finish = |reason: &'static str, facts| {
+        if let Some(span) = lifecycle.take() { span.finish(reason, facts); }
+    };
     let mut state = RolloutWriterState::new(
         writer,
         deferred_log_file_info,
@@ -569,9 +642,9 @@ pub(super) async fn rollout_writer(
             RolloutCmd::Persist { ack } => {
                 let _ = ack.send(state.persist().await);
             }
-            RolloutCmd::Flush { ack, durable } => {
+            RolloutCmd::Flush { ack, durable, requested_at } => {
                 let result = if durable {
-                    state.flush_durable().await
+                    state.flush_durable(requested_at, &ack).await
                 } else {
                     state.flush().await
                 };
@@ -580,10 +653,11 @@ pub(super) async fn rollout_writer(
             RolloutCmd::Shutdown { ack } => match state.shutdown().await {
                 Ok(()) => {
                     drop(state);
+                    finish("shutdown", serde_json::Value::Null);
                     writer_task.finish_shutdown(true);
                     writer_task.shutdown_confirmed.store(true, Ordering::Release);
                     let _ = ack.send(Ok(()));
-                    return Ok(());
+                    return Ok("shutdown");
                 }
                 Err(err) => {
                     writer_task.finish_shutdown(false);
@@ -594,9 +668,10 @@ pub(super) async fn rollout_writer(
                 // Release pending payload permits and the file before acknowledging.
                 // In particular, do not fall through to the channel-close drain.
                 drop(state);
+                finish("discard", serde_json::Value::Null);
                 writer_task.finish_shutdown(true);
                 let _ = ack.send(());
-                return Ok(());
+                return Ok("discard");
             }
             RolloutCmd::Maintenance {
                 ack,
@@ -608,6 +683,7 @@ pub(super) async fn rollout_writer(
                 if !preserve_bytes && materialized && let Err(error) = state.flush().await {
                     if state.retry_blocked_error.is_some() {
                         let error = Arc::new(error);
+                        finish("error", serde_json::json!({"error_kind": format!("{:?}", error.kind())}));
                         writer_task.mark_failed(Arc::clone(&error));
                         let _ = ack.send(Err(share_io_error(&error)));
                         return Err(error);
@@ -622,8 +698,9 @@ pub(super) async fn rollout_writer(
                 match decision.await.unwrap_or(MaintenanceDecision::Resume) {
                     MaintenanceDecision::Commit => {
                         drop(state);
+                        finish("maintenance_commit", serde_json::Value::Null);
                         writer_task.finish_shutdown(true);
-                        return Ok(());
+                        return Ok("maintenance_commit");
                     }
                     MaintenanceDecision::RestoreFailed(error) => return Err(error),
                     MaintenanceDecision::Resume if materialized => {
@@ -651,6 +728,8 @@ pub(super) async fn rollout_writer(
                             Arc::clone(&writer._append_lock),
                             Arc::clone(&writer._payload_retention),
                         ));
+                        // Restore or rematerialization may have changed the directory entry.
+                        state.namespace_sync_pending = true;
                         state.writer = Some(writer);
                     }
                     MaintenanceDecision::Resume => {}
@@ -664,6 +743,7 @@ pub(super) async fn rollout_writer(
             )));
             error!(target: super::LOG_TARGET, pending_records, path = %state.rollout_path.display(), "rollout writer stopped with unconfirmed buffered records");
             // Batching may already have removed a pending barrier from rx.
+            finish("error", serde_json::json!({"error_kind": format!("{:?}", err.kind())}));
             writer_task.mark_failed(Arc::clone(&err));
             return Err(err);
         }
@@ -672,7 +752,8 @@ pub(super) async fn rollout_writer(
     // Closing the last sender still must finish writes for accepted records.
     state.shutdown().await?;
     drop(state);
+    finish("channel_drained", serde_json::Value::Null);
     writer_task.finish_shutdown(true);
     writer_task.shutdown_confirmed.store(true, Ordering::Release);
-    Ok(())
+    Ok("channel_drained")
 }

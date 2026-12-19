@@ -184,7 +184,7 @@ fn reasoning_input_observation(response: &ResponseEnvelope) -> Value {
 /// response. Field names are the provider's own (for example `engine_service_total_ms`).
 const SERVER_TIMING_MAX_FIELDS: usize = 32;
 
-fn parse_server_timing_metrics(value: &Value) -> Option<Value> {
+fn parse_server_timing_metrics(value: &Value, incomplete: &mut bool) -> Option<Value> {
     let object = value.as_object()?;
     let safe = |text: &str, extra: &[u8]| {
         !text.is_empty() && text.len() <= 64
@@ -192,16 +192,23 @@ fn parse_server_timing_metrics(value: &Value) -> Option<Value> {
     };
     let mut result = serde_json::Map::new();
     for (name, value) in object {
-        if result.len() == SERVER_TIMING_MAX_FIELDS {
-            break;
-        }
         let keep = safe(name, &[]) && match value {
+            // Arbitrary precision preserves the entire spelling, even
+            // when the number is small. Bound it like a label.
+            Value::Number(number) if number.as_str().len() > 64 => {
+                *incomplete = true;
+                false
+            }
             Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
             Value::Bool(_) => true,
             Value::String(label) => safe(label, b"-."),
             _ => false,
         };
         if keep {
+            if result.len() == SERVER_TIMING_MAX_FIELDS {
+                *incomplete = true;
+                break;
+            }
             result.insert(name.clone(), value.clone());
         }
     }
@@ -355,12 +362,13 @@ impl ResponsesStreamEvent<'_> {
             .and_then(|response| response.prompt_cache_diagnostics.as_ref())
             .filter(|value| !value.is_null());
         let prompt_cache_diagnostics = raw_diagnostics.and_then(parse_prompt_cache_diagnostics);
+        let mut incomplete = false;
         let server_timing = self.timing_metrics.as_ref()
             .filter(|_| phase == "server_timing")
-            .and_then(parse_server_timing_metrics);
+            .and_then(|value| parse_server_timing_metrics(value, &mut incomplete));
         Some(crate::telemetry::ProviderObservation {
             // A timing frame without usable metrics stays explicit rather than absent.
-            server_timing_invalid: phase == "server_timing" && server_timing.is_none(),
+            server_timing_invalid: phase == "server_timing" && (incomplete || server_timing.is_none()),
             server_timing,
             phase, response_id: response_id.map(str::to_owned), created_at, completed_at,
             response_service_tier: response_service_tier.map(str::to_owned),

@@ -163,7 +163,7 @@ impl LogicalContextHashMeasurement {
             if index != 0 {
                 writer.feed(b",");
             }
-            serde_json::to_writer(&mut writer, item)?;
+            serde_json::to_writer(&mut writer, &codex_protocol::models::ProviderItem(item))?;
         }
         let mut complete = writer.clone();
         complete.feed(b"]");

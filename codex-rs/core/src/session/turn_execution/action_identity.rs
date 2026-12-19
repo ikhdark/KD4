@@ -193,7 +193,10 @@ fn source_invocation_class_from_canonical(
     payload: &ToolPayload,
     canonical: &CanonicalToolAction,
 ) -> StructuredActionClass {
-    if tool_name_matches(tool_name, "read_file") {
+    if ["read_file", "file_search", "query_structured"]
+        .iter()
+        .any(|candidate| tool_name_matches(tool_name, candidate))
+    {
         return StructuredActionClass::PreciseSource;
     }
     if ["read_tool_output", "list_files"]

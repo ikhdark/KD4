@@ -1,0 +1,352 @@
+[
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "edits": [
+      {
+        "old": "    return Ok(Work::new(move |state| {\n        // Artifacts are in a different location than typical units,",
+        "new": "    return Ok(Work::new(move |state| {\n        output_options.clear_cache()?;\n        // Artifacts are in a different location than typical units,"
+      },
+      {
+        "old": "            .map_err(|e| {\n                if output_options.errors_seen == 0 {\n                    // If we didn't expect an error, do not require --verbose to fail.\n                    // This is intended to debug\n                    // https://github.com/rust-lang/crater/issues/733, where we are seeing\n                    // Cargo exit unsuccessfully while seeming to not show any errors.\n                    e\n                } else {\n                    verbose_if_simple_exit_code(e)\n                }\n            })",
+        "new": "            .map_err(|e| verbose_if_simple_exit_code(e, output_options.errors_seen))"
+      },
+      {
+        "old": "fn verbose_if_simple_exit_code(err: Error) -> Error {",
+        "new": "fn verbose_if_simple_exit_code(err: Error, errors_seen: usize) -> Error {\n    // Keep the process failure visible when rustc or rustdoc provided no\n    // error diagnostic to explain it (see rust-lang/crater#733).\n    if errors_seen == 0 {\n        return err;\n    }"
+      },
+      {
+        "old": "    Ok(Work::new(move |state| {\n        add_custom_flags(\n            &mut rustdoc,",
+        "new": "    Ok(Work::new(move |state| {\n        output_options.clear_cache()?;\n        add_custom_flags(\n            &mut rustdoc,"
+      },
+      {
+        "old": "            .map_err(verbose_if_simple_exit_code)",
+        "new": "            .map_err(|e| verbose_if_simple_exit_code(e, output_options.errors_seen))"
+      },
+      {
+        "old": "        // Remove old cache, ignore ENOENT, which is the common case.\n        drop(fs::remove_file(&path));",
+        "new": ""
+      },
+      {
+        "old": "    fn for_fresh(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {",
+        "new": "    // Run only in the dirty worker, after fingerprint invalidation and,\n    // with fine-grained locking, acquisition of the exclusive unit lock.\n    fn clear_cache(&self) -> CargoResult<()> {\n        if let Some((path, _)) = &self.cache_cell\n            && let Err(error) = fs::remove_file(path)\n            && error.kind() != std::io::ErrorKind::NotFound\n        {\n            return Err(error).with_context(|| {\n                format!(\"failed to remove cached compiler output `{}`\", path.display())\n            });\n        }\n        Ok(())\n    }\n\n    fn for_fresh(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {"
+      },
+      {
+        "old": "    // Depending on what we're emitting from Cargo itself, we figure out what to\n    // do with this JSON message.",
+        "new": "    // A lint or a user-provided compile_error! can use the same words as\n    // rustc's final summary. Only suppress the unspanned summary itself.\n    let is_summary = |message: &str| {\n        static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {\n            Regex::new(\n                r\"\\A(?:aborting due to [0-9]+ previous errors?(?:; [0-9]+ warnings? emitted)?|[0-9]+ warnings? emitted)\\z\",\n            )\n            .unwrap()\n        });\n        SUMMARY.is_match(message)\n    };\n\n    // Depending on what we're emitting from Cargo itself, we figure out what to\n    // do with this JSON message."
+      },
+      {
+        "old": "                children: Vec<PartialDiagnostic>,\n                code: Option<DiagnosticCode>,",
+        "new": "                children: Vec<PartialDiagnostic>,\n                code: Option<DiagnosticCode>,\n                #[serde(default)]\n                spans: Vec<serde::de::IgnoredAny>,"
+      },
+      {
+        "old": "                if msg.message.starts_with(\"aborting due to\")\n                    || msg.message.ends_with(\"warning emitted\")\n                    || msg.message.ends_with(\"warnings emitted\")",
+        "new": "                if msg.code.is_none() && msg.spans.is_empty() && is_summary(&msg.message)"
+      },
+      {
+        "old": "        code: Option<serde::de::IgnoredAny>,\n    }",
+        "new": "        code: Option<serde::de::IgnoredAny>,\n        #[serde(default)]\n        spans: Vec<serde::de::IgnoredAny>,\n    }"
+      },
+      {
+        "old": "        if msg.message.starts_with(\"aborting due to\")\n            || msg.message.ends_with(\"warning emitted\")\n            || msg.message.ends_with(\"warnings emitted\")",
+        "new": "        if msg.code.is_none() && msg.spans.is_empty() && is_summary(&msg.message)"
+      },
+      {
+        "old": "        if !path.exists() {\n            // No cached output, probably didn't emit anything.\n            return Ok(());\n        }\n        // We sometimes have gigabytes of output from the compiler, so avoid\n        // loading it all into memory at once, as that can cause OOM where\n        // otherwise there would be none.\n        let file = paths::open(&path)?;",
+        "new": "        // Stream the cache (it can be gigabytes). Only a missing file\n        // means no output; access failures must not silently drop warnings.\n        let file = match paths::open(&path) {\n            Ok(file) => file,\n            Err(error) if error.downcast_ref::<std::io::Error>()\n                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Ok(()),\n            Err(error) => return Err(error),\n        };"
+      },
+      {
+        "old": "            let length = reader.read_line(&mut line)?;",
+        "new": "            let length = reader.read_line(&mut line).with_context(|| {\n                format!(\"failed to read cached compiler output `{}`\", path.display())\n            })?;"
+      },
+      {
+        "old": "                if options.show_diagnostics {\n                    let machine_applicable: bool = msg",
+        "new": "                if options.show_diagnostics {\n                    if state.suppress_lint_warning(&msg.level, msg.code.is_some()) {\n                        tracing::warn!(\"{rendered}\");\n                        return Ok(true);\n                    }\n                    let machine_applicable: bool = msg"
+      },
+      {
+        "old": "        count_diagnostic(&msg.level, options);\n        if msg.level == \"warning\" && msg.code.is_some() {",
+        "new": "        if state.suppress_lint_warning(&msg.level, msg.code.is_some()) {\n            // Cache the original diagnostic for a later warn/deny invocation.\n            return Ok(true);\n        }\n        count_diagnostic(&msg.level, options);\n        if msg.level == \"warning\" && msg.code.is_some() {"
+      },
+      {
+        "old": "    // on Windows (codes like `0xC0000409`), don't hide the error details.\n    match err\n        .downcast_ref::<ProcessError>()\n        .as_ref()\n        .and_then(|perr| perr.code)",
+        "new": "    // on Windows (codes like `0xC0000409`), don't hide the error details.\n    // A streaming callback failure can wrap an otherwise ordinary process\n    // exit. Only suppress a bare ProcessError, never the callback's context.\n    let code = err\n        .chain()\n        .next()\n        .and_then(|cause| cause.downcast_ref::<ProcessError>())\n        .and_then(|perr| perr.code);\n    match code"
+      },
+      {
+        "old": "    cache_cell: Option<(PathBuf, OnceCell<File>)>,",
+        "new": "    cache_cell: Option<CargoResult<(PathBuf, OnceCell<File>)>>,"
+      },
+      {
+        "old": "        let cache_cell = Some((path, OnceCell::new()));",
+        "new": "        let cache_cell = Some(Ok((path, OnceCell::new())));"
+      },
+      {
+        "old": "        if let Some((path, _)) = &self.cache_cell",
+        "new": "        if let Some(Ok((path, _))) = &self.cache_cell"
+      },
+      {
+        "old": "    fn for_fresh(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {",
+        "new": "    // A failed cache must not commit a fresh fingerprint. Keep draining the\n    // compiler first: a callback error would discard all subsequent diagnostics.\n    fn finish_cache<T>(&mut self, result: CargoResult<T>) -> CargoResult<T> {\n        let Some(Err(cache_error)) = self.cache_cell.take() else {\n            return result;\n        };\n        match result {\n            Ok(_) => Err(cache_error),\n            Err(error) => Err(error.context(format!(\"{cache_error:#}\"))),\n        }\n    }\n\n    fn for_fresh(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {"
+      },
+      {
+        "old": "                format!(\"could not compile {name}{errors}{warnings}\")\n            });\n\n        if let Err(e) = result {",
+        "new": "                format!(\"could not compile {name}{errors}{warnings}\")\n            });\n\n        if let Err(e) = output_options.finish_cache(result) {"
+      },
+      {
+        "old": "            .with_context(|| format!(\"could not document `{}`\", name));\n\n        if let Err(e) = result {",
+        "new": "            .with_context(|| format!(\"could not document `{}`\", name));\n\n        if let Err(e) = output_options.finish_cache(result) {"
+      },
+      {
+        "old": "        if let Some((path, cell)) = &mut options.cache_cell {\n            // Cache the output, which will be replayed later when Fresh.\n            let f = cell.try_borrow_mut_with(|| paths::create(path))?;\n            debug_assert!(!line.contains('\\n'));\n            f.write_all(line.as_bytes())?;\n            f.write_all(&[b'\\n'])?;\n        }",
+        "new": "        if let Some(Ok((path, cell))) = &mut options.cache_cell {\n            let mut write_line = || -> CargoResult<()> {\n                let f = cell.try_borrow_mut_with(|| paths::create(&*path))?;\n                debug_assert!(!line.contains('\\n'));\n                f.write_all(line.as_bytes())?;\n                f.write_all(b\"\\n\")?;\n                Ok(())\n            };\n            if let Err(error) = write_line() {\n                let message = format!(\"failed to cache compiler output in `{}`\", path.display());\n                options.cache_cell = Some(Err(error.context(message)));\n            }\n        }"
+      },
+      {
+        "old": "        for item in &report.future_incompat_report {\n            count_diagnostic(&*item.diagnostic.level, options);\n        }",
+        "new": "        // This is a report, not another emitted diagnostic. Its items may\n        // duplicate a warning above or have been suppressed by policy."
+      },
+      {
+        "old": "            diag.push_str(&rendered);",
+        "new": "            if !diag.ends_with('\\n') {\n                diag.push('\\n');\n            }\n            diag.push_str(&rendered);"
+      },
+      {
+        "old": "                        && options.format != MessageFormat::Short",
+        "new": "                        && !matches!(options.format, MessageFormat::Short | MessageFormat::Json { short: true, .. })"
+      },
+      {
+        "old": "        MessageFormat::Json { ansi, .. } => {\n            #[derive(serde::Deserialize, serde::Serialize)]\n            struct CompilerMessage<'a> {\n                rendered: String,\n                #[serde(flatten, borrow)]\n                other: std::collections::BTreeMap<Cow<'a, str>, serde_json::Value>,\n                code: Option<DiagnosticCode<'a>>,\n            }\n\n            #[derive(serde::Deserialize, serde::Serialize)]\n            struct DiagnosticCode<'a> {\n                code: String,\n                #[serde(flatten, borrow)]\n                other: std::collections::BTreeMap<Cow<'a, str>, serde_json::Value>,\n            }\n\n            if let Ok(mut error) =\n                serde_json::from_str::<CompilerMessage<'_>>(compiler_message.get())",
+        "new": "        MessageFormat::Json { ansi, short, .. } => {\n            #[derive(serde::Deserialize)]\n            struct CompilerMessage {\n                rendered: String,\n                code: Option<DiagnosticCode>,\n            }\n\n            #[derive(serde::Deserialize)]\n            struct DiagnosticCode {\n                code: String,\n            }\n\n            if let Ok(mut error) =\n                serde_json::from_str::<CompilerMessage>(compiler_message.get())"
+      },
+      {
+        "old": "                let modified_diag = if error",
+        "new": "                let modified_diag = if !short && error"
+      },
+      {
+        "old": "                    let new_line = serde_json::to_string(&error)?;",
+        "new": "                    // Keep nested macro expansions and unknown fields raw. A\n                    // recursive Value can hit serde_json's depth limit and\n                    // silently leave ANSI escapes in plain JSON diagnostics.\n                    let rendered = serde_json::value::to_raw_value(&error.rendered)?;\n                    let mut fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =\n                        serde_json::from_str(compiler_message.get())?;\n                    fields.insert(\"rendered\".into(), &rendered);\n                    let new_line = serde_json::to_string(&fields)?;"
+      },
+      {
+        "old": "            let trimmed = line.trim_end_matches(&['\\n', '\\r'][..]);",
+        "new": "            // Every cached record is newline-terminated by on_stderr_line.\n            // A partial JSON record must not silently bypass warning policy.\n            anyhow::ensure!(\n                line.ends_with('\\n'),\n                \"incomplete cached compiler output for {package_id} in `{}`; rebuild the package\",\n                path.display()\n            );\n            let trimmed = line.trim_end_matches(&['\\n', '\\r'][..]);"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/future_incompat.rs",
+    "sha256": "8d865547727c0a22e48826d842ce1a45b013787ac76b8e450c140aaae737e088",
+    "edits": [
+      {
+        "old": "            Self::parse(&contents).unwrap_or_else(|error| {\n                tracing::debug!(?error, \"failed to load current future-incompatibility reports\");\n                Self::default()\n            })",
+        "new": "            // Never replace reports we cannot interpret with an empty history.\n            Self::parse(&contents).with_context(|| {\n                format!(\n                    \"preserving unreadable reports in `{}`; move the file aside to start a new history\",\n                    ws.build_dir().as_path_unlocked().join(FUTURE_INCOMPAT_FILE).display()\n                )\n            })?"
+      },
+      {
+        "old": "            current.next_id += 1;",
+        "new": "            current.next_id = id.checked_add(1).context(\"future incompatibility report IDs exhausted\")?;"
+      },
+      {
+        "old": "    pub fn load(ws: &Workspace<'_>) -> CargoResult<OnDiskReports> {",
+        "new": "    pub fn load(ws: &Workspace<'_>) -> CargoResult<OnDiskReports> {\n        Self::load_optional(ws)?\n            .filter(|reports| !reports.reports.is_empty())\n            .context(\"no reports are currently available\")\n    }\n\n    fn load_optional(ws: &Workspace<'_>) -> CargoResult<Option<OnDiskReports>> {"
+      },
+      {
+        "old": "                        bail!(\"no reports are currently available\");",
+        "new": "                        return Ok(None);"
+      },
+      {
+        "old": "        Self::parse(&file_contents)",
+        "new": "        if file_contents.is_empty() {\n            return Ok(None);\n        }\n        Self::parse(&file_contents).map(Some)"
+      },
+      {
+        "old": "    let mut report: BTreeMap<String, String> = BTreeMap::new();\n    for per_package in per_package_reports {",
+        "new": "    // Units of one package can finish in any order. Distinct warning\n    // blocks must survive, but identical blocks need only be shown once.\n    // Keep the persisted report identity independent of scheduler order.\n    let mut blocks = BTreeMap::<String, BTreeSet<String>>::new();\n    for per_package in per_package_reports {"
+      },
+      {
+        "old": "        let rendered = report.entry(package_spec).or_default();",
+        "new": "        let mut rendered = String::new();"
+      },
+      {
+        "old": "    }\n    report",
+        "new": "        blocks.entry(package_spec).or_default().insert(rendered);\n    }\n    blocks.into_iter().map(|(spec, blocks)| (spec, blocks.into_iter().collect())).collect()"
+      },
+      {
+        "old": "    let current = OnDiskReports::load(bcx.ws).ok();\n    let existing = current\n        .as_ref()\n        .and_then(|reports| reports.find_report(&rendered_report));",
+        "new": "    let current = OnDiskReports::load_optional(bcx.ws);\n    let existing = current\n        .as_ref()\n        .ok()\n        .and_then(|reports| reports.as_ref())\n        .and_then(|reports| reports.find_report(&rendered_report));"
+      },
+      {
+        "old": "    } else if existing.is_none_or(|report| {",
+        "new": "    } else if current.is_ok() && existing.is_none_or(|report| {"
+      },
+      {
+        "old": "        file.seek(SeekFrom::Start(0))?;\n        file.write_all(&on_disk)?;\n        file.set_len(on_disk.len() as u64)?;",
+        "new": "        // Keep the same locked file for compatibility with other Cargo\n        // versions. Recover a partial write before releasing that lock.\n        let mut replace = |bytes: &[u8]| -> std::io::Result<()> {\n            file.seek(SeekFrom::Start(0))?;\n            file.write_all(bytes)?;\n            file.set_len(bytes.len() as u64)\n        };\n        if let Err(error) = replace(&on_disk) {\n            if let Err(restore) = replace(contents.as_bytes()) {\n                return Err(error).with_context(|| format!(\n                    \"also failed to restore `{}`: {restore}\",\n                    ws.build_dir().as_path_unlocked().join(FUTURE_INCOMPAT_FILE).display()\n                ));\n            }\n            return Err(error).context(\"failed to update report; previous contents restored\");\n        }"
+      },
+      {
+        "old": "        Ok(on_disk_reports)",
+        "new": "        if on_disk_reports.reports.windows(2).any(|pair| pair[0].id >= pair[1].id)\n            || on_disk_reports.reports.last().is_some_and(|r| r.id >= on_disk_reports.next_id)\n        {\n            bail!(\"unable to read reports; inconsistent future incompatibility report IDs\");\n        }\n        Ok(on_disk_reports)"
+      },
+      {
+        "old": "pub fn save_and_display_report(\n    bcx: &BuildContext<'_, '_>,\n    per_package_future_incompat_reports: &[FutureIncompatReportPackage],\n) {",
+        "new": "pub fn save_and_display_report(\n    bcx: &BuildContext<'_, '_>,\n    per_package_future_incompat_reports: &[FutureIncompatReportPackage],\n) {\n    // Retain the best-effort library API; the CLI can report delivery errors.\n    drop(try_save_and_display_report(bcx, per_package_future_incompat_reports));\n}\n\npub(super) fn try_save_and_display_report(\n    bcx: &BuildContext<'_, '_>,\n    per_package_future_incompat_reports: &[FutureIncompatReportPackage],\n) -> CargoResult<()> {"
+      },
+      {
+        "old": "            drop(\n                bcx.gctx\n                    .shell()\n                    .note(\"0 dependencies had future-incompatible warnings\"),\n            );\n        }\n        return;",
+        "new": "            bcx.gctx\n                .shell()\n                .note(\"0 dependencies had future-incompatible warnings\")?;\n        }\n        return Ok(());"
+      },
+      {
+        "old": "        drop(shell.print_report(&report, false));\n        if let Some(details) = inline_details\n            && shell.verbosity() != cargo_util_terminal::Verbosity::Quiet\n        {\n            drop(writeln!(shell.err(), \"{REPORT_PREAMBLE}\"));\n            drop(shell.print_ansi_stderr(details.as_bytes()));\n        }\n    }\n}",
+        "new": "        let notification = shell.print_report(&report, false);\n        if let Some(details) = inline_details\n            && shell.verbosity() != cargo_util_terminal::Verbosity::Quiet\n        {\n            notification?;\n            writeln!(shell.err(), \"{REPORT_PREAMBLE}\")?;\n            shell.print_ansi_stderr(details.as_bytes())?;\n        }\n    }\n    Ok(())\n}"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/report.rs",
+    "sha256": "4d4cb2248de14f2bac2b26fe2f1c3d3203a017de6a17144796252ff13344a793",
+    "edits": [
+      {
+        "old": "use cargo::drop_println;",
+        "new": ""
+      },
+      {
+        "old": "    drop_println!(gctx, \"{}\", REPORT_PREAMBLE);\n    drop(gctx.shell().print_ansi_stdout(report.as_bytes()));",
+        "new": "    let mut shell = gctx.shell();\n    let result = shell.print_ansi_stdout(REPORT_PREAMBLE.as_bytes())\n        .and_then(|()| shell.print_ansi_stdout(b\"\\n\"))\n        .and_then(|()| shell.print_ansi_stdout(report.as_bytes()));\n    if let Err(error) = result\n        && !error.downcast_ref::<std::io::Error>()\n            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)\n    {\n        return Err(error.context(\"failed to write future incompatibility report\").into());\n    }"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/report.rs",
+    "sha256": "848e07ba0dd3c7981e9c9b5e1e978e2433946d383effe9f3f11da46aa7a0c555",
+    "edits": [
+      {
+        "old": "    let (mut current_key, mut current_item) = table.get_key_value(key0)?;",
+        "new": "    // Match TomlManifest::package(): pre-2024 manifests may declare\n    // [project] instead, but an explicit [package] always wins.\n    let (mut current_key, mut current_item) = table.get_key_value(key0).or_else(|| {\n        if key0 == \"package\" {\n            table.get_key_value(\"project\")\n        } else {\n            None\n        }\n    })?;"
+      },
+      {
+        "old": "/// Display path, generally relative to the workspace",
+        "new": "/// A package rename can also rename the automatically inferred src/main.rs\n/// target. Don't suggest a one-field patch that makes the manifest invalid.\npub(super) fn package_rename_conflict(\n    ws: &Workspace<'_>,\n    pkg: &crate::workspace::Package,\n    name: &str,\n) -> Option<&'static str> {\n    if ws.members().any(|member| member.name().as_str() == name) {\n        return Some(\"another workspace member already has that name\");\n    }\n    let manifest = pkg.manifest();\n    let original = pkg.name().as_str();\n    if !manifest.normalized_toml().bin.iter().flatten().any(|bin| {\n        bin.name.as_deref() == Some(original)\n            && bin.path.as_ref().is_some_and(|p| p.0 == Path::new(\"src/main.rs\"))\n    }) {\n        return None;\n    }\n    if let Some(bin) = manifest.original_toml().iter()\n        .flat_map(|m| m.bin.iter().flatten())\n        .find(|bin| bin.name.as_deref() == Some(original))\n    {\n        return bin.path.is_none().then_some(\"set `bin.path` to the current source first\");\n    }\n    if manifest.default_run() == Some(original) {\n        return Some(\"update `package.default-run` together with the implicit binary name\");\n    }\n    if crate::util::restricted_names::is_conflicting_artifact_name(name) {\n        return Some(\"the implicit binary name conflicts with a Cargo build directory\");\n    }\n    if manifest.normalized_toml().bin.iter().flatten().filter_map(|b| b.name.as_deref())\n        .any(|other| other != original && (other == name || (cfg!(windows) && other.eq_ignore_ascii_case(name))))\n    {\n        return Some(\"the implicit binary name conflicts with another binary\");\n    }\n    None\n}\n\n/// Display path, generally relative to the workspace"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/unused_workspace_package_fields.rs",
+    "sha256": "a7aafc69e3ec04acb58cb6e055e5ab8d6b9a80baac53c499642cd80ce6b066ca",
+    "edits": [
+      {
+        "old": "                .and_then(|w| w.get_ref().get(\"package\"))",
+        "new": "                .and_then(|w| w.get_ref().get(\"package\").or_else(|| w.get_ref().get(\"project\")))"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/manual_readme.rs",
+    "sha256": "119c507d1b18f26c3f8b84d6f483a52b080184a581d9bc1a66c577334da8c980",
+    "edits": [
+      {
+        "old": "    let Some(original_pkg) = &original_toml.package else {",
+        "new": "    let Some(original_pkg) = original_toml.package() else {"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/non_kebab_case_bins.rs",
+    "sha256": "6b1ab6b340c38400644e443a28a1532888a5e7d556fabe25f473d78f3acf0db9",
+    "edits": [
+      {
+        "old": "                .and_then(|t| t.package.as_ref())",
+        "new": "                .and_then(|t| t.package())"
+      },
+      {
+        "old": "            let help_package_name = PackageName::new(kebab_case.as_str()).ok().map(|_| {",
+        "new": "            let help_package_name = PackageName::new(kebab_case.as_str()).ok()\n                .filter(|_| crate::diagnostics::report::package_rename_conflict(ws, pkg, &kebab_case).is_none())\n                .map(|_| {"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/non_kebab_case_packages.rs",
+    "sha256": "8d88cb095c47c702d9214d61cffe685d915f754ab891968c986441066c4800f2",
+    "edits": [
+      {
+        "old": "    let mut report = vec![primary];\n    if let Some(document) = document",
+        "new": "    let mut report = vec![primary];\n    if cargo_util_schemas::manifest::PackageName::new(kebab_case.as_str()).is_err()\n        || (cfg!(windows) && crate::util::restricted_names::is_windows_reserved(&kebab_case))\n    {\n        report.push(Group::with_title(Level::HELP.secondary_title(format!(\n            \"cannot suggest renaming the package to `{kebab_case}`: not a valid package name on this platform\"\n        ))));\n    } else if let Some(document) = document"
+      },
+      {
+        "old": "    } else {\n        let path = pkg.manifest_path();\n        let display_path = path.as_os_str().to_string_lossy();\n        let end = display_path.len() - if display_path.ends_with(\".rs\") { 3 } else { 0 };\n        let start = path\n            .parent()\n            .map(|p| {\n                let p = p.as_os_str().to_string_lossy();\n                // Account for trailing slash that was removed\n                p.len() + if p.is_empty() { 0 } else { 1 }\n            })\n            .unwrap_or(0);",
+        "new": "    } else if manifest.is_embedded() {\n        let path = pkg.manifest_path();\n        let display_path = path.as_os_str().to_string_lossy();\n        let end = display_path.len() - if display_path.ends_with(\".rs\") { 3 } else { 0 };\n        let start = path.file_name()\n            .map(|name| display_path.len() - name.to_string_lossy().len())\n            .unwrap_or(0);"
+      },
+      {
+        "old": "    lint_package_inner(pkg, &manifest_path, lint_level, source, pkg_stats, gctx)",
+        "new": "    lint_package_inner(ws, pkg, &manifest_path, lint_level, source, pkg_stats, gctx)"
+      },
+      {
+        "old": "fn lint_package_inner(\n    pkg: &Package,",
+        "new": "fn lint_package_inner(\n    ws: &Workspace<'_>,\n    pkg: &Package,"
+      },
+      {
+        "old": "            \"cannot suggest renaming the package to `{kebab_case}`: not a valid package name on this platform\"\n        ))));",
+        "new": "            \"cannot suggest renaming the package to `{kebab_case}`: not a valid package name on this platform\"\n        ))));\n    } else if let Some(reason) = crate::diagnostics::report::package_rename_conflict(ws, pkg, &kebab_case) {\n        report.push(Group::with_title(Level::HELP.secondary_title(format!(\n            \"cannot suggest renaming the package to `{kebab_case}` in isolation: {reason}\"\n        ))));"
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/non_snake_case_packages.rs",
+    "sha256": "a9b486327e0d79e008dbc150ed263af656701728b184e43757a2601193a2a15a",
+    "edits": [
+      {
+        "old": "    let mut report = vec![primary];\n    if let Some(document) = document",
+        "new": "    let mut report = vec![primary];\n    if cargo_util_schemas::manifest::PackageName::new(snake_case.as_str()).is_err()\n        || (cfg!(windows) && crate::util::restricted_names::is_windows_reserved(&snake_case))\n    {\n        report.push(Group::with_title(Level::HELP.secondary_title(format!(\n            \"cannot suggest renaming the package to `{snake_case}`: not a valid package name on this platform\"\n        ))));\n    } else if let Some(document) = document"
+      },
+      {
+        "old": "    } else {\n        let path = pkg.manifest_path();\n        let display_path = path.as_os_str().to_string_lossy();\n        let end = display_path.len() - if display_path.ends_with(\".rs\") { 3 } else { 0 };\n        let start = path\n            .parent()\n            .map(|p| {\n                let p = p.as_os_str().to_string_lossy();\n                // Account for trailing slash that was removed\n                p.len() + if p.is_empty() { 0 } else { 1 }\n            })\n            .unwrap_or(0);",
+        "new": "    } else if manifest.is_embedded() {\n        let path = pkg.manifest_path();\n        let display_path = path.as_os_str().to_string_lossy();\n        let end = display_path.len() - if display_path.ends_with(\".rs\") { 3 } else { 0 };\n        let start = path.file_name()\n            .map(|name| display_path.len() - name.to_string_lossy().len())\n            .unwrap_or(0);"
+      },
+      {
+        "old": "    lint_package_inner(pkg, &manifest_path, lint_level, source, pkg_stats, gctx)",
+        "new": "    lint_package_inner(ws, pkg, &manifest_path, lint_level, source, pkg_stats, gctx)"
+      },
+      {
+        "old": "fn lint_package_inner(\n    pkg: &Package,",
+        "new": "fn lint_package_inner(\n    ws: &Workspace<'_>,\n    pkg: &Package,"
+      },
+      {
+        "old": "            \"cannot suggest renaming the package to `{snake_case}`: not a valid package name on this platform\"\n        ))));",
+        "new": "            \"cannot suggest renaming the package to `{snake_case}`: not a valid package name on this platform\"\n        ))));\n    } else if let Some(reason) = crate::diagnostics::report::package_rename_conflict(ws, pkg, &snake_case) {\n        report.push(Group::with_title(Level::HELP.secondary_title(format!(\n            \"cannot suggest renaming the package to `{snake_case}` in isolation: {reason}\"\n        ))));"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/job_queue/mod.rs",
+    "sha256": "fe9ec76d64336c6a89fdcb6df95d8e6e2c61528b512d708d5b0201e405c5c3e6",
+    "edits": [
+      {
+        "old": "        let warning_handling = build_runner.bcx.gctx.warning_handling().unwrap_or_default();",
+        "new": "        // build.warnings only applies to local packages. Keep dependency\n        // warnings visible under -vv regardless of the local policy.\n        let warning_handling = if unit.is_local() {\n            build_runner.bcx.gctx.warning_handling().unwrap_or_default()\n        } else {\n            WarningHandling::Warn\n        };"
+      },
+      {
+        "old": "        if !self.seen.borrow_mut().insert(h) {\n            return Ok(false);\n        }\n        let mut shell = self.gctx.shell();\n        shell.print_ansi_stderr(diag.as_bytes())?;\n        shell.err().write_all(b\"\\n\")?;\n        Ok(true)\n    }",
+        "new": "        if self.seen.borrow().contains(&h) {\n            return Ok(false);\n        }\n        let mut shell = self.gctx.shell();\n        shell.print_ansi_stderr(diag.as_bytes())?;\n        shell.err().write_all(b\"\\n\")?;\n        self.seen.borrow_mut().insert(h);\n        Ok(true)\n    }"
+      },
+      {
+        "old": "                        self.emit_log_messages(&unit, build_runner, show_warnings)?;\n                        self.back_compat_notice(build_runner, &unit)?;",
+        "new": "                        // Auxiliary output is best effort once the job itself\n                        // has failed. Never replace the original worker error.\n                        for extra in [\n                            self.emit_log_messages(&unit, build_runner, show_warnings),\n                            self.back_compat_notice(build_runner, &unit),\n                        ] {\n                            if let Err(display_error) = extra {\n                                tracing::warn!(\"failed to display additional diagnostics: {display_error:#}\");\n                            }\n                        }"
+      },
+      {
+        "old": "        drop(unused_dependencies::lint_build_results(\n            build_runner,\n            &mut global_stats,\n        ));",
+        "new": "        if let Err(error) = unused_dependencies::lint_build_results(build_runner, &mut global_stats) {\n            self.handle_error(&mut build_runner.bcx.gctx.shell(), &mut errors, error);\n        }"
+      },
+      {
+        "old": "            future_incompat::save_and_display_report(\n                build_runner.bcx,\n                &self.per_package_future_incompat_reports,\n            );\n\n            Ok(())",
+        "new": "            future_incompat::try_save_and_display_report(\n                build_runner.bcx,\n                &self.per_package_future_incompat_reports,\n            )\n            .context(\"failed to display future incompatibility report\")"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/job_queue/job_state.rs",
+    "sha256": "20b5f2751ae8e3cc79368261f4c1244947835ed512b0e29729c942153b148f64",
+    "edits": [
+      {
+        "old": "    /// See [`Message::Diagnostic`] and [`Message::WarningCount`].\n    pub fn emit_diag(",
+        "new": "    // Check before counting or forwarding diagnostics, for every output format.\n    pub fn suppress_lint_warning(&self, level: &str, lint: bool) -> bool {\n        level == \"warning\" && lint && self.warning_handling == WarningHandling::Allow\n    }\n\n    /// See [`Message::Diagnostic`] and [`Message::WarningCount`].\n    pub fn emit_diag("
+      },
+      {
+        "old": "        if level == \"warning\" && lint && self.warning_handling == WarningHandling::Allow {\n            tracing::warn!(\"{diag}\");\n        } else if let Some(dedupe) = self.output {",
+        "new": "        if let Some(dedupe) = self.output {"
+      }
+    ]
+  }
+]

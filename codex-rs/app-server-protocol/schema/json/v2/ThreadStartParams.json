@@ -153,9 +153,21 @@
         "null"
       ]
     },
-    "experimentalRawEvents": {
-      "description": "If true, opt into emitting raw Responses API items on the event stream. This is for internal use only (e.g. Codex Cloud).",
-      "type": "boolean"
+    "disabledPluginIds": {
+      "maxItems": 0,
+      "type": [
+        "null",
+        "array"
+      ]
+    },
+    "dynamicTools": {
+      "type": "null"
+    },
+    "ephemeral": {
+      "enum": [
+        false,
+        null
+      ]
     },
     "model": {
       "type": [
@@ -179,6 +191,9 @@
           "type": "null"
         }
       ]
+    },
+    "projectId": {
+      "type": "null"
     },
     "runtimeWorkspaceRoots": {
       "allOf": [

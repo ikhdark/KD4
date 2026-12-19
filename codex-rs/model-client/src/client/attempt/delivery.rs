@@ -94,6 +94,17 @@ pub(super) struct ModelStreamDelivery {
 
 impl ModelStreamDelivery {
     fn bounded_json(&mut self) -> String {
+        let json = self.trim_transformations();
+        if json.len() <= TurnTimingState::MAX_MODEL_STREAM_DELIVERY_BYTES {
+            return json;
+        }
+        // Optional provider detail must not suppress the core timing receipt.
+        self.provider_observations = None;
+        self.complete = false;
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    fn trim_transformations(&mut self) -> String {
         let json = serde_json::to_string(self).unwrap_or_default();
         let limit = TurnTimingState::MAX_MODEL_STREAM_DELIVERY_BYTES;
         if json.len() <= limit {

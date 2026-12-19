@@ -21,6 +21,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
+use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionConfiguredEvent;
@@ -482,6 +483,10 @@ impl CodexThread {
     /// stays in the durable history, and recovery resumes from that record.
     pub fn delivery_incomplete_reason(&self) -> Option<&'static str> {
         self.codex.delivery_incomplete_reason()
+    }
+
+    pub fn creation_git_info(&self) -> Option<&GitInfo> {
+        self.codex.session.live_thread().creation_git_info()
     }
 
     /// Stable runtime metadata when no persistent record exists. Reads are not activity.

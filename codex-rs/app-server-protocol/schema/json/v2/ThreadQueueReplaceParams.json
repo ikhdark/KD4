@@ -232,12 +232,34 @@
       "type": "integer"
     },
     "input": {
-      "description": "Replacement input must contain usable content.",
-      "items": {
-        "$ref": "#/definitions/UserInput"
-      },
-      "minItems": 1,
-      "type": "array"
+      "allOf": [
+        {
+          "description": "Replacement input must contain usable content.",
+          "items": {
+            "$ref": "#/definitions/UserInput"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "items": {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "image"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "url": {
+                  "pattern": "^[Dd][Aa][Tt][Aa]:"
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "omitEchoedInput": {
       "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Older servers may still echo the full input. Omitted, null or false keeps the legacy response.",

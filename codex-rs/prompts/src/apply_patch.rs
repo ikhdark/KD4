@@ -71,6 +71,7 @@ For an in-place replacement that depends only on an exact bounded site, use one 
 - A textual hunk containing only additions appends at EOF unless its `@@` header names a context line, in which case it inserts immediately after that line.
 - Include existing first lines as context to prepend. Publication is per file, not multi-file atomic. On failure or cancellation, rollback is best-effort and earlier changes may remain committed. Inspect the reported committed delta, its exactness and current files, then submit only remaining changes; do not infer all-or-nothing publication from successful preflight.
 - Context, hash, and JSON conflicts are detected before any file is written: correct the patch from the current-source excerpt in the error, and re-read only when the excerpt does not cover the region. After a concurrent edit or a failure that may have modified files, re-read only the affected current sections before retrying.
+- Rust preflight can reject new top-level semicolons inside standard formatting macro arguments in .rs files up to 1 MiB. Check the reported candidate line and macro start before correcting the edit. This is not name resolution or compilation.
 - Dedicated native KD4 patch calls coordinate across processes sharing the same checkout and host temporary-directory namespace. Arbitrary editors, shell writes, older binaries, and remote providers do not participate; atomic replacement is not conditional publication against those writers.
 
 Pass the complete patch as the tool's single multiline argument, preserving actual line breaks.

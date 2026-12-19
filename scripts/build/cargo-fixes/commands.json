@@ -1,0 +1,528 @@
+[
+  {
+    "path": "src/ops/cargo_clean.rs",
+    "sha256": "a76afb1abd0d46216009e07fcfcea9d986f992cbf151c81ec8c67fce7219b98e",
+    "edits": [
+      {
+        "old": "    // make sure target_dir is a directory if it exists so that we don't delete files\n    if let Ok(meta) = fs::symlink_metadata(target_dir.as_path_unlocked()) {\n        // do not error if target_dir is symlink; let cargo delete it\n        if !meta.is_symlink() && !meta.is_dir() {\n            let title = format!(\"cannot clean `{}`: not a directory\", target_dir.display());\n            let report = [Level::ERROR\n                .primary_title(title)\n                .element(Level::NOTE.message(CLEAN_ABORT_NOTE))];\n            gctx.shell().print_report(&report, false)?;\n            return Err(crate::AlreadyPrintedError::new(anyhow::anyhow!(\"\")).into());\n        }\n    }",
+        "new": "    // Validate all directory roots before removing anything, including a separate build dir.\n    let validate_dir = |path: &Path| -> CargoResult<()> {\n        let meta = match fs::symlink_metadata(path) {\n            Ok(meta) => meta,\n            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),\n            Err(err) => return Err(err).with_context(|| format!(\"cannot access {}\", path.display())),\n        };\n        // do not error if target_dir is symlink; let cargo delete it\n        if !meta.is_symlink() && !meta.is_dir() {\n            let title = format!(\"cannot clean `{}`: not a directory\", path.display());\n            let report = [Level::ERROR\n                .primary_title(title)\n                .element(Level::NOTE.message(CLEAN_ABORT_NOTE))];\n            gctx.shell().print_report(&report, false)?;\n            return Err(crate::AlreadyPrintedError::new(anyhow::anyhow!(\"\")).into());\n        }\n        Ok(())\n    };\n    validate_dir(target_dir.as_path_unlocked())?;\n    if !opts.doc && build_dir != target_dir {\n        validate_dir(build_dir.as_path_unlocked())?;\n    }"
+      },
+      {
+        "old": "        if target_dir_path.exists()\n            && let Err(err) = validate_target_dir_tag(target_dir_path)",
+        "new": "        if target_dir_path.try_exists()?\n            && let Err(err) = validate_target_dir_tag(target_dir_path)"
+      },
+      {
+        "old": "        clean_ctx.remove_paths(&doc_dirs)?;",
+        "new": "        for dir in &doc_dirs {\n            validate_dir(dir)?;\n        }\n        clean_ctx.remove_paths(&doc_dirs)?;"
+      },
+      {
+        "old": "            clean_ctx.remove_paths(paths)?;",
+        "new": "            if opts.profile_specified {\n                for dir in paths {\n                    validate_dir(dir)?;\n                }\n            }\n            clean_ctx.remove_paths(paths)?;"
+      },
+      {
+        "old": "    let mut pkg_ids = Vec::new();",
+        "new": "    let mut pkg_ids = IndexSet::default();"
+      },
+      {
+        "old": "    let mut target_dir = ws.target_dir();\n    let mut build_dir = ws.build_dir();",
+        "new": "    let target_dir = ws.target_dir();\n    let build_dir = ws.build_dir();"
+      },
+      {
+        "old": "        if opts.profile_specified {\n            // After parsing profiles we know the dir-name of the profile, if a profile\n            // was passed from the command line. If so, delete only the directory of\n            // that profile.\n            let dir_name = profiles.get_dir_name();\n            target_dir = target_dir.join(dir_name);\n            build_dir = build_dir.join(dir_name);\n        }\n\n        // If we have a spec, then we need to delete some packages, otherwise, just\n        // remove the whole target directory and be done with it!\n        //\n        // Note that we don't bother grabbing a lock here as we're just going to\n        // blow it all away anyway.\n        if opts.spec.is_empty() {\n            let paths: &[PathBuf] = if build_dir != target_dir {\n                &[\n                    target_dir.into_path_unlocked(),\n                    build_dir.into_path_unlocked(),\n                ]\n            } else {\n                &[target_dir.into_path_unlocked()]\n            };\n            if opts.profile_specified {\n                for dir in paths {\n                    validate_dir(dir)?;\n                }\n            }\n            clean_ctx.remove_paths(paths)?;",
+        "new": "        if opts.spec.is_empty() {\n            // Match Layout: target components precede profile directories in both roots.\n            // An unrestricted clean still removes all targets, regardless of build.target.\n            let kinds = if opts.targets.is_empty() && !opts.profile_specified {\n                vec![CompileKind::Host]\n            } else {\n                CompileKind::from_requested_targets(gctx, &opts.targets)?\n            };\n            let mut paths = IndexSet::default();\n            for kind in kinds {\n                for root in [&target_dir, &build_dir] {\n                    let mut dir = root.as_path_unlocked().to_owned();\n                    if let CompileKind::Target(target) = kind {\n                        dir.push(target.short_name());\n                    }\n                    if opts.profile_specified {\n                        dir.push(profiles.get_dir_name().as_str());\n                    }\n                    paths.insert(dir);\n                }\n            }\n            let paths = paths.into_iter().collect::<Vec<_>>();\n            for dir in &paths {\n                validate_dir(dir)?;\n            }\n            clean_ctx.remove_paths(&paths)?;"
+      },
+      {
+        "old": "        if spec.partial_version().is_some() {\n            clean_ctx.gctx.shell().warn(&format!(\n                \"version qualifier in `-p {}` is ignored, \\\n                cleaning all versions of `{}` found\",\n                spec_str,\n                spec.name()\n            ))?;\n        }\n        if spec.url().is_some() {\n            clean_ctx.gctx.shell().warn(&format!(\n                \"url qualifier in `-p {}` ignored, \\\n                cleaning all versions of `{}` found\",\n                spec_str,\n                spec.name()\n            ))?;\n        }",
+        "new": "        if spec.partial_version().is_some() || spec.url().is_some() {\n            clean_ctx.gctx.shell().warn(&format!(\n                \"package qualifiers in `-p {}` select packages, but cleaning by artifact name \\\n                 may also remove artifacts from other versions or sources of `{}`\",\n                spec_str,\n                spec.name()\n            ))?;\n        }"
+      },
+      {
+        "old": "        Some((id, nlink)) => {\n            if nlink <= 1 || seen.insert(id) {\n                meta.len()\n            } else {\n                0\n            }\n        }",
+        "new": "        // Earlier deletions may have reduced the last alias to one link.\n        Some((id, nlink)) if nlink <= 1 => {\n            if seen.remove(&id) { 0 } else { meta.len() }\n        }\n        Some((id, _)) => {\n            if seen.insert(id) { meta.len() } else { 0 }\n        }"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_fix/mod.rs",
+    "sha256": "90900ad73f670bcfbb92d2e3aed16b549a74b38bb91fba37716ea40aa4af7fc3",
+    "edits": [
+      {
+        "old": "        if 0 < fixes {\n            let file = pkg.manifest_path();\n            let file = file.strip_prefix(ws.root()).unwrap_or(file);\n            let file = file.display();\n            let verb = if fixes == 1 { \"fix\" } else { \"fixes\" };\n            let msg = format!(\"{file} ({fixes} {verb})\");\n            ws.gctx().shell().status(\"Fixed\", msg)?;\n\n            manifest_mut.write()?;",
+        "new": "        if 0 < fixes {\n            let file = pkg.manifest_path();\n            let file = file.strip_prefix(ws.root()).unwrap_or(file);\n            let file = file.display();\n            let verb = if fixes == 1 { \"fix\" } else { \"fixes\" };\n            let msg = format!(\"{file} ({fixes} {verb})\");\n            manifest_mut.write()?;\n            ws.gctx().shell().status(\"Fixed\", msg)?;"
+      },
+      {
+        "old": "                    \"Migrating\",\n                    format!(\"{file} from {highest_edition} edition to {prepare_for_edition}\"),\n                )?;\n\n                let verb = if fixes == 1 { \"fix\" } else { \"fixes\" };\n                let msg = format!(\"{file} ({fixes} {verb})\");\n                ws.gctx().shell().status(\"Fixed\", msg)?;\n\n                manifest_mut.write()?;",
+        "new": "                    \"Migrating\",\n                    format!(\"{file} from {highest_edition} edition to {prepare_for_edition}\"),\n                )?;\n\n                let verb = if fixes == 1 { \"fix\" } else { \"fixes\" };\n                let msg = format!(\"{file} ({fixes} {verb})\");\n                manifest_mut.write()?;\n                ws.gctx().shell().status(\"Fixed\", msg)?;"
+      },
+      {
+        "old": "            }\n        }\n\n        if 0 < fixes {\n            let verb = if fixes == 1 { \"fix\" } else { \"fixes\" };\n            let msg = format!(\"{file} ({fixes} {verb})\");\n            ws.gctx().shell().status(\"Fixed\", msg)?;\n\n            manifest_mut.write()?;",
+        "new": "            }\n        }\n\n        if 0 < fixes {\n            let verb = if fixes == 1 { \"fix\" } else { \"fixes\" };\n            let msg = format!(\"{file} ({fixes} {verb})\");\n            manifest_mut.write()?;\n            ws.gctx().shell().status(\"Fixed\", msg)?;"
+      },
+      {
+        "old": "    if let Some((path, _)) = &root\n        && !file_map.is_empty() && filename.canonicalize()? != *path\n    {\n        bail!(\"crate root `{}` was redirected during cargo fix\", filename.display());\n    }",
+        "new": "    if let Some((path, before)) = &root\n        && !file_map.is_empty()\n    {\n        if filename.canonicalize()? != *path {\n            bail!(\"crate root `{}` was redirected during cargo fix\", filename.display());\n        }\n        // Changes to the root can invalidate suggestions in child modules too.\n        if !file_map.contains_key(path) && paths::read(path)? != *before {\n            bail!(\"source `{}` changed while rustc was running\", filename.display());\n        }\n    }"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_install.rs",
+    "sha256": "cfe084c1bdc984b3134617c91fb5d1715945e4dd1aa95d0762a97db7181d8a67",
+    "edits": [
+      {
+        "old": "        if no_track {\n            // Check for conflicts.\n            ip.no_track_duplicates(&dst)?;\n        } else if is_installed(",
+        "new": "        if ip.opts.filter.contains_glob_patterns() {\n            // A pattern is not an output path. Check the expanded binaries after compilation.\n            return Ok(Some(ip));\n        }\n        if no_track {\n            ip.no_track_duplicates(&dst, &exe_names(&ip.pkg, &ip.opts.filter))?;\n        } else if is_installed("
+      },
+      {
+        "old": "    fn no_track_duplicates(&self, dst: &Path) -> CargoResult<BTreeMap<String, Option<PackageId>>> {\n        // Helper for --no-track flag to make sure it doesn't overwrite anything.\n        let duplicates: BTreeMap<String, Option<PackageId>> =\n            exe_names(&self.pkg, &self.opts.filter)\n                .into_iter()\n                .filter(|name| dst.join(name).exists())\n                .map(|name| (name, None))\n                .collect();",
+        "new": "    fn no_track_duplicates(\n        &self,\n        dst: &Path,\n        exes: &BTreeSet<String>,\n    ) -> CargoResult<BTreeMap<String, Option<PackageId>>> {\n        let mut duplicates = BTreeMap::new();\n        for name in exes {\n            if installed_entry_exists(&dst.join(&name))? {\n                duplicates.insert(name.clone(), None);\n            }\n        }"
+      },
+      {
+        "old": "        let mut needs_cleanup = false;\n        if !self.source_id.is_path() {\n            let target_dir = if let Some(dir) = self.gctx.target_dir()? {\n                dir\n            } else if let Ok(td) = TempFileBuilder::new().prefix(\"cargo-install\").tempdir() {\n                let p = td.path().to_owned();\n                td_opt = Some(td);\n                Filesystem::new(p)\n            } else {\n                needs_cleanup = true;\n                Filesystem::new(self.gctx.cwd().join(\"target-install\"))\n            };",
+        "new": "        if !self.source_id.is_path() {\n            let target_dir = if let Some(dir) = self.gctx.target_dir()? {\n                dir\n            } else {\n                // The fallback must also be private: target-install can contain user files.\n                let td = TempFileBuilder::new().prefix(\"cargo-install\").tempdir()\n                    .or_else(|_| TempFileBuilder::new().prefix(\"target-install\").tempdir_in(cwd))\n                    .context(\"failed to create a temporary install target directory\")?;\n                let p = td.path().to_owned();\n                td_opt = Some(td);\n                Filesystem::new(p)\n            };"
+      },
+      {
+        "old": "        let (tracker, mut duplicates) = if self.no_track {\n            (None, self.no_track_duplicates(&dst)?)",
+        "new": "        // Patterns and cross-target suffixes can differ from the predicted host filenames.\n        let exes = binaries.iter().map(|(name, _)| name.to_string()).collect::<BTreeSet<_>>();\n        if exes.len() != binaries.len()\n            || (cfg!(windows) && exes.iter().map(|name| name.to_ascii_lowercase()).collect::<BTreeSet<_>>().len() != exes.len())\n        {\n            bail!(\"multiple targets would install the same executable\");\n        }\n        let (tracker, duplicates) = if self.no_track {\n            (None, self.no_track_duplicates(&dst, &exes)?)"
+      },
+      {
+        "old": "            let (_freshness, duplicates) = tracker.check_upgrade(\n                &dst,\n                &self.pkg,\n                self.force,\n                &self.opts,\n                &self.target,\n                &self.rustc.verbose_version,\n            )?;",
+        "new": "            let (_freshness, duplicates) = tracker.check_upgrade_for(\n                &dst,\n                &self.pkg,\n                self.force,\n                &self.opts,\n                &self.target,\n                &exes,\n            )?;"
+      },
+      {
+        "old": "        // Only compiled binaries can actually replace an existing executable.\n        duplicates.retain(|bin, _| {\n            binaries\n                .binary_search_by(|&(name, _)| name.cmp(bin.as_str()))\n                .is_ok()\n        });\n",
+        "new": ""
+      },
+      {
+        "old": "                    remove_orphaned_bins(&self.ws, &mut tracker, &duplicates, &self.pkg, &dst, true)",
+        "new": "                    remove_orphaned_bins(&self.ws, &mut tracker, &duplicates, &exes, &self.pkg, &dst, true)"
+      },
+      {
+        "old": "            // Try to move if `target_dir` is transient.\n            if !self.source_id.is_path() && fs::rename(src, &dst).is_ok() {",
+        "new": "            // Try to move if `target_dir` is transient.\n            if td_opt.is_some() && fs::rename(src, &dst).is_ok() {"
+      },
+      {
+        "old": "                    &duplicates,\n                    &self.pkg,",
+        "new": "                    &duplicates,\n                    &exes,\n                    &self.pkg,"
+      },
+      {
+        "old": "        // Reaching here means all required actions have succeeded. Clean up.\n        if needs_cleanup {\n            // Don't bother grabbing a lock as we're going to blow it all away\n            // anyway.\n            let target_dir = self.ws.target_dir().into_path_unlocked();\n            paths::remove_dir_all(&target_dir)?;\n        }\n",
+        "new": ""
+      },
+      {
+        "old": "    duplicates: &BTreeMap<String, Option<PackageId>>,\n    pkg: &Package,",
+        "new": "    duplicates: &BTreeMap<String, Option<PackageId>>,\n    exes: &BTreeSet<String>,\n    pkg: &Package,"
+      },
+      {
+        "old": "                    if !all_self_names.contains(installed_name.as_str()) {",
+        "new": "                    if !exes.contains(installed_name) && !all_self_names.contains(installed_name.as_str()) {"
+      },
+      {
+        "old": "pub fn install_list(dst: Option<&str>, gctx: &GlobalContext) -> CargoResult<()> {\n    let root = resolve_root(dst, gctx)?;\n    let tracker = InstallTracker::load(gctx, &root)?;",
+        "new": "pub fn install_list(dst: Option<&str>, gctx: &GlobalContext) -> CargoResult<()> {\n    let root = resolve_root(dst, gctx)?;\n    let tracker = InstallTracker::load_read_only(gctx, &root)?;"
+      },
+      {
+        "old": "            // With a partial replacement, only claim binaries that actually moved.\n            tracker.mark_installed(",
+        "new": "            // On Windows a case-only replacement can leave an older spelling in\n            // both records. Transfer only aliases of successfully published files;\n            // a case-sensitive directory can contain distinct executables.\n            #[cfg(windows)]\n            {\n                let aliases = tracker.all_installed_bins().filter_map(|(&owner, names)| {\n                    let stale: BTreeSet<_> = names.iter().filter(|old| {\n                        successful_bins.iter().any(|new| {\n                            *old != new && old.eq_ignore_ascii_case(new)\n                                && !dst.join(old).is_symlink()\n                                && same_file::is_same_file(dst.join(old), dst.join(new)).unwrap_or(false)\n                        })\n                    }).cloned().collect();\n                    (!stale.is_empty()).then_some((owner, stale))\n                }).collect::<Vec<_>>();\n                for (owner, stale) in aliases {\n                    tracker.remove(owner, &stale);\n                }\n            }\n            // With a partial replacement, only claim binaries that actually moved.\n            tracker.mark_installed("
+      }
+    ]
+  },
+  {
+    "path": "src/ops/common_for_install_and_uninstall.rs",
+    "sha256": "f1a4140dea035d5d8de6fa36c6bb9cf1f2aaf35ee89d6bc50df905dc3375d5b9",
+    "edits": [
+      {
+        "old": "use std::io::SeekFrom;",
+        "new": ""
+      },
+      {
+        "old": "        let exes = exe_names(pkg, &opts.filter);\n        // Check if any tracked exe's are already installed.\n        let duplicates = self.find_duplicates(dst, &exes);",
+        "new": "        let exes = if opts.filter.contains_glob_patterns() {\n            BTreeSet::new()\n        } else {\n            exe_names(pkg, &opts.filter)\n        };\n        self.check_upgrade_for(dst, pkg, force, opts, target, &exes)\n    }\n\n    pub(super) fn check_upgrade_for(\n        &self,\n        dst: &Path,\n        pkg: &Package,\n        force: bool,\n        opts: &CompileOptions,\n        target: &str,\n        exes: &BTreeSet<String>,\n    ) -> CargoResult<(Freshness, BTreeMap<String, Option<PackageId>>)> {\n        let duplicates = self.find_duplicates(dst, exes)?;"
+      },
+      {
+        "old": "                    && info.is_up_to_date(opts, target, &exes)",
+        "new": "                    && info.is_up_to_date(opts, target, exes)"
+      },
+      {
+        "old": "            if matching_duplicates.iter().all(is_up_to_date) {",
+        "new": "            if duplicates.len() == exes.len()\n                && matching_duplicates.iter().all(is_up_to_date)\n                && exes.iter().all(|name| dst.join(name).is_file())\n            {"
+      },
+      {
+        "old": "    ) -> BTreeMap<String, Option<PackageId>> {\n        exes.iter()\n            .filter_map(|name| {\n                if !dst.join(&name).exists() {\n                    None\n                } else {\n                    let p = self.v2.package_for_bin(name);\n                    Some((name.clone(), p))\n                }\n            })\n            .collect()",
+        "new": "    ) -> CargoResult<BTreeMap<String, Option<PackageId>>> {\n        let mut duplicates = BTreeMap::new();\n        for name in exes {\n            if installed_entry_exists(&dst.join(name))? {\n                duplicates.insert(name.clone(), self.v2.package_for_bin(name));\n            }\n        }\n        Ok(duplicates)"
+      },
+      {
+        "old": "fn write_listing(lock: &FileLock, data: &str) -> CargoResult<()> {\n    let mut file = lock.file();\n    file.seek(SeekFrom::Start(0))?;\n    file.set_len(0)?;\n    file.write_all(data.as_bytes())?;\n    Ok(())\n}",
+        "new": "pub(super) fn installed_entry_exists(path: &Path) -> CargoResult<bool> {\n    match std::fs::symlink_metadata(path) {\n        Ok(_) => Ok(true),\n        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),\n        Err(err) => Err(err).with_context(|| format!(\"cannot inspect {}\", path.display())),\n    }\n}\n\nfn write_listing(lock: &FileLock, data: &str) -> CargoResult<()> {\n    super::lockfile::rewrite_locked(lock, None, data.as_bytes())\n}"
+      },
+      {
+        "old": "struct InstallInfo {\n    /// Version requested via `--version`.\n    /// None if `--version` not specified. Currently not used, possibly may be\n    /// used in the future.\n    version_req: Option<String>,",
+        "new": "struct InstallInfo {\n    /// Version requested via `--version`.\n    /// None if `--version` not specified. Currently not used, possibly may be\n    /// used in the future.\n    version_req: Option<String>,\n    /// A partial reinstall can leave binaries built with different options.\n    #[serde(default, skip_serializing_if = \"std::ops::Not::not\")]\n    mixed_build_options: bool,"
+      },
+      {
+        "old": "                .and_modify(|info| info.bins = bins.clone())",
+        "new": "                .and_modify(|info| {\n                    // A v1-only addition is not covered by the old v2 settings.\n                    info.mixed_build_options |= !bins.is_subset(&info.bins);\n                    info.bins = bins.clone();\n                })"
+      },
+      {
+        "old": "        if let Some(info) = self.installs.get_mut(&pkg.package_id()) {\n            info.bins.append(&mut bins.clone());",
+        "new": "        if let Some(info) = self.installs.get_mut(&pkg.package_id()) {\n            // Only untouched binaries remain here. A complete replacement\n            // creates a fresh record in the other branch.\n            info.mixed_build_options = !info.is_up_to_date(opts, target, &info.bins);\n            info.bins.append(&mut bins.clone());"
+      },
+      {
+        "old": "                InstallInfo {\n                    version_req,\n                    bins: bins.clone(),",
+        "new": "                InstallInfo {\n                    mixed_build_options: false,\n                    version_req,\n                    bins: bins.clone(),"
+      },
+      {
+        "old": "        InstallInfo {\n            version_req: None,",
+        "new": "        InstallInfo {\n            mixed_build_options: false,\n            version_req: None,"
+      },
+      {
+        "old": "        self.features == feature_set(&opts.cli_features.features)",
+        "new": "        !self.mixed_build_options\n            && self.features == feature_set(&opts.cli_features.features)"
+      },
+      {
+        "old": "    /// A preview must not create the root or either metadata file.\n    pub(crate) fn load_read_only(gctx: &GlobalContext, root: &Filesystem) -> CargoResult<Self> {",
+        "new": "    /// Reading installation records for display, completion, or preview must not create the root or either metadata file.\n    pub fn load_read_only(gctx: &GlobalContext, root: &Filesystem) -> CargoResult<Self> {"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/lockfile.rs",
+    "sha256": "c35188efa480100dbe9aa3b87898e4912c0b72b84db14ac9a498135251f4d43f",
+    "edits": [
+      {
+        "old": "    if !lock_root.as_path_unlocked().join(LOCKFILE_NAME).exists() {",
+        "new": "    if !lock_root.as_path_unlocked().join(LOCKFILE_NAME).try_exists()? {"
+      },
+      {
+        "old": "    let (_orig, out, _lock_root) = resolve_to_string_orig(ws, resolve);",
+        "new": "    let (_orig, out, _lock_root) = resolve_to_string_orig(ws, resolve)?;"
+      },
+      {
+        "old": "    let (orig, mut out, lock_root) = resolve_to_string_orig(ws, resolve);",
+        "new": "    let (orig, mut out, lock_root) = resolve_to_string_orig(ws, resolve)?;"
+      },
+      {
+        "old": "        let action = if lockfile_path.exists() {",
+        "new": "        let action = if lockfile_path.try_exists()? {"
+      },
+      {
+        "old": "    if !lock_root.as_path_unlocked().exists() {",
+        "new": "    if !lock_root.as_path_unlocked().try_exists()? {"
+      },
+      {
+        "old": "        .and_then(|mut f| {\n            f.file().set_len(0)?;\n            f.write_all(out.as_bytes())?;\n            Ok(())\n        })",
+        "new": "        .and_then(|f| rewrite_locked(&f, Some(orig.as_deref().unwrap_or(\"\").as_bytes()), out.as_bytes()))"
+      },
+      {
+        "old": ") -> (Option<String>, String, Filesystem) {\n    // Load the original lock file if it exists.\n    let lock_root = ws.lock_root();\n    let orig = lock_root.open_ro_shared(LOCKFILE_NAME, ws.gctx(), \"Cargo.lock file\");\n    let orig = orig.and_then(|mut f| {\n        let mut s = String::new();\n        f.read_to_string(&mut s)?;\n        Ok(s)\n    });\n    let out = serialize_resolve(resolve, orig.as_deref().ok());\n    (orig.ok(), out, lock_root)\n}",
+        "new": ") -> CargoResult<(Option<String>, String, Filesystem)> {\n    let lock_root = ws.lock_root();\n    let orig = match lock_root.open_ro_shared(LOCKFILE_NAME, ws.gctx(), \"Cargo.lock file\") {\n        Ok(mut f) => {\n            let mut contents = String::new();\n            f.read_to_string(&mut contents)\n                .with_context(|| format!(\"failed to read file: {}\", f.path().display()))?;\n            Some(contents)\n        }\n        Err(err) if err.downcast_ref::<std::io::Error>()\n            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => None,\n        Err(err) => return Err(err),\n    };\n    let out = serialize_resolve(resolve, orig.as_deref());\n    Ok((orig, out, lock_root))\n}\n\n/// Keep the locked file identity for other Cargo versions. Recover a failed write\n/// under that same exclusive lock; this is not a crash-atomic two-file commit.\npub(super) fn rewrite_locked(\n    lock: &crate::util::FileLock,\n    expected: Option<&[u8]>,\n    data: &[u8],\n) -> CargoResult<()> {\n    let mut file = lock.file();\n    file.rewind()?;\n    let mut before = Vec::new();\n    file.read_to_end(&mut before)?;\n    if before == data {\n        return Ok(());\n    }\n    if expected.is_some_and(|bytes| bytes != before.as_slice()) {\n        anyhow::bail!(\"{} changed while Cargo was preparing an update; retry the command\", lock.path().display());\n    }\n    let mut write = |bytes: &[u8]| -> std::io::Result<()> {\n        file.rewind()?;\n        file.write_all(bytes)?;\n        file.set_len(bytes.len() as u64)\n    };\n    if let Err(err) = write(data) {\n        if let Err(restore) = write(&before) {\n            return Err(err).context(format!(\"also failed to restore previous contents: {restore}\"));\n        }\n        return Err(err.into());\n    }\n    Ok(())\n}"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_new.rs",
+    "sha256": "81bd7b871fb6deb69e962816c42babef201249f86e83a9ebfcfcd4d0543ca2b4",
+    "edits": [
+      {
+        "old": "use cargo_util::paths::{self, write_atomic};",
+        "new": "use cargo_util::paths;\nuse crate::workspace::editor::manifest::LocalManifest;"
+      },
+      {
+        "old": "    for i in tests {\n        let pp = i.proposed_path;",
+        "new": "    for i in tests {\n        // A package named main or lib already has these exact candidates.\n        if matches!(i.handling, H::Detect) && matches!(name, \"main\" | \"lib\") {\n            continue;\n        }\n        let pp = i.proposed_path;"
+      },
+      {
+        "old": "    if path.exists() {",
+        "new": "    if path.try_exists()? {"
+      },
+      {
+        "old": "    if path.join(\"Cargo.toml\").exists() {",
+        "new": "    if path.join(\"Cargo.toml\").try_exists()? {"
+      },
+      {
+        "old": "    if let Ok(root_manifest_path) = find_root_manifest_for_wd(&manifest_path) {",
+        "new": "    if let Ok(root_manifest_path) = find_root_manifest_for_wd(&manifest_path) {\n        if root_manifest_path == manifest_path {\n            anyhow::bail!(\"manifest `{}` already exists\", manifest_path.display());\n        }"
+      },
+      {
+        "old": "        let root_manifest = paths::read(&root_manifest_path)?;\n        // Sometimes the root manifest is not a valid manifest, so we only try to parse it if it is.\n        // This should not block the creation of the new project. It is only a best effort to\n        // inherit the workspace package keys.\n        if let Ok(mut workspace_document) = root_manifest.parse::<toml_edit::DocumentMut>() {",
+        "new": "        // As before, malformed parent TOML does not block creation. Retain the\n        // original bytes for the same guarded write used by cargo add/remove.\n        let parent = match LocalManifest::try_new(&root_manifest_path) {\n            Ok(parent) => Some(parent),\n            Err(err) if err.is::<<toml_edit::DocumentMut as std::str::FromStr>::Err>() => None,\n            Err(err) => return Err(err),\n        };\n        if let Some(mut parent) = parent {\n            let workspace_document = &parent.data;"
+      },
+      {
+        "old": "            let can_be_a_member = can_be_workspace_member(&display_path, &workspace_document)?;",
+        "new": "            let can_be_a_member = can_be_workspace_member(&display_path, workspace_document)?;"
+      },
+      {
+        "old": "                if update_manifest_with_new_member(\n                    &root_manifest_path,\n                    &mut workspace_document,\n                    &display_path,\n                )? {",
+        "new": "                if update_manifest_with_new_member(&mut parent.data, &display_path)? {\n                    parent.write()?;"
+      },
+      {
+        "old": "    paths::write(&manifest_path, manifest.to_string())?;",
+        "new": "    let write_new = |path: &Path, bytes: &[u8]| -> CargoResult<()> {\n        use std::io::Write as _;\n        std::fs::File::create_new(path)\n            .and_then(|mut file| file.write_all(bytes))\n            .with_context(|| format!(\"failed to create `{}`\", path.display()))\n    };\n    write_new(&manifest_path, manifest.to_string().as_bytes())?;"
+      },
+      {
+        "old": "            paths::write(&path_of_source_file, default_file_content)?;",
+        "new": "            write_new(&path_of_source_file, default_file_content)?;"
+      },
+      {
+        "old": "fn update_manifest_with_new_member(\n    root_manifest_path: &Path,\n    workspace_document: &mut toml_edit::DocumentMut,",
+        "new": "fn update_manifest_with_new_member(\n    workspace_document: &mut toml_edit::DocumentMut,"
+      },
+      {
+        "old": "    write_atomic(\n        &root_manifest_path,\n        workspace_document.to_string().as_bytes(),\n    )?;",
+        "new": ""
+      },
+      {
+        "old": "    let manifest_path = paths::normalize_path(&path.join(\"Cargo.toml\"));\n    if let Ok(root_manifest_path) = find_root_manifest_for_wd(&manifest_path) {",
+        "new": "    let mut parent_update = None;\n    let manifest_path = paths::normalize_path(&path.join(\"Cargo.toml\"));\n    if let Ok(root_manifest_path) = find_root_manifest_for_wd(&manifest_path) {"
+      },
+      {
+        "old": "            let can_be_a_member = can_be_workspace_member(&display_path, workspace_document)?;",
+        "new": "            let (can_be_a_member, already_listed) = workspace_membership(\n                &root_manifest_path, &manifest_path, workspace_document,\n            )?;"
+      },
+      {
+        "old": "                // Try to add the new package to the workspace members.\n                if update_manifest_with_new_member(&mut parent.data, &display_path)? {\n                    parent.write()?;\n                    gctx.shell().status(\n                        \"Adding\",\n                        format!(\n                            \"`{}` as member of workspace at `{}`\",\n                            PathBuf::from(&display_path)\n                                .file_name()\n                                .unwrap()\n                                .to_str()\n                                .unwrap(),\n                            root_manifest_path.parent().unwrap().display()\n                        ),\n                    )?\n                }",
+        "new": "                if !already_listed && update_manifest_with_new_member(&mut parent.data, &display_path)? {\n                    parent_update = Some((parent, display_path, root_manifest_path));\n                }"
+      },
+      {
+        "old": "    if let Err(e) = Workspace::new(&manifest_path, gctx) {",
+        "new": "    // Don't publish a parent entry for a child that failed to be created.\n    if let Some((parent, display_path, root_manifest_path)) = parent_update {\n        parent.write()?;\n        gctx.shell().status(\n            \"Adding\",\n            format!(\n                \"`{}` as member of workspace at `{}`\",\n                PathBuf::from(&display_path)\n                    .file_name()\n                    .unwrap()\n                    .to_str()\n                    .unwrap(),\n                root_manifest_path.parent().unwrap().display()\n            ),\n        )?\n    }\n\n    if let Err(e) = Workspace::new(&manifest_path, gctx) {"
+      },
+      {
+        "old": "/// Adds the new package member to the [workspace.members] array.\n/// - It first checks if the name matches any element in [workspace.exclude],\n///  and it ignores the name if there is a match.\n/// - Then it check if the name matches any element already in [workspace.members],\n/// and it ignores the name if there is a match.\n/// - If [workspace.members] doesn't exist in the manifest, it will add a new section\n/// with the new package in it.",
+        "new": "/// Append a member only after checking workspace exclusions and expanded globs."
+      },
+      {
+        "old": "    // If the members element already exist, check if one of the patterns\n    // in the array already includes the new package's relative path.\n    // - Add the relative path if the members don't match the new package's path.\n    // - Create a new members array if there are no members element in the workspace yet.",
+        "new": "    // Treat brackets in the newly created directory name literally.\n    let escaped = glob::Pattern::escape(display_path);\n    let display_path = escaped.as_str();"
+      },
+      {
+        "old": "        for member in members.iter() {\n            let pat = member\n                .as_str()\n                .with_context(|| format!(\"invalid non-string member `{}`\", member))?;\n            let pattern = glob::Pattern::new(pat)\n                .with_context(|| format!(\"cannot build glob pattern from `{}`\", pat))?;\n\n            if pattern.matches(&display_path) {\n                return Ok(false);\n            }\n        }\n\n        let was_sorted = members.iter().map(Value::as_str).is_sorted();",
+        "new": "        let was_sorted = members.iter().map(Value::as_str).is_sorted();"
+      },
+      {
+        "old": "fn can_be_workspace_member(\n    display_path: &str,\n    workspace_document: &toml_edit::DocumentMut,\n) -> CargoResult<bool> {\n    if let Some(exclude) = workspace_document\n        .get(\"workspace\")\n        .and_then(|workspace| workspace.get(\"exclude\"))\n        .and_then(|exclude| exclude.as_array())\n    {\n        for member in exclude {\n            let pat = member\n                .as_str()\n                .with_context(|| format!(\"invalid non-string exclude path `{}`\", member))?;\n            if pat == display_path {\n                return Ok(false);\n            }\n        }\n    }\n    Ok(true)\n}",
+        "new": "fn workspace_membership(\n    root_manifest: &Path,\n    manifest: &Path,\n    document: &toml_edit::DocumentMut,\n) -> CargoResult<(bool, bool)> {\n    let Some(workspace) = document.get(\"workspace\") else {\n        return Ok((false, false));\n    };\n    let paths_for = |key: &str| -> CargoResult<Option<Vec<String>>> {\n        let Some(value) = workspace.get(key) else { return Ok(None) };\n        let array = value.as_array()\n            .with_context(|| format!(\"expected an array for workspace.{key}\"))?;\n        array.iter().map(|entry| {\n            entry.as_str().map(str::to_owned)\n                .with_context(|| format!(\"invalid non-string workspace.{key} entry `{entry}`\"))\n        }).collect::<CargoResult<Vec<_>>>().map(Some)\n    };\n    let members = paths_for(\"members\")?;\n    let root = crate::workspace::WorkspaceRootConfig::new(\n        root_manifest.parent().context(\"missing workspace directory\")?,\n        &members, &None, &paths_for(\"exclude\")?, &None, &None,\n    );\n    if root.is_excluded(manifest) {\n        return Ok((false, false));\n    }\n    let listed = root.members_paths(members.as_deref().unwrap_or_default())?\n        .iter().any(|(path, _)| paths::normalize_path(&path.join(\"Cargo.toml\")) == manifest);\n    Ok((true, listed))\n}"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/remove.rs",
+    "sha256": "061a59acb495469e929e29f511defe5213ff727fe9b671132d427b5796feaa7c",
+    "edits": [
+      {
+        "old": "    remove(&options)?;",
+        "new": "    if !dry_run && let Some(flag) = gctx.locked_flag() {\n        // Refuse a missing or unreadable lock before editing any manifest.\n        if cargo::ops::load_pkg_lockfile(&workspace)?.is_none() {\n            let lockfile = workspace.lock_root().into_path_unlocked().join(\"Cargo.lock\");\n            return Err(anyhow::anyhow!(\"cannot create the lock file {} because {flag} was passed to prevent this\", lockfile.display()).into());\n        }\n    }\n    remove(&options)?;"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_vendor.rs",
+    "sha256": "e4d2cc6befd35ae9709954d86918c57a4e216e86619d2e5551b77c32a34d0995",
+    "edits": [
+      {
+        "old": "    let vendor_dir_already_exists = opts.destination.exists();",
+        "new": "    let vendor_dir_already_exists = opts.destination.try_exists()?;"
+      },
+      {
+        "old": "    for ws in workspaces {",
+        "new": "    for ws in workspaces {\n        // Virtual roots are not packages in the resolved graph.\n        local_paths.insert(try_canonicalize(ws.root())?);"
+      },
+      {
+        "old": "    let mut destinations = Vec::new();",
+        "new": "    if local_paths.contains(vendor_dir) {\n        bail!(\"cannot vendor into local package root `{}`\", vendor_dir.display());\n    }\n    let mut destination_names = HashSet::default();\n    let mut destinations = Vec::new();"
+      },
+      {
+        "old": "        let dst = vendor_dir.join(dst_name);",
+        "new": "        let key = if cfg!(windows) { dst_name.to_ascii_lowercase() } else { dst_name.clone() };\n        if !destination_names.insert(key) {\n            bail!(\"multiple packages would vendor into `{}`\", vendor_dir.join(dst_name).display());\n        }\n        let dst = vendor_dir.join(dst_name);"
+      },
+      {
+        "old": "    for path in to_remove {\n        if !contains_local_source(&path, &local_paths)? {",
+        "new": "    for path in to_remove {\n        // A case-only spelling change must not queue the newly published directory for deletion.\n        if cfg!(windows) && path.file_name().and_then(OsStr::to_str)\n            .is_some_and(|name| destination_names.contains(&name.to_ascii_lowercase()))\n        {\n            continue;\n        }\n        if !contains_local_source(&path, &local_paths)? {"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/gc.rs",
+    "sha256": "cd2a9223dc23fb829238925b7535dd9f4db101df638b4633ce3916bc30b61d90",
+    "edits": [
+      {
+        "old": "    // This should not be called when there are pending deferred entries, so check that.\n    let deferred = gctx.deferred_global_last_use()?;\n    debug_assert!(deferred.is_empty());",
+        "new": "    let deferred = gctx.deferred_global_last_use()?;\n    if !deferred.auto_gc_safe() {\n        tracing::debug!(target: \"gc\", \"last-use data is incomplete, skipping auto gc\");\n        return Ok(());\n    }"
+      },
+      {
+        "old": "    let factor = match cap.get(3) {\n        Some(suffix) => match suffix.as_str().to_lowercase().as_str() {\n            \"b\" => 1.0,\n            \"kb\" => 1_000.0,\n            \"mb\" => 1_000_000.0,\n            \"gb\" => 1_000_000_000.0,\n            \"kib\" => 1024.0,\n            \"mib\" => 1024.0 * 1024.0,\n            \"gib\" => 1024.0 * 1024.0 * 1024.0,",
+        "new": "    let factor: u64 = match cap.get(3) {\n        Some(suffix) => match suffix.as_str().to_lowercase().as_str() {\n            \"b\" => 1,\n            \"kb\" => 1_000,\n            \"mb\" => 1_000_000,\n            \"gb\" => 1_000_000_000,\n            \"kib\" => 1024,\n            \"mib\" => 1024 * 1024,\n            \"gib\" => 1024 * 1024 * 1024,"
+      },
+      {
+        "old": "    let num = cap[1]\n        .parse::<f64>()\n        .with_context(|| format!(\"expected an integer or float, found `{}`\", &cap[1]))?;\n    Ok((num * factor) as u64)",
+        "new": "    // The accepted grammar has at most one decimal digit. Avoid f64 rounding\n    // above 2^53 and reject out-of-range limits instead of silently saturating.\n    let (whole, tenth) = cap[1].split_once('.').unwrap_or((&cap[1], \"0\"));\n    let fraction = tenth.parse::<u64>()? * factor / 10;\n    whole.parse::<u64>().ok()\n        .and_then(|n| n.checked_mul(factor))\n        .and_then(|n| n.checked_add(fraction))\n        .with_context(|| format!(\"size `{input}` is too large\"))"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/global_cache_tracker.rs",
+    "sha256": "07e5e9be8e228184b6b4980a4b625f0f711c25f652241d3201d0f13a61b19588",
+    "edits": [
+      {
+        "old": "use std::collections::hash_map;",
+        "new": ""
+      },
+      {
+        "old": "            entry.file_type().map_or(false, |ty| ty.is_dir())",
+        "new": "            entry.file_type().map(|ty| ty.is_dir())"
+      },
+      {
+        "old": "        filter: &dyn Fn(&std::fs::DirEntry) -> bool,",
+        "new": "        filter: &dyn Fn(&std::fs::DirEntry) -> std::io::Result<bool>,"
+      },
+      {
+        "old": "        let names = entries\n            .filter_map(|entry| entry.ok())\n            .filter(|entry| filter(entry))\n            .filter_map(|entry| entry.file_name().into_string().ok())\n            .collect();",
+        "new": "        let mut names = Vec::new();\n        for entry in entries {\n            let entry = entry.with_context(|| format!(\"failed to enumerate {}\", path.display()))?;\n            if filter(&entry).with_context(|| format!(\"failed to inspect {}\", entry.path().display()))?\n                && let Ok(name) = entry.file_name().into_string()\n            {\n                names.push(name);\n            }\n        }"
+      },
+      {
+        "old": "            if !base_path.join(id_name).join(name).exists() {",
+        "new": "            if !base_path.join(id_name).join(name).try_exists()? {"
+      },
+      {
+        "old": "            if !base_path.join(&id_name).exists() {",
+        "new": "            if !base_path.join(&id_name).try_exists()? {"
+      },
+      {
+        "old": "                    if child_path.exists() {",
+        "new": "                    if child_path.try_exists()? {"
+      },
+      {
+        "old": "                entry.file_type().map_or(false, |ty| ty.is_file())\n                    && entry\n                        .file_name()\n                        .to_str()\n                        .map_or(false, |name| name.ends_with(\".crate\"))",
+        "new": "                Ok(entry.file_type()?.is_file()\n                    && entry\n                        .file_name()\n                        .to_str()\n                        .map_or(false, |name| name.ends_with(\".crate\")))"
+      },
+      {
+        "old": "                if !dir_path.is_dir() {",
+        "new": "                if !paths::metadata(&dir_path)?.is_dir() {"
+      },
+      {
+        "old": "            match $self.$keys_field.entry(parent.$encoded_name) {\n                hash_map::Entry::Occupied(o) => {\n                    assert_eq!(*o.get(), id);\n                }\n                hash_map::Entry::Vacant(v) => {\n                    v.insert(id);\n                }\n            }",
+        "new": "            // A rollback or intervening manual cleanup can assign a fresh ID.\n            // Children below must use the parent selected in this transaction.\n            $self.$keys_field.insert(parent.$encoded_name, id);"
+      },
+      {
+        "old": "    save_err_has_warned: bool,",
+        "new": "    save_err_has_warned: bool,\n    /// A failed flush can discard timestamps even if a later flush succeeds.\n    save_failed: bool,"
+      },
+      {
+        "old": "            save_err_has_warned: false,",
+        "new": "            save_err_has_warned: false,\n            save_failed: false,"
+      },
+      {
+        "old": "    pub fn is_empty(&self) -> bool {",
+        "new": "    pub(super) fn auto_gc_safe(&self) -> bool {\n        !self.save_failed && self.is_empty()\n    }\n\n    pub fn is_empty(&self) -> bool {"
+      },
+      {
+        "old": "            // Because there is an assertion in auto-gc that checks if this is\n            // empty, be sure to clear it so that assertion doesn't fail.\n            self.clear();",
+        "new": "            self.save_failed = true;\n            self.clear();"
+      },
+      {
+        "old": "        let should_run = now().saturating_sub(last_auto_gc) > frequency.as_secs();",
+        "new": "        let should_run = frequency.is_zero() || now().saturating_sub(last_auto_gc) > frequency.as_secs();"
+      }
+    ]
+  },
+  {
+    "path": "src/resolver/mod.rs",
+    "sha256": "baccd41b605cf2cbdb71ea850081c530ae6e3cf8d711876bb32573098057a669",
+    "edits": [
+      {
+        "old": "use self::dep_cache::RegistryQueryer;",
+        "new": "use self::dep_cache::RegistryQueryer;\npub(crate) use self::dep_cache::resolve_features;"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/resolve.rs",
+    "sha256": "3302af07266100866626c029c3db04c9a99cb6ff708a64e7aa6a590344066ee8",
+    "edits": [
+      {
+        "old": "    let dev_deps = ws.require_optional_deps() || has_dev_units == HasDevUnits::Yes;",
+        "new": "    let dev_deps = ws.require_optional_deps() || has_dev_units == HasDevUnits::Yes;\n    let members = ws.members_with_features(specs, cli_features)?;"
+      },
+      {
+        "old": "        register_previous_locks(ws, registry, r, &keep, dev_deps);",
+        "new": "        register_previous_locks(ws, registry, r, &keep, dev_deps, &members);"
+      },
+      {
+        "old": "        let _span = tracing::span!(tracing::Level::TRACE, \"registry.lock\").entered();\n        ws.members_with_features(specs, cli_features)?\n            .into_iter()",
+        "new": "        let _span = tracing::span!(tracing::Level::TRACE, \"registry.lock\").entered();\n        members\n            .into_iter()"
+      },
+      {
+        "old": "    keep: Keep<'_>,\n    dev_deps: bool,\n) {",
+        "new": "    keep: Keep<'_>,\n    dev_deps: bool,\n    members: &[(&crate::workspace::Package, CliFeatures)],\n) {"
+      },
+      {
+        "old": "        let mut path_deps = ws.members().cloned().collect::<Vec<_>>();",
+        "new": "        // A path package outside the workspace can introduce a previously\n        // unlocked optional dependency. Follow exactly the resolver's requested\n        // features; inspecting every optional would refresh disabled sources.\n        let active_optionals = std::cell::LazyCell::new(|| {\n            let mut active = HashSet::default();\n            let mut seen = HashSet::default();\n            let mut pending = members.iter().map(|(pkg, features)| {\n                let opts = ResolveOpts::new(dev_deps, RequestedFeatures::CliFeatures(features.clone()));\n                (pkg.summary().clone(), None, opts)\n            }).collect::<Vec<_>>();\n            while let Some((summary, parent, opts)) = pending.pop() {\n                let id = summary.package_id();\n                if !seen.insert((id, opts.clone())) {\n                    continue;\n                }\n                let Ok((_, deps)) = resolver::resolve_features(parent, &summary, &opts) else {\n                    // Let normal resolution diagnose invalid requests with full context.\n                    continue;\n                };\n                for (dep, features) in deps {\n                    if dep.is_optional() {\n                        active.insert((id, dep.name_in_toml()));\n                    }\n                    if let Some(pkg) = path_pkg(dep.source_id()) {\n                        let requested = RequestedFeatures::DepFeatures {\n                            features,\n                            uses_default_features: dep.uses_default_features(),\n                        };\n                        pending.push((pkg.summary().clone(), Some(id), ResolveOpts::new(false, requested)));\n                    }\n                }\n            }\n            active\n        });\n        let mut path_deps = ws.members().cloned().collect::<Vec<_>>();"
+      },
+      {
+        "old": "                // If this dependency didn't match anything special then we may want\n                // to poison the source as it may have been added. If this path\n                // dependencies is **not** a workspace member, however, and it's an\n                // optional/non-transitive dependency then it won't be necessarily\n                // be in our lock file. If this shows up then we avoid poisoning\n                // this source as otherwise we'd repeatedly update the registry.\n                //\n                // TODO: this breaks adding an optional dependency in a\n                // non-workspace member and then simultaneously editing the\n                // dependency on that crate to enable the feature. For now,\n                // this bug is better than the always-updating registry though.\n                if !is_ws_member && (dep.is_optional() || !dep.is_transitive()) {\n                    continue;\n                }",
+        "new": "                if !is_ws_member && (!dep.is_transitive()\n                    || (dep.is_optional() && !active_optionals.contains(&(member.package_id(), dep.name_in_toml()))))\n                {\n                    continue;\n                }"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/clean.rs",
+    "sha256": "3221bc7b87e821f2c07ed518c56f50eb72997c0e737ae61f47598a40ab8c0fb5",
+    "edits": [
+      {
+        "old": "    if args.flag(\"workspace\") {\n        spec.extend(ws.members().map(|package| package.name().to_string()))\n    };",
+        "new": "    if args.flag(\"workspace\") {\n        spec.extend(ws.members().map(|package| package.name().to_string()));\n        if spec.is_empty() {\n            return Err(anyhow::anyhow!(\"no workspace members to clean\").into());\n        }\n    }"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_fetch.rs",
+    "sha256": "019376b950d82c8bd8e3754186264e2deda8b84abda915338da5782159a74884",
+    "edits": [
+      {
+        "old": "        for member in ws.members() {\n            for &kind in &build_config.requested_kinds {\n                pending.push((member.package_id(), kind, kind));\n            }\n        }",
+        "new": "        for member in ws.members() {\n            if let Some(kind) = member.manifest().forced_kind() {\n                data.merge_compile_kind(kind)?;\n                pending.push((member.package_id(), kind, kind));\n            } else {\n                for &kind in &build_config.requested_kinds {\n                    pending.push((member.package_id(), kind, kind));\n                }\n            }\n        }"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/workspace.rs",
+    "sha256": "a36ab59e80623ba51a674e2725538f0cf3e7c0f06c7801bad4fc8b44860f436d",
+    "edits": [
+      {
+        "old": "    fn is_excluded(&self, manifest_path: &Path) -> bool {",
+        "new": "    pub(crate) fn is_excluded(&self, manifest_path: &Path) -> bool {"
+      },
+      {
+        "old": "    fn members_paths<'g>(",
+        "new": "    pub(crate) fn members_paths<'g>("
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/uninstall.rs",
+    "sha256": "ccddd9eab4dedf532cc87b39d7ae8558062371dfc424ab9a950cb2c1a24a6e49",
+    "edits": [
+      {
+        "old": "            Arg::new(\"spec\")\n                .value_name(\"SPEC\")\n                .num_args(0..)\n                .add::<clap_complete::ArgValueCandidates>(clap_complete::ArgValueCandidates::new(\n                    || get_installed_crates(),\n                )),",
+        "new": "            Arg::new(\"spec\")\n                .value_name(\"SPEC\")\n                .num_args(0..)\n                .conflicts_with(\"package\")\n                .add::<clap_complete::ArgValueCandidates>(clap_complete::ArgValueCandidates::new(\n                    get_installed_package_candidates,\n                )),"
+      },
+      {
+        "old": "fn get_installed_crates() -> Vec<clap_complete::CompletionCandidate> {\n    get_installed_crates_().unwrap_or_default()\n}\n\nfn get_installed_crates_() -> Option<Vec<clap_complete::CompletionCandidate>> {\n    let mut candidates = Vec::new();\n\n    let gctx = new_gctx_for_completions().ok()?;\n\n    let root = ops::resolve_root(None, &gctx).ok()?;\n\n    let tracker = ops::InstallTracker::load(&gctx, &root).ok()?;\n\n    for (_, v) in tracker.all_installed_bins() {\n        for bin in v {\n            candidates.push(clap_complete::CompletionCandidate::new(bin));\n        }\n    }\n\n    Some(candidates)\n}\n\nfn get_installed_package_candidates() -> Vec<clap_complete::CompletionCandidate> {",
+        "new": "fn get_installed_package_candidates() -> Vec<clap_complete::CompletionCandidate> {"
+      },
+      {
+        "old": "    let tracker = ops::InstallTracker::load(&gctx, &root)?;\n    Ok(tracker",
+        "new": "    let tracker = ops::InstallTracker::load_read_only(&gctx, &root)?;\n    Ok(tracker"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_add/mod.rs",
+    "sha256": "cd01843bf866b475bc6760fb5d60ae93389346e871e4725318e2e422d5fc07c4",
+    "edits": [
+      {
+        "old": "                if latest_msrv.version() < latest.version() {\n                    let latest_version = latest.version();",
+        "new": "                // Stable releases rank above prereleases, so the compatible\n                // fallback need not have a lower SemVer value.\n                if latest_msrv.version() != latest.version() {\n                    let latest_version = latest.version();"
+      }
+    ]
+  }
+]

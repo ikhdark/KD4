@@ -10,6 +10,7 @@ use crate::AppliedPatchDelta;
 use crate::AppliedPatchFileChange;
 
 struct AdvisoryEndpoint<'a> {
+    path: &'a Path,
     before_path: &'a Path,
     before: &'a str,
     after: &'a str,
@@ -32,7 +33,7 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
                 overwritten_move_content,
             } => {
                 let path = if let Some(destination) = move_path {
-                    endpoints.remove(change.path.as_path());
+                    endpoints.remove(&delta.endpoint_path(&change.path));
                     destination.as_path()
                 } else {
                     change.path.as_path()
@@ -54,14 +55,15 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
                 None,
             ),
             AppliedPatchFileChange::Delete { .. } => {
-                endpoints.remove(change.path.as_path());
+                endpoints.remove(&delta.endpoint_path(&change.path));
                 continue;
             }
         };
         endpoints
-            .entry(path)
+            .entry(delta.endpoint_path(path))
             .and_modify(|entry: &mut AdvisoryEndpoint<'_>| entry.after = after)
             .or_insert(AdvisoryEndpoint {
+                path,
                 before_path: change.path.as_path(),
                 before,
                 after,
@@ -70,8 +72,9 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
     }
 
     let (mut remaining_bytes, mut remaining_notices) = (256 * 1024usize, 8);
-    for (path, endpoint) in endpoints {
+    for endpoint in endpoints.into_values() {
         let AdvisoryEndpoint {
+            path,
             before_path,
             before,
             after,
@@ -80,11 +83,13 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
         if remaining_notices == 0 {
             break;
         }
-        let rust = match Path::extension(path).and_then(|ext| ext.to_str()) {
-            Some("rs") => true,
-            Some("py") => false,
-            _ => continue,
+        let Some(extension) = path.extension() else {
+            continue;
         };
+        let rust = extension.eq_ignore_ascii_case("rs");
+        if !rust && !extension.eq_ignore_ascii_case("py") {
+            continue;
+        }
         let size = before
             .len()
             .saturating_add(after.len())
@@ -118,7 +123,7 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
             // parsing the source first (e.g. Rust text moved from a .txt
             // file), but don't suppress the destination if the source
             // wasn't in the destination language.
-            None if before_path.extension() != path.extension() => BTreeMap::new(),
+            None if before_path.extension().is_none_or(|old| !old.eq_ignore_ascii_case(extension)) => BTreeMap::new(),
             None => continue,
         };
         let Some(new) = stubs(&mut parser, after, rust) else {
@@ -275,30 +280,12 @@ fn unmatched_scope_counts(
     counts
 }
 
-fn rust_placeholder_macro(target: Node<'_>, source: &str) -> Option<&'static str> {
-    let text = |node: Node<'_>| node.utf8_text(source.as_bytes()).ok();
-    let name = if target.kind() == "scoped_identifier" {
-        let path = target.child_by_field_name("path")?;
-        let root = if path.kind() == "scoped_identifier"
-            && path.child_by_field_name("path").is_none()
-        {
-            // Leading :: is part of the standard crate name's path node.
-            path.child_by_field_name("name")?
-        } else {
-            path
-        };
-        if !matches!(text(root), Some("std" | "core")) {
-            return None;
-        }
-        target.child_by_field_name("name")?
-    } else {
-        target
-    };
-    match text(name) {
-        Some("todo") => Some("todo!"),
-        Some("unimplemented") => Some("unimplemented!"),
-        _ => None,
+fn python_expression(mut node: Node<'_>) -> Option<Node<'_>> {
+    while node.kind() == "parenthesized_expression" {
+        let mut cursor = node.walk();
+        node = node.named_children(&mut cursor).find(|child| !child.is_extra())?;
     }
+    Some(node)
 }
 
 fn stubs<'a>(
@@ -314,16 +301,38 @@ fn stubs<'a>(
     let mut result = BTreeMap::<_, Vec<_>>::new();
     let text = |node: Node<'_>| node.utf8_text(source.as_bytes()).ok();
     let mut cursor = root.walk();
+    let mut local_macros = BTreeMap::<&str, usize>::new();
     loop {
         let node = cursor.node();
-        let marker = if rust && node.kind() == "macro_invocation" {
-            node.child_by_field_name("macro")
-                .and_then(|target| rust_placeholder_macro(target, source))
+        let marker = if rust && node.kind() == "macro_definition" {
+            // Traversal is in source order. A local macro_rules! shadows a
+            // bare standard name from its declaration to the enclosing end.
+            if let Some(name) = node.child_by_field_name("name").and_then(text)
+                && let Some(parent) = node.parent()
+            {
+                let end = local_macros.entry(name).or_default();
+                *end = (*end).max(parent.end_byte());
+            }
+            None
+        } else if rust && node.kind() == "macro_invocation" {
+            node.child_by_field_name("macro").and_then(|target| {
+                let name = crate::rust_macro::standard_name(target, source, &["std", "core"])?;
+                if target.kind() != "scoped_identifier"
+                    && local_macros.get(name).is_some_and(|end| target.start_byte() < *end)
+                {
+                    return None;
+                }
+                match name {
+                    "todo" => Some("todo!"),
+                    "unimplemented" => Some("unimplemented!"),
+                    _ => None,
+                }
+            })
         } else if !rust && node.kind() == "raise_statement" {
-            let expression = node.named_child(0);
+            let expression = node.named_child(0).and_then(python_expression);
             let target = expression.and_then(|child| {
                 if child.kind() == "call" {
-                    child.child_by_field_name("function")
+                    child.child_by_field_name("function").and_then(python_expression)
                 } else {
                     Some(child)
                 }
@@ -342,6 +351,7 @@ fn stubs<'a>(
                     item.kind(),
                     "function_item"
                         | "mod_item"
+                        | "trait_item"
                         | "function_definition"
                         | "class_definition"
                         | "impl_item"
@@ -360,6 +370,11 @@ fn stubs<'a>(
                         });
                     }
                     owner.push(name_text);
+                    if item.kind() == "impl_item"
+                        && let Some(trait_name) = item.child_by_field_name("trait").and_then(text)
+                    {
+                        owner.push(trait_name);
+                    }
                 }
                 parent = item.parent();
             }

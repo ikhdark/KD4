@@ -698,7 +698,10 @@ impl<'a> Read<'a> for SliceRead<'a> {
 
     #[inline]
     #[cold]
-    fn set_failed(&mut self, _failed: &mut bool) {
+    fn set_failed(&mut self, failed: &mut bool) {
+        // Truncation stops iteration; the flag preserves the prior stream
+        // offset if the caller polls again after the error.
+        *failed = true;
         self.slice = &self.slice[..self.index];
     }
 }
@@ -747,6 +750,14 @@ impl<'a> Read<'a> for StrRead<'a> {
     }
 
     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+        // The safe Read API also permits a caller to supply scratch bytes
+        // or a cursor that isn't immediately after an opening quote.
+        if !scratch.is_empty()
+            || self.delegate.index == 0
+            || self.delegate.slice[self.delegate.index - 1] != b'"'
+        {
+            return self.delegate.parse_str(scratch);
+        }
         self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
             // The deserialization input came in as &str with a UTF-8 guarantee,
             // and the \u-escapes are checked along the way, so don't need to

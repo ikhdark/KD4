@@ -22,10 +22,24 @@
     "path": {
       "allOf": [
         {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            }
+          ],
+          "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+        },
+        {
+          "anyOf": [
+            {
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            },
+            {
+              "pattern": "^[Ff][Ii][Ll][Ee]:"
+            }
+          ]
         }
-      ],
-      "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+      ]
     }
   },
   "required": [

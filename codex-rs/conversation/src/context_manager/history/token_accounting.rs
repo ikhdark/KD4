@@ -183,7 +183,7 @@ impl ContextManager {
             .count();
         let (mut total, mut suffix) = (0_u64, 0_u64);
         for (index, item) in after.enumerate() {
-            let tokens = estimate_item_token_count(item) as u64;
+            let tokens = revised.estimate_history_item_tokens(item) as u64;
             total = total.saturating_add(tokens);
             if index >= shared {
                 suffix = suffix.saturating_add(tokens);
@@ -248,7 +248,7 @@ impl ContextManager {
                 Some(position) => retained.push((position, item)),
                 None => {
                     introduced_tokens =
-                        introduced_tokens.saturating_add(estimate_item_token_count(item));
+                        introduced_tokens.saturating_add(self.estimate_history_item_tokens(item));
                 }
             }
         }
@@ -301,7 +301,14 @@ impl ContextManager {
         let cached = estimates.get(&namespace);
         let mut total = 0i64;
         let mut missing = Vec::new();
+        let mut reasoning = Vec::new();
         for (index, item) in items {
+            // A usage receipt may arrive after a position was first priced,
+            // without a change to the history or projection revision.
+            if matches!(item, ResponseItem::Reasoning { .. }) {
+                reasoning.push(item);
+                continue;
+            }
             if let Some(estimate) = cached.and_then(|cached| cached.get(&index)) {
                 total = total.saturating_add(*estimate);
             } else {
@@ -309,6 +316,9 @@ impl ContextManager {
             }
         }
         drop(estimates);
+        for item in reasoning {
+            total = total.saturating_add(self.estimate_history_item_tokens(item));
+        }
 
         // Hits require one lock and one namespace lookup for the entire pass.
         // Keep potentially expensive image estimation outside the shared lock.
@@ -391,6 +401,9 @@ impl ContextManager {
             self.forced_context_floor = None;
             self.acknowledged_model_end =
                 sent_history.and_then(|sent| self.acknowledged_sampling_end(sent));
+            if let (Some(sent), Some(end)) = (sent_history, self.acknowledged_model_end) {
+                self.reasoning_estimates.observe(&self.items[sent.item_count..end], usage);
+            }
         }
     }
 
@@ -399,16 +412,7 @@ impl ContextManager {
             return None;
         }
         let appended = self.items.get(sent.item_count..)?;
-        let response_end = appended
-            .iter()
-            .take_while(|item| is_model_generated_item(item))
-            .count();
-        // If locally injected items interleave with the response, no single
-        // prefix describes the receipt. Use the complete local projection.
-        if appended[response_end..].iter().any(is_model_generated_item) {
-            return None;
-        }
-        Some(sent.item_count + response_end)
+        Some(sent.item_count + response_prefix_len(appended)?)
     }
 
     // These are local items added after the most recent model-emitted item.
@@ -483,6 +487,30 @@ impl ContextManager {
                     || info.last_token_usage.known_total().is_none())
     }
 
+    /// A complete local projection is not itself a measured lower bound.
+    /// Only use this after independently matching the provider prompt prefix;
+    /// the bound estimate already prices its entire unacknowledged suffix.
+    pub fn measured_projection_floor(&self, active: i64) -> i64 {
+        if !self.requires_local_context_estimate() && self.forced_context_floor.is_none() {
+            return active;
+        }
+        self.forced_context_floor.unwrap_or(0).max(
+            self.token_info.as_ref()
+                .and_then(|info| info.last_token_usage.known_total())
+                .unwrap_or(0),
+        )
+    }
+
+    /// Preview the same sampling and fallback representations as dispatch.
+    /// An uncommitted plan must not advance the real continuation anchor.
+    pub fn preview_sampling_prompt(mut self, modalities: &[InputModality]) -> super::PreparedPromptInput {
+        let anchor = self.sampling_projection_anchor.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        self.sampling_projection_anchor = Arc::new(StdMutex::new(anchor));
+        self.prepare_for_sampling_prompt(modalities)
+    }
+
     /// Share sampling preparation/projection between active and future-user
     /// estimates. A pending user message is not authoritative completion evidence.
     pub fn projected_token_estimates(
@@ -511,7 +539,7 @@ impl ContextManager {
     pub fn estimated_tokens_after_last_model_generated_item(&self) -> i64 {
         self.items_after_last_model_generated_item()
             .iter()
-            .map(estimate_item_token_count)
+            .map(|item| self.estimate_history_item_tokens(item))
             .fold(0i64, i64::saturating_add)
     }
 
@@ -554,6 +582,13 @@ impl ContextManager {
         }
         *estimates = current;
     }
+}
+
+// Interleaved local injections prevent both live and restored usage from
+// establishing a single response prefix. Trailing tool outputs are allowed.
+pub(super) fn response_prefix_len(appended: &[ResponseItem]) -> Option<usize> {
+    let end = appended.iter().take_while(|item| is_model_generated_item(item)).count();
+    (!appended[end..].iter().any(is_model_generated_item)).then_some(end)
 }
 
 fn is_model_generated_item(item: &ResponseItem) -> bool {

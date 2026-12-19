@@ -107,15 +107,18 @@ impl SamplingRequestSignalCollector {
                 },
             });
         }
-        // Successful process and dependency waits can remain byte-for-byte
-        // unchanged until their owner advances. They are not failed or
+        // An unresolved process or dependency wait can remain byte-for-byte
+        // unchanged until its owner advances. Such waits are not failed or
         // no-progress reasoning attempts. Actual wait/poll errors were handled
         // by the failure branch above and remain eligible for deduplication.
         if !outcomes.is_empty()
             && outcomes
                 .iter()
-                .all(|outcome| state.process_monitor_ordinals.contains(&outcome.ordinal)
-                    || state.dependency_wait_ordinals.contains(&outcome.ordinal))
+                .all(|outcome| {
+                    (state.process_monitor_ordinals.contains(&outcome.ordinal)
+                        && outcome.settled_process_wait.is_empty())
+                        || state.dependency_wait_ordinals.contains(&outcome.ordinal)
+                })
         {
             return None;
         }
@@ -221,23 +224,15 @@ impl SamplingRequestSignalCollector {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let wrappers = state.wrapper_ordinals();
-        let expected = state.registered_count + state.code_mode_nested_tool_count - wrappers.len();
-        let outcomes = state
-            .outcomes
-            .iter()
-            .filter(|outcome| !wrappers.contains(&outcome.ordinal))
-            .collect::<Vec<_>>();
-        expected > 0
-            && outcomes.len() == expected
-            && outcomes.iter().all(|outcome| {
-                let eligible = state.process_monitor_ordinals.contains(&outcome.ordinal)
-                    && matches!(
-                        outcome.kind,
-                        SamplingToolOutcomeKind::Success | SamplingToolOutcomeKind::Yielded
-                    );
-                eligible && outcome.process_observation_progress
-            })
+        // One owner's new output is progress even in a mixed batch or
+        // alongside a quiet poll. Yielded cells carry the same native signal.
+        // This is not a terminal verdict on this or any sibling operation.
+        state.outcomes.iter().any(|outcome| {
+            outcome.process_observation_progress
+                && (outcome.kind == SamplingToolOutcomeKind::Yielded
+                    || (outcome.kind == SamplingToolOutcomeKind::Success
+                        && state.process_monitor_ordinals.contains(&outcome.ordinal)))
+        })
     }
 
 

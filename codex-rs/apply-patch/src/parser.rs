@@ -82,11 +82,14 @@ impl Hunk {
     }
 
     pub fn resolve_path(&self, cwd: &PathUri) -> Result<PathUri, PathUriParseError> {
-        let path = match self {
+        cwd.join(&self.source_path().to_string_lossy())
+    }
+
+    pub(crate) fn source_path(&self) -> &Path {
+        match self {
             Hunk::UpdateFile { path, .. } => path,
             Hunk::AddFile { .. } | Hunk::DeleteFile { .. } => self.path(),
-        };
-        cwd.join(&path.to_string_lossy())
+        }
     }
 
     /// Returns the path affected by this hunk, using the move destination for rename hunks.

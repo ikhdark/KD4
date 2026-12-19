@@ -183,9 +183,27 @@ pub(in crate::request_processors) enum QueuedTurnStartError {
 impl QueuedTurnStartError {
     fn into_rpc_error(self) -> JSONRPCErrorError {
         match self {
-            Self::Refused(error) | Self::OutcomeUnknown(error) => error,
+            Self::Refused(error) => error,
+            Self::OutcomeUnknown(error) => uncertain_submission(error, None),
         }
     }
+}
+
+fn uncertain_submission(mut error: JSONRPCErrorError, turn_id: Option<&str>) -> JSONRPCErrorError {
+    let data = error.data.get_or_insert_with(|| serde_json::json!({}));
+    if !data.is_object() {
+        *data = serde_json::json!({"cause": data.take()});
+    }
+    if data["reason"] != "submissionOutcomeUnknown" {
+        if let Some(reason) = data.get("reason").cloned() {
+            data["causeReason"] = reason;
+        }
+        data["reason"] = "submissionOutcomeUnknown".into();
+    }
+    if let Some(id) = turn_id && data.get("turnId").is_none() {
+        data["turnId"] = id.into();
+    }
+    error
 }
 
 // Fallible preparation steps before calling core can only refuse this start.
@@ -298,13 +316,15 @@ impl TurnRequestProcessor {
         self.thread_state_manager
             .wait_turn_start_answered(thread_id, &turn_id, TURN_START_RESEND_WAIT_TIMEOUT)
             .await;
-        let turn = self.reconcile_turn_start(thread_id, thread, &turn_id).await?;
+        let turn = self.reconcile_turn_start(thread_id, thread, &turn_id).await
+            .map_err(|error| uncertain_submission(error, Some(&turn_id)))?;
         if let Some((client_id, fingerprint)) = client_submission {
             thread.bind_start_input_replay_alias(client_id, fingerprint, &turn_id).await
                 .map_err(|error| match error {
                     CodexErr::InvalidRequest(message) => invalid_request(message),
                     error => internal_error(format!("failed to bind turn/start replay alias: {error}")),
-                })?;
+                })
+                .map_err(|error| uncertain_submission(error, Some(&turn_id)))?;
         }
         self.outgoing.record_turn_start_scope(request_id, thread_id, &turn_id).await;
         Ok(TurnStartResponse { turn })
@@ -701,7 +721,7 @@ impl TurnRequestProcessor {
                         )
                         .await;
                         processor.track_error_response(&request_id, /*error_type*/ None);
-                        return Err(QueuedTurnStartError::OutcomeUnknown(error));
+                        return Err(QueuedTurnStartError::OutcomeUnknown(uncertain_submission(error, Some(&turn_id))));
                     }
                     origin_reservation.commit();
                     observe_task_boundary(

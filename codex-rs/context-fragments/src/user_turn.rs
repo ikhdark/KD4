@@ -34,6 +34,7 @@ fn is_contextual_user_text(text: &str) -> bool {
     const MARKERS: &[(&str, &str)] = &[
         ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
         ("<environment_context>", "</environment_context>"),
+        ("<environment_time>", "</environment_time>"),
         ("<subagents_context>", "</subagents_context>"),
         ("<skill>", "</skill>"),
         ("<skills_instructions>", "</skills_instructions>"),

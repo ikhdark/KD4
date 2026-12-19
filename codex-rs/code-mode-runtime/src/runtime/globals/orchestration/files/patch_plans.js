@@ -116,15 +116,19 @@ function installPatchPlans({
       // recurs later: ranges can chain, conflicting literal guards must fail.
       const updates = [];
       const latest = new Map();
-      const appendChunk = (path, hash, chunk) => {
+      const updateOrdinals = new Map();
+      const appendChunk = (edit, chunk) => {
+        const [path, hash] = edit;
         const key = publishedPathKey(path) ?? path;
         let group = latest.get(key);
         if (!group || group.hash !== hash) {
-          group = {hash, parts: ["*** Update File: " + path + "\n"]};
+          group = {hash, ordinal:updates.length + 1, parts: ["*** Update File: " + path + "\n"]};
           latest.set(key, group);
           updates.push(group.parts);
         }
+        updateOrdinals.set(edit, group.ordinal);
         group.parts.push(chunk);
+        return group.parts;
       };
       const deletions = new Map();
       for (const [index, row] of update.entries()) {
@@ -133,23 +137,21 @@ function installPatchPlans({
             (start === "after" ? end < 0 : !Number.isSafeInteger(start) || start < 1 || end < start))
           throw new TypeError("expected a full source hash and an inclusive range or 'after' position");
         const saved = [];
-        draft.update.push([path, hash, start, end, saved]);
+        const edit = [path, hash, start, end, saved];
+        draft.update.push(edit);
         const header = "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n";
         if (!Array.isArray(lines) || (start === "after" && !lines.length))
           throw new TypeError("update[" + index + "][4] requires a line array; [] deletes an inclusive range only");
         const deleting = lines.length === 0;
         const body = plus(lines, deleting, saved);
         if (!body && !deleting) throw new TypeError("range deletion requires explicit []");
-        if (body) {
-          appendChunk(path, hash, header + body);
-        } else {
+        const parts = appendChunk(edit, header + body);
+        if (!body) {
           // Never send a bare header. Bind explicit '-' lines to the caller's
           // full guard; the patch owner checks both again at publication.
           const group = deletions.get(path) ?? {hash, ranges: []};
           if (group.hash !== hash) throw new TypeError("deletions require one original revision per file");
           deletions.set(path, group);
-          appendChunk(path, hash, header);
-          const {parts} = latest.get(publishedPathKey(path) ?? path);
           group.ranges.push({start, end, parts, position: parts.length - 1});
         }
       }
@@ -222,12 +224,13 @@ function installPatchPlans({
           path = source.path;
           hash ??= source.sha256;
         }
-        draft.replace.push([path, hash, from, to, count]);
-        appendChunk(path, hash, "@@ codex-replace " + count + " sha256:" + hash +
+        const edit = [path, hash, from, to, count];
+        draft.replace.push(edit);
+        appendChunk(edit, "@@ codex-replace " + count + " sha256:" + hash +
           "\n-" + JSON.stringify(from) + "\n+" + JSON.stringify(to) + "\n");
       }
       const body = [...guards, ...updates.map(parts => parts.join("")), ...additions, ...removals].join("");
-      return {body, draft};
+      return {body, draft, updateOrdinals};
     },
   };
   return planBuilder;

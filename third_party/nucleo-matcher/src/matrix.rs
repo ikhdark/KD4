@@ -102,13 +102,15 @@ const _SIZE_CHECK: () = {
     }
 };
 
-// make this act like a u64
-#[repr(align(8))]
+// Reusing the slab for a different path can put these cells over previous
+// haystack bytes, or vice versa. Keep the eight-byte layout padding-free and
+// valid for every bit pattern; a bool could be invalid before the first write.
+#[repr(C, align(8))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScoreCell {
     pub score: u16,
-    pub consecutive_bonus: u8,
-    pub matched: bool,
+    pub consecutive_bonus: u16,
+    pub matched: u32,
 }
 
 pub(crate) struct MatcherDataView<'a, C: Char> {

@@ -8,6 +8,7 @@ use codex_app_server_protocol_types::OverloadReason;
 use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::overloaded_error;
 use codex_app_server_transport::OutgoingError;
+use codex_app_server_transport::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
@@ -25,7 +26,7 @@ pub(super) struct StdioDelivery {
     sender: mpsc::Sender<Arc<Mutex<Option<StdioStagedMessage>>>>,
     tail: Weak<Mutex<Option<StdioStagedMessage>>>,
     bytes: Arc<tokio::sync::Semaphore>,
-    single_frame_reserve: Arc<tokio::sync::Semaphore>,
+    frame_reserve: Arc<tokio::sync::Semaphore>,
 }
 
 const STDIO_DELIVERY_BYTES: usize = 16 * 1024 * 1024;
@@ -48,9 +49,13 @@ impl StdioDelivery {
             STDIO_DELIVERY_BYTES / STDIO_STAGED_MESSAGE_BYTES + 1,
         );
         let bytes = Arc::new(tokio::sync::Semaphore::new(STDIO_DELIVERY_BYTES));
-        let single_frame_reserve = Arc::new(tokio::sync::Semaphore::new(1));
+        // Native transports retain one indivisible oversized-frame slot.
+        // Remote can split the same one-message byte allowance across a
+        // reconnect burst without increasing the queue or wire limits.
+        let reserve_limit = if remote { REMOTE_CONTROL_REASSEMBLED_MAX_BYTES } else { 1 };
+        let frame_reserve = Arc::new(tokio::sync::Semaphore::new(reserve_limit));
         let drained_bytes = Arc::clone(&bytes);
-        let drained_single_frame = Arc::clone(&single_frame_reserve);
+        let drained_reserve = Arc::clone(&frame_reserve);
         let shutdown = shutdown.clone();
         let encode_limit = if remote {
             REMOTE_PREPARED_JSON_BYTES
@@ -62,7 +67,7 @@ impl StdioDelivery {
             // handed to the native writer, not just this channel's length.
             let idle = || {
                 drained_bytes.available_permits() == STDIO_DELIVERY_BYTES
-                    && drained_single_frame.available_permits() == 1
+                    && drained_reserve.available_permits() == reserve_limit
             };
             let complete = loop {
                 let next = tokio::select! {
@@ -153,7 +158,7 @@ impl StdioDelivery {
                 _ = shutdown.cancelled() => false,
                 _ = async {
                     let _bytes = drained_bytes.acquire_many(STDIO_DELIVERY_BYTES as u32).await;
-                    let _single_frame = drained_single_frame.acquire().await;
+                    let _reserve = drained_reserve.acquire_many(reserve_limit as u32).await;
                 } => true,
             };
             if let Some(drain) = drain
@@ -166,7 +171,7 @@ impl StdioDelivery {
             sender,
             tail: Weak::new(),
             bytes,
-            single_frame_reserve,
+            frame_reserve,
         }
     }
 
@@ -174,17 +179,17 @@ impl StdioDelivery {
         &self,
         remote_preview: bool,
         message: &OutgoingMessage,
+        size: usize,
         error: tokio::sync::TryAcquireError,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         if remote_preview
             && matches!(error, tokio::sync::TryAcquireError::NoPermits)
             && matches!(message, OutgoingMessage::Response(_))
         {
-            // A response burst may use the existing one-frame allowance,
-            // but never alongside an oversized frame. Keep the exact value
-            // in the same FIFO; real pressure can still retire this client.
-            Arc::clone(&self.single_frame_reserve)
-                .try_acquire_owned()
+            // Charge the whole node, including when the primary budget
+            // covered its payload but not the bookkeeping minimum.
+            Arc::clone(&self.frame_reserve)
+                .try_acquire_many_owned(size.max(STDIO_STAGED_MESSAGE_BYTES) as u32)
                 .ok()
         } else {
             None
@@ -198,21 +203,54 @@ impl StdioDelivery {
         remote_preview: bool,
         mut message: QueuedOutgoingMessage,
     ) -> bool {
-        // Charge typed payload before staging, not after dequeue. Legal large
-        // frames use a separate single-frame allowance through physical flush;
-        // ordinary following frames still have their bounded byte budget.
+        // Size remote frames up to the actual wire limit so concurrent
+        // replies can share the reserve without undercharging large values.
+        let probe_limit = if remote_preview {
+            REMOTE_CONTROL_REASSEMBLED_MAX_BYTES
+        } else {
+            STDIO_DELIVERY_BYTES
+        };
         let mut size = codex_app_server_transport::serialized_request_bytes_up_to(
             &message.message,
-            STDIO_DELIVERY_BYTES,
+            probe_limit,
         );
+        // Harness phases are current state, not a log. Only supersede an
+        // adjacent, still-queued Remote snapshot with the same active flags.
+        // Its node already holds at least this much credit, even at saturation.
+        if remote_preview
+            && size <= STDIO_STAGED_MESSAGE_BYTES
+            && let Some(key) = active_snapshot_key(&message)
+            && let Some(tail) = self.tail.upgrade()
+        {
+            let Ok(mut queued) = tail.lock() else {
+                return false;
+            };
+            if let Some(queued) = queued.as_mut()
+                && !queued.single_frame
+                && active_snapshot_key(&queued.message) == Some(key)
+            {
+                queued.message = message;
+                return true;
+            }
+        }
         let oversized_credit = if size > STDIO_DELIVERY_BYTES {
-            match Arc::clone(&self.single_frame_reserve).try_acquire_owned() {
+            let charge = if remote_preview {
+                if size > probe_limit {
+                    warn_stdio_rejected_frame(connection_id, &message.message, size, probe_limit, "remote_frame_limit");
+                    return false;
+                }
+                size as u32
+            } else {
+                1
+            };
+            match Arc::clone(&self.frame_reserve).try_acquire_many_owned(charge) {
                 Ok(credit) => Some(credit),
                 Err(error) => {
                     warn_stdio_rejected_frame(
                         connection_id,
                         &message.message,
                         size,
+                        probe_limit,
                         "oversized_frame_credit",
                     );
                     let OutgoingMessage::Response(response) = message.message else {
@@ -256,12 +294,13 @@ impl StdioDelivery {
                 Ok(credit) => (credit, false),
                 Err(error) => {
                     let Some(credit) =
-                        self.try_reserve_remote_response(remote_preview, &message.message, error)
+                        self.try_reserve_remote_response(remote_preview, &message.message, size, error)
                     else {
                         warn_stdio_rejected_frame(
                             connection_id,
                             &message.message,
                             size,
+                            probe_limit,
                             "payload_byte_credit",
                         );
                         return false;
@@ -295,12 +334,13 @@ impl StdioDelivery {
                 Ok(overhead) => credit.merge(overhead),
                 Err(error) => {
                     let Some(reserve) =
-                        self.try_reserve_remote_response(remote_preview, &message.message, error)
+                        self.try_reserve_remote_response(remote_preview, &message.message, size, error)
                     else {
                         warn_stdio_rejected_frame(
                             connection_id,
                             &message.message,
                             size,
+                            probe_limit,
                             "node_byte_credit",
                         );
                         return false;
@@ -335,6 +375,7 @@ fn warn_stdio_rejected_frame(
     connection_id: ConnectionId,
     message: &OutgoingMessage,
     size_probe: usize,
+    size_probe_limit: usize,
     reason: &'static str,
 ) {
     let (message_kind, request_id) = match message {
@@ -353,10 +394,30 @@ fn warn_stdio_rejected_frame(
         message_kind,
         ?request_id,
         measured_bytes = ?(size_probe != usize::MAX).then_some(size_probe),
-        size_probe_limit = STDIO_DELIVERY_BYTES,
+        size_probe_limit,
         reason,
         "stdio staging credit refused outgoing frame"
     );
+}
+
+fn active_snapshot_key(
+    message: &QueuedOutgoingMessage,
+) -> Option<(&str, &[codex_app_server_protocol_types::ThreadActiveFlag])> {
+    use codex_app_server_protocol_types::ServerNotification;
+    use codex_app_server_protocol_types::ThreadStatus;
+
+    if message.write_complete_tx.is_some() || message.encoded_json.is_some() {
+        return None;
+    }
+    let OutgoingMessage::AppServerNotification(ServerNotification::ThreadStatusChanged(notice)) =
+        &message.message
+    else {
+        return None;
+    };
+    let ThreadStatus::Active { active_flags, .. } = &notice.status else {
+        return None;
+    };
+    Some((&notice.thread_id, active_flags))
 }
 
 fn coalesce_stdio_text(

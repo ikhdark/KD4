@@ -172,8 +172,9 @@ pub(super) fn lookup<'a, F: Json>(
     };
     let resolved = if keyword == "$recursiveRef" {
         ctx.lookup_recursive_reference()
+    } else if keyword == "$ref" {
+        ctx.resolver().lookup_static(reference)
     } else {
-        // In referencing 0.60, lookup dispatches dynamic anchors using the resolver's scope.
         ctx.lookup(reference)
     }?;
     // The ordinary reference compiler skips direct self references. This schema's own

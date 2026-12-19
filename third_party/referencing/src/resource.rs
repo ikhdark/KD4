@@ -95,14 +95,14 @@ impl<'r> ResourceRef<'r> {
         let mut contents = self.contents;
         let mut segments = Segments::new();
         let original_pointer = pointer;
-        let pointer = percent_encoding::percent_decode_str(&pointer[1..])
-            .decode_utf8()
-            .map_err(|err| Error::invalid_percent_encoding(original_pointer, err))?;
-        for segment in pointer.split('/') {
+        for segment in pointer[1..].split('/') {
             if let Some(array) = contents.as_array() {
-                let idx = segment
-                    .parse::<usize>()
-                    .map_err(|err| Error::invalid_array_index(original_pointer, segment, err))?;
+                let idx = crate::pointer::parse_index(segment).ok_or_else(|| {
+                    match segment.parse::<usize>() {
+                        Err(err) => Error::invalid_array_index(original_pointer, segment, err),
+                        Ok(_) => Error::pointer_to_nowhere(original_pointer),
+                    }
+                })?;
                 if let Some(next) = array.get(idx) {
                     contents = next;
                 } else {
@@ -110,6 +110,9 @@ impl<'r> ResourceRef<'r> {
                 }
                 segments.push(idx);
             } else {
+                if !crate::pointer::valid_escapes(segment) {
+                    return Err(Error::pointer_to_nowhere(original_pointer));
+                }
                 let segment = unescape_segment(segment);
                 if let Some(next) = contents.get(segment.as_ref()) {
                     contents = next;

@@ -85,8 +85,8 @@ pub(super) struct ContractParts<'a> {
     pub aliases: &'a [String],
     pub input_type: &'a str,
     pub output_type: &'a str,
-    /// Authoritative JSON, retained only for projections that lost structure.
-    pub schemas: Vec<(&'static str, String)>,
+    /// Authoritative schemas and focused excerpts, including admitted operation names.
+    pub schemas: Vec<(&'a str, String)>,
 }
 
 pub(super) fn render_sectioned_contract(parts: ContractParts<'_>) -> String {
@@ -365,6 +365,11 @@ fn split_prose(prose: &str, reserved: &BTreeSet<&str>) -> (String, Vec<(String, 
         let has_body = is_label(&paragraph) && paragraphs.peek().is_some_and(|next| !is_label(next));
         if has_body && let Some(body) = paragraphs.next() {
             append_paragraph(&mut paragraph, &body);
+            // A labeled introduction can be followed by a separate list paragraph.
+            // Keep those rules with the heading instead of stranding them in details.
+            while let Some(list) = paragraphs.next_if(|part| part.starts_with("- ")) {
+                append_paragraph(&mut paragraph, &list);
+            }
         }
         if core.len() + paragraph.len() + 2 <= CORE_PROSE_BYTES {
             append_paragraph(&mut core, &paragraph);

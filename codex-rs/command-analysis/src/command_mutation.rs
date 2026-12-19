@@ -68,7 +68,33 @@ fn is_format_only_tokens(tokens: &[String]) -> bool {
     )
 }
 
-fn is_read_only_format_command(command: &[String], tokens: &[String]) -> bool {
+// Use the original argv: neither a path ending in rustfmt.exe nor an option
+// recovered by splitting/lowercasing a script proves a stdout-only invocation.
+fn is_direct_rustfmt_stdout(command: &[String]) -> bool {
+    let [program, args @ ..] = command else {
+        return false;
+    };
+    if !program.eq_ignore_ascii_case("rustfmt") && !program.eq_ignore_ascii_case("rustfmt.exe") {
+        return false;
+    }
+    let mut args = args.iter().map(String::as_str);
+    let mut stdout = false;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--emit" if !stdout && args.next() == Some("stdout") => stdout = true,
+            "--emit=stdout" if !stdout => stdout = true,
+            "--edition" if matches!(args.next(), Some("2015" | "2018" | "2021" | "2024")) => {}
+            "--edition=2015" | "--edition=2018" | "--edition=2021" | "--edition=2024" => {}
+            // Reject overrides (including --config), --print-config destinations,
+            // option terminators, toolchain selectors and unknown options.
+            _ if arg.starts_with(['-', '+', '@']) => return false,
+            _ => {}
+        }
+    }
+    stdout
+}
+
+fn is_read_only_format_command(command: &[String], tokens: &[String], direct: bool) -> bool {
     if command
         .iter()
         .any(|token| token.contains([';', '&', '|', '>', '<', '`', '$', '\n', '\r']))
@@ -91,6 +117,10 @@ fn is_read_only_format_command(command: &[String], tokens: &[String]) -> bool {
                         || is_help_or_version(arg)
                 })
         }
+        // Do not let a conflicting --check or help token rescue a rejected emit mode.
+        "rustfmt" if tokens.iter().any(|arg| arg == "--emit" || arg.starts_with("--emit=")) => {
+            direct && is_direct_rustfmt_stdout(command)
+        }
         // A just recipe is user-defined; its --check argument is not proof of
         // read-only behavior. Let the ordinary workspace observation decide.
         "cargo" | "rustfmt" => {
@@ -103,7 +133,7 @@ fn is_read_only_format_command(command: &[String], tokens: &[String]) -> bool {
     }
 }
 
-fn looks_like_mutating_command(command: &[String]) -> bool {
+fn looks_like_mutating_command(command: &[String], direct: bool) -> bool {
     // Preserve shell syntax and quoted arguments before considering individual
     // executables. A read-only git command must not hide a later write or redirect.
     if let Some((_, script)) = codex_shell_command::bash::extract_bash_command(command) {
@@ -111,7 +141,7 @@ fn looks_like_mutating_command(command: &[String]) -> bool {
             |commands| {
                 commands
                     .iter()
-                    .any(|argv| looks_like_mutating_command(argv))
+                    .any(|argv| looks_like_mutating_command(argv, false))
             },
         );
     }
@@ -120,7 +150,7 @@ fn looks_like_mutating_command(command: &[String]) -> bool {
     if codex_shell_command::is_safe_command::is_known_safe_command(command)
         || is_read_only_powershell_command(command)
         || is_direct_file_read_command(command, unwrapped)
-        || is_read_only_format_command(command, unwrapped)
+        || is_read_only_format_command(command, unwrapped, direct)
     {
         return false;
     }
@@ -219,7 +249,7 @@ fn is_read_only_powershell_command(command: &[String]) -> bool {
                 // The AST parser admits only pure script blocks and removes
                 // them from semantic argv. Member-invocation forms stay opaque.
                 || (matches!(program.as_str(), "foreach-object" | "%") && argv.len() == 1)
-                || !looks_like_mutating_command(argv)
+                || !looks_like_mutating_command(argv, false)
                 })
         })
 }
@@ -239,7 +269,7 @@ pub fn script_is_read_only(script: &str) -> bool {
 }
 
 pub fn command_mutation(command: &[String], cwd: Option<&Path>) -> CommandMutation {
-    if !looks_like_mutating_command(command) {
+    if !looks_like_mutating_command(command, true) {
         return CommandMutation::ReadOnly;
     }
     let paths = mutating_command_paths(command, cwd);

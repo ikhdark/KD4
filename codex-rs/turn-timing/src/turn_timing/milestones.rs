@@ -202,6 +202,7 @@ impl TurnTimingState {
                 let identity = self.latest_model_dispatch_identity();
                 self.observe_runtime_queued("model_stream_event", identity.as_ref().map(|id| id.physical_attempt_id.as_str()).unwrap_or_default(),
                     serde_json::json!({"sampling_request_id":identity.as_ref().map(|id| &id.sampling_request_id),
+                        "physical_attempt_id":identity.as_ref().map(|id| &id.physical_attempt_id),
                         "kind":kind, "bytes":bytes, "boundary":"core_response_event_not_token_or_client_paint"}));
             }
         }

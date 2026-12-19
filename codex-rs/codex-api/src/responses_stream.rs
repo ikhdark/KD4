@@ -174,6 +174,25 @@ fn valid_receipt_identity(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+#[derive(Deserialize)]
+struct EventKindProbe<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+}
+
+// A frame staged before this write cannot describe its response. Keep only
+// connection-wide rate limits and metadata from the initial handshake.
+pub(crate) fn is_connection_sideband(payload: &str, before_first_write: bool) -> bool {
+    let Ok(probe) = serde_json::from_str::<EventKindProbe<'_>>(payload) else {
+        return false;
+    };
+    match probe.kind.as_deref() {
+        Some("codex.rate_limits") => true,
+        Some("response.metadata" | "codex.response.metadata") => before_first_write,
+        _ => false,
+    }
+}
+
 impl ResponsesEventInterpreter {
     pub(crate) fn into_connection_history(self) -> ConnectionResponseHistory {
         self.lifecycle.into_connection_history()
@@ -227,12 +246,6 @@ impl ResponsesEventInterpreter {
         // Ordinary frames take one JSON pass and never use flattened-field buffering.
         // A rate-limit frame may contain fields incompatible with the ordinary shape,
         // so only failed deserialization needs a discriminator-only fallback.
-        #[derive(Deserialize)]
-        struct EventKindProbe<'a> {
-            #[serde(rename = "type", borrow, default)]
-            kind: Option<std::borrow::Cow<'a, str>>,
-        }
-
         let event = serde_json::from_str::<ResponsesStreamEvent>(payload);
         let kind = match &event {
             Ok(event) => Some(event.kind.clone()),

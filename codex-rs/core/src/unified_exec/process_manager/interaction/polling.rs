@@ -221,5 +221,27 @@ impl UnifiedExecProcessManager {
                 }
             }
         }
+
+        // A poll owned by an earlier Code Mode request (or packet refresh)
+        // can drain a validation after that request's signals were settled.
+        // Only the targeted pre-capture sweep may recover such a receipt.
+        // This manager never reissues an ID; its finished cache holds the
+        // original incarnation's terminal facts without consumed output.
+        if let Some(ids) = process_ids.filter(|_| results.len() < limit) {
+            let store = self.process_store.lock().await;
+            for (id, output, _) in &store.finished {
+                if results.len() >= limit {
+                    break;
+                }
+                if ids.contains(id)
+                    && !results.iter().any(|(collected, _)| collected == id)
+                    && store.issued_process_incarnation(*id).is_some()
+                    && output.process_output.as_ref().is_some_and(|snapshot| snapshot.output_closed)
+                    && output.collected_command_passed().is_some()
+                {
+                    results.push((*id, output.clone()));
+                }
+            }
+        }
     }
 }

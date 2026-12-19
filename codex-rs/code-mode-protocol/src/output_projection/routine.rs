@@ -35,7 +35,7 @@ impl RoutineSuccess {
             return None;
         }
         match tool.name.as_str() {
-            "exec_command" | "write_stdin" => {
+            "exec_command" | "cargo_workspace" | "write_stdin" => {
                 let healthy = raw.get("error").is_none_or(Value::is_null)
                     && raw["stream_chunks_complete"] != false
                     && raw["output_reduced"] != true;

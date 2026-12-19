@@ -1,0 +1,474 @@
+[
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "    if loc.exists() {",
+        "new": "    if loc.try_exists()? {"
+      },
+      {
+        "old": "impl LocalFingerprint {\n",
+        "new": "// Generated Cargo names are ASCII. For configured names, use the same\n// Windows alias semantics and sorted last-wins order as ProcessBuilder.\nfn canonical_env_key(key: &str) -> std::borrow::Cow<'_, str> {\n    if cfg!(windows) && key.bytes().any(|b| b.is_ascii_lowercase()) {\n        key.to_ascii_uppercase().into()\n    } else {\n        key.into()\n    }\n}\n\nfn configured_env<'a>(env: &'a HashMap<String, OsString>, key: &str) -> Option<&'a OsString> {\n    if !cfg!(windows) {\n        return env.get(key);\n    }\n    env.iter()\n        .filter(|(name, _)| cargo_util::ProcessBuilder::env_key_eq(name, key))\n        .max_by(|a, b| a.0.cmp(b.0))\n        .map(|(_, value)| value)\n}\n\nimpl LocalFingerprint {\n"
+      },
+      {
+        "old": "        let val = if let Some(val) = env_config.get(key) {\n",
+        "new": "        let val = if let Some(val) = configured_env(env_config, key) {\n"
+      },
+      {
+        "old": "                    if let Some(value) = pkg.manifest().metadata().env_var(key.as_str()) {\n                        if Some(value.as_ref()) == previous.as_deref() {\n                            continue;\n                        }\n                    }\n\n                    let current = if key == CARGO_ENV {\n                        Some(cargo_exe.to_str().ok_or_else(|| {\n                            format_err!(\n                                \"cargo exe path {} must be valid UTF-8\",\n                                cargo_exe.display()\n                            )\n                        })?)\n                    } else {\n                        if let Some(value) = gctx.env_config()?.get(key) {\n                            value.to_str()\n                        } else {\n                            gctx.get_env(key).ok()\n                        }\n                    };\n",
+        "new": "                    // fill_env sets Cargo's values before applying [env]. An\n                    // inherited or configured copy of the prior value must\n                    // not hide a change to authoritative manifest metadata.\n                    let canonical = canonical_env_key(key);\n                    let metadata = pkg.manifest().metadata().env_var(&canonical);\n                    let current = match canonical.as_ref() {\n                        CARGO_ENV => Some(cargo_exe.to_str().ok_or_else(|| {\n                            format_err!(\n                                \"cargo exe path {} must be valid UTF-8\",\n                                cargo_exe.display()\n                            )\n                        })?),\n                        \"CARGO_MANIFEST_DIR\" => pkg.root().to_str(),\n                        \"CARGO_MANIFEST_PATH\" => pkg.manifest_path().to_str(),\n                        _ if metadata.is_some() => metadata.as_deref(),\n                        _ => match configured_env(gctx.env_config()?, key) {\n                            Some(value) => value.to_str(),\n                            None => gctx.get_env(key).ok(),\n                        },\n                    };\n"
+      },
+      {
+        "old": "                match fingerprint {\n                    FingerprintMethod::Content => Ok(find_stale_file(\n                        mtime_cache,\n                        checksum_cache,\n                        &dep_info,\n                        info.files.iter().map(|(file, checksum)| (file, *checksum)),\n                        *fingerprint,\n                    )),\n                    FingerprintMethod::Mtime => Ok(find_stale_file(\n                        mtime_cache,\n                        checksum_cache,\n                        &dep_info,\n                        info.files.into_keys().map(|p| (p, None)),\n                        *fingerprint,\n                    )),\n                }\n",
+        "new": "                match fingerprint {\n                    FingerprintMethod::Content => Ok(find_stale_file(\n                        mtime_cache,\n                        checksum_cache,\n                        &dep_info,\n                        pkg_root,\n                        info.files.iter().map(|(file, checksum)| (file, *checksum)),\n                        *fingerprint,\n                    )),\n                    FingerprintMethod::Mtime => Ok(find_stale_file(\n                        mtime_cache,\n                        checksum_cache,\n                        &dep_info,\n                        pkg_root,\n                        info.files.into_keys().map(|p| (p, None)),\n                        *fingerprint,\n                    )),\n                }\n"
+      },
+      {
+        "old": "                &build_root.join(output),\n",
+        "new": "                &build_root.join(output),\n                pkg_root,\n"
+      },
+      {
+        "old": "    fn check_filesystem(\n        &mut self,\n",
+        "new": "    fn check_filesystem(\n        &mut self,\n        loc: &Path,\n"
+      },
+      {
+        "old": "        for dep in self.deps.iter() {\n            let dep_mtimes = match &dep.fingerprint.fs_status {\n",
+        "new": "        let mut witnesses = None;\n        for dep in self.deps.iter() {\n            let dep_mtimes = match &dep.fingerprint.fs_status {\n"
+      },
+      {
+        "old": "            //\n            // Note that this comparison should probably be `>=`, not `>`, but\n            // for a discussion of why it's `>` see the discussion about #5918\n            // below in `find_stale`.\n            if dep_mtime > max_mtime {\n",
+        "new": "            // A dependency can have finished in a previous, interrupted\n            // invocation in the same filesystem tick. Check every relevant\n            // tied output, not just the arbitrary maximum selected above.\n            if dep_mtime == max_mtime && dep_mtimes.iter().any(|(path, time)| {\n                time == max_mtime\n                    && (!dep.only_requires_rmeta || path == dep_path)\n                    && !mtime_ties::matches(&mut witnesses, loc, loc.parent().unwrap(), path, *time)\n            }) {\n                self.fs_status = FsStatus::StaleDepFingerprint { unit: dep.fingerprint.index };\n                return Ok(());\n            }\n            if dep_mtime > max_mtime {\n"
+      },
+      {
+        "old": "/// Calculates the fingerprint for a [`Unit`].\n",
+        "new": "/// Read-only hint for selecting unit lock modes. The final comparison and all\n/// diagnostics still run in prepare_target, under the retained guards.\npub(super) fn requires_write(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<bool> {\n    let fingerprint = calculate(build_runner, unit)?;\n    let loc = build_runner.files().fingerprint_file_path(unit, \"\");\n    Ok(!fingerprint.fs_status.up_to_date()\n        || fs::read_to_string(loc).ok().as_deref() != Some(util::to_hex(fingerprint.hash_u64()).as_str()))\n}\n\n/// Calculates the fingerprint for a [`Unit`].\n"
+      },
+      {
+        "old": "    fingerprint.check_filesystem(\n        &mut build_runner.mtime_cache,\n        &mut build_runner.checksum_cache,\n",
+        "new": "    let loc = build_runner.files().fingerprint_file_path(unit, \"\");\n    fingerprint.check_filesystem(\n        &loc,\n        &mut build_runner.mtime_cache,\n        &mut build_runner.checksum_cache,\n"
+      },
+      {
+        "old": "    paths::write(loc, util::to_hex(hash).as_bytes()).inspect_err(|_| record(1))?;\n\n",
+        "new": ""
+      },
+      {
+        "old": "    let json = serde_json::to_string(fingerprint).unwrap();\n",
+        "new": "    // Dependency outputs are protected by the build/unit locks until all\n    // consumers finish. Witness only outputs tied with this unit, using the\n    // same rmeta-only edge rule as check_filesystem.\n    if !fingerprint.deps.is_empty()\n        && let Some(latest) = fingerprint.outputs.iter().filter_map(|p| paths::mtime(p).ok()).max()\n    {\n        let inputs = fingerprint.deps.iter().flat_map(|dep| {\n            dep.fingerprint.outputs.iter().filter(move |path| {\n                !dep.only_requires_rmeta || path.extension().and_then(|s| s.to_str()) == Some(\"rmeta\")\n            }).cloned()\n        });\n        mtime_ties::capture(loc, loc.parent().unwrap(), latest, inputs)?;\n    }\n    let json = serde_json::to_string(fingerprint).unwrap();\n"
+      },
+      {
+        "old": "    paths::write(&loc.with_extension(\"json\"), json.as_bytes()).inspect_err(|_| record(2))?;\n    record(0);",
+        "new": "    paths::write(&loc.with_extension(\"json\"), json.as_bytes()).inspect_err(|_| record(2))?;\n    // The short hash is the commit marker used by the fast path. Leave\n    // it invalid if writing the supporting state fails or is interrupted.\n    paths::write(loc, util::to_hex(hash).as_bytes()).inspect_err(|_| record(1))?;\n    record(0);"
+      },
+      {
+        "old": "/// The `reference` file is considered as \"stale\" if any file from `paths` has a newer mtime.\n",
+        "new": "/// Resolve ambiguous equal mtimes using evidence from *before* the tool\n/// ran. Never bless bytes first observed after compilation: rustc or the\n/// script could have read an earlier revision in the same clock tick.\npub(super) mod mtime_ties {\n    use super::*;\n\n    pub(super) type Witnesses = HashMap<u64, Checksum>;\n\n    pub(crate) fn enabled(gctx: &GlobalContext) -> CargoResult<bool> {\n        Ok(!gctx.cli_unstable().checksum_freshness\n            || gctx.build_config()?.fingerprint.unwrap_or_default() == FingerprintMethod::Mtime)\n    }\n\n    fn digest(path: &Path, timestamp: FileTime) -> Option<Checksum> {\n        let algo = dep_info::ChecksumAlgo::Blake3;\n        let meta = fs::metadata(path).ok()?;\n        if meta.is_file() {\n            return Checksum::compute(algo, File::open(path).ok()?).ok();\n        }\n        if !meta.is_dir() {\n            return None;\n        }\n        // A directory directive already uses the recursive maximum mtime.\n        // Include relative entry names (additions/removals) and the bytes of\n        // tied files, without hashing every older file in the tree.\n        let mut hash = blake3::Hasher::new();\n        for entry in walkdir::WalkDir::new(path).follow_links(true).sort_by_file_name() {\n            let entry = entry.ok()?;\n            let name = paths::path2bytes(entry.path().strip_prefix(path).ok()?).ok()?;\n            hash.update(&(name.len() as u64).to_le_bytes());\n            hash.update(name);\n            let meta = entry.metadata().ok()?;\n            let tied = meta.is_file() && FileTime::from_last_modification_time(&meta) == timestamp;\n            hash.update(&[meta.is_dir() as u8, tied as u8]);\n            if tied {\n                let file = File::open(entry.path()).ok()?;\n                hash.update(Checksum::compute(algo, file).ok()?.value());\n            }\n        }\n        Some(Checksum::new(algo, *hash.finalize().as_bytes()))\n    }\n\n    pub(crate) fn capture(\n        reference: &Path,\n        pkg_root: &Path,\n        timestamp: FileTime,\n        inputs: impl Iterator<Item = PathBuf>,\n    ) -> CargoResult<()> {\n        let mut witnesses = Witnesses::default();\n        for path in inputs {\n            if paths::mtime_recursive(&path).ok() == Some(timestamp)\n                && let Some(hash) = digest(&path, timestamp)\n            {\n                witnesses.insert(util::hash_u64(path.strip_prefix(pkg_root).unwrap_or(&path)), hash);\n            }\n        }\n        let cache = reference.with_added_extension(\"mtime-ties\");\n        if !witnesses.is_empty() {\n            paths::write(&cache, serde_json::to_vec(&witnesses)?)?;\n        } else if cache.try_exists()? {\n            paths::remove_file(&cache)?;\n        }\n        Ok(())\n    }\n\n    pub(crate) fn capture_dep_info(\n        reference: &Path,\n        pkg_root: &Path,\n        build_root: &Path,\n        target: Option<&Path>,\n        timestamp: FileTime,\n    ) -> CargoResult<()> {\n        let previous = parse_dep_info(pkg_root, build_root, reference)?.unwrap_or_default();\n        capture(\n            reference,\n            pkg_root,\n            timestamp,\n            previous.files.into_keys().chain(target.map(Path::to_path_buf)),\n        )\n    }\n\n    pub(super) fn matches(\n        cache: &mut Option<Witnesses>,\n        reference: &Path,\n        pkg_root: &Path,\n        path: &Path,\n        timestamp: FileTime,\n    ) -> bool {\n        let witnesses = cache.get_or_insert_with(|| {\n            fs::read(reference.with_added_extension(\"mtime-ties\"))\n                .ok()\n                .and_then(|data| serde_json::from_slice(&data).ok())\n                .unwrap_or_default()\n        });\n        let key = util::hash_u64(path.strip_prefix(pkg_root).unwrap_or(path));\n        witnesses.get(&key).is_some_and(|hash| digest(path, timestamp).as_ref() == Some(hash))\n    }\n}\n\n/// The `reference` file is considered as \"stale\" if any file from `paths` has a newer mtime.\n"
+      },
+      {
+        "old": "    reference: &Path,\n    paths: I,\n",
+        "new": "    reference: &Path,\n    pkg_root: &Path,\n    paths: I,\n"
+      },
+      {
+        "old": "    for (path, prior_checksum) in paths {\n",
+        "new": "    let mut witnesses = None;\n    for (path, prior_checksum) in paths {\n"
+      },
+      {
+        "old": "                // TODO: fix #5918.\n                // Note that equal mtimes should be considered \"stale\". For filesystems with\n                // not much timestamp precision like 1s this is would be a conservative approximation\n                // to handle the case where a file is modified within the same second after\n                // a build starts. We want to make sure that incremental rebuilds pick that up!\n                //\n                // For filesystems with nanosecond precision it's been seen in the wild that\n                // its \"nanosecond precision\" isn't really nanosecond-accurate. It turns out that\n                // kernels may cache the current time so files created at different times actually\n                // list the same nanosecond precision. Some digging on #5919 picked up that the\n                // kernel caches the current time between timer ticks, which could mean that if\n                // a file is updated at most 10ms after a build starts then Cargo may not\n                // pick up the build changes.\n                //\n                // All in all, an equality check here would be a conservative assumption that,\n                // if equal, files were changed just after a previous build finished.\n                // Unfortunately this became problematic when (in #6484) cargo switch to more accurately\n                // measuring the start time of builds.\n                if path_mtime <= reference_mtime {\n",
+        "new": "                // An equal timestamp can hide a same-tick edit. Older caches\n                // and newly discovered tied inputs have no pre-build witness;\n                // refresh once rather than assuming equality implies freshness.\n                if path_mtime < reference_mtime\n                    || (path_mtime == reference_mtime && mtime_ties::matches(\n                        &mut witnesses, reference, pkg_root, path, reference_mtime,\n                    ))\n                {\n"
+      },
+      {
+        "old": "    outputs: Vec<PathBuf>,\n",
+        "new": "    outputs: Vec<PathBuf>,\n    #[serde(skip)]\n    shared: bool,\n"
+      },
+      {
+        "old": "            fs_status: FsStatus::Stale,\n",
+        "new": "            fs_status: FsStatus::Stale,\n            shared: false,\n"
+      },
+      {
+        "old": "        outputs,\n",
+        "new": "        outputs,\n        shared: false,\n"
+      },
+      {
+        "old": "        mtime_cache: &mut HashMap<PathBuf, FileTime>,\n        checksum_cache: &mut HashMap<PathBuf, Checksum>,\n        pkg: &Package,\n        build_root: &Path,\n        cargo_exe: &Path,\n        gctx: &GlobalContext,\n    ) -> CargoResult<Option<StaleItem>> {\n        let pkg_root = pkg.root();\n",
+        "new": "        runner: &mut BuildRunner<'_, '_>,\n        unit: &Unit,\n        build_root: &Path,\n        cargo_exe: &Path,\n    ) -> CargoResult<Option<StaleItem>> {\n        let pkg = &unit.pkg;\n        let pkg_root = pkg.root();\n        let gctx = runner.bcx.gctx;\n"
+      },
+      {
+        "old": "                for (key, previous) in info.env.iter() {\n",
+        "new": "                let mut generated = None;\n                for (key, previous) in info.env.iter() {\n"
+      },
+      {
+        "old": "                    let current = match canonical.as_ref() {\n",
+        "new": "                    // Only reconstruct command-specific values when rustc\n                    // actually recorded a dependency on them.\n                    if dep_info::unit_env(&canonical) && generated.is_none() {\n                        generated = Some(super::fingerprint_env(runner, unit, &info.env)?);\n                    }\n                    let value;\n                    let current = match canonical.as_ref() {\n                        name if dep_info::unit_env(name) => {\n                            value = generated.as_ref().unwrap().get_env(key);\n                            value.as_deref().and_then(|s| s.to_str())\n                        }\n"
+      },
+      {
+        "old": "                    }));\n                }\n                match fingerprint {\n                    FingerprintMethod::Content => Ok(find_stale_file(\n                        mtime_cache,\n                        checksum_cache,\n                        &dep_info,\n                        pkg_root,\n                        info.files.iter().map(|(file, checksum)| (file, *checksum)),\n                        *fingerprint,\n                    )),\n                    FingerprintMethod::Mtime => Ok(find_stale_file(\n                        mtime_cache,\n                        checksum_cache,\n                        &dep_info,\n                        pkg_root,\n                        info.files.into_keys().map(|p| (p, None)),\n                        *fingerprint,\n                    )),\n                }\n            }\n\n            // We need to verify that no paths listed in `paths` are newer than\n            // the `output` path itself, or the last time the build script ran.\n            LocalFingerprint::RerunIfChanged { output, paths } => Ok(find_stale_file(\n                mtime_cache,\n                checksum_cache,\n                &build_root.join(output),\n                pkg_root,\n                paths.iter().map(|p| (pkg_root.join(p), None)),\n                FingerprintMethod::Mtime,\n            )),\n",
+        "new": "                    }));\n                }\n                match fingerprint {\n                    FingerprintMethod::Content => Ok(find_stale_file(\n                        &mut runner.mtime_cache,\n                        &mut runner.checksum_cache,\n                        &dep_info,\n                        pkg_root,\n                        info.files.iter().map(|(file, checksum)| (file, *checksum)),\n                        *fingerprint,\n                    )),\n                    FingerprintMethod::Mtime => Ok(find_stale_file(\n                        &mut runner.mtime_cache,\n                        &mut runner.checksum_cache,\n                        &dep_info,\n                        pkg_root,\n                        info.files.into_keys().map(|p| (p, None)),\n                        *fingerprint,\n                    )),\n                }\n            }\n\n            // We need to verify that no paths listed in `paths` are newer than\n            // the `output` path itself, or the last time the build script ran.\n            LocalFingerprint::RerunIfChanged { output, paths } => Ok(find_stale_file(\n                &mut runner.mtime_cache,\n                &mut runner.checksum_cache,\n                &build_root.join(output),\n                pkg_root,\n                paths.iter().map(|p| (pkg_root.join(p), None)),\n                FingerprintMethod::Mtime,\n            )),\n"
+      },
+      {
+        "old": "        mtime_cache: &mut HashMap<PathBuf, FileTime>,\n        checksum_cache: &mut HashMap<PathBuf, Checksum>,\n        pkg: &Package,\n        build_root: &Path,\n        cargo_exe: &Path,\n        gctx: &GlobalContext,\n    ) -> CargoResult<()> {\n        assert!(!self.fs_status.up_to_date());\n\n        let pkg_root = pkg.root();\n",
+        "new": "        runner: &mut BuildRunner<'_, '_>,\n        unit: &Unit,\n        build_root: &Path,\n        cargo_exe: &Path,\n    ) -> CargoResult<()> {\n        assert!(!self.fs_status.up_to_date());\n\n        let pkg_root = unit.pkg.root();\n"
+      },
+      {
+        "old": "        // Get the `mtime` of all outputs. Optionally update their mtime\n        // afterwards based on the `mtime_on_use` flag. Afterwards we want the\n        // minimum mtime as it's the one we'll be comparing to inputs and\n        // dependencies.\n        for output in self.outputs.iter() {\n            let Ok(mtime) = paths::mtime(output) else {\n",
+        "new": "        // A directory in place of an artifact has an mtime but cannot\n        // satisfy a compiler output.\n        for output in self.outputs.iter() {\n            let Some(mtime) = fs::metadata(output).ok().filter(|m| m.is_file())\n                .map(|m| FileTime::from_last_modification_time(&m)) else {\n"
+      },
+      {
+        "old": "            if let Some(item) = local.find_stale_item(\n                mtime_cache,\n                checksum_cache,\n                pkg,\n                build_root,\n                cargo_exe,\n                gctx,\n            )? {\n",
+        "new": "            if let Some(item) = local.find_stale_item(runner, unit, build_root, cargo_exe)? {\n"
+      },
+      {
+        "old": "    fingerprint.check_filesystem(\n        &loc,\n        &mut build_runner.mtime_cache,\n        &mut build_runner.checksum_cache,\n        &unit.pkg,\n        &build_root,\n        cargo_exe,\n        build_runner.bcx.gctx,\n    )?;\n",
+        "new": "    fingerprint.check_filesystem(&loc, build_runner, unit, &build_root, cargo_exe)?;\n"
+      },
+      {
+        "old": "    if shared && let FsStatus::UpToDate { mtimes } = &fingerprint.fs_status {\n",
+        "new": "    fingerprint.shared = shared;\n    if shared && let FsStatus::UpToDate { mtimes } = &fingerprint.fs_status {\n        let mut witnesses = None;\n"
+      },
+      {
+        "old": "                .find(|(_, mtime)| **mtime > reference_mtime)\n",
+        "new": "                .find(|(path, mtime)| **mtime > reference_mtime\n                    || (**mtime == reference_mtime && !mtime_ties::matches(\n                        &mut witnesses, &reference, reference.parent().unwrap(), path, reference_mtime,\n                    )))\n"
+      },
+      {
+        "old": "    if unit.mode.is_doc() || unit.mode.is_doc_scrape() {\n        RustdocFingerprint::tool_identity(build_runner).hash(&mut config);\n",
+        "new": "    if unit.mode.is_doc() || unit.mode.is_doc_scrape() {\n        RustdocFingerprint::tool_identity(build_runner).hash(&mut config);\n        let json = build_runner.bcx.build_config.intent.wants_doc_json_output();\n        (json, !json && build_runner.bcx.gctx.cli_unstable().rustdoc_mergeable_info)\n            .hash(&mut config);\n"
+      },
+      {
+        "old": "    paths::write(&loc.with_extension(\"json\"), json.as_bytes()).inspect_err(|_| record(2))?;\n",
+        "new": "    let detail = loc.with_extension(\"json\");\n    paths::write(&detail, json.as_bytes()).inspect_err(|_| record(2))?;\n    if fingerprint.shared {\n        // Another profile or package may replace a shared artifact in the\n        // same clock tick. Publish its witness before the short commit marker.\n        let stamp = paths::mtime(&detail)?;\n        mtime_ties::capture(&detail, detail.parent().unwrap(), stamp,\n            fingerprint.outputs.iter().cloned()).inspect_err(|_| record(2))?;\n    }\n"
+      },
+      {
+        "old": "            let tied = meta.is_file() && FileTime::from_last_modification_time(&meta) == timestamp;\n",
+        "new": "            let modified = if entry.path_is_symlink() {\n                paths::mtime_with_symlink(entry.path()).ok()?\n            } else {\n                FileTime::from_last_modification_time(&meta)\n            };\n            // A tied directory link can point to an entirely different\n            // tree of older files with exactly the same relative names.\n            if entry.path_is_symlink() && meta.is_dir() && modified == timestamp {\n                return None;\n            }\n            let tied = meta.is_file() && modified == timestamp;\n"
+      },
+      {
+        "old": "            if skippable_dirs.iter().any(|dir| path.starts_with(dir)) {\n",
+        "new": "            if skippable_dirs.iter().any(|dir| path.starts_with(dir))\n                && !path.components().any(|c| c == std::path::Component::ParentDir)\n            {\n"
+      },
+      {
+        "old": "    let info = build_runner.bcx.target_data.info(unit.kind);\n    let (source, cwd) = path_args(build_runner.bcx.ws, unit);\n",
+        "new": "    if !is_any_doc_gen || rustdoc_depinfo_enabled {\n        // Earlier dep-info omitted unit-specific env and followed local\n        // symlinks. Invalidate it once without changing the on-disk format.\n        \"lexical-paths-and-unit-env\".hash(&mut config);\n    }\n    let info = build_runner.bcx.target_data.info(unit.kind);\n    let (source, cwd) = path_args(build_runner.bcx.ws, unit);\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/dep_info.rs",
+    "sha256": "c0cec5e57d00c63d7e22fc71abc719fe0e6515d9724edd1af51fe3c07bb29466",
+    "edits": [
+      {
+        "old": "        let nfiles = read_usize(bytes)?;\n        let mut files = Vec::with_capacity(nfiles);\n",
+        "new": "        let nfiles = read_usize(bytes)?;\n        // Even an empty path needs a tag, a length and a checksum flag.\n        // Never trust a persisted count as an allocation size on its own.\n        if nfiles > bytes.len().checked_sub(4)? / 6 {\n            return None;\n        }\n        let mut files = Vec::with_capacity(nfiles);\n"
+      },
+      {
+        "old": "            let checksum_info = has_checksum\n                .then(|| {\n                    let file_len = read_u64(bytes);\n                    let checksum_string = read_bytes(bytes)\n                        .map(Vec::from)\n                        .and_then(|v| String::from_utf8(v).ok());\n                    file_len.zip(checksum_string)\n                })\n                .flatten();\n            files.push((ty, path, checksum_info));\n",
+        "new": "            let checksum_info = if has_checksum {\n                let file_len = read_u64(bytes)?;\n                let checksum = str::from_utf8(read_bytes(bytes)?).ok()?;\n                Some((file_len, checksum.to_owned()))\n            } else {\n                None\n            };\n            files.push((ty, path, checksum_info));\n"
+      },
+      {
+        "old": "        let nenv = read_usize(bytes)?;\n        let mut env = Vec::with_capacity(nenv);\n",
+        "new": "        let nenv = read_usize(bytes)?;\n        if nenv > bytes.len() / 5 {\n            return None;\n        }\n        let mut env = Vec::with_capacity(nenv);\n"
+      },
+      {
+        "old": "        return Some(EncodedDepInfo { files, env });\n",
+        "new": "        return bytes.is_empty().then_some(EncodedDepInfo { files, env });\n"
+      },
+      {
+        "old": "            let _size = read_usize(bytes)?;\n            let path_type = read_u8(bytes)?;\n            if path_type != u8::MAX {\n",
+        "new": "            let size = read_usize(bytes)?;\n            let path_type = read_u8(bytes)?;\n            if size != 1 || path_type != u8::MAX {\n"
+      },
+      {
+        "old": "        fn read_bool(bytes: &mut &[u8]) -> Option<bool> {\n            read_u8(bytes).map(|b| b != 0)\n        }\n",
+        "new": "        fn read_bool(bytes: &mut &[u8]) -> Option<bool> {\n            match read_u8(bytes)? {\n                0 => Some(false),\n                1 => Some(true),\n                _ => None,\n            }\n        }\n"
+      },
+      {
+        "old": "        ManifestMetadata::should_track(key)\n            || env_config.contains_key(key)\n            || !rustc_cmd.get_envs().contains_key(key)\n            || key == CARGO_ENV\n",
+        "new": "        let canonical = super::canonical_env_key(key);\n        ManifestMetadata::should_track(&canonical)\n            || matches!(canonical.as_ref(), CARGO_ENV | \"CARGO_MANIFEST_DIR\" | \"CARGO_MANIFEST_PATH\")\n            || super::configured_env(env_config, key).is_some()\n            || !rustc_cmd.has_env(key)\n"
+      },
+      {
+        "old": "            let mut deps = line[pos + 2..].split_whitespace();\n",
+        "new": "            let mut deps = line[pos + 2..].split(' ').filter(|s| !s.is_empty());\n"
+      },
+      {
+        "old": "    return Ok(ret);\n\n    // rustc tries to fit env var names and values all on a single line, which\n    // means it needs to escape `\\r` and `\\n`. The escape syntax used is \"\\n\"\n",
+        "new": "    if !found_deps {\n        bail!(\"missing target rule in dep-info file `{}`\", rustc_dep_info.display());\n    }\n    return Ok(ret);\n\n    // rustc tries to fit env var names and values all on a single line, which\n    // means it needs to escape `\\r` and `\\n`. The escape syntax used is \"\\n\"\n"
+      },
+      {
+        "old": "    ret.files\n        .extend(info.files.into_iter().map(|(ty, path, checksum_info)| {\n            (\n                make_absolute_path(ty, pkg_root, build_root, path),\n                checksum_info.and_then(|(file_len, checksum)| {\n                    Checksum::from_str(&checksum).ok().map(|c| (file_len, c))\n                }),\n            )\n        }));\n",
+        "new": "    for (ty, path, checksum_info) in info.files {\n        let checksum = match checksum_info {\n            Some((len, raw)) => {\n                let Ok(checksum) = Checksum::from_str(&raw) else {\n                    return Ok(None);\n                };\n                Some((len, checksum))\n            }\n            None => None,\n        };\n        ret.files.insert(make_absolute_path(ty, pkg_root, build_root, path), checksum);\n    }\n"
+      },
+      {
+        "old": "        let mut value = [0; 32];\n        if hex::decode_to_slice(checksum, &mut value[0..algo.hash_len()]).is_err() {\n",
+        "new": "        if parts.next().is_some() {\n            return Err(InvalidChecksum::InvalidFormat);\n        }\n        let mut value = [0; 32];\n        if hex::decode_to_slice(checksum, &mut value[0..algo.hash_len()]).is_err() {\n"
+      },
+      {
+        "old": "    let build_root = crate::util::try_canonicalize(build_root)?;\n    let pkg_root = crate::util::try_canonicalize(pkg_root)?;\n",
+        "new": "    let lexical_build_root = build_root;\n    let lexical_pkg_root = pkg_root;\n    let build_root = crate::util::try_canonicalize(build_root)?;\n    let pkg_root = crate::util::try_canonicalize(pkg_root)?;\n"
+      },
+      {
+        "old": "    // For things like `OUT_DIR` it's a bit sketchy for now. Most of the time\n    // that's used for code generation but this is technically buggy where if\n    // you write a binary that does `println!(\"{}\", env!(\"OUT_DIR\"))` we won't\n    // recompile that if you move the target directory. Hopefully that's not too\n    // bad of an issue for now...\n",
+        "new": "    // Preserve reads of Cargo-generated paths and the primary-package marker.\n    // Their effective values can change without changing the unit's metadata.\n"
+      },
+      {
+        "old": "            || matches!(canonical.as_ref(), CARGO_ENV | \"CARGO_MANIFEST_DIR\" | \"CARGO_MANIFEST_PATH\")\n",
+        "new": "            || matches!(canonical.as_ref(), CARGO_ENV | \"CARGO_MANIFEST_DIR\" | \"CARGO_MANIFEST_PATH\")\n            || unit_env(&canonical)\n"
+      },
+      {
+        "old": "        let abs_file = rustc_cwd.join(file);\n",
+        "new": "        let abs_file = rustc_cwd.join(file);\n        // Keep the link itself in local dep-info. Canonicalizing first\n        // records only its old destination for in-tree symlinks.\n        if let Ok(rel) = abs_file.strip_prefix(lexical_build_root) {\n            if !rel.components().any(|c| c == std::path::Component::ParentDir) {\n                return Some((DepInfoPathType::BuildRootRelative, rel.to_owned()));\n            }\n        }\n        if allow_package && let Ok(rel) = abs_file.strip_prefix(lexical_pkg_root) {\n            return Some((DepInfoPathType::PackageRootRelative, rel.to_owned()));\n        }\n"
+      },
+      {
+        "old": "    Ok(())\n}\n",
+        "new": "    Ok(())\n}\n\npub(super) fn unit_env(key: &str) -> bool {\n    matches!(key, \"CARGO_PRIMARY_PACKAGE\" | \"CARGO_TARGET_TMPDIR\" | \"CARGO_SBOM_PATH\" | \"OUT_DIR\")\n        || key.ends_with(\"_OUT_DIR\")\n        || key.starts_with(\"CARGO_BIN_EXE_\")\n        || [\"CARGO_BIN_\", \"CARGO_CDYLIB_\", \"CARGO_STATICLIB_\"].iter().any(|prefix| {\n            key.strip_prefix(*prefix).is_some_and(|s| s.starts_with(\"DIR_\") || s.starts_with(\"FILE_\"))\n        })\n        || key == paths::dylib_path_envvar()\n}\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/rustdoc.rs",
+    "sha256": "e4ed986a92691f759780f861f72a379d7170b392b7af05beee7a5d59759e1eb2",
+    "edits": [
+      {
+        "old": "    pub doc_parts: Vec<PathBuf>,\n",
+        "new": "    pub doc_parts: Vec<PathBuf>,\n\n    /// A failed or interrupted merge must not make a later invocation fresh.\n    #[serde(default)]\n    merge_pending: bool,\n"
+      },
+      {
+        "old": "            doc_parts: Vec::new(),\n",
+        "new": "            doc_parts: Vec::new(),\n            merge_pending: false,\n"
+      },
+      {
+        "old": "        exec(&doc_parts_dirs)?;\n\n        // Persist with relative paths to the directory where fingerprint file is at.\n        let json = RustdocFingerprintJson {\n            rustc_vv: self.rustc_vv.clone(),\n            rustdoc_tool: self.rustdoc_tool,\n            doc_parts: doc_parts\n                .iter()\n                .map(|p| p.strip_prefix(base).unwrap_or(p).to_owned())\n                .collect(),\n        };\n",
+        "new": "        // Persist with relative paths to the directory where fingerprint file is at.\n        let mut json = RustdocFingerprintJson {\n            merge_pending: true,\n            rustc_vv: self.rustc_vv.clone(),\n            rustdoc_tool: self.rustdoc_tool,\n            doc_parts: doc_parts\n                .iter()\n                .map(|p| p.strip_prefix(base).unwrap_or(p).to_owned())\n                .collect(),\n        };\n        paths::write_atomic(&self.path, serde_json::to_vec(&json)?)?;\n        let started = paths::mtime(&self.path)?;\n        super::mtime_ties::capture(\n            &self.path, base, started, doc_parts.iter().map(|p| p.to_path_buf()),\n        )?;\n        exec(&doc_parts_dirs)?;\n        json.merge_pending = false;\n"
+      },
+      {
+        "old": "        Ok(())\n    }\n\n    /// Checks if the fingerprint is outdated comparing against given doc parts file paths.\n    pub fn is_dirty(&self) -> bool {\n",
+        "new": "        paths::set_file_time_no_err(&self.path, started);\n        Ok(())\n    }\n\n    /// Checks if the fingerprint is outdated comparing against given doc parts file paths.\n    pub fn is_dirty(&self) -> bool {\n"
+      },
+      {
+        "old": "        if self.rustc_vv != on_disk.rustc_vv || self.rustdoc_tool != on_disk.rustdoc_tool {\n            return true;\n        }\n",
+        "new": "        if self.rustc_vv != on_disk.rustc_vv || self.rustdoc_tool != on_disk.rustdoc_tool {\n            return true;\n        }\n\n        if on_disk.merge_pending {\n            return true;\n        }\n        let mut witnesses = None;\n"
+      },
+      {
+        "old": "            if parts_mtime > fingerprint_mtime {\n",
+        "new": "            if parts_mtime > fingerprint_mtime\n                || (parts_mtime == fingerprint_mtime && !super::mtime_ties::matches(\n                    &mut witnesses, &self.path, self.path.parent().unwrap(), path, fingerprint_mtime,\n                ))\n            {\n"
+      },
+      {
+        "old": "    merge_pending: bool,\n",
+        "new": "    merge_pending: bool,\n    #[serde(default)]\n    merge_inputs: Option<u64>,\n"
+      },
+      {
+        "old": "    rustdoc_tool: Option<u64>,\n    /// Absolute paths to new cross crate info JSON files generated in the current session.\n",
+        "new": "    rustdoc_tool: Option<u64>,\n    merge_inputs: u64,\n    /// Absolute paths to new cross crate info JSON files generated in the current session.\n"
+      },
+      {
+        "old": "            merge_pending: false,\n",
+        "new": "            merge_pending: false,\n            merge_inputs: None,\n"
+      },
+      {
+        "old": "        let on_disk = load_on_disk(&path);\n        Self {\n",
+        "new": "        // The merge runs in Cargo's cwd, not the per-unit rustdoc cwd.\n        let flags = &build_runner.compilation.rustdocflags[&kind];\n        let argfiles = crate::util::rustc::argfile_hashes(\n            flags.iter().map(String::as_str), build_runner.bcx.gctx.cwd(),\n        );\n        let merge_inputs = crate::util::hash_u64((flags.as_ref(), argfiles));\n        let on_disk = load_on_disk(&path);\n        Self {\n            merge_inputs,\n"
+      },
+      {
+        "old": "            merge_pending: true,\n",
+        "new": "            merge_pending: true,\n            merge_inputs: Some(self.merge_inputs),\n"
+      },
+      {
+        "old": "        if on_disk.merge_pending {\n",
+        "new": "        if on_disk.merge_pending || on_disk.merge_inputs != Some(self.merge_inputs) {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "edits": [
+      {
+        "old": "#[tracing::instrument(skip(build_runner, jobs, exec))]\nfn compile<'gctx>(\n    build_runner: &mut BuildRunner<'_, 'gctx>,\n    jobs: &mut JobQueue,\n    unit: &Unit,\n    exec: &Arc<dyn Executor>,\n    force_rebuild: bool,\n",
+        "new": "#[tracing::instrument(skip(build_runner, jobs, exec, reserved))]\nfn compile<'gctx>(\n    build_runner: &mut BuildRunner<'_, 'gctx>,\n    jobs: &mut JobQueue,\n    unit: &Unit,\n    exec: &Arc<dyn Executor>,\n    force_rebuild: bool,\n    reserved: Option<&HashMap<Unit, bool>>,\n"
+      },
+      {
+        "old": "    let lock = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {\n        Some(build_runner.lock_manager.lock_shared(build_runner, unit)?)\n    } else {\n        None\n    };\n\n",
+        "new": ""
+      },
+      {
+        "old": "            let force = exec.force_rebuild(unit) || force_rebuild;\n",
+        "new": "            let force = match reserved {\n                Some(forced) => forced[unit],\n                None => exec.force_rebuild(unit) || force_rebuild,\n            };\n"
+      },
+      {
+        "old": "        if job.freshness().is_dirty()\n            && let Some(lock) = lock\n        {\n            // Do not wait for an exclusive lock while still holding a shared one.\n            build_runner.lock_manager.unlock(&lock)?;\n",
+        "new": "        if job.freshness().is_dirty() && reserved.is_some() {\n            let lock = LockKey::from_unit(build_runner, unit);\n"
+      },
+      {
+        "old": "        compile(build_runner, jobs, &dep.unit, exec, false)?;\n",
+        "new": "        compile(build_runner, jobs, &dep.unit, exec, false, reserved)?;\n"
+      },
+      {
+        "old": "    let script_metadatas = build_runner.find_build_script_metadatas(unit);\n    let is_local = unit.is_local();\n",
+        "new": "    let script_metadatas = build_runner.find_build_script_metadatas(unit);\n    let is_local = unit.is_local();\n    let capture_ties = (is_local || build_runner.bcx.gctx.cli_unstable().binary_dep_depinfo)\n        && fingerprint::mtime_ties::enabled(build_runner.bcx.gctx)?;\n"
+      },
+      {
+        "old": "        state.running(&rustc);\n        let timestamp = paths::set_invocation_time(&fingerprint_dir)?;\n",
+        "new": "        state.running(&rustc);\n        let timestamp = paths::set_invocation_time(&fingerprint_dir)?;\n        if capture_ties {\n            fingerprint::mtime_ties::capture_dep_info(\n                &dep_info_loc, &pkg_root, &build_dir, target.src_path().path(), timestamp,\n            )?;\n        }\n"
+      },
+      {
+        "old": "    let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;\n\n",
+        "new": "    let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;\n\n    let capture_ties = rustdoc_depinfo_enabled && is_local\n        && fingerprint::mtime_ties::enabled(build_runner.bcx.gctx)?;\n"
+      },
+      {
+        "old": "        state.running(&rustdoc);\n        let timestamp = paths::set_invocation_time(&fingerprint_dir)?;\n",
+        "new": "        state.running(&rustdoc);\n        let timestamp = paths::set_invocation_time(&fingerprint_dir)?;\n        if capture_ties {\n            fingerprint::mtime_ties::capture_dep_info(\n                &dep_info_loc, &pkg_root, &build_dir, target.src_path().path(), timestamp,\n            )?;\n        }\n"
+      },
+      {
+        "old": "                None => exec.force_rebuild(unit) || force_rebuild,\n",
+        "new": "                None => exec.force_rebuild(unit) || force_rebuild\n                    || (build_runner.bcx.build_config.force_rebuild && build_runner.bcx.roots.contains(unit)),\n"
+      },
+      {
+        "old": "        state.running(&rustc);\n",
+        "new": "        clear_old_dep_info(&rustc_dep_info_loc)?;\n        state.running(&rustc);\n"
+      },
+      {
+        "old": "        state.running(&rustdoc);\n",
+        "new": "        if rustdoc_depinfo_enabled {\n            clear_old_dep_info(&rustdoc_dep_info_loc)?;\n        }\n        state.running(&rustdoc);\n"
+      },
+      {
+        "old": "        if rustc_dep_info_loc.exists() {\n",
+        "new": "        if rustc_dep_info_loc.try_exists()? {\n"
+      },
+      {
+        "old": "        if rustdoc_depinfo_enabled && rustdoc_dep_info_loc.exists() {\n",
+        "new": "        if rustdoc_depinfo_enabled && rustdoc_dep_info_loc.try_exists()? {\n"
+      },
+      {
+        "old": "            paths::set_file_time_no_err(dep_info_loc, timestamp);\n        }\n\n        // This mtime shift for .rmeta is a workaround as rustc incremental build\n",
+        "new": "            rewind_dep_info(&dep_info_loc, timestamp)?;\n        } else {\n            clear_old_dep_info(&dep_info_loc)?;\n        }\n\n        // This mtime shift for .rmeta is a workaround as rustc incremental build\n"
+      },
+      {
+        "old": "            paths::set_file_time_no_err(dep_info_loc, timestamp);\n        }\n\n        Ok(())\n    }))\n}\n",
+        "new": "            rewind_dep_info(&dep_info_loc, timestamp)?;\n        } else if rustdoc_depinfo_enabled {\n            clear_old_dep_info(&dep_info_loc)?;\n        }\n\n        Ok(())\n    }))\n}\n\n// A successful wrapper invocation need not produce a depfile. Never\n// translate an earlier run's inputs or reuse its translated file.\nfn clear_old_dep_info(path: &Path) -> CargoResult<()> {\n    match fs::remove_file(path) {\n        Ok(()) => Ok(()),\n        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),\n        Err(e) => Err(e).with_context(|| format!(\"failed to clear old dep-info {}\", path.display())),\n    }\n}\n\nfn rewind_dep_info(path: &Path, timestamp: filetime::FileTime) -> CargoResult<()> {\n    if let Err(e) = filetime::set_file_times(path, timestamp, timestamp) {\n        // Preserve builds on filesystems that cannot rewind; the next\n        // invocation must not treat the end time as a valid start time.\n        tracing::warn!(\"could not set mtime of {} to {}: {:?}\", path.display(), timestamp, e);\n        clear_old_dep_info(path)?;\n    }\n    Ok(())\n}\n"
+      },
+      {
+        "old": "    if is_primary {\n",
+        "new": "    set_rustc_unit_env(&mut base, build_runner, unit, is_primary)?;\n\n    // Added last to reduce the risk of RUSTFLAGS or `[lints]` from interfering with\n    // `unused_dependencies` tracking\n    base.arg(\"--force-warn=unused_crate_dependencies\");\n\n    Ok(base)\n}\n\nfn set_rustc_unit_env(\n    base: &mut ProcessBuilder,\n    build_runner: &BuildRunner<'_, '_>,\n    unit: &Unit,\n    is_primary: bool,\n) -> CargoResult<()> {\n    if is_primary {\n"
+      },
+      {
+        "old": "    }\n\n    // Added last to reduce the risk of RUSTFLAGS or `[lints]` from interfering with\n    // `unused_dependencies` tracking\n    base.arg(\"--force-warn=unused_crate_dependencies\");\n\n    Ok(base)\n}\n\n/// Prepares flags and environments we can compute for a `rustdoc` invocation\n",
+        "new": "    }\n    Ok(())\n}\n\n/// Prepares flags and environments we can compute for a `rustdoc` invocation\n"
+      },
+      {
+        "old": "    // Add `OUT_DIR` environment variables for build scripts\n",
+        "new": "    set_dep_env(cmd, build_runner, unit)?;\n    for arg in extern_args(build_runner, unit, &mut unstable_opts)? {\n        cmd.arg(arg);\n    }\n\n    // This will only be set if we're already using a feature\n    // requiring nightly rust\n    if unstable_opts {\n        cmd.arg(\"-Z\").arg(\"unstable-options\");\n    }\n\n    Ok(())\n}\n\nfn set_dep_env(\n    cmd: &mut ProcessBuilder,\n    build_runner: &BuildRunner<'_, '_>,\n    unit: &Unit,\n) -> CargoResult<()> {\n    let bcx = build_runner.bcx;\n    let deps = build_runner.unit_deps(unit);\n    // Add `OUT_DIR` environment variables for build scripts\n"
+      },
+      {
+        "old": "    for arg in extern_args(build_runner, unit, &mut unstable_opts)? {\n        cmd.arg(arg);\n    }\n\n    for (var, env) in artifact::get_env(build_runner, unit, deps)? {\n        cmd.env(&var, env);\n    }\n\n    // This will only be set if we're already using a feature\n    // requiring nightly rust\n    if unstable_opts {\n        cmd.arg(\"-Z\").arg(\"unstable-options\");\n    }\n\n    Ok(())\n}\n",
+        "new": "    for (var, env) in artifact::get_env(build_runner, unit, deps)? {\n        cmd.env(&var, env);\n    }\n    Ok(())\n}\n\n// Reuse the actual command's environment construction for dynamic keys.\n// This runs only for a tracked read, after dependency freshness is known.\nfn fingerprint_env(\n    runner: &BuildRunner<'_, '_>,\n    unit: &Unit,\n    tracked: &[(String, Option<String>)],\n) -> CargoResult<ProcessBuilder> {\n    let primary = runner.is_primary_package(unit);\n    let doc = unit.mode.is_doc() || unit.mode.is_doc_scrape();\n    let mut cmd = if doc {\n        runner.compilation.rustdoc_process(unit, None)?\n    } else {\n        runner.compilation.rustc_process(unit, primary, runner.bcx.ws.is_member(&unit.pkg))?\n    };\n    set_dep_env(&mut cmd, runner, unit)?;\n    if !doc {\n        set_rustc_unit_env(&mut cmd, runner, unit, primary)?;\n    }\n    let scripts = runner.find_build_script_metadatas(unit);\n    let plugins = runner.build_scripts.get(unit).filter(|s| {\n        !s.plugins.is_empty() && tracked.iter().any(|(k, _)| {\n            ProcessBuilder::env_key_eq(k, paths::dylib_path_envvar())\n        })\n    });\n    if scripts.is_some() || plugins.is_some() {\n        let previous = BuildScriptOutputs::previous_for(runner, unit, plugins.map(|s| &**s));\n        if doc {\n            add_custom_flags(&mut cmd, &previous, scripts.clone())?;\n        }\n        if let Some(plugins) = plugins {\n            let root = runner.files().layout(CompileKind::Host).build_dir().build();\n            add_plugin_deps(&mut cmd, &previous, plugins, runner.files().host_dest(), root)?;\n        }\n        if !doc {\n            add_custom_flags(&mut cmd, &previous, scripts)?;\n        }\n    }\n    Ok(cmd)\n}\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/custom_build.rs",
+    "sha256": "559c1a20e9ee0d1b17d72b4e99febe47a70e254b1c509925d79a276cf57a5bba",
+    "edits": [
+      {
+        "old": "    let env_profile_name = unit.profile.name.to_uppercase();\n",
+        "new": "    let pkg_root = unit.pkg.root().to_path_buf();\n    let watched = build_runner.build_explicit_deps[unit].rerun_if_changed.clone();\n    let env_profile_name = unit.profile.name.to_uppercase();\n"
+      },
+      {
+        "old": "        let timestamp = paths::set_invocation_time(&run_files.root)?;\n",
+        "new": "        let timestamp = paths::set_invocation_time(&run_files.root)?;\n        fingerprint::mtime_ties::capture(\n            &run_files.stdout, &pkg_root, timestamp, watched.iter().map(|path| pkg_root.join(path)),\n        )?;\n"
+      },
+      {
+        "old": "        if unit.mode.is_run_custom_build() {\n            let _guard = if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {\n                Some(super::locking::LockManager::lock_shared_for_read(build_runner, unit)?)\n            } else {\n                None\n            };\n            parse_previous_explicit_deps(build_runner, unit);\n        }\n",
+        "new": "        // Fine-grained builds reload declarations under the final unit locks.\n        if unit.mode.is_run_custom_build() && !build_runner.bcx.gctx.cli_unstable().fine_grain_locking {\n            parse_previous_explicit_deps(build_runner, unit);\n        }\n"
+      },
+      {
+        "old": "\n    /// Load any dependency declarations from a previous build script run.\n    fn parse_previous_explicit_deps(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) {\n",
+        "new": "}\n\n/// Load any dependency declarations from a previous build script run.\npub(super) fn parse_previous_explicit_deps(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) {\n"
+      },
+      {
+        "old": "        build_runner.build_explicit_deps.insert(unit.clone(), deps);\n    }\n}\n",
+        "new": "        build_runner.build_explicit_deps.insert(unit.clone(), deps);\n}\n"
+      },
+      {
+        "old": "impl BuildScriptOutputs {\n",
+        "new": "impl BuildScriptOutputs {\n    // Only the generated command environment needs this snapshot. Script\n    // overrides take precedence over cached output, as in build_work.\n    pub(super) fn previous_for(\n        runner: &BuildRunner<'_, '_>,\n        unit: &Unit,\n        plugins: Option<&BuildScripts>,\n    ) -> Self {\n        let mut outputs = Self::default();\n        let mut add = |script: &Unit, key| {\n            let overrides = runner.build_script_outputs.lock().unwrap();\n            let output = overrides.get(key).or_else(|| {\n                runner.build_explicit_deps.get(script)?.previous_output.as_deref()\n            });\n            if let Some(output) = output {\n                outputs.outputs.insert(key, BuildOutput {\n                    env: output.env.clone(),\n                    library_paths: output.library_paths.clone(),\n                    ..BuildOutput::default()\n                });\n            }\n        };\n        for script in runner.find_build_script_units(unit).unwrap_or_default() {\n            add(&script, runner.get_run_build_script_metadata(&script));\n        }\n        if let Some(plugins) = plugins {\n            for script in runner.build_explicit_deps.keys() {\n                let key = runner.get_run_build_script_metadata(script);\n                if plugins.plugins.contains(&(script.pkg.package_id(), key)) {\n                    add(script, key);\n                }\n            }\n        }\n        outputs\n    }\n\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "edits": [
+      {
+        "old": "        for unit in &self.bcx.roots {\n            let force_rebuild = self.bcx.build_config.force_rebuild;\n            super::compile(self, &mut queue, unit, exec, force_rebuild)?;\n        }\n",
+        "new": "        let reserved = if self.bcx.gctx.cli_unstable().fine_grain_locking {\n            Some(LockManager::reserve(self, exec.as_ref())?)\n        } else {\n            None\n        };\n        for unit in &self.bcx.roots {\n            let force_rebuild = self.bcx.build_config.force_rebuild;\n            super::compile(self, &mut queue, unit, exec, force_rebuild, reserved.as_ref())?;\n        }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/locking.rs",
+    "sha256": "2724cedd05ffee7d17f0ba0c0b2acb97fc5362226ad09730e2fc5273856a36a3",
+    "edits": [
+      {
+        "old": "use crate::util::data_structures::HashMap;\n",
+        "new": "use crate::util::data_structures::{HashMap, HashSet};\n"
+      },
+      {
+        "old": "    locks: RwLock<HashMap<LockKey, FileLock>>,\n",
+        "new": "    // One handle per directory, possibly shared by multiple units. Keep\n    // exclusive ownership through the last writer's fingerprint commit.\n    locks: RwLock<HashMap<LockKey, (FileLock, usize)>>,\n"
+      },
+      {
+        "old": "    /// Takes a shared lock on a given [`Unit`]\n    /// This prevents other Cargo instances from compiling (writing) to\n    /// this build unit.\n    ///\n    /// This function returns a [`LockKey`] which can be used to\n    /// upgrade/unlock the lock.\n    #[instrument(skip_all, fields(key))]\n    pub fn lock_shared(\n        &self,\n        build_runner: &BuildRunner<'_, '_>,\n        unit: &Unit,\n    ) -> CargoResult<LockKey> {\n        let key = LockKey::from_unit(build_runner, unit);\n        tracing::Span::current().record(\"key\", key.0.to_str());\n\n        let mut locks = self.locks.write().unwrap();\n        if let Some(lock) = locks.get_mut(&key) {\n            flock::lock_shared(lock.file())?;\n        } else {\n            locks.insert(key.clone(), Self::open_shared(build_runner, unit, &key)?);\n        }\n\n        Ok(key)\n    }\n\n    /// Reads preliminary build-script outputs before the per-unit jobs are prepared.\n    /// This guard must be dropped before acquiring other unit locks.\n    pub(super) fn lock_shared_for_read(\n        build_runner: &BuildRunner<'_, '_>,\n        unit: &Unit,\n    ) -> CargoResult<FileLock> {\n        Self::open_shared(build_runner, unit, &LockKey::from_unit(build_runner, unit))\n    }\n\n",
+        "new": "    /// Reserve shared reads and exclusive writes before publishing jobs.\n    /// Upgrading one worker at a time can deadlock: two builds can each\n    /// retain a reader after one job and block on the other's next writer.\n    /// Always acquire in path order, with no worker or jobserver token held.\n    pub(super) fn reserve(\n        runner: &mut BuildRunner<'_, '_>,\n        exec: &dyn super::Executor,\n    ) -> CargoResult<HashMap<Unit, bool>> {\n        // Preserve compile's first-visit order and query the executor once,\n        // including when a root was already visited as a dependency.\n        fn visit(\n            runner: &BuildRunner<'_, '_>,\n            exec: &dyn super::Executor,\n            unit: &Unit,\n            force: bool,\n            forced: &mut HashMap<Unit, bool>,\n            order: &mut Vec<(LockKey, Unit)>,\n        ) {\n            if forced.contains_key(unit) {\n                return;\n            }\n            let compile = !unit.skip_non_compile_time_dep && !unit.mode.is_doc_test();\n            let rebuild = compile && !unit.mode.is_run_custom_build() && (exec.force_rebuild(unit) || force);\n            forced.insert(unit.clone(), rebuild);\n            if !unit.mode.is_doc_test() {\n                order.push((LockKey::from_unit(runner, unit), unit.clone()));\n            }\n            for dep in runner.unit_deps(unit) {\n                visit(runner, exec, &dep.unit, false, forced, order);\n            }\n        }\n\n        let mut forced = HashMap::default();\n        let mut order = Vec::new();\n        for unit in &runner.bcx.roots {\n            visit(runner, exec, unit, runner.bcx.build_config.force_rebuild, &mut forced, &mut order);\n        }\n        order.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));\n        // A missing fingerprint is only a hint, never a freshness decision.\n        let mut exclusive = HashSet::default();\n        for (key, unit) in &order {\n            if !unit.skip_non_compile_time_dep && (forced[unit] || !runner.files().fingerprint_file_path(unit, \"\").exists()) {\n                exclusive.insert(key.clone());\n            }\n        }\n        loop {\n            let mut locks = HashMap::default();\n            for (key, unit) in &order {\n                if locks.contains_key(key) {\n                    continue;\n                }\n                let guard = Self::open_shared(runner, unit, key)?;\n                if exclusive.contains(key) {\n                    flock::unlock(guard.file())?;\n                    flock::lock_exclusive(guard.file())?;\n                }\n                locks.insert(key.clone(), (guard, 0usize));\n            }\n\n            // A prior owner may have changed the script declarations as well\n            // as the dep-info and outputs while we were waiting.\n            for (_, unit) in &order {\n                if unit.mode.is_run_custom_build() {\n                    super::custom_build::parse_previous_explicit_deps(runner, unit);\n                }\n            }\n            let mut retry = false;\n            for (key, unit) in &order {\n                if !unit.skip_non_compile_time_dep && (forced[unit] || super::fingerprint::requires_write(runner, unit)?) {\n                    locks.get_mut(key).unwrap().1 += 1;\n                    retry |= exclusive.insert(key.clone());\n                }\n            }\n            if retry {\n                // The write set grows strictly. Release *all* guards and\n                // discard every observation before another ordered pass.\n                drop(locks);\n                runner.fingerprints.clear();\n                runner.mtime_cache.clear();\n                runner.checksum_cache.clear();\n                continue;\n            }\n            for key in &exclusive {\n                let (guard, writers) = &locks[key];\n                if *writers == 0 {\n                    Self::downgrade(guard)?;\n                }\n            }\n            *runner.lock_manager.locks.write().unwrap() = locks;\n            return Ok(forced);\n        }\n    }\n\n"
+      },
+      {
+        "old": "    #[instrument(skip(self))]\n    pub fn lock(&self, key: &LockKey) -> CargoResult<()> {\n        let locks = self.locks.read().unwrap();\n        if let Some(lock) = locks.get(&key) {\n            flock::lock_exclusive(lock.file())?;\n        } else {\n            bail!(\"lock was not found in lock manager: {key}\");\n        }\n\n        Ok(())\n    }\n\n",
+        "new": "    /// Verify the coordinator's exclusive reservation before invalidation;\n    /// never attempt another blocking upgrade from a worker.\n    #[instrument(skip(self))]\n    pub fn lock(&self, key: &LockKey) -> CargoResult<()> {\n        if !self.locks.read().unwrap().get(key).is_some_and(|(_, n)| *n > 0) {\n            bail!(\"missing exclusive unit reservation: {key}\");\n        }\n        Ok(())\n    }\n\n"
+      },
+      {
+        "old": "        let locks = self.locks.read().unwrap();\n        let Some(lock) = locks.get(key) else {\n            bail!(\"lock was not found in lock manager: {key}\");\n        };\n        flock::lock_shared(lock.file())?;\n",
+        "new": "        let mut locks = self.locks.write().unwrap();\n        let Some((lock, writers)) = locks.get_mut(key) else {\n            bail!(\"lock was not found in lock manager: {key}\");\n        };\n        let Some(remaining) = writers.checked_sub(1) else {\n            bail!(\"missing exclusive unit reservation: {key}\");\n        };\n        *writers = remaining;\n        if remaining != 0 {\n            return Ok(());\n        }\n        Self::downgrade(lock)\n    }\n\n    fn downgrade(lock: &FileLock) -> CargoResult<()> {\n        flock::lock_shared(lock.file())?;\n"
+      },
+      {
+        "old": "\n    #[instrument(skip(self))]\n    pub fn unlock(&self, key: &LockKey) -> CargoResult<()> {\n        let locks = self.locks.read().unwrap();\n        if let Some(lock) = locks.get(key) {\n            flock::unlock(lock.file())?;\n        };\n\n        Ok(())\n    }\n",
+        "new": ""
+      },
+      {
+        "old": "    fn from_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Self {\n",
+        "new": "    pub(super) fn from_unit(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Self {\n"
+      },
+      {
+        "old": "            let rebuild = compile && !unit.mode.is_run_custom_build() && (exec.force_rebuild(unit) || force);\n",
+        "new": "            // An explicit root may first be reached as another root's dependency.\n            let rebuild = compile && !unit.mode.is_run_custom_build()\n                && (exec.force_rebuild(unit) || force\n                    || (runner.bcx.build_config.force_rebuild && runner.bcx.roots.contains(unit)));\n"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/path.rs",
+    "sha256": "6f9d9425c99f7f08731f3472393fe00d036b1252e82a804e3c44005c5c3c327e",
+    "edits": [
+      {
+        "old": "    /// Gets the last modified file in a package.\n    fn last_modified_file(&self, pkg: &Package) -> CargoResult<(FileTime, PathBuf)> {\n        if self.package.borrow().is_none() {\n",
+        "new": "    fn package_fingerprint(&self, pkg: &Package) -> CargoResult<String> {\n        if self.package.borrow().is_none() {\n"
+      },
+      {
+        "old": "        if self.package.borrow().is_none() {\n            return Err(internal(format!(\n                \"BUG: source `{:?}` was not loaded\",\n                self.path\n            )));\n        }\n        last_modified_file(&self.path, pkg, self.gctx)\n",
+        "new": "        if self.package.borrow().is_none() {\n            return Err(internal(format!(\n                \"BUG: source `{:?}` was not loaded\",\n                self.path\n            )));\n        }\n        package_fingerprint(&self.path, pkg, self.gctx)\n"
+      },
+      {
+        "old": "    /// Gets the last modified file in a package.\n    fn last_modified_file(&self, pkg: &Package) -> CargoResult<(FileTime, PathBuf)> {\n        if !self.loaded.get() {\n",
+        "new": "    fn package_fingerprint(&self, pkg: &Package) -> CargoResult<String> {\n        if !self.loaded.get() {\n"
+      },
+      {
+        "old": "        if !self.loaded.get() {\n            return Err(internal(format!(\n                \"BUG: source `{:?}` was not loaded\",\n                self.path\n            )));\n        }\n        last_modified_file(&self.path, pkg, self.gctx)\n",
+        "new": "        if !self.loaded.get() {\n            return Err(internal(format!(\n                \"BUG: source `{:?}` was not loaded\",\n                self.path\n            )));\n        }\n        package_fingerprint(&self.path, pkg, self.gctx)\n"
+      },
+      {
+        "old": "            .ok_or_else(|| internal(format!(\"failed to find {} in path source\", id)))\n    }\n\n    async fn finish_download(&self, _id: PackageId, _data: Vec<u8>) -> CargoResult<Package> {\n        panic!(\"no download should have started\")\n    }\n\n    fn fingerprint(&self, pkg: &Package) -> CargoResult<String> {\n        let (max, max_path) = self.last_modified_file(pkg)?;\n        // Note that we try to strip the prefix of this package to get a\n        // relative path to ensure that the fingerprint remains consistent\n        // across entire project directory renames.\n        let max_path = max_path.strip_prefix(&self.path).unwrap_or(&max_path);\n        Ok(format!(\"{} ({})\", max, max_path.display()))\n",
+        "new": "            .ok_or_else(|| internal(format!(\"failed to find {} in path source\", id)))\n    }\n\n    async fn finish_download(&self, _id: PackageId, _data: Vec<u8>) -> CargoResult<Package> {\n        panic!(\"no download should have started\")\n    }\n\n    fn fingerprint(&self, pkg: &Package) -> CargoResult<String> {\n        self.package_fingerprint(pkg)\n"
+      },
+      {
+        "old": "        .map(MaybePackage::Ready)\n        .ok_or_else(|| internal(format!(\"failed to find {} in path source\", id)))\n    }\n\n    async fn finish_download(&self, _id: PackageId, _data: Vec<u8>) -> CargoResult<Package> {\n        panic!(\"no download should have started\")\n    }\n\n    fn fingerprint(&self, pkg: &Package) -> CargoResult<String> {\n        let (max, max_path) = self.last_modified_file(pkg)?;\n        // Note that we try to strip the prefix of this package to get a\n        // relative path to ensure that the fingerprint remains consistent\n        // across entire project directory renames.\n        let max_path = max_path.strip_prefix(&self.path).unwrap_or(&max_path);\n        Ok(format!(\"{} ({})\", max, max_path.display()))\n",
+        "new": "        .map(MaybePackage::Ready)\n        .ok_or_else(|| internal(format!(\"failed to find {} in path source\", id)))\n    }\n\n    async fn finish_download(&self, _id: PackageId, _data: Vec<u8>) -> CargoResult<Package> {\n        panic!(\"no download should have started\")\n    }\n\n    fn fingerprint(&self, pkg: &Package) -> CargoResult<String> {\n        self.package_fingerprint(pkg)\n"
+      },
+      {
+        "old": "/// Gets the last modified file in a package.\nfn last_modified_file(\n    path: &Path,\n    pkg: &Package,\n    gctx: &GlobalContext,\n) -> CargoResult<(FileTime, PathBuf)> {\n    let mut max = FileTime::zero();\n    let mut max_path = PathBuf::new();\n    for file in list_files(pkg, gctx).with_context(|| {\n        format!(\n            \"failed to determine the most recently modified file in {}\",\n            pkg.root().display()\n        )\n    })? {\n        // An `fs::stat` error here is either because path is a\n        // broken symlink, a permissions error, or a race\n        // condition where this path was `rm`-ed -- either way,\n        // we can ignore the error and treat the path's `mtime`\n        // as `0`.\n        let mtime = paths::mtime_with_symlink(&file).unwrap_or_else(|_| FileTime::zero());\n        if mtime > max {\n            max = mtime;\n            max_path = file.into_path_buf();\n        }\n    }\n    trace!(\"last modified file {}: {}\", path.display(), max);\n    Ok((max, max_path))\n}\n",
+        "new": "/// Fingerprint the package membership as well as its newest input. This\n/// is the existing implicit build-script/rustdoc walk, never the explicit\n/// rerun-if-changed path.\nfn package_fingerprint(\n    path: &Path,\n    pkg: &Package,\n    gctx: &GlobalContext,\n) -> CargoResult<String> {\n    use std::hash::{Hash, Hasher};\n    let mut files = list_files(pkg, gctx).with_context(|| {\n        format!(\"failed to determine the most recently modified file in {}\", pkg.root().display())\n    })?;\n    // Walk order is not part of the input identity.\n    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));\n    let mut state = crate::util::StableHasher::new();\n    let mut max = FileTime::zero();\n    let mut newest = Vec::new();\n    for file in &files {\n        let relative = file.strip_prefix(path).unwrap_or(&file.path);\n        relative.hash(&mut state);\n        // Keep missing or unreadable entries (e.g. a dangling link)\n        // distinct from a successful stat, without rejecting the package.\n        let modified = paths::mtime_with_symlink(file).ok();\n        modified.hash(&mut state);\n        let Some(mtime) = modified else { continue };\n        if mtime > max {\n            max = mtime;\n            newest.clear();\n        }\n        if mtime == max {\n            newest.push(file.path.as_path());\n        }\n    }\n    // An edit in the latest clock tick need not advance any timestamp.\n    // Only the latest cohort needs a content witness in the mtime model.\n    for file in &newest {\n        let digest = file.is_file().then(|| {\n            fs::File::open(file).and_then(|f| crate::util::hex::hash_u64_file(&f)).ok()\n        });\n        digest.hash(&mut state);\n    }\n    let latest = newest.first().copied().unwrap_or(Path::new(\"\"));\n    let relative = latest.strip_prefix(path).unwrap_or(latest);\n    trace!(\"last modified file {}: {}\", path.display(), max);\n    Ok(format!(\"{} ({}) {:016x}\", max, relative.display(), Hasher::finish(&state)))\n}\n"
+      }
+    ]
+  }
+]

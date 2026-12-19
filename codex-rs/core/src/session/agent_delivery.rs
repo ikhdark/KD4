@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::control::completion::AgentAttemptResult;
 use crate::agent::status::AgentHandoff;
 use crate::agent::status::agent_status_and_handoff_from_task;
 use crate::agent::status::is_final;
@@ -97,6 +98,7 @@ impl Session {
         let mut protected_host_summary =
             crate::agent::task_coordinator::terminal_completion_diagnostics(&turn_context.sub_id, msg);
         let mut handoff = None;
+        let mut inline_attempt = None;
         if let Some(binding) = turn_context
             .agent_task_binding
             .get()
@@ -147,6 +149,8 @@ impl Session {
                         &task,
                         &turn_context.session_telemetry,
                     );
+                    inline_attempt = AgentAttemptResult::new(task.current_attempt, task.receipt)
+                        .inline(binding);
                 }
                 Err(error) => {
                     warn!(target: "codex_core::session", %assignment_id, %error, "failed to load durable typed-agent outcome for parent notification");
@@ -162,6 +166,7 @@ impl Session {
                 child_agent_path,
                 status,
                 handoff,
+                inline_attempt.as_deref(),
                 // The clean-terminal marker only supersedes older durable observations
                 // (see `completion_diagnostics_from_task`); it is not a parent-visible fact.
                 protected_host_summary
@@ -191,6 +196,7 @@ impl Session {
         child_agent_path: &codex_protocol::AgentPath,
         status: AgentStatus,
         handoff: Option<AgentHandoff>,
+        inline_attempt: Option<&str>,
         protected_host_summary: Option<&str>,
     ) -> bool {
         let Some(parent_agent_path) = child_agent_path
@@ -209,7 +215,7 @@ impl Session {
                 (child_agent_path.clone(), self.thread_id),
                 &status,
                 handoff,
-                binding,
+                (binding, inline_attempt),
                 protected_host_summary,
             ).await;
         let mut communication = match communication {

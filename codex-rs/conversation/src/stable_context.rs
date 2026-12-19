@@ -673,6 +673,7 @@ fn project_stable_context_inner(
         if role == "user"
             && contains_ordinary_user_content
             && !trusted_stable_context
+            && codex_context_fragments::is_user_turn_boundary(item)
         {
             latest_real_user = Some(item_index);
             if let Some(turn_id) = item.turn_id() {

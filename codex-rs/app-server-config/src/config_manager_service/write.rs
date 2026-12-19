@@ -19,7 +19,6 @@ use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
 use codex_config::config_toml::ConfigToml;
 use codex_config::merge_owned_config_values;
-use codex_core::config::deserialize_config_toml_with_base;
 use codex_core::config::edit::ConfigEdit;
 use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::validate_feature_requirements_for_config_toml;
@@ -196,23 +195,14 @@ impl ConfigManager {
             }
         }
 
-        // Plain decoding additionally rejects relative AbsolutePathBuf values;
-        // retain that API validation rather than silently broaden accepted input.
-        validate_config(user_config.clone()).map_err(|err| {
-            ConfigManagerError::write(
-                ConfigWriteErrorCode::ConfigValidationError,
-                format!("Invalid configuration: {err}"),
-            )
-        })?;
-        let user_config_toml =
-            deserialize_config_toml_with_base(user_config.clone(), self.codex_home()).map_err(
-                |err| {
-                    ConfigManagerError::write(
-                        ConfigWriteErrorCode::ConfigValidationError,
-                        format!("Invalid configuration: {err}"),
-                    )
-                },
-            )?;
+        // A user layer can inherit its MCP transport. Validate its own
+        // fields before overrides, then the complete effective document.
+        let user_config_toml = codex_config::validate_user_config_fragment(
+            user_config.clone(), allowed_path.as_path(), self.strict_config,
+        ).map_err(|err| ConfigManagerError::write(
+            ConfigWriteErrorCode::ConfigValidationError,
+            format!("Invalid configuration: {err}"),
+        ))?;
         validate_feature_requirements_for_config_toml(
             &user_config_toml,
             layers.requirements().feature_requirements.as_ref(),
@@ -224,13 +214,19 @@ impl ConfigManager {
             )
         })?;
         let updated_layers = layers.with_user_config(&allowed_path, user_config);
-        validate_config(updated_layers.effective_config())
+        let effective_config = validate_config(updated_layers.effective_config())
             .map_err(|err| {
                 ConfigManagerError::write(
                     ConfigWriteErrorCode::ConfigValidationError,
                     format!("Invalid configuration: {err}"),
                 )
             })?;
+
+        codex_core::config::validate_runtime_settings(&effective_config)
+            .map_err(|err| ConfigManagerError::write(
+                ConfigWriteErrorCode::ConfigValidationError,
+                format!("Invalid configuration: {err}"),
+            ))?;
 
         let builder = ConfigEditsBuilder::for_config_path(allowed_path.as_path())
             .with_edits(config_edits)

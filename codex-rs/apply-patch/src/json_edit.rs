@@ -113,12 +113,25 @@ fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Res
     let payload = chunk.new_lines.join(newline);
     let (_, operations_tree) =
         parse(&payload, 0, MAX_NODES).map_err(|error| format!("invalid JSON operations: {error}"))?;
-    if operations_tree
-        .children
-        .as_ref()
-        .is_some_and(|entries| !operations_tree.object && entries.len() > MAX_OPERATIONS)
-    {
+    // Serde also accepts positional arrays for derived structs. Only
+    // named operation objects are part of the structured patch grammar.
+    let Some(entries) = operations_tree.children.as_ref().filter(|_| !operations_tree.object) else {
+        return Err("codex-json requires a JSON operation array".into());
+    };
+    if entries.len() > MAX_OPERATIONS {
         return Err(format!("codex-json supports at most {MAX_OPERATIONS} operations"));
+    }
+    if entries.iter().any(|entry| !entry.value.object) {
+        return Err("codex-json operations must be JSON objects".into());
+    }
+    // Serde's externally tagged enum representation also accepts
+    // {"add":null}; an operation name must instead be a string.
+    if entries.iter().any(|entry| {
+        entry.value.children.iter().flatten().any(|member| {
+            member.key.as_deref() == Some("op") && member.value.object
+        })
+    }) {
+        return Err("codex-json operation names must be strings".into());
     }
     drop(operations_tree);
     let operations: Vec<Operation> = serde_json::from_str(&payload)

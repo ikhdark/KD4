@@ -43,6 +43,7 @@
 - Never sacrifice correctness, intelligence, reasoning depth, reliability, or execution quality for subscription savings.
 - Never restrict reasoning budgets to manufacture efficiency improvements.
 - Never optimize raw token count instead of calibrated subscription consumption.
+- For benchmark comparisons, wallclock means model time only. Exclude tool execution and other non-model time. Report total elapsed time separately when needed.
 - Preserve effective reasoning and execution guidance. Remove contradictions, redundancy, ambiguity and obsolete instructions, never effective detail solely to reduce tokens.
 - Preserve stable prompt prefixes; avoid dynamic rewrites that invalidate caches.
 

@@ -95,12 +95,18 @@ impl ExecCommandToolOutput {
         selectors
     }
 
+    fn live_log_bound(artifact: &RawOutputArtifact) -> Option<u64> {
+        (artifact.is_plain_command_log()
+            && matches!(artifact, RawOutputArtifact::Stored { finalized: false, .. }))
+            .then_some(crate::tools::command_output_artifact::MAX_COMMAND_LOG_BYTES)
+    }
+
     pub(super) fn recovery_scope(&self, selectors: &[JsonValue]) -> Option<&'static str> {
         let artifact = self.raw_output_artifact.as_ref()?;
         let [selector] = selectors else { return None; };
         if selector["kind"] == "bytes"
             && selector["start"].as_u64() == Some(0)
-            && selector["end"].as_u64() == artifact.retained_bytes()
+            && selector["end"].as_u64() == Self::live_log_bound(artifact).or(artifact.retained_bytes())
         {
             return Some(if artifact.is_plain_command_log() {
                 "retained_command_log"
@@ -108,8 +114,7 @@ impl ExecCommandToolOutput {
                 "retained_artifact_may_overlap_display"
             });
         }
-        if !artifact.is_plain_command_log()
-            && self.output_ranges.as_ref().is_some_and(|ranges| ranges.gap.is_some())
+        if self.output_ranges.as_ref().is_some_and(|ranges| ranges.gap.is_some())
             && selector["kind"] == "bytes"
         {
             return Some("collector_scope_may_overlap_display");
@@ -129,46 +134,68 @@ impl ExecCommandToolOutput {
             return (retained > 0)
                 .then(|| serde_json::json!({"kind":"bytes", "start":0, "end":retained}));
         }
-        if self.raw_output_artifact.as_ref().is_some_and(RawOutputArtifact::is_plain_command_log) {
-            // Equal lengths do not prove equal order after per-stream UTF-8
-            // aggregation. Whole-log line numbers require the collector's map.
-            if retained == self.raw_output.len() as u64
-                && self.output_ranges.as_ref().is_some_and(|ranges| {
-                    ranges.range == (0..retained) && ranges.gap.is_none()
-                })
-                && std::str::from_utf8(&self.raw_output).is_ok()
-                && let Some((start, end)) = omitted_lines
-            {
-                return Some(serde_json::json!({"kind":"lines","start":start,"end":end}));
-            }
-            // Poll byte offsets do not establish whole-log line numbers.
-            // A first-page hint cannot recover an omitted middle or suffix.
-            // Name the full retained log instead; the reader owns bounded
-            // pages and continuation, and recovery_scope labels the overlap.
-            // The projection normalizes CRLF; that alone omits nothing.
-            let differs = if raw_output.contains("\r\n") {
-                raw_output.replace("\r\n", "\n") != output
-            } else {
-                raw_output != output
-            };
-            return (retained > 0
-                && (differs
-                    || std::str::from_utf8(&self.raw_output).is_err()
-                    || retained > self.raw_output.len() as u64
-                    || self.output_ranges.as_ref().is_some_and(|r| r.gap.is_some())))
-                .then(|| serde_json::json!({"kind":"bytes","start":0,"end":retained}));
+        let source = std::str::from_utf8(&self.raw_output).ok();
+        let Some(artifact) = self.raw_output_artifact.as_ref().filter(|a| a.is_plain_command_log()) else {
+            let bound = self
+                .raw_output_artifact
+                .as_ref()
+                .and_then(RawOutputArtifact::recovery_selector_bound)
+                .map_or(retained, |bound| bound.max(retained));
+            return self.mapped_output_selector(source, omitted_lines, Some(retained), bound);
+        };
+
+        // The writer can lag this poll. Readers wait for finalization, so
+        // address the collector's bytes up to the log ceiling, not the old
+        // prefix. A live final line can still grow; use bytes, not line IDs.
+        let intact = matches!(artifact, RawOutputArtifact::Stored { truncated: false, .. });
+        let live_bound = Self::live_log_bound(artifact);
+        let bound = live_bound.unwrap_or(retained);
+        if omitted_lines.is_some()
+            && source.is_some()
+            && let Some(ranges) = &self.output_ranges
+            && ranges.range.end <= bound
+            && (intact || (ranges.range == (0..retained) && ranges.gap.is_none()))
+            && let Some(selector) = self.mapped_output_selector(
+                source, omitted_lines, live_bound.is_none().then_some(retained), bound,
+            )
+        {
+            return Some(selector);
         }
+        // The projection normalizes CRLF; that alone omits nothing.
+        let differs = if raw_output.contains("\r\n") {
+            raw_output.replace("\r\n", "\n") != output
+        } else {
+            raw_output != output
+        };
+        if !differs
+            && intact
+            && source.is_some()
+            && let Some(gap) = self.output_ranges.as_ref().and_then(|ranges| ranges.gap.as_ref())
+            && gap.end <= bound
+        {
+            return Some(serde_json::json!({"kind":"bytes","start":gap.start,"end":gap.end}));
+        }
+        // Keep the cumulative route for empty drains and unmappable views.
+        // The command-log reader clips this upper bound to finalized EOF.
+        // The current retained length can exclude the entire pending poll.
+        (bound > 0
+            && (differs
+                || source.is_none()
+                || retained > self.raw_output.len() as u64
+                || self.output_ranges.as_ref().is_some_and(|r| r.gap.is_some())))
+            .then(|| serde_json::json!({"kind":"bytes","start":0,"end":bound}))
+    }
+
+    fn mapped_output_selector(
+        &self,
+        source: Option<&str>,
+        omitted_lines: Option<(usize, usize)>,
+        whole_bytes: Option<u64>,
+        bound: u64,
+    ) -> Option<JsonValue> {
         if self.raw_output.is_empty() {
             return None;
         }
-        // A live capture's length lags the producer's coalesced bytes, which
-        // finish appends before any reader can open it. Clip only to what the
-        // capture can still retain, not to what it has received so far.
-        let bound = self
-            .raw_output_artifact
-            .as_ref()
-            .and_then(RawOutputArtifact::recovery_selector_bound)
-            .map_or(retained, |bound| bound.max(retained));
         let bytes_selector = |start: u64, end: u64| {
             // Describe the whole known gap. The recovery reader owns payload
             // limits and continuation; clipping here loses its remaining scope.
@@ -192,11 +219,11 @@ impl ExecCommandToolOutput {
             {
                 return None;
             }
-            if std::str::from_utf8(&self.raw_output).is_err() {
+            let Some(raw_output) = source else {
                 return bytes_selector(ranges.range.start, ranges.range.end);
-            }
+            };
             let (start_line, end_line) = omitted_lines?;
-            if ranges.range.start == 0 && ranges.range.end == retained {
+            if ranges.range.start == 0 && Some(ranges.range.end) == whole_bytes {
                 return Some(
                     serde_json::json!({"kind":"lines", "start":start_line, "end":end_line}),
                 );

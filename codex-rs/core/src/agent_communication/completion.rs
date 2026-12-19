@@ -15,8 +15,6 @@ use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
 
 const COMPLETION_MESSAGE_MAX_TOKENS: usize = 4_000;
-const ERROR_NEXT_ACTION: &str = "This agent's turn failed. The full sealed error remains available through agent_task/get; use the assignment_id and producer attempt_id from this handoff before deciding whether to retry. Respect attempt state and delegation policy before any follow-up.";
-const TYPED_COMPLETION_NEXT_ACTION: &str = "The full sealed receipt remains available through agent_task/get; use the assignment_id and producer attempt_id from this handoff.";
 
 pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     (control, codex_home): (&crate::agent::AgentControl, &std::path::Path),
@@ -24,7 +22,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     (sender, sender_thread_id): (AgentPath, ThreadId),
     status: &AgentStatus,
     handoff: Option<AgentHandoff>,
-    binding: Option<&AgentTaskBinding>,
+    (binding, inline_attempt): (Option<&AgentTaskBinding>, Option<&str>),
     protected_host_summary: Option<&str>,
 ) -> Result<Option<InterAgentCommunication>, String> {
     if matches!(status, AgentStatus::PendingInit | AgentStatus::Running | AgentStatus::Interrupted) {
@@ -59,7 +57,34 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         "artifact_id":artifact_id, "selectors":[{"kind":"json_pointer", "pointer":""}],
     }, "canonical_sha256":canonical.sha256, "canonical_bytes":canonical.exact_bytes});
     let recovery = format!("{}\nFull result recovery: {recovery}", receipt.unwrap_or_default());
-    let completed_report = format!("{recovery}\nComplete report below; nothing was omitted, so no retrieval is needed to read it.");
+    // A terminal tool may return a value independent of its display text, or
+    // no display text at all. Never synthesize prose from that value. A pure
+    // message carrier already delivers the entire answer in the payload.
+    let surface_omitted = match status {
+        AgentStatus::CompletedWithSurface {
+            last_agent_message,
+            surfaced_result,
+        } => !last_agent_message.as_deref().is_some_and(|message| {
+            surfaced_result.canonical_message.as_deref() == Some(message)
+                && (surfaced_result.value.as_object().is_some_and(|value| {
+                    value.len() == 1
+                        && value.get("message").and_then(serde_json::Value::as_str) == Some(message)
+                }) || (surfaced_result.adapter == "artifact_handoff"
+                    && serde_json::to_string(&surfaced_result.value)
+                        .is_ok_and(|value| value == message)))
+        }),
+        _ => false,
+    };
+    let report = if surface_omitted {
+        "Typed result not inline. Recover /status/completed_with_surface/surfaced_result from Full result recovery before integrating."
+    } else {
+        "Complete report below."
+    };
+    let receipt_note = if binding.is_some() {
+        " Receipt not inline; use pinned get for gaps."
+    } else {
+        ""
+    };
     let render = |receipt: &str| format_inter_agent_completion_message_with_diagnostics(
         task_name.clone(),
         sender.clone(),
@@ -68,11 +93,26 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         Some(receipt),
         protected_host_summary,
     ).ok_or_else(|| "terminal result has no completion envelope".to_string());
-    let (message, full_inline) = render(&completed_report)?;
-    let message = if full_inline {
+    // Never displace report text or protected diagnostics to fit a receipt.
+    // The retained locator remains valid even when the inline snapshot fits.
+    let inline = if let Some(attempt) = inline_attempt {
+        let candidate = format!(
+            "{recovery}\nComplete sealed attempt (agent_task/get snapshot; not acceptance). Reuse without refetching:\n{attempt}\n{report}"
+        );
+        let (message, full) = render(&candidate)?;
+        (full && approx_token_count(&message) < COMPLETION_MESSAGE_MAX_TOKENS).then_some(message)
+    } else {
+        None
+    };
+    let (message, full_text) = match inline {
+        Some(message) => (message, true),
+        None => render(&format!("{recovery}\n{report}{receipt_note}"))?,
+    };
+    let full_inline = full_text && !surface_omitted;
+    let message = if full_text {
         message
     } else {
-        render(&format!("{recovery}\nSummary only: findings, errors, diagnostics or unresolved work may be omitted below. Retrieve the complete result before accepting or integrating it."))?.0
+        render(&format!("{recovery}\nSummary only: findings, errors, diagnostics or unresolved work may be omitted. Retrieve the complete result before accepting or integrating it.{receipt_note}"))?.0
     };
     if approx_token_count(&message) >= COMPLETION_MESSAGE_MAX_TOKENS {
         return Err("Completion envelope exceeds its budget; full result retained but not delivered".into());
@@ -140,39 +180,16 @@ fn format_inter_agent_completion_message_with_diagnostics(
                 task_name,
                 sender,
                 last_agent_message.as_deref().unwrap_or("No authored report was delivered."),
-                TYPED_COMPLETION_NEXT_ACTION,
+                false,
                 receipt,
                 Some(&protected),
             ));
         }
-        AgentStatus::Completed(Some(message)) => {
-            return Some(format_bounded_inter_agent_completion_message(
-                task_name,
-                sender,
-                message,
-                TYPED_COMPLETION_NEXT_ACTION,
-                receipt,
-                protected_host_summary,
-            ));
-        }
-        AgentStatus::Completed(None) => String::new(),
-        AgentStatus::CompletedWithSurface {
-            last_agent_message: Some(message),
+        AgentStatus::Completed(message)
+        | AgentStatus::CompletedWithSurface {
+            last_agent_message: message,
             ..
-        } => {
-            return Some(format_bounded_inter_agent_completion_message(
-                task_name,
-                sender,
-                message,
-                TYPED_COMPLETION_NEXT_ACTION,
-                receipt,
-                protected_host_summary,
-            ));
-        }
-        AgentStatus::CompletedWithSurface {
-            last_agent_message: None,
-            ..
-        } => String::new(),
+        } => message.as_deref().unwrap_or_default(),
         AgentStatus::Errored(error) => {
             if let Some(handoff) = handoff {
                 let heading = match handoff {
@@ -187,7 +204,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
                     task_name,
                     sender,
                     error,
-                    TYPED_COMPLETION_NEXT_ACTION,
+                    false,
                     receipt,
                     Some(&protected),
                 ));
@@ -196,21 +213,22 @@ fn format_inter_agent_completion_message_with_diagnostics(
                 task_name,
                 sender,
                 &format!("Agent errored: {error}"),
-                ERROR_NEXT_ACTION,
+                true,
                 receipt,
                 protected_host_summary,
             ));
         }
-        AgentStatus::Shutdown => "Agent shut down.".to_string(),
-        AgentStatus::NotFound => "Agent was not found.".to_string(),
+        AgentStatus::Shutdown => "Agent shut down.",
+        AgentStatus::NotFound => "Agent was not found.",
         AgentStatus::PendingInit | AgentStatus::Running | AgentStatus::Interrupted => return None,
     };
-    Some((
-        InterAgentCompletionMessage::new(task_name, sender, payload)
-            .with_receipt(receipt)
-            .render(),
-        // These short statuses leave host diagnostics to the retained result.
-        protected_host_summary.is_none_or(str::is_empty),
+    Some(format_bounded_inter_agent_completion_message(
+        task_name,
+        sender,
+        payload,
+        false,
+        receipt,
+        protected_host_summary,
     ))
 }
 
@@ -219,7 +237,7 @@ fn format_bounded_inter_agent_completion_message(
     task_name: AgentPath,
     sender: AgentPath,
     payload: &str,
-    retrieval_guidance: &str,
+    is_error: bool,
     receipt: Option<&str>,
     protected_host_summary: Option<&str>,
 ) -> (String, bool) {
@@ -246,19 +264,14 @@ fn format_bounded_inter_agent_completion_message(
         }
     }
 
-    let omission = if retrieval_guidance == ERROR_NEXT_ACTION {
-        "Agent errored; authored error omitted. Retrieve the full result before deciding whether to retry."
+    let recovery_notice = if is_error {
+        "Agent errored; authored error omitted. Retrieve the full result before deciding whether to retry. Respect attempt state and delegation policy."
+    } else if payload.is_empty() {
+        "No authored report. Retrieve the full result before accepting or integrating it."
     } else {
         "Authored report omitted. Retrieve the full result before accepting or integrating it."
     };
-    let retrieval_guidance = if receipt.is_some() {
-        "The full sealed receipt remains available at the exact receipt locator above; no automatic retrieval was performed."
-    } else {
-        retrieval_guidance
-    };
-    let recovery_notice = format!("{omission}\n{retrieval_guidance}");
-    if approx_token_count(&render(&recovery_notice, &protected)) >= COMPLETION_MESSAGE_MAX_TOKENS
-    {
+    if approx_token_count(&render(recovery_notice, &protected)) >= COMPLETION_MESSAGE_MAX_TOKENS {
         // Preserve an explicit material-omission notice and exact recovery
         // identity rather than silently dropping the tail of host diagnostics.
         protected = format!(
@@ -268,5 +281,5 @@ fn format_bounded_inter_agent_completion_message(
     }
     // Mandatory full recovery would deliver any authored excerpt twice. Keep
     // only host diagnostics, outcome and the exact existing recovery identity.
-    (render(&recovery_notice, &protected), false)
+    (render(recovery_notice, &protected), false)
 }

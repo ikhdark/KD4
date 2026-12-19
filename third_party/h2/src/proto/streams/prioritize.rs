@@ -45,6 +45,7 @@ pub(super) struct Prioritize {
     /// associated buffered requests. This is the same strategy as `mpsc` in the
     /// futures library.
     pending_open: store::Queue<stream::NextOpen>,
+    pending_open_count: usize,
 
     /// Unsent promises, ordered by promised stream ID across parents.
     pending_push: BTreeMap<StreamId, store::Key>,
@@ -101,6 +102,7 @@ impl Prioritize {
             pending_send: store::Queue::new(),
             pending_capacity: store::Queue::new(),
             pending_open: store::Queue::new(),
+            pending_open_count: 0,
             pending_push: BTreeMap::new(),
             flow,
             last_opened_id: StreamId::ZERO,
@@ -160,12 +162,25 @@ impl Prioritize {
         }
     }
 
+    pub fn pending_open_count(&self) -> usize {
+        self.pending_open_count
+    }
+
+    pub fn has_pending_send(&self) -> bool {
+        !self.pending_send.is_empty()
+    }
+
     pub fn queue_open(&mut self, stream: &mut store::Ptr) {
-        self.pending_open.push(stream);
+        if self.pending_open.push(stream) {
+            self.pending_open_count += 1;
+        }
     }
 
     pub fn cancel_pending_open(&mut self, stream: &mut store::Ptr) {
-        self.pending_open.remove(stream);
+        if stream.is_pending_open {
+            self.pending_open.remove(stream);
+            self.pending_open_count -= 1;
+        }
     }
 
     /// Send a data frame
@@ -700,23 +715,13 @@ impl Prioritize {
         }
     }
 
-    pub fn clear_except_opening_headers<B>(
-        &mut self,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-    ) {
-        let opening = stream.pending_send.pop_front(buffer);
-        debug_assert!(matches!(opening, Some(Frame::Headers(_))));
-        self.clear_queue(buffer, stream);
-        if let Some(opening) = opening {
-            stream.pending_send.push_front(buffer, opening);
-        }
-    }
-
     pub fn clear_queue<B>(&mut self, buffer: &mut Buffer<Frame<B>>, stream: &mut store::Ptr) {
         let span = tracing::trace_span!("clear_queue", ?stream.id);
         let _e = span.enter();
 
+        // Don't retain a closed stream until a connection WINDOW_UPDATE
+        // that might never arrive.
+        self.pending_capacity.remove(stream);
         let mut discarded_promise = false;
         while let Some(frame) = stream.pending_send.pop_front(buffer) {
             tracing::trace!(?frame, "dropping");
@@ -772,6 +777,7 @@ impl Prioritize {
 
     pub fn clear_pending_open(&mut self, store: &mut Store, counts: &mut Counts) {
         while let Some(stream) = self.pending_open.pop(store) {
+            self.pending_open_count -= 1;
             let is_pending_reset = stream.is_pending_reset_expiration();
             counts.transition_after(stream, is_pending_reset);
         }
@@ -804,14 +810,16 @@ impl Prioritize {
 
             tracing::trace!(is_pending_reset);
 
-            // A canceled server stream either already exists at the peer
-            // or has just been reserved by its promise. No opener is needed,
-            // and unsent promises on a canceled parent must not survive.
-            if stream.state.get_scheduled_reset() == Some(Reason::CANCEL)
-                && counts.peer().is_server()
-            {
+            if stream.state.get_scheduled_reset() == Some(Reason::CANCEL) {
                 self.clear_queue(buffer, &mut stream);
                 self.reclaim_all_capacity(&mut stream, counts);
+                // No client opening HEADERS were sent. The peer still sees
+                // an idle stream, on which even a reset would be invalid.
+                if !counts.peer().is_server() && !stream.is_counted {
+                    stream.set_reset(Reason::CANCEL, Initiator::Library);
+                    counts.transition_after(stream, is_pending_reset);
+                    continue;
+                }
             }
             let frame = match stream.pending_send.pop_front(buffer) {
                 Some(Frame::Data(mut frame)) => {
@@ -935,6 +943,19 @@ impl Prioritize {
                     let mut pushed = stream.store_mut().find_mut(&pp.promised_id())
                         .expect("queued promise owns its child");
                     pushed.is_pending_push = false;
+                    // GOAWAY can retire an unsent promise while leaving
+                    // the parent response intact.
+                    if pushed.state.is_closed()
+                        && !pushed.state.is_scheduled_reset()
+                        && pushed.pending_send.is_empty()
+                    {
+                        counts.transition(pushed, |_, _| {});
+                        if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
+                            self.pending_send.push(&mut stream);
+                        }
+                        counts.transition_after(stream, is_pending_reset);
+                        continue;
+                    }
                     if pushed.state.is_reset() {
                         self.pending_send.push(&mut pushed);
                     } else if !pushed.pending_send.is_empty() {
@@ -999,6 +1020,7 @@ impl Prioritize {
         // check for any pending open streams
         if counts.can_inc_num_send_streams() {
             if let Some(mut stream) = self.pending_open.pop(store) {
+                self.pending_open_count -= 1;
                 tracing::trace!("schedule_pending_open; stream={:?}", stream.id);
 
                 counts.inc_num_send_streams(&mut stream);

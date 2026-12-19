@@ -281,6 +281,60 @@ pub fn plain_rg_status_candidate(argv: &[String]) -> bool {
     })
 }
 
+// Keep status attribution, preflight, dependency tracking and display on
+// the same operand grammar. Transform admission remains a separate check.
+pub(crate) const RG_SHORT_VALUES: &str = "ABCEGMTdefgjmrt";
+pub(crate) const RG_LONG_VALUES: &[&str] = &[
+    "after-context",
+    "before-context",
+    "color",
+    "colors",
+    "context",
+    "context-separator",
+    "dfa-size-limit",
+    "encoding",
+    "engine",
+    "field-context-separator",
+    "field-match-separator",
+    "file",
+    "generate",
+    "glob",
+    "glob-not",
+    "hostname-bin",
+    "hyperlink-format",
+    "iglob",
+    "ignore-file",
+    "in",
+    "in0",
+    "max-bytes",
+    "max-columns",
+    "max-count",
+    "max-depth",
+    "max-filesize",
+    "maxdepth",
+    "path-separator",
+    "pre",
+    "pre-glob",
+    "regex-size-limit",
+    "regexp",
+    "replace",
+    "sort",
+    "sortr",
+    "threads",
+    "type",
+    "type-add",
+    "type-clear",
+    "type-not",
+];
+
+pub fn rg_option_consumes_next(arg: &str) -> bool {
+    if let Some(name) = arg.strip_prefix("--") {
+        RG_LONG_VALUES.contains(&name)
+    } else {
+        arg.len() == 2 && arg.starts_with('-') && RG_SHORT_VALUES.contains(&arg[1..])
+    }
+}
+
 fn ripgrep_options_without_transforms(args: &[String]) -> bool {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -294,43 +348,7 @@ fn ripgrep_options_without_transforms(args: &[String]) -> bool {
             if matches!(name, "pre" | "hostname-bin" | "search-zip") {
                 return false;
             }
-            if !inline
-                && matches!(
-                    name,
-                    "after-context"
-                        | "before-context"
-                        | "context"
-                        | "context-separator"
-                        | "encoding"
-                        | "engine"
-                        | "field-context-separator"
-                        | "field-match-separator"
-                        | "file"
-                        | "glob"
-                        | "iglob"
-                        | "ignore-file"
-                        | "max-columns"
-                        | "max-count"
-                        | "max-depth"
-                        | "max-filesize"
-                        | "path-separator"
-                        | "pre-glob"
-                        | "regexp"
-                        | "replace"
-                        | "sort"
-                        | "sortr"
-                        | "threads"
-                        | "type"
-                        | "type-not"
-                        | "type-add"
-                        | "type-clear"
-                        | "colors"
-                        | "color"
-                        | "hyperlink-format"
-                        | "dfa-size-limit"
-                        | "regex-size-limit"
-                )
-            {
+            if !inline && RG_LONG_VALUES.contains(&name) {
                 args.next();
             }
         } else if let Some(short) = arg.strip_prefix('-') {
@@ -339,10 +357,7 @@ fn ripgrep_options_without_transforms(args: &[String]) -> bool {
                 if flag == 'z' {
                     return false;
                 }
-                if matches!(
-                    flag,
-                    'A' | 'B' | 'C' | 'E' | 'M' | 'e' | 'f' | 'g' | 'j' | 'm' | 'r' | 't' | 'T'
-                ) {
+                if RG_SHORT_VALUES.contains(flag) {
                     if flags.peek().is_none() {
                         args.next();
                     }

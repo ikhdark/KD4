@@ -60,17 +60,9 @@ pub(super) async fn initialize_from_store(
     };
     {
         // Compare the durable source (physical plain or compressed file).
-        // An unloaded rollout may have changed externally; a known live gap may
-        // have been repaired while the writer and its projection stayed loaded.
-        let source_path = match rollout_path {
-            Some(path) => codex_rollout::existing_rollout_path(&path).await,
-            None => None,
-        };
-        let source_version = if let Some(path) = source_path {
-            tokio::fs::metadata(&path)
-                .await
-                .ok()
-                .map(|metadata| (path, metadata.len(), metadata.modified().ok()))
+        // An unloaded rollout may change externally; live gaps may be repaired.
+        let source_version = if let Some(path) = rollout_path.as_deref() {
+            codex_rollout::RolloutHistoryVersion::read(path).await
         } else {
             None
         };
@@ -129,7 +121,13 @@ pub(super) async fn initialize_from_store(
                 };
                 confirmed
             };
-            let cacheable = match &dependencies {
+            let stable = match rollout_path.as_deref() {
+                Some(path) if source_version.is_some() => {
+                    codex_rollout::RolloutHistoryVersion::read(path).await == source_version
+                }
+                _ => false,
+            };
+            let cacheable = stable && match &dependencies {
                 Some(versions) if confirmed_gap => {
                     codex_rollout::payload_versions_match(versions).await
                 }

@@ -46,6 +46,7 @@ pub(crate) use startup::spawn_runtime_with_catalog;
 pub(crate) use stored_values::DEFAULT_LIST_KEYS_LIMIT;
 pub use stored_values::MAX_LIST_KEYS_LIMIT;
 pub(crate) use stored_values::MAX_SESSION_STORED_VALUES;
+pub(crate) use stored_values::MAX_STORED_WRITES;
 pub(crate) use stored_values::MAX_SESSION_STORED_VALUE_BYTES;
 pub(crate) use stored_values::StoredValue;
 pub(crate) use stored_values::apply_stored_value_writes;

@@ -1,0 +1,108 @@
+[
+  {
+    "path": "src/compiler/job_queue/mod.rs",
+    "sha256": "fe9ec76d64336c6a89fdcb6df95d8e6e2c61528b512d708d5b0201e405c5c3e6",
+    "edits": [
+      {
+        "old": "            self.run(&unit, job, build_runner, scope);",
+        "new": "            self.run(&unit, job, build_runner, scope)?;"
+      },
+      {
+        "old": "                        if let Some(count) = count {",
+        "new": "                        if let Some(mut count) = count {\n                            // A failed worker may not have emitted a rendered error\n                            // (e.g. JSON diagnostics, a wrapper failure or a panic).\n                            if result.is_err() {\n                                count.disallow_fixable();\n                            }"
+      },
+      {
+        "old": "                            if stop_on_warnings {",
+        "new": "                            if stop_on_warnings && result.is_ok() {"
+      },
+      {
+        "old": "            if self.active.is_empty() {\n                break;",
+        "new": "            if self.active.is_empty() {\n                // A launch or status error dropped one job. With --keep-going\n                // there may still be independent jobs ready to run.\n                if build_runner.bcx.build_config.keep_going && !self.pending_queue.is_empty() {\n                    continue;\n                }\n                break;"
+      },
+      {
+        "old": "    ) {\n        let id = JobId(self.next_id);",
+        "new": "    ) -> CargoResult<()> {\n        let id = JobId(self.next_id);"
+      },
+      {
+        "old": "                scope.spawn(move || doit(None));\n            }\n        }\n    }",
+        "new": "                // On launch failure, do not unwind the coordinator and leave\n                // existing workers stuck sending to the bounded output queue.\n                if let Err(error) = thread::Builder::new().spawn_scoped(scope, move || doit(None)) {\n                    self.active.remove(&id);\n                    return Err(error).with_context(|| {\n                        format!(\"failed to spawn build worker for {}\", unit.pkg)\n                    });\n                }\n            }\n        }\n        Ok(())\n    }"
+      },
+      {
+        "old": "            .map(move |srv| srv.start(move |msg| messages.push(Message::FixDiagnostic(msg))));",
+        "new": "            .map(move |srv| srv.start(move |msg| messages.push(Message::FixDiagnostic(msg))))\n            .transpose()?;"
+      },
+      {
+        "old": "        Ok(thread::scope(move |scope| {\n            state.drain_the_queue(build_runner, scope, &helper)",
+        "new": "        Ok(thread::scope(move |scope| {\n            // The scope joins workers even when the coordinator unwinds.\n            // Disconnect before that join, not when the last worker drops its Arc.\n            struct DisconnectOnDrop(Arc<Queue<Message>>);\n            impl Drop for DisconnectOnDrop {\n                fn drop(&mut self) {\n                    self.0.disconnect();\n                }\n            }\n            let _receiver = DisconnectOnDrop(state.messages.clone());\n            state.drain_the_queue(build_runner, scope, &helper)"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/job_queue/job_state.rs",
+    "sha256": "20b5f2751ae8e3cc79368261f4c1244947835ed512b0e29729c942153b148f64",
+    "edits": [
+      {
+        "old": "    /// Whether or not we're expected to have a call to `rmeta_produced`. Once\n    /// that method is called this is dynamically set to `false` to prevent\n    /// sending a double message later on.\n    rmeta_required: Cell<bool>,",
+        "new": "    /// Whether dependents require a metadata notification.\n    rmeta_required: bool,\n    /// Track the first notification even for timing-only metadata.\n    rmeta_reported: Cell<bool>,"
+      },
+      {
+        "old": "            rmeta_required: Cell::new(rmeta_required),",
+        "new": "            rmeta_required,\n            rmeta_reported: Cell::new(false),"
+      },
+      {
+        "old": "    /// A method used to signal to the coordinator thread that the rmeta file\n    /// for an rlib has been produced. This is only called for some rmeta\n    /// builds when required, and can be called at any time before a job ends.\n    /// This should only be called once because a metadata file can only be\n    /// produced once!\n    pub fn rmeta_produced(&self) {\n        self.rmeta_required.set(false);",
+        "new": "    /// Signal metadata availability exactly once. Compiler wrappers can\n    /// repeat artifact notifications, but each dependency edge is consumed once.\n    pub fn rmeta_produced(&self) {\n        if self.rmeta_reported.replace(true) {\n            return;\n        }"
+      },
+      {
+        "old": "        // If the `rmeta_required` wasn't consumed but it was set\n        // previously, then we either have:",
+        "new": "        // If required metadata wasn't reported, then we either have:"
+      },
+      {
+        "old": "        if self.rmeta_required.get() && sender.result.as_ref().unwrap().is_ok() {\n            self.messages\n                .push(Message::Finish(self.id, Artifact::Metadata, Ok(()), EventTime::now()));",
+        "new": "        if self.rmeta_required && sender.result.as_ref().unwrap().is_ok() {\n            self.rmeta_produced();"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/rustdoc.rs",
+    "sha256": "eb489f81ddf32c8f9406253c2495f4baedf3ea14731db19b61d8ee5736dbd179",
+    "edits": [
+      {
+        "old": "        if for_scrape_units.is_empty() {\n            false\n        } else {\n            // All Docscrape units must have doc-scrape-examples unset. If any are true,\n            // then the unit is not allowed to fail.\n            for_scrape_units\n                .iter()\n                .all(|unit| unit.target.doc_scrape_examples().is_unset())\n        }",
+        "new": "        if for_scrape_units.is_empty()\n            || for_scrape_units\n                .iter()\n                .any(|unit| !unit.target.doc_scrape_examples().is_unset())\n        {\n            return false;\n        }\n\n        // Optional examples can share dependencies with ordinary documentation\n        // or explicitly requested scrapes. Those paths still require success.\n        if !unit.mode.is_doc_scrape() {\n            let mut pending: Vec<_> = self.roots.iter().collect();\n            let mut seen = HashSet::default();\n            while let Some(current) = pending.pop() {\n                if current == unit {\n                    return false;\n                }\n                if !seen.insert(current)\n                    || (current.mode.is_doc_scrape()\n                        && current.target.doc_scrape_examples().is_unset())\n                {\n                    continue;\n                }\n                pending.extend(self.unit_graph[current].iter().map(|dep| &dep.unit));\n            }\n        }\n        true"
+      }
+    ]
+  },
+  {
+    "path": "src/util/queue.rs",
+    "sha256": "f1ca01db50fd9b0534af5b6b1160b6e47de86b4770ef59191a54346ede72eb2a",
+    "edits": [
+      {
+        "old": "    items: VecDeque<T>,",
+        "new": "    items: VecDeque<T>,\n    disconnected: bool,"
+      },
+      {
+        "old": "                items: VecDeque::new(),",
+        "new": "                items: VecDeque::new(),\n                disconnected: false,"
+      },
+      {
+        "old": "    /// Pushes an item onto the queue, regardless of the capacity of the queue.\n    pub fn push(&self, item: T) {\n        self.state.lock().unwrap().items.push_back(item);",
+        "new": "    /// The sole consumer is gone. Release queued tokens and reply senders\n    /// outside the lock, and let blocked producers finish without a consumer.\n    pub(crate) fn disconnect(&self) {\n        let pending = {\n            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());\n            state.disconnected = true;\n            std::mem::take(&mut state.items)\n        };\n        self.bounded_cv.notify_all();\n        drop(pending);\n    }\n\n    /// Pushes an item onto the queue, regardless of the capacity of the queue.\n    pub fn push(&self, item: T) {\n        let mut state = self.state.lock().unwrap();\n        if state.disconnected {\n            return;\n        }\n        state.items.push_back(item);\n        drop(state);"
+      },
+      {
+        "old": "            .wait_while(locked_state, |s| s.items.len() >= self.bound)\n            .unwrap();\n        state.items.push_back(item);",
+        "new": "            .wait_while(locked_state, |s| !s.disconnected && s.items.len() >= self.bound)\n            .unwrap();\n        if state.disconnected {\n            return;\n        }\n        state.items.push_back(item);"
+      }
+    ]
+  },
+  {
+    "path": "src/util/diagnostic_server.rs",
+    "sha256": "8a7c4a1a1a3ec6becafda001eb818f04606e298fc31be94f18e46a96c87c68cb",
+    "edits": [
+      {
+        "old": "        let thread = thread::spawn(move || {\n            self.run(&on_message, &done2);\n        });",
+        "new": "        let thread = thread::Builder::new()\n            .spawn(move || self.run(&on_message, &done2))\n            .context(\"failed to spawn rustfix diagnostic server\")?;"
+      }
+    ]
+  }
+]

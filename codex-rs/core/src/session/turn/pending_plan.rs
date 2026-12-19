@@ -335,12 +335,11 @@ async fn build_pure_pending_turn_plan(
         initial_context,
     );
     let context_tokens = estimate_pending_additional_context_tokens(sess, input).await;
-    pending_token_estimate.total_tokens = pending_token_estimate.total_tokens.saturating_add(
-        turn_context.final_output_json_schema.as_ref()
-            .map_or(0, |schema| schema.request_schema().tokens()),
-    );
-    pending_token_estimate.total_tokens = pending_token_estimate
-        .total_tokens
+    let schema_tokens = turn_context.final_output_json_schema.as_ref()
+        .map_or(0, |schema| schema.request_schema().tokens());
+    pending_token_estimate.fixed_tokens = pending_token_estimate.fixed_tokens.saturating_add(schema_tokens);
+    pending_token_estimate.pending_tokens = pending_token_estimate
+        .pending_tokens
         .saturating_add(context_tokens);
     pending_token_estimate.input_tokens = pending_token_estimate
         .input_tokens
@@ -349,7 +348,7 @@ async fn build_pure_pending_turn_plan(
         .body_growth_tokens
         .saturating_add(context_tokens);
     let projected_prompt_pressure = time_planning_step("prompt_pressure", || {
-        projected_prompt_pressure(sess, turn_context, pending_token_estimate)
+        projected_prompt_pressure(sess, turn_context, first_router.as_ref(), pending_token_estimate)
     })
     .await;
     Ok(PendingTurnPlanBuild::Ready(Box::new(PendingTurnPlan {

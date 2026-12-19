@@ -265,7 +265,7 @@ fn digest(bytes: &[u8]) -> String {
 /// Decide from the canonical item before serializing or scheduling filesystem work.
 pub(crate) fn is_artifact_candidate(item: &RolloutItem) -> bool {
     match item {
-        RolloutItem::SessionMeta(_) | RolloutItem::ToolManifest(_) => true,
+        RolloutItem::SessionMeta(_) | RolloutItem::ToolManifest(_) | RolloutItem::SessionDiagnostics(_) => true,
         RolloutItem::SamplingBoundary(boundary) => boundary.timing_checkpoint.is_some(),
         RolloutItem::ContextReplay { .. } => true,
         RolloutItem::TurnContext(_) => is_large_validation_context(item),
@@ -365,6 +365,7 @@ pub(crate) fn store_value(
         item["type"].clone(),
         timestamp,
         format_version,
+        item.pointer("/payload/timing/measurementEvidence/turnReview"),
     )
     .map(Some)
 }
@@ -412,6 +413,10 @@ pub(crate) fn store_replay(
         return stored?.ok_or_else(|| io::Error::other("spooled record exceeds rollout payload size limit"));
     }
     let item_type = match item {
+        RolloutItem::SessionDiagnostics(_) => "session_diagnostics",
+        RolloutItem::SamplingBoundary(boundary) if boundary.timing_checkpoint.is_some() => {
+            "sampling_boundary"
+        }
         RolloutItem::EventMsg(event) if is_spooled_event(event) => "event_msg",
         _ => return Err(io::Error::other("unsupported spooled rollout payload")),
     };
@@ -458,6 +463,8 @@ fn is_spooled_event(event: &EventMsg) -> bool {
 /// Records whose complete body may exceed the pending queue's byte budget.
 pub(crate) fn is_spooled_before_admission(item: &RolloutItem) -> bool {
     matches!(item, RolloutItem::ContextReplay { .. } | RolloutItem::TurnContext(_))
+        || matches!(item, RolloutItem::SessionDiagnostics(_))
+        || matches!(item, RolloutItem::SamplingBoundary(boundary) if boundary.timing_checkpoint.is_some())
         || is_file_change_record(item)
         || matches!(item, RolloutItem::EventMsg(event) if is_spooled_event(event))
 }
@@ -499,7 +506,7 @@ impl<W: Write> Write for PayloadWriter<W> {
 
 fn store_serialized(
     path: &Path,
-    item: &impl serde::Serialize,
+    item: &RolloutItem,
     item_type: serde_json::Value,
     timestamp: Option<serde_json::Value>,
     format_version: Option<serde_json::Value>,
@@ -518,7 +525,15 @@ fn store_serialized(
     let sha256 = hex::encode(writer.hasher.clone().finalize());
     drop(writer);
     publish_payload(path, &sha256, bytes, || Ok(temporary))?;
-    payload_reference(sha256, bytes, item_type, timestamp, format_version).map(Some)
+    let timing = match item {
+        RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => event.timing.as_ref(),
+        RolloutItem::EventMsg(EventMsg::TurnAborted(event)) => event.timing.as_ref(),
+        _ => None,
+    };
+    let review = timing
+        .and_then(|timing| timing.measurement_evidence.as_ref())
+        .and_then(|evidence| evidence.get("turnReview"));
+    payload_reference(sha256, bytes, item_type, timestamp, format_version, review).map(Some)
 }
 
 fn publish_payload(
@@ -589,12 +604,32 @@ fn payload_reference(
     item_type: serde_json::Value,
     timestamp: Option<serde_json::Value>,
     format_version: Option<serde_json::Value>,
+    review: Option<&serde_json::Value>,
 ) -> io::Result<Vec<u8>> {
     let mut reference = serde_json::json!({
         "timestamp": timestamp, "format_version": format_version,
         "type": KIND, "payload": {"sha256": sha256, "bytes": bytes}
     });
     reference["payload"]["item_type"] = item_type;
+    // A raw JSONL reader can triage a turn without decoding every artifact.
+    // This index is advisory; hydration always verifies the original body.
+    if reference["payload"]["item_type"] == "event_msg"
+        && let Some(review) = review.filter(|value| value["schemaVersion"] == 1)
+    {
+        reference["payload"]["turnReview"] = review.clone();
+        reference["payload"]["reviewSource"] = serde_json::json!(
+            "rollout-payloads/<sha256>.json beside sessions; verify bytes and SHA-256; /payload/timing/measurementEvidence/turnReview"
+        );
+        let mut indexed = serde_json::to_vec(&reference)?;
+        indexed.push(b'\n');
+        if indexed.len() < INLINE_BYTES {
+            return Ok(indexed);
+        }
+        // Never make a reference undiscoverable by bounded readers.
+        if let Some(payload) = reference["payload"].as_object_mut() {
+            payload.remove("turnReview");
+        }
+    }
     let mut serialized = serde_json::to_vec(&reference)?;
     serialized.push(b'\n');
     Ok(serialized)

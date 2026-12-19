@@ -35,9 +35,9 @@ use tracing::warn;
 
 // A local source directory is the package, including dependencies and ordinary
 // dotfiles. Budget traversal rather than guessing which names are disposable.
-const MAX_LOCAL_PLUGIN_SOURCE_ENTRIES: usize = 100_000;
-const MAX_LOCAL_PLUGIN_SOURCE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const MAX_LOCAL_PLUGIN_SOURCE_DEPTH: usize = 128;
+pub(crate) const MAX_LOCAL_PLUGIN_SOURCE_ENTRIES: usize = 100_000;
+pub(crate) const MAX_LOCAL_PLUGIN_SOURCE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(crate) const MAX_LOCAL_PLUGIN_SOURCE_DEPTH: usize = 128;
 
 #[derive(Debug)]
 pub(crate) struct PendingPluginInstall<G = ()> {

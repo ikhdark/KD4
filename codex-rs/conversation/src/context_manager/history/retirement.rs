@@ -146,7 +146,21 @@ impl ContextManager {
         max_calls: usize,
     ) -> (Vec<String>, u64, serde_json::Value) {
         self.tool_history.pressure_retirement_decision_excluding(
-            self.items.as_slice(), keep_generations, target_tokens, true, Some(first_call), max_calls,
+            self.items.as_slice(), keep_generations, target_tokens, true, Some(first_call), max_calls, false,
+        )
+    }
+
+    /// A second candidate for pressure relief; the caller must still qualify
+    /// the exact checkpoint against both limits and the projected prefix.
+    pub fn pressure_retirement_suffix(
+        &self,
+        keep_generations: usize,
+        target_tokens: u64,
+        first_call: &str,
+        max_calls: usize,
+    ) -> (Vec<String>, u64, serde_json::Value) {
+        self.tool_history.pressure_retirement_decision_excluding(
+            self.items.as_slice(), keep_generations, target_tokens, true, Some(first_call), max_calls, true,
         )
     }
 }
@@ -179,7 +193,7 @@ fn reasoning_fingerprint(item: &ResponseItem) -> Option<String> {
     Some(hex::encode(sha.finalize()))
 }
 
-fn reasoning_span_digest(items: &[ResponseItem], start: usize, end: usize) -> Option<String> {
+pub(super) fn reasoning_span_digest(items: &[ResponseItem], start: usize, end: usize) -> Option<String> {
     let mut sha = Sha256::new();
     sha.update(b"kd4.reasoning-generation.v1");
     for (offset, item) in items.get(start..end)?.iter().enumerate() {

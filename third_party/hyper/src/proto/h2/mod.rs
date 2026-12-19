@@ -145,6 +145,7 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut me = self.project();
+        let mut frames_left = 64;
         loop {
             // Register for RST_STREAM notification while we wait for the next
             // body chunk or for send capacity, so the task wakes up if the
@@ -196,6 +197,13 @@ where
             // which can deadlock a second stream when talking to peers that
             // only emit WINDOW_UPDATE once their receive window is fully
             // exhausted. See #4003.
+            // Always-ready producers (including streams of empty frames)
+            // must still yield for cancellation and other streams.
+            if frames_left == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            frames_left -= 1;
             match ready!(me.stream.as_mut().poll_frame(cx)) {
                 Some(Ok(frame)) => {
                     if frame.is_data() {
@@ -205,16 +213,13 @@ where
                         trace!("send body chunk: {} bytes, eos={}", len, is_eos);
 
                         if len == 0 {
-                            // Zero-length data frames need no capacity; send
-                            // them straight through so trailing empty frames
-                            // (e.g. an explicit end-of-stream marker) are
-                            // delivered.
-                            let buf = SendBuf::Buf(chunk);
-                            me.body_tx
-                                .send_data(buf, is_eos)
-                                .map_err(crate::Error::new_body_write)?;
-
+                            // Nonterminal empties carry no body data and
+                            // bypass flow control. Never queue an unbounded
+                            // number behind a blocked write. Preserve EOS.
                             if is_eos {
+                                me.body_tx
+                                    .send_data(SendBuf::Buf(chunk), true)
+                                    .map_err(crate::Error::new_body_write)?;
                                 return Poll::Ready(Ok(()));
                             }
                             continue;

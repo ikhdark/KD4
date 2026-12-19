@@ -6,4 +6,4 @@
  * Reads the full resource at the supplied MCP URI. The upstream
  * `resources/read` request has no portable range or continuation fields.
  */
-export type McpResourceReadParams = { threadId?: string | null, server: string, uri: string, };
+export type McpResourceReadParams = { threadId?: string | null, server: string, uri: string, } & { originCallId?: null, target?: null, connectorId?: null };

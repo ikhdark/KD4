@@ -25,7 +25,9 @@ Maintained deltas:
 - reqwest: configuration validation without constructing a client pool,
   including HTTP/2 settings and representable read deadlines or enabled
   HTTP/3 pool idle deadlines. An absolute request deadline can bound
-  response-head and body work across attempts.
+  response-head and body work across attempts. The private Hyper upload
+  extension carries that cutoff through HTTP/1 flush and detached HTTP/2
+  body sends, including a stalled producer or send window after an early head.
   The read timeout separately covers each response head and pending body reads.
 
 
@@ -54,7 +56,9 @@ with their existing owners. Abandoned phase futures record censored outcomes.
 
 HTTP/3 lifecycle adapter:
 - h3-quinn 0.0.10 is vendored from the Cargo registry. Reqwest automatically
-  uses this adapter for HTTP/3. It exposes a connection-local Quinn stop
+  uses this adapter when HTTP/3 is enabled (not in the default Windows build).
+  Pending reads borrow the receive stream for one poll so cancellation and
+  stream ID lookup remain available. It exposes a connection-local Quinn stop
   notification for each locally opened request stream, so the uploader can
   release its body even when the producer is pending. Registrations are
   removed on take or stream drop; the adapter spawns no tasks.

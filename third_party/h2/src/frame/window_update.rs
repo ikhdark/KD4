@@ -49,6 +49,18 @@ impl WindowUpdate {
         })
     }
 
+    pub(crate) fn load_for_decode(head: Head, payload: &[u8]) -> Result<Self, Error> {
+        match Self::load(head, payload) {
+            // Defer the stream error until the stream layer has checked
+            // whether the ID is idle. A connection increment must be nonzero.
+            Err(Error::InvalidWindowUpdateValue) if !head.stream_id().is_zero() => Ok(Self {
+                stream_id: head.stream_id(),
+                size_increment: 0,
+            }),
+            result => result,
+        }
+    }
+
     pub fn encode<B: BufMut>(&self, dst: &mut B) {
         tracing::trace!("encoding WINDOW_UPDATE; id={:?}", self.stream_id);
         let head = Head::new(Kind::WindowUpdate, 0, self.stream_id);

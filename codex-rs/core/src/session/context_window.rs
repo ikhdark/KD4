@@ -2,6 +2,7 @@ use super::AutoCompactWindowSnapshot;
 use super::BaseInstructions;
 use super::session::Session;
 use super::turn_context::TurnContext;
+use crate::turn_timing::BudgetDecision;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 
 #[derive(Debug)]
@@ -59,6 +60,9 @@ pub(crate) fn prepared_context_window_limits_reached(
     projected_auto_compact_scope_tokens: i64,
 ) -> (bool, bool) {
     context_window_limits_reached(
+        turn_context,
+        "prepared",
+        None,
         projected_context_tokens.max(0),
         projected_auto_compact_scope_tokens.max(0),
         turn_context.model_context_window(),
@@ -68,6 +72,9 @@ pub(crate) fn prepared_context_window_limits_reached(
 
 /// Returns (physical-window limit reached, either limit reached).
 fn context_window_limits_reached(
+    turn: &TurnContext,
+    boundary: &'static str,
+    active: Option<i64>,
     total_tokens: i64,
     scope_tokens: i64,
     full_context_window_limit: Option<i64>,
@@ -75,6 +82,50 @@ fn context_window_limits_reached(
 ) -> (bool, bool) {
     let full = full_context_window_limit.is_some_and(|limit| total_tokens >= limit);
     let soft = auto_compact_scope_limit.is_some_and(|limit| scope_tokens >= limit);
+    // A threshold hit is independent of any later waiver or retirement.
+    // Do not label a projected request as already consumed context.
+    let model = &turn.model_info;
+    let raw_window = model.resolved_context_window();
+    let scope_id = match turn.config.model_auto_compact_token_limit_scope {
+        AutoCompactTokenLimitScope::Total => "auto_compact_total",
+        AutoCompactTokenLimitScope::BodyAfterPrefix => "auto_compact_body_after_prefix",
+    };
+    turn.turn_timing_state.record_budget_decisions(
+        &model.slug,
+        full_context_window_limit,
+        None,
+        &[
+            BudgetDecision {
+                owner: "session.context_window",
+                unit: "tokens",
+                budget_id: "context_window",
+                kind: "hard",
+                boundary,
+                configured: raw_window,
+                effective: full_context_window_limit,
+                demand: Some(total_tokens),
+                consumed: active,
+                reserve: raw_window.zip(full_context_window_limit)
+                    .map(|(window, limit)| window.saturating_sub(limit)),
+                hit: full_context_window_limit.map(|_| full),
+                ..Default::default()
+            },
+            BudgetDecision {
+                owner: "session.context_window",
+                unit: "tokens",
+                budget_id: scope_id,
+                kind: "soft",
+                boundary,
+                default_limit: model.default_auto_compact_token_limit(),
+                configured: model.auto_compact_token_limit,
+                effective: auto_compact_scope_limit,
+                demand: Some(scope_tokens),
+                consumed: (boundary == "active").then_some(scope_tokens),
+                hit: auto_compact_scope_limit.map(|_| soft),
+                ..Default::default()
+            },
+        ],
+    );
     (full, full || soft)
 }
 
@@ -100,7 +151,7 @@ async fn context_window_token_status_for_pressure(
 
                 (
                     projected_auto_compact_scope_tokens
-                        .unwrap_or_else(|| pressure_context_tokens.saturating_sub(baseline)),
+                        .unwrap_or_else(|| pressure_context_tokens.saturating_sub(baseline).max(0)),
                     scope_limit,
                     Some(BodyAfterPrefixWindowStatus {
                         auto_compact_window_prefill_tokens: window.prefill_input_tokens,
@@ -115,6 +166,9 @@ async fn context_window_token_status_for_pressure(
         .as_ref()
         .and_then(|window| window.auto_compact_window_prefill_tokens);
     let (full_context_window_limit_reached, token_limit_reached) = context_window_limits_reached(
+        turn_context,
+        if projected_auto_compact_scope_tokens.is_some() { "projected" } else { "active" },
+        Some(active_context_tokens),
         pressure_context_tokens,
         auto_compact_scope_tokens,
         full_context_window_limit,
@@ -156,18 +210,20 @@ impl Session {
 
     pub(crate) async fn projected_prompt_state(
         &self,
-        turn: &TurnContext,
-        pending_user_boundary: bool,
         body_after_prefix: bool,
-    ) -> (i64, Option<i64>, Option<AutoCompactWindowSnapshot>) {
-        let (history, window) = {
-            let state = self.state.lock().await;
-            (state.history.clone(), body_after_prefix.then(|| state.auto_compact_window_snapshot()))
-        };
-        let (active, committed) = history.projected_token_estimates(
-            &turn.base_instructions, &turn.model_info.input_modalities, pending_user_boundary,
-        );
-        (active, committed, window)
+    ) -> (
+        crate::context_manager::ContextManager,
+        Option<AutoCompactWindowSnapshot>,
+        crate::state::PromptTokenCalibration,
+    ) {
+        // Bind all projection inputs to one session revision. Comparing
+        // provider histories and pricing images must not hold this lock.
+        let state = self.state.lock().await;
+        (
+            state.history.clone(),
+            body_after_prefix.then(|| state.auto_compact_window_snapshot()),
+            state.prompt_token_calibration.clone(),
+        )
     }
 
     pub(crate) async fn auto_compact_window_snapshot(&self) -> AutoCompactWindowSnapshot {

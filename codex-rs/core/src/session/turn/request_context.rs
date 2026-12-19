@@ -149,6 +149,21 @@ pub(super) async fn record_context_notice_if_changed(
     Ok(true)
 }
 
+fn latest_context_notice<'a>(history: &'a [ResponseItem], opening: &str) -> Option<&'a String> {
+    history
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ResponseItem::Message { role, content, .. } if role == "developer" => {
+                content.iter().find_map(|content| match content {
+                    ContentItem::InputText { text } if text.starts_with(opening) => Some(text),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+}
+
 /// Build the same notice for pure planning without recording an unaccepted plan in history.
 pub(super) fn context_notice_item_if_changed(
     history: &[ResponseItem],
@@ -156,18 +171,7 @@ pub(super) fn context_notice_item_if_changed(
     update: ContextNoticeUpdate<'_>,
 ) -> Option<ResponseItem> {
     let opening = format!("<{marker}>");
-    let previous = history
-        .iter()
-        .rev()
-        .find_map(|item| match item {
-            ResponseItem::Message { role, content, .. } if role == "developer" => {
-                content.iter().find_map(|content| match content {
-                    ContentItem::InputText { text } if text.starts_with(&opening) => Some(text),
-                    _ => None,
-                })
-            }
-            _ => None,
-        });
+    let previous = latest_context_notice(history, &opening);
     let text = match update {
         ContextNoticeUpdate::Upsert(text) if previous.is_some() || !text.is_empty() => text,
         ContextNoticeUpdate::Supersede(text) if previous.is_some() => text,
@@ -208,7 +212,7 @@ fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32) -> Strin
     {
         // Illustrate a reserve for instructions, history, and output. This is
         // not current headroom or a prediction of the number of compactions.
-        let inline_bytes = limit.saturating_mul(3) / 4 * SCOPE_ESTIMATE_BYTES_PER_TOKEN;
+        let inline_bytes = i128::from(limit) * 3 / 4 * i128::from(SCOPE_ESTIMATE_BYTES_PER_TOKEN);
         let megabytes = inline_bytes as f64 / 1_000_000.0;
         notice.push_str(&format!(
             " Rough inline capacity illustration, not a timing estimate: at about {SCOPE_ESTIMATE_BYTES_PER_TOKEN} bytes per token, ~{megabytes:.1} MB uses three quarters of this model's compaction/context limit. Actual headroom depends on existing context and how tool output is projected."
@@ -235,10 +239,32 @@ fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32) -> Strin
 pub(super) async fn record_sampling_notices(
     sess: &Session,
     turn: &TurnContext,
+    sampled_plan: Option<&crate::plan_store::PlanSamplingRevision>,
     mcp_unavailable: bool,
     forced_terminal: Option<ForcedTerminalReason>,
     context_pressure_events: u32,
 ) -> CodexResult<()> {
+    // Host plan changes have no tool response. Use the same immutable
+    // sampling fence as update_plan; the durable delta remains rollout-only.
+    if let Some(plan) = sampled_plan
+        && let Some(revision) = plan.host_pin_revision()
+    {
+        let history = sess.clone_history().await;
+        let marker = "plan_input_receipt";
+        let opening = format!("<{marker}>");
+        let already_visible = latest_context_notice(history.raw_items(), &opening)
+            .and_then(|notice| notice.lines().nth(1))
+            .and_then(|line| line.strip_prefix("revision=")) == Some(revision);
+        if !already_visible
+            && let Some(receipt) = plan.host_pin_receipt(history.raw_items())
+            && let Some(item) = context_notice_item_if_changed(
+                history.raw_items(), marker, ContextNoticeUpdate::Upsert(&receipt),
+            )
+        {
+            drop(history);
+            sess.record_conversation_items(turn, &[item]).await?;
+        }
+    }
     // Root scope comes from the actual request and configured instructions, not
     // keyword matches in quotations, prohibitions, reports or rejected input.
     if matches!(

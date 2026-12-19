@@ -514,9 +514,9 @@ fn compress_rollout_if_cold_blocking(path: &Path) -> io::Result<CompressionMeasu
         .prefix("rollout-compress-")
         .suffix(TEMP_SUFFIX)
         .tempfile_in(temp_dir)?;
-    let encoded_source_bytes = encode_zstd_to_writer(path, temp_file.as_file_mut())?;
+    let mut source = super::open_regular_rollout_identity_file(path)?;
+    let encoded_source_bytes = encode_zstd_to_writer(&mut source, temp_file.as_file_mut())?;
     temp_file.as_file_mut().flush()?;
-    verify_zstd(temp_file.path(), encoded_source_bytes)?;
     if encoded_source_bytes != before.len || !same_file_state(path, &before)? {
         return Ok(CompressionMeasurement::new(
             CompressionOutcome::SkippedChanged,
@@ -524,6 +524,7 @@ fn compress_rollout_if_cold_blocking(path: &Path) -> io::Result<CompressionMeasu
             /*compressed_bytes*/ None,
         ));
     }
+    verify_zstd(temp_file.as_file_mut(), &mut source, encoded_source_bytes)?;
     set_file_metadata(temp_file.as_file(), before.modified, &before.permissions)?;
     temp_file.as_file().sync_all()?;
     let compressed_bytes = temp_file.as_file().metadata()?.len();
@@ -539,7 +540,9 @@ fn compress_rollout_if_cold_blocking(path: &Path) -> io::Result<CompressionMeasu
         }
         Err(err) => return Err(err.error),
     };
-    if !same_file_state(path, &before)? {
+    if !same_file_state(path, &before)?
+        || !super::rollout_handles_same_identity(&source, &super::open_regular_rollout_identity_file(path)?)?
+    {
         super::remove_owned_rollout_file(&compressed_path, &published)?;
         return Ok(CompressionMeasurement::new(
             CompressionOutcome::SkippedChanged,
@@ -547,10 +550,10 @@ fn compress_rollout_if_cold_blocking(path: &Path) -> io::Result<CompressionMeasu
             /*compressed_bytes*/ None,
         ));
     }
-    if let Err(error) = std::fs::remove_file(path) {
-        // Roll back a failed publication rather than leaving an ambiguous pair.
-        // For non-NotFound errors only roll back while the plain source remains.
-        if (error.kind() == io::ErrorKind::NotFound || same_file_state(path, &before)?)
+    if let Err(error) = super::remove_owned_rollout_file(path, &source) {
+        // Only roll back a failed removal while this exact source remains.
+        if same_file_state(path, &before)?
+            && super::rollout_handles_same_identity(&source, &super::open_regular_rollout_identity_file(path)?)?
             && let Err(cleanup) = super::remove_owned_rollout_file(&compressed_path, &published)
         {
             return Err(io::Error::other(format!(
@@ -647,26 +650,30 @@ fn same_file_state(path: &Path, expected: &FileState) -> io::Result<bool> {
     }
 }
 
-fn encode_zstd_to_writer(source: &Path, output: impl Write) -> io::Result<u64> {
-    let mut input = File::open(source)?;
+fn encode_zstd_to_writer(input: &mut File, output: impl Write) -> io::Result<u64> {
     let mut encoder = zstd::stream::write::Encoder::new(output, COMPRESSION_LEVEL)?;
-    let source_bytes = io::copy(&mut input, &mut encoder)?;
+    let source_bytes = io::copy(input, &mut encoder)?;
     encoder.finish()?;
     Ok(source_bytes)
 }
 
-fn verify_zstd(path: &Path, expected_bytes: u64) -> io::Result<()> {
-    let input = File::open(path)?;
+fn verify_zstd(input: &mut File, source: &mut File, expected_bytes: u64) -> io::Result<()> {
+    use std::io::Seek;
+    input.rewind()?;
+    source.rewind()?;
     let mut decoder = zstd::stream::read::Decoder::new(input)?;
-    // A complete frame can still contain only a prefix of the source.
-    // After the exact byte count, probe for true EOF to check the frame
-    // tail (and any following frames) without draining excess output.
-    let mut sink = io::sink();
-    let decoded = io::copy(&mut decoder.by_ref().take(expected_bytes), &mut sink)?;
-    if decoded != expected_bytes || io::copy(&mut decoder.take(1), &mut sink)? != 0 {
+    // Compare the actual handles under the compression lock. A valid frame
+    // with the expected length is not proof of identical content.
+    let mut decoded = io::BufReader::new(decoder.by_ref().take(expected_bytes));
+    let original = io::BufReader::new(source.take(expected_bytes));
+    if !super::movement::readers_have_identical_bytes(original, &mut decoded)?
+        || decoded.get_ref().limit() != 0
+        // Check the frame tail and any following frames without draining excess output.
+        || io::copy(&mut decoder.take(1), &mut io::sink())? != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "compressed rollout decoded length does not match its source",
+            "compressed rollout does not match its source",
         ));
     }
     Ok(())

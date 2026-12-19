@@ -317,8 +317,8 @@ impl TurnTimingStateInner {
             GuardKind::LegacyToolBlocking => self.legacy.end(now_ns, LegacyPhase::ToolBlocking),
             GuardKind::ModelRequestWait => {
                 self.pending_request_setup = None;
-                self.active_provider_attempt = None;
-                self.activity.provider_request_dispatched = false;
+                // The dispatched attempt still owns stream delivery. Only a terminal
+                // observation, attempt end or new request clears its dispatch state.
                 decrement(&mut self.activity.model_request_wait)
                     && decrement(&mut self.activity.model)
             }

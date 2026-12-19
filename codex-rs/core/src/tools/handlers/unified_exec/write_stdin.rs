@@ -430,9 +430,8 @@ impl WriteStdinHandler {
                     output.process_exited
                         || !output.raw_output.is_empty()
                         || !output.pending_deferred_completions.is_empty()
-                        || nested_return_margin_reached(
+                        || crate::unified_exec::UnifiedExecProcessManager::nested_output_wait_exhausted(
                             source.nested_deadline(),
-                            std::time::Instant::now(),
                         )
                 })
             {
@@ -683,17 +682,6 @@ impl WriteStdinHandler {
             .await;
         Ok(boxed_tool_output(response))
     }
-}
-
-fn nested_return_margin_reached(
-    deadline: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> bool {
-    // The manager already ended observation early enough to return a handle.
-    // Do not consume its transport headroom by entering another empty wait.
-    deadline.is_some_and(|deadline| {
-        deadline.saturating_duration_since(now) <= crate::unified_exec::NESTED_POLL_MARGIN
-    })
 }
 
 fn default_write_stdin_yield_time_ms() -> u64 {

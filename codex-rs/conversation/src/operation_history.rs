@@ -186,7 +186,12 @@ impl OperationAttempt {
     }
 
     pub fn owner_effects(&self) -> Option<codex_protocol::tool_failure::ToolEffectsState> {
-        self.original_failure.as_ref().map(|failure| failure.effects)
+        self.original_failure.as_ref().map(|failure| failure.effects).or_else(|| {
+            // Archiving a settled failure releases its full diagnostic, not
+            // the owner's effect classification retained in the preview.
+            let effects = self.owner_failure_preview.as_ref()?.get("effects")?;
+            serde_json::from_value(effects.clone()).ok()
+        })
     }
 
     pub fn owner_continuation_count(&self) -> usize {

@@ -324,6 +324,11 @@ impl TurnExecutionControl {
             outcomes.sort_by_key(|outcome| outcome.ordinal);
             outcomes.extend(background_outcomes.iter());
             for outcome in outcomes {
+                // A nonterminal poll carries the launch's validation metadata
+                // too. It must not move that launch past a newer execution.
+                if outcome.background_process_id.is_some_and(|id| self.pending_validation_processes.contains_key(&id)) {
+                    continue;
+                }
                 let pending = outcome.observed_process_id
                     .and_then(|id| self.pending_validation_processes.get(&id).cloned());
                 let check = pending.as_ref().map(|pending| pending.check.clone())

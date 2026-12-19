@@ -84,8 +84,20 @@ impl<'a> PreparedSource<'a> {
             return (Cow::Borrowed(&self.lines().logical), false);
         }
         let explicit = chunks.iter().any(|chunk| {
-            chunk.change_context.iter().chain(&chunk.old_lines).chain(&chunk.new_lines)
-                .any(|line| line.starts_with('\u{feff}'))
+            // A replacement can supply its own BOM. Only a preimage that
+            // names it explicitly needs the physical rather than logical view.
+            if chunk.change_context.as_deref().is_some_and(|line| line.starts_with('\u{feff}')) {
+                return true;
+            }
+            if !chunk.old_lines.first().is_some_and(|line| line.starts_with('\u{feff}')) {
+                return false;
+            }
+            // U+FEFF at the start of a later selected range is file data,
+            // not permission to remove the BOM from a separate first edit.
+            chunk.change_context.as_deref()
+                .and_then(|context| context.strip_prefix("codex-range "))
+                .and_then(|handle| handle.split_once(':'))
+                .is_none_or(|(start, _)| start.parse::<usize>() == Ok(1))
         });
         if explicit {
             let mut lines = self.lines().logical.clone();
@@ -224,19 +236,28 @@ fn materialize_line_edits<'a>(
     let original = source.contents;
     let physical = &source.lines().physical;
     let mut result = String::with_capacity(original.len());
-    if preserve_bom {
+    // At an unterminated EOF the nearest available donor is the
+    // penultimate line, not necessarily the first newline in a mixed file.
+    let fallback = physical.len().checked_sub(2)
+        .and_then(|index| line_ending(physical[index]))
+        .unwrap_or_else(|| source.newline());
+    let mut replacements = replacements.peekable();
+    let supplies_bom = replacements.peek().is_some_and(|(start, _, lines)| {
+        *start == 0 && lines.first().is_some_and(|line| line.starts_with('\u{feff}'))
+    });
+    if preserve_bom && !supplies_bom {
         result.push('\u{feff}');
     }
     let mut previous_line = false;
-    let mut last_ending_was_generated = false;
+    let mut generated_ending_len = 0;
     let mut append = |line: &str, ending: &str| {
         if previous_line && !result.ends_with('\n') {
-            result.push_str(source.newline());
+            result.push_str(fallback);
         }
         result.push_str(line);
         result.push_str(ending);
         previous_line = true;
-        last_ending_was_generated = !ending.is_empty();
+        generated_ending_len = ending.len();
     };
     let kept = |index: usize| {
         let line = physical[index];
@@ -252,17 +273,16 @@ fn materialize_line_edits<'a>(
             append(kept(index), "");
         }
         for (index, line) in lines.iter().enumerate() {
-            append(line, replacement_newline(physical, source.newline(), start, old_len, index));
+            append(line, replacement_newline(physical, fallback, start, old_len, index));
         }
         cursor = start + old_len;
     }
     for index in cursor..physical.len() {
         append(kept(index), "");
     }
-    if last_ending_was_generated && !original.is_empty() && !original.ends_with('\n')
-        && let Some(ending) = line_ending(&result)
-    {
-        result.truncate(result.len() - ending.len());
+    if generated_ending_len != 0 && !original.is_empty() && !original.ends_with('\n') {
+        // Strip only the separator we added, not a literal trailing CR.
+        result.truncate(result.len() - generated_ending_len);
     }
     result
 }

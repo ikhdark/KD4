@@ -378,7 +378,19 @@ impl HiArgs {
     /// The builder can be used to turn a directory entry (from the `ignore`
     /// crate) into something that can be searched.
     pub(crate) fn haystack_builder(&self) -> HaystackBuilder {
-        let mut builder = HaystackBuilder::new();
+        let prints_path = self.with_filename
+            || matches!(
+                self.mode,
+                Mode::Files
+                    | Mode::Search(
+                        SearchMode::FilesWithMatches | SearchMode::FilesWithoutMatch
+                    )
+            );
+        let exact_paths = cfg!(windows)
+            && !self.quiet
+            && (matches!(self.mode, Mode::Search(SearchMode::JSON))
+                || (self.path_terminator.is_some() && prints_path));
+        let mut builder = HaystackBuilder::new(exact_paths);
         builder.strip_dot_prefix(self.paths.has_implicit_path);
         builder
     }
@@ -547,12 +559,18 @@ impl HiArgs {
         if self.max_count == Some(0) {
             return false;
         }
-        if !self.patterns.patterns.is_empty() || self.invert_match {
+        // Even an empty pattern file can require a complete traversal.
+        // JSON always enables statistics, including in quiet mode.
+        if !self.patterns.patterns.is_empty()
+            || self.invert_match
+            || self.stats.is_some()
+        {
             return true;
         }
         match self.mode {
-            Mode::Search(SearchMode::FilesWithoutMatch | SearchMode::JSON) => {
-                true
+            Mode::Search(SearchMode::FilesWithoutMatch) => true,
+            Mode::Search(SearchMode::Standard) => {
+                !self.quiet && matches!(self.context, ContextMode::Passthru)
             }
             Mode::Search(SearchMode::Count | SearchMode::CountMatches) => {
                 self.include_zero && !self.quiet
@@ -931,7 +949,7 @@ impl HiArgs {
         if !self.no_ignore_files {
             for path in self.ignore_file.iter() {
                 if let Some(err) = builder.add_ignore(path) {
-                    ignore_message!("{}", crate::messages::stderr_error(err));
+                    crate::messages::walk_error(err);
                 }
             }
         }

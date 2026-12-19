@@ -109,6 +109,10 @@ function Get-SafeTrashDirectory {
             return $null
         }
         $cargoLockNames = @(".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
+        $children = @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)
+        foreach ($child in $children) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $null }
+        }
         foreach ($name in @(".lane-active.lock", ".rust-test-runner.lock")) {
             $activeLock = Join-Path $item.FullName $name
             if (Test-Path -LiteralPath $activeLock) {
@@ -118,17 +122,23 @@ function Get-SafeTrashDirectory {
         }
         # Match Python's deferred trash exclusions: old trash may still
         # contain published evidence or a marker for unconfirmed lane cleanup.
-        $children = @(Get-ChildItem -LiteralPath $item.FullName -Force -ErrorAction Stop)
         foreach ($child in $children) {
             if ($child.Name -in ($cargoLockNames + @("test-runner-logs", ".lane-cleanup-unconfirmed")) -or
                 $child.Name.StartsWith(".cargo-messages-", [StringComparison]::OrdinalIgnoreCase)) { return $null }
         }
         # Match Python's presence-based Cargo lock exclusion, even for idle locks.
-        # Keep this bounded to two levels and never traverse junctions.
+        # Cargo lock names matter only at profile depth. Recursive removal
+        # on Windows PowerShell also needs a link check below that depth.
+        $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
         foreach ($child in $children) {
             if (-not $child.PSIsContainer) { continue }
-            if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
-            $profiles = @($child) + @(Get-ChildItem -LiteralPath $child.FullName -Directory -Force -ErrorAction Stop)
+            $profiles = @($child) + @(foreach ($entry in $child.EnumerateFileSystemInfos()) {
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $null }
+                if ($entry -is [IO.DirectoryInfo]) {
+                    $pending.Push($entry)
+                    $entry
+                }
+            })
             foreach ($profile in $profiles) {
                 if (($profile.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
                 foreach ($name in $cargoLockNames) {
@@ -137,6 +147,12 @@ function Get-SafeTrashDirectory {
                         if ([IO.Path]::GetFileName($lockEntry) -eq $name) { return $null }
                     }
                 }
+            }
+        }
+        while ($pending.Count -gt 0) {
+            foreach ($entry in $pending.Pop().EnumerateFileSystemInfos()) {
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $null }
+                if ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry) }
             }
         }
         return $item
@@ -152,20 +168,22 @@ function Get-SafeTrashDirectory {
 
 function Get-TrashCandidates {
     # Names and age only. Safety must be proved at each deletion attempt.
-    Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop |
         Where-Object { $_.Name -match "\.trash-\d{17}$" } |
         Sort-Object -Property LastWriteTimeUtc
 }
+
+. (Join-Path $PSScriptRoot "cargo-lane-launch-lease.ps1")
+try {
+    Assert-CargoMaintenanceFile $lockPath
+    Assert-CargoMaintenanceFile $logPath
+}
+catch { exit 0 }
 
 $lockStream = $null
 try {
     try {
         $lockStream = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        $lockStream.SetLength(0)
-        $lockText = "pid=$PID`nstarted=$([DateTime]::UtcNow.ToString("o", [Globalization.CultureInfo]::InvariantCulture))`n"
-        $lockBytes = [Text.Encoding]::UTF8.GetBytes($lockText)
-        $lockStream.Write($lockBytes, 0, $lockBytes.Length)
-        $lockStream.Flush()
     }
     catch {
         $cause = $_.Exception
@@ -177,7 +195,6 @@ try {
     }
 
     if ($LaunchToken) {
-        . (Join-Path $PSScriptRoot "cargo-lane-launch-lease.ps1")
         $accepted = Invoke-CargoMaintenanceLaunchLease -LanesRoot $root -ReleaseToken $LaunchToken -WaitForGuard
         if ($null -eq $accepted) {
             Write-CleanupLog "could not validate the maintenance launch lease; leaving trash untouched"
@@ -185,6 +202,14 @@ try {
         }
         if (-not $accepted) { exit 0 }
     }
+
+    # The launcher uses this mtime for its trash-only retry backoff.
+    # A stale generation must not record an accepted maintenance pass.
+    $lockStream.SetLength(0)
+    $lockText = "pid=$PID`nstarted=$([DateTime]::UtcNow.ToString("o", [Globalization.CultureInfo]::InvariantCulture))`n"
+    $lockBytes = [Text.Encoding]::UTF8.GetBytes($lockText)
+    $lockStream.Write($lockBytes, 0, $lockBytes.Length)
+    $lockStream.Flush()
 
     if ($Prune) {
         # The prune owner validates the root again and discovers current

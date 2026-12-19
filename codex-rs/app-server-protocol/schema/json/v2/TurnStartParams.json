@@ -333,13 +333,23 @@
   },
   "properties": {
     "additionalContext": {
-      "additionalProperties": {
-        "$ref": "#/definitions/AdditionalContextEntry"
-      },
-      "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
-      "type": [
-        "object",
-        "null"
+      "allOf": [
+        {
+          "additionalProperties": {
+            "$ref": "#/definitions/AdditionalContextEntry"
+          },
+          "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        {
+          "maxProperties": 64,
+          "propertyNames": {
+            "maxLength": 256
+          }
+        }
       ]
     },
     "allowNoProse": {
@@ -367,11 +377,55 @@
         "null"
       ]
     },
+    "collaborationMode": {
+      "properties": {
+        "mode": {
+          "const": "default"
+        },
+        "settings": {
+          "properties": {
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reasoning_effort": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ReasoningEffort"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Override the reasoning effort for this turn and subsequent turns."
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "mode",
+        "settings"
+      ],
+      "type": [
+        "null",
+        "object"
+      ]
+    },
     "cwd": {
       "description": "Override the local working directory for this and subsequent turns.",
       "type": [
         "string",
         "null"
+      ]
+    },
+    "disabledPluginIds": {
+      "maxItems": 0,
+      "type": [
+        "null",
+        "array"
       ]
     },
     "effort": {
@@ -386,10 +440,32 @@
       "description": "Override the reasoning effort for this turn and subsequent turns."
     },
     "input": {
-      "items": {
-        "$ref": "#/definitions/UserInput"
-      },
-      "type": "array"
+      "allOf": [
+        {
+          "items": {
+            "$ref": "#/definitions/UserInput"
+          },
+          "type": "array"
+        },
+        {
+          "items": {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "image"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "url": {
+                  "pattern": "^[Dd][Aa][Tt][Aa]:"
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "model": {
       "description": "Override the model for this turn and subsequent turns.",
@@ -512,6 +588,9 @@
     },
     "threadId": {
       "type": "string"
+    },
+    "toolOutput": {
+      "type": "null"
     }
   },
   "required": [

@@ -17,6 +17,7 @@ pub use transport::ConnectionOrigin;
 pub use transport::ControlReserveSender;
 pub use transport::INGRESS_CAPACITY;
 pub use transport::REMOTE_CONTROL_DISABLED_ENV_VAR;
+pub use transport::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
 pub use transport::REMOTE_PREVIEW_FIELD_BYTES;
 pub use transport::RemoteControlDisabledByRequirements;
 pub use transport::RemoteControlEnableError;

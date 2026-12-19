@@ -476,7 +476,7 @@ impl ThreadRequestProcessor {
                     session_id.clone(),
                     &config_snapshot,
                     rollout_path.map(Into::into),
-                    thread.fallback_metadata_timestamps(),
+                    thread,
                 );
                 thread.preview = preview.clone();
                 Ok(thread)

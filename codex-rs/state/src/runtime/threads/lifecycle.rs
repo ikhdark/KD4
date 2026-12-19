@@ -5,6 +5,7 @@ use crate::runtime::StateRuntime;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::ThreadId;
+use sqlx::Connection as _;
 use std::path::Path;
 use tracing::warn;
 use uuid::Uuid;
@@ -157,7 +158,8 @@ impl StateRuntime {
             .map(ThreadId::to_string)
             .collect::<Vec<_>>();
         let thread_ids_json = serde_json::to_string(&thread_id_strings)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut durable = self.acquire_extra_durability_connection().await?;
+        let mut tx = durable.connection.begin_with("BEGIN IMMEDIATE").await?;
         if let Some((cutoff, indexed_path)) = archive_cutoff {
             let eligible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id=? AND archived=1 AND archive_observed_at<=? AND archived_at<=? AND rollout_path=?)")
                 .bind(thread_ids[0].to_string()).bind(cutoff).bind(cutoff).bind(indexed_path.to_string_lossy().as_ref()).fetch_one(&mut *tx).await?;
@@ -203,6 +205,15 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
         .execute(&mut *tx)
         .await?;
 
+        // The legacy archive was created with CREATE TABLE AS and so
+        // does not inherit the original thread_goals cascade.
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_goals_legacy_archive')",
+        ).fetch_one(&mut *tx).await? {
+            sqlx::query(
+                "DELETE FROM thread_goals_legacy_archive WHERE thread_id IN (SELECT value FROM json_each(?))",
+            ).bind(&thread_ids_json).execute(&mut *tx).await?;
+        }
         // A deleted thread has no rollout left to reconcile.
         sqlx::query(
             "DELETE FROM pending_rollout_publications WHERE thread_id IN (SELECT value FROM json_each(?))",
@@ -229,6 +240,7 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
         .await?;
         tx.commit().await?;
         self.schedule_deleted_thread_log_cleanup();
+        durable.restore().await;
 
         Ok(rows_affected)
     }

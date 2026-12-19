@@ -20,6 +20,8 @@ pub struct ApplyPatchToolOutput {
     pub changes: Vec<JsonValue>,
     pub manifest: Vec<codex_apply_patch::PatchManifestEntry>,
     pub changes_exact: bool,
+    inserted_lines: usize,
+    removed_lines: usize,
     pub environment_id: Option<String>,
     pub retry: Option<JsonValue>,
     pub diagnostics: Vec<JsonValue>,
@@ -70,6 +72,8 @@ impl ApplyPatchToolOutput {
         // Independent cap: exact change coordinates never displace the existing
         // context-bearing headers or count as a full diff when truncated.
         let mut remaining_changed_bytes = 8 * 1024usize;
+        let mut inserted_lines = 0usize;
+        let mut removed_lines = 0usize;
         let changes = delta
             .changes()
             .iter()
@@ -127,6 +131,7 @@ impl ApplyPatchToolOutput {
                         }
                     )
                 {
+                    inserted_lines = inserted_lines.saturating_add(new.lines().count());
                     return serde_json::json!({
                         "path": applied.path, "kind": kind, "move_path": move_path,
                         "outcome": "committed",
@@ -134,6 +139,12 @@ impl ApplyPatchToolOutput {
                     });
                 }
                 let diff = similar::TextDiff::from_lines(old, new);
+                for op in diff.ops() {
+                    if op.tag() != similar::DiffTag::Equal {
+                        inserted_lines = inserted_lines.saturating_add(op.new_range().len());
+                        removed_lines = removed_lines.saturating_add(op.old_range().len());
+                    }
+                }
                 // Hunk +coordinates refer to the committed post-edit source,
                 // not the proposed patch or a later filesystem read.
                 let headers_only = success && delta.is_exact() && kind == "update";
@@ -210,37 +221,40 @@ impl ApplyPatchToolOutput {
         for (path, (before_path, before, after, display_diff)) in syntax_changes {
             let diff =
                 display_diff.unwrap_or_else(|| similar::TextDiff::from_lines(before, after));
-        for change in diff.iter_all_changes() {
-            if change.tag() != similar::ChangeTag::Insert {
-                continue;
+            // Match the LF-based coordinates of the published unified diff.
+            for hunk in diff.unified_diff().context_radius(0).iter_hunks() {
+                for change in hunk.iter_changes() {
+                    if change.tag() != similar::ChangeTag::Insert {
+                        continue;
+                    }
+                    let text = change.value().trim_end_matches(['\r', '\n']);
+                    let mut kinds = Vec::new();
+                    if text.ends_with([' ', '\t']) {
+                        kinds.push("trailing_whitespace");
+                    }
+                    let indentation =
+                        &text[..text.len() - text.trim_start_matches([' ', '\t']).len()];
+                    if indentation.contains(" \t") {
+                        kinds.push("space_before_tab");
+                    }
+                    if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
+                        .iter()
+                        .any(|marker| {
+                            text.strip_prefix(marker).is_some_and(|rest| {
+                                rest.is_empty() || rest.starts_with(char::is_whitespace)
+                            })
+                        })
+                    {
+                        kinds.push("conflict_marker");
+                    }
+                    for kind in kinds {
+                        diagnostics.push(serde_json::json!({
+                            "path": path, "line": change.new_index().unwrap_or(0) + 1,
+                            "kind": kind,
+                        }));
+                    }
+                }
             }
-            let text = change.value().trim_end_matches(['\r', '\n']);
-            let mut kinds = Vec::new();
-            if text.ends_with([' ', '\t']) {
-                kinds.push("trailing_whitespace");
-            }
-            let indentation =
-                &text[..text.len() - text.trim_start_matches([' ', '\t']).len()];
-            if indentation.contains(" \t") {
-                kinds.push("space_before_tab");
-            }
-            if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
-                .iter()
-                .any(|marker| {
-                    text.strip_prefix(marker).is_some_and(|rest| {
-                        rest.is_empty() || rest.starts_with(char::is_whitespace)
-                    })
-                })
-            {
-                kinds.push("conflict_marker");
-            }
-            for kind in kinds {
-                diagnostics.push(serde_json::json!({
-                    "path": path, "line": change.new_index().unwrap_or(0) + 1,
-                    "kind": kind,
-                }));
-            }
-        }
             if let Some(warning) = codex_tool_artifacts::source::code_sections::syntax_regression(
                 &before_path.to_string_lossy(),
                 &path.to_string_lossy(),
@@ -271,6 +285,8 @@ impl ApplyPatchToolOutput {
             changes,
             manifest: delta.manifest(),
             changes_exact: delta.is_exact(),
+            inserted_lines,
+            removed_lines,
             environment_id,
             retry: None,
             diagnostics,
@@ -461,6 +477,19 @@ impl ApplyPatchToolOutput {
 }
 
 impl ToolOutput for ApplyPatchToolOutput {
+    fn patch_measurement(&self) -> Option<JsonValue> {
+        Some(serde_json::json!({
+            "operationId": self.operation_id,
+            "outcome": self.outcome,
+            "success": self.success,
+            "changesExact": self.changes_exact,
+            "changes": self.changes.len(),
+            "insertedLines": self.inserted_lines,
+            "removedLines": self.removed_lines,
+            "basis": "reported_delta_sections_not_net_diff_or_displaced_move_targets",
+        }))
+    }
+
     fn tool_failure(&self) -> Option<codex_protocol::tool_failure::ToolFailure> {
         self.failure()
     }

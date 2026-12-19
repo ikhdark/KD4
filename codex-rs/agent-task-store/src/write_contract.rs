@@ -222,7 +222,7 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
                 let child = crate::scope::native_relative_path(relative)?;
                 let child = crate::normalize_repo_path(&root, &child)?;
                 pending.push((child, true, depth + 1));
-                if pending.len() + entries.len() >= FILE_LIMIT {
+                if pending.len() + entries.len() > FILE_LIMIT {
                     return Err(StoreError::InvalidScope("source manifest exceeds bounded file count".into()));
                 }
             }

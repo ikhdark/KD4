@@ -97,6 +97,7 @@ pub use status::GitStatusEntry;
 pub use status::GitStatusView;
 pub use status::inspect_status;
 pub use working_tree::ObservedFile;
+pub use working_tree::WATCH_CAPTURE_ALLOWANCE;
 pub use working_tree::WorkingTreeObservation;
 pub use working_tree::WorkingTreeWaitObservation;
 pub use working_tree::inspect_status_with_ownership_candidates;

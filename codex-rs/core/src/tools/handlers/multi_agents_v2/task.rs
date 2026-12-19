@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::control::completion::AgentAttemptResult;
 use crate::agent::task_capabilities::ColdReviewContext;
 use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::AgentGate;
@@ -184,7 +185,7 @@ async fn handle_get_agent_task(
                 ),
                 error => task_store_error(GET_AGENT_TASK_TOOL, error),
             })?;
-        return Ok(boxed_tool_output(AgentAttemptResult { attempt, receipt, acceptance: "not_evaluated" }));
+        return Ok(boxed_tool_output(AgentAttemptResult::new(attempt, receipt)));
     }
     let task = load_authorized_task(
         coordinator, &turn, assignment_id, observation_limit, GET_AGENT_TASK_TOOL,
@@ -232,11 +233,11 @@ async fn handle_get_agent_task(
         let full = serde_json::to_value(&result).map_err(|error| {
             FunctionCallError::RespondToModel(format!("{GET_AGENT_TASK_TOOL}: cannot serialize evidence handoff: {error}"))
         })?;
-        let canonical = codex_tools::CanonicalToolResult::json(full);
-        // Optional evidence uses the ordinary snapshot owner. Requiring generic
-        // canonical delivery would oblige Code Mode to read the entire handoff.
-        let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact(
-            &turn.config.codex_home, &session.thread_id.to_string(), &canonical,
+        let canonical = Arc::new(codex_tools::CanonicalToolResult::json(full));
+        // Recovery is the only route to the full handoff. Publish its handle only
+        // after the snapshot owner has protected and registered the complete source.
+        let artifact = session.create_source_snapshot_artifact(
+            call_id, Arc::clone(&canonical), None,
         ).await;
         let artifact_id = artifact.artifact_id().filter(|_| {
             artifact.complete && artifact.retained_bytes == canonical.exact_bytes
@@ -244,9 +245,6 @@ async fn handle_get_agent_task(
         }).ok_or_else(|| FunctionCallError::RespondToModel(format!(
             "{GET_AGENT_TASK_TOOL}: complete evidence handoff could not be retained; retry this read"
         )))?;
-        session.register_tool_artifact_origin(
-            artifact_id.clone(), call_id, canonical.exact_bytes, canonical.sha256.clone(),
-        ).await;
         result.handoff_recovery = Some(json!({
             "artifact_id": artifact_id,
             "canonical_sha256": canonical.sha256,
@@ -672,7 +670,8 @@ fn bounded_task_projection_metadata<T: Serialize>(
             "attempt_id": essential_inline.get("attempt_id"),
             "status": essential_inline.get("status").or_else(|| essential_inline.get("attempt_state")),
             "projection_truncated": true,
-            "omitted_item_counts": essential_inline.get("omitted_item_counts"),
+            // Counts from the larger projection exclude the arrays dropped here.
+            "omitted_item_counts": null,
         });
     }
     Some(codex_tools::ToolOutputProjectionMetadata {
@@ -681,7 +680,7 @@ fn bounded_task_projection_metadata<T: Serialize>(
         fragments: Vec::new(),
         spillable_text: vec![spillable.into()],
         essential_inline,
-        requested_limit: Some(TASK_OUTPUT_INLINE_LIMIT_BYTES),
+        requested_limit: None,
         predetermined_ranges: Vec::new(),
         predetermined_json_pointers,
     })
@@ -695,13 +694,6 @@ struct SetAgentGateResult {
 #[derive(Debug, Serialize)]
 struct AmendAgentTaskResult {
     attempt: Attempt,
-}
-
-#[derive(Debug, Serialize)]
-struct AgentAttemptResult {
-    attempt: Attempt,
-    receipt: Option<AgentReceipt>,
-    acceptance: &'static str,
 }
 
 #[derive(Debug, Serialize)]

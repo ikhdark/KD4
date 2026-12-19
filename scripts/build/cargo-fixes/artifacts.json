@@ -1,0 +1,296 @@
+[
+  {
+    "path": "src/compiler/compile_kind.rs",
+    "sha256": "dd710e2a19568fbfed12295979f067158af5a33316c2410dbdf83da4aa4b8bb3",
+    "edits": [
+      {
+        "old": "        if !name.ends_with(\".json\") {\n            return Ok(CompileTarget::Tuple(name.into()));",
+        "new": "        // The output name is also joined directly onto the root by clean --doc,\n        // which does not ask rustc to validate the target.\n        let check_name = |name: &str| -> CargoResult<()> {\n            if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))\n                || name.ends_with(['.', ' '])\n                || name.contains(':')\n            {\n                bail!(\"invalid target directory name `{name}`\");\n            }\n            Ok(())\n        };\n        if !name.ends_with(\".json\") {\n            check_name(name)?;\n            return Ok(CompileTarget::Tuple(name.into()));"
+      },
+      {
+        "old": "        let short = p.file_stem().unwrap().to_str().unwrap().into();\n        Ok(CompileTarget::Json { short, path })",
+        "new": "        let short = p.file_stem().and_then(|s| s.to_str())\n            .with_context(|| format!(\"target path `{name}` has no file stem\"))?;\n        check_name(short)?;\n        Ok(CompileTarget::Json { short: short.into(), path })"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/layout.rs",
+    "sha256": "631383328891d9fa607102ae8d95570b07a6edbdc009def6099031804e16e639",
+    "edits": [
+      {
+        "old": "    ) -> CargoResult<Layout> {\n        let is_new_layout = ws.gctx().cli_unstable().build_dir_new_layout;",
+        "new": "    ) -> CargoResult<Layout> {\n        Self::new_with_previous(ws, target, dest, must_take_artifact_dir_lock,\n            must_take_build_dir_lock_exclusively, std::iter::empty())\n    }\n\n    pub(crate) fn new_with_previous<'a>(\n        ws: &Workspace<'_>,\n        target: Option<CompileTarget>,\n        dest: &str,\n        must_take_artifact_dir_lock: bool,\n        must_take_build_dir_lock_exclusively: bool,\n        previous: impl Iterator<Item = &'a Layout>,\n    ) -> CargoResult<Layout> {\n        let is_new_layout = ws.gctx().cli_unstable().build_dir_new_layout;"
+      },
+      {
+        "old": "        paths::create_dir_all(dest.as_path_unlocked())?;",
+        "new": "        paths::create_dir_all(dest.as_path_unlocked())?;\n        if build_dest != dest {\n            paths::create_dir_all(build_dest.as_path_unlocked())?;\n        }\n\n        // Different JSON targets can have the same file stem. Never wait\n        // on our own profile lock, including through Windows path aliases.\n        for layout in previous {\n            let same_build = same_file::is_same_file(\n                // The profile itself can be a junction even if the roots differ.\n                build_dest.as_path_unlocked(),\n                layout.build_dir().build().parent().expect(\"build profile directory\"),\n            )?;\n            let same_output = match layout.artifact_dir() {\n                Some(prev) => same_file::is_same_file(dest.as_path_unlocked(), prev.dest())?,\n                None => false,\n            };\n            if same_build || same_output {\n                anyhow::bail!(\n                    \"compilation targets share a build or artifact directory: `{}` or `{}`\",\n                    build_dest.display(), dest.display(),\n                );\n            }\n        }"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "edits": [
+      {
+        "old": "                let layout = Layout::new(\n                    self.bcx.ws,\n                    Some(target),\n                    &dest,\n                    must_take_artifact_dir_lock,\n                    must_take_build_dir_lock_exclusively,\n                )?;",
+        "new": "                let layout = Layout::new_with_previous(\n                    self.bcx.ws,\n                    Some(target),\n                    &dest,\n                    must_take_artifact_dir_lock,\n                    must_take_build_dir_lock_exclusively,\n                    std::iter::once(&host_layout).chain(targets.values()),\n                )?;"
+      },
+      {
+        "old": "use itertools::Itertools;",
+        "new": ""
+      },
+      {
+        "old": "        // Add `OUT_DIR` to env vars if unit has a build script.\n        let units_with_build_script = &self\n            .bcx\n            .roots\n            .iter()\n            .filter(|unit| self.build_scripts.contains_key(unit))\n            .dedup_by(|x, y| x.pkg.package_id() == y.pkg.package_id())\n            .collect::<Vec<_>>();\n        for unit in units_with_build_script {",
+        "new": "        // A package can have distinct script executions for multiple targets.\n        // Deduplicate by execution metadata, not by the package of adjacent roots.\n        for unit in self.bcx.roots.iter() {\n            if !self.build_scripts.contains_key(unit) {\n                continue;\n            }"
+      },
+      {
+        "old": "                        .entry(script_meta)\n                        .or_insert_with(Vec::new)\n                        .push((\"OUT_DIR\".to_string(), out_dir.display().to_string()));",
+        "new": "                        .entry(script_meta)\n                        .or_insert_with(|| {\n                            vec![(\"OUT_DIR\".to_string(), out_dir.display().to_string())]\n                        });"
+      },
+      {
+        "old": "pub use self::compilation_files::{Metadata, OutputFile, UnitHash};",
+        "new": "pub use self::compilation_files::{Metadata, OutputFile, UnitHash};\n\npub(crate) const SBOM_FILE_EXTENSION: &str = \".cargo-sbom.json\";"
+      },
+      {
+        "old": "    pub unused_dep_state: UnusedDepState,",
+        "new": "    pub unused_dep_state: UnusedDepState,\n\n    /// Remaining root outputs and their rules, keyed by the shared .d path.\n    pub(super) pending_depinfo: HashMap<PathBuf, super::output_depinfo::PendingRules>,"
+      },
+      {
+        "old": "            unused_dep_state: UnusedDepState::new(bcx),",
+        "new": "            unused_dep_state: UnusedDepState::new(bcx),\n            pending_depinfo: HashMap::default(),"
+      },
+      {
+        "old": "        self.collect_doc_merge_info()?;",
+        "new": "        self.collect_doc_merge_info()?;\n        super::output_depinfo::prepare(self)?;"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_clean.rs",
+    "sha256": "a76afb1abd0d46216009e07fcfcea9d986f992cbf151c81ec8c67fce7219b98e",
+    "edits": [
+      {
+        "old": "    let target_layouts: Vec<(CompileKind, Layout)> = requested_kinds\n        .into_iter()\n        .filter_map(|kind| match kind {\n            CompileKind::Target(target) => {\n                match Layout::new(ws, Some(target), &prof_dir_name, true, true) {\n                    Ok(layout) => Some(Ok((kind, layout))),\n                    Err(e) => Some(Err(e)),\n                }\n            }\n            CompileKind::Host => None,\n        })\n        .collect::<CargoResult<_>>()?;",
+        "new": "    let mut target_layouts: Vec<(CompileKind, Layout)> = Vec::new();\n    for kind in requested_kinds {\n        if let CompileKind::Target(target) = kind {\n            let layout = Layout::new_with_previous(\n                ws, Some(target), &prof_dir_name, true, true,\n                std::iter::once(&host_layout)\n                    .chain(target_layouts.iter().map(|(_, layout)| layout)),\n            )?;\n            target_layouts.push((kind, layout));\n        }\n    }"
+      },
+      {
+        "old": "use crate::compiler::trim_paths;\nuse crate::compiler::{CompileKind, CompileMode, Layout, RustcTargetData};",
+        "new": "use crate::compiler::build_runner::SBOM_FILE_EXTENSION;\nuse crate::compiler::trim_paths;\nuse crate::compiler::{CompileKind, CompileMode, FileFlavor, Layout, RustcTargetData};"
+      },
+      {
+        "old": "                for &mode in &[\n                    CompileMode::Build,\n                    CompileMode::Test,\n                    CompileMode::Check { test: false },\n                ] {\n                    for (compile_kind, layout) in &layouts {\n                        let triple = target_data.short_name(compile_kind);\n                        let (file_types, _unsupported) = target_data\n                            .info(*compile_kind)\n                            .rustc_outputs(mode, target.kind(), triple)?;\n                        let artifact_dir = layout\n                            .artifact_dir()\n                            .expect(\"artifact-dir was not locked during clean\");\n                        let uplift_dir = match target.kind() {\n                            TargetKind::ExampleBin | TargetKind::ExampleLib(..) => {\n                                Some(artifact_dir.examples())\n                            }\n                            // Tests/benchmarks are never uplifted.\n                            TargetKind::Test | TargetKind::Bench => None,\n                            _ => Some(artifact_dir.dest()),\n                        };\n                        if let Some(uplift_dir) = uplift_dir {\n                            for file_type in file_types {\n                                let uplifted_filename = file_type.uplift_filename(target);\n\n                                // Dep-info generated by Cargo itself.\n                                let dep_info = Path::new(&uplifted_filename)\n                                    .with_extension(\"d\")\n                                    .to_string_lossy()\n                                    .into_owned();\n\n                                let uplifted_path = uplift_dir.join(&uplifted_filename);\n                                // Unremap file emitted for `-Ztrim-paths`.\n                                let unremap = trim_paths::append_unremap_suffix(&uplifted_path);\n                                clean_ctx.rm_rf(&unremap)?;\n\n                                dirs_to_clean.mark_utf(uplift_dir, |filename| {\n                                    filename == uplifted_filename || filename == dep_info\n                                })?;\n                            }\n                        }\n                        let path_dash = format!(\"{}-\", crate_name);\n\n                        dirs_to_clean.mark_utf(layout.build_dir().incremental(), |filename| {\n                            filename.starts_with(&path_dash)\n                        })?;\n                    }\n                }",
+        "new": "                // Check and test outputs are never uplifted. In particular,\n                // cleaning a library must not remove a same-name binary.\n                for (compile_kind, layout) in &layouts {\n                    let triple = target_data.short_name(compile_kind);\n                    let (file_types, _unsupported) = target_data\n                        .info(*compile_kind)\n                        .rustc_outputs(CompileMode::Build, target.kind(), triple)?;\n                    let artifact_dir = layout\n                        .artifact_dir()\n                        .expect(\"artifact-dir was not locked during clean\");\n                    let uplift_dir = match target.kind() {\n                        TargetKind::ExampleBin | TargetKind::ExampleLib(..) => {\n                            Some(artifact_dir.examples())\n                        }\n                        // Tests/benchmarks are never uplifted.\n                        TargetKind::Test | TargetKind::Bench => None,\n                        _ => Some(artifact_dir.dest()),\n                    };\n                    if let Some(uplift_dir) = uplift_dir {\n                        for file_type in file_types {\n                            if file_type.flavor == FileFlavor::Rmeta {\n                                continue;\n                            }\n                            let uplifted_filename = file_type.uplift_filename(target);\n                            let primary = matches!(\n                                file_type.flavor, FileFlavor::Normal | FileFlavor::Linkable\n                            );\n                            let dep_info = Path::new(&uplifted_filename).with_extension(\"d\");\n                            let sbom = format!(\"{uplifted_filename}{SBOM_FILE_EXTENSION}\");\n                            let unremap =\n                                format!(\"{uplifted_filename}{}\", trim_paths::UNREMAP_SUFFIX);\n                            dirs_to_clean.mark_utf(uplift_dir, |filename| {\n                                filename == uplifted_filename\n                                    || (primary && (Path::new(filename) == dep_info.as_path()\n                                        || filename == sbom || filename == unremap))\n                            })?;\n                        }\n                    }\n                    let path_dash = format!(\"{}-\", crate_name);\n\n                    dirs_to_clean.mark_utf(layout.build_dir().incremental(), |filename| {\n                        filename.starts_with(&path_dash)\n                    })?;\n                }"
+      },
+      {
+        "old": "            // Clean fingerprints.\n            for (_, layout) in &layouts_with_host {\n                dirs_to_clean.mark_utf(layout.build_dir().legacy_fingerprint(), |filename| {\n                    let Some((pkg_name, _)) = filename.rsplit_once('-') else {\n                        return false;\n                    };\n\n                    pkg_name == pkg.name().as_str()\n                })?;\n            }\n\n            for target in pkg.targets() {\n                if target.is_custom_build() {\n                    // Get both the build_script_build and the output directory.\n                    for (_, layout) in &layouts_with_host {\n                        dirs_to_clean.mark_utf(layout.build_dir().build(), |filename| {\n                            let Some((current_name, _)) = filename.rsplit_once('-') else {\n                                return false;\n                            };\n\n                            current_name == pkg.name().as_str()\n                        })?;\n                    }",
+        "new": "            // Legacy build directories also hold unit locks and rustdoc outputs\n            // for packages without a custom build target. Match Cargo hashes, not\n            // arbitrary suffixes (e.g. another package in the new layout).\n            let owned = |filename: &str| {\n                filename.rsplit_once('-').is_some_and(|(name, hash)| {\n                    name == pkg.name().as_str() && is_unit_hash(hash)\n                })\n            };\n            for (_, layout) in &layouts_with_host {\n                let build = layout.build_dir();\n                dirs_to_clean.mark_utf(&build.legacy_deps().join(\"artifact\"), owned)?;\n                dirs_to_clean.mark_utf(build.legacy_fingerprint(), owned)?;\n                dirs_to_clean.mark_utf(build.build(), owned)?;\n                dirs_to_clean.mark_utf(build.legacy_deps(), |filename| {\n                    filename.strip_suffix(\".examples\").is_some_and(owned)\n                })?;\n            }\n\n            for target in pkg.targets() {\n                if target.is_custom_build() {"
+      },
+      {
+        "old": "                            // Handle uplifted or unhashed output (e.g. on MSVC executables)\n                            let unhashed_unremap =\n                                format!(\"{unhashed_name}{}\", trim_paths::UNREMAP_SUFFIX);\n                            dirs_to_clean.mark_utf(&dir, |filename| {\n                                (filename.starts_with(&prefix) && filename.ends_with(&suffix))\n                                    || unhashed_name == filename\n                                    || unhashed_unremap == filename\n                            })?;\n\n                            // Remove the uplifted copy.\n                            if let Some(uplift_dir) = uplift_dir {\n                                let uplifted_path =\n                                    uplift_dir.join(file_type.uplift_filename(target));\n                                clean_ctx.rm_rf(&uplifted_path)?;\n                                // Dep-info generated by Cargo itself.\n                                let dep_info = uplifted_path.with_extension(\"d\");\n                                clean_ctx.rm_rf(&dep_info)?;\n                                // Unremap file emitted for `-Ztrim-paths`.\n                                let unremap = trim_paths::append_unremap_suffix(&uplifted_path);\n                                clean_ctx.rm_rf(&unremap)?;\n                            }\n                        }",
+        "new": "                            let primary = matches!(\n                                file_type.flavor, FileFlavor::Normal | FileFlavor::Linkable\n                            );\n                            let uplifted = mode == CompileMode::Build\n                                && uplift_dir.is_some()\n                                && file_type.flavor != FileFlavor::Rmeta;\n                            dirs_to_clean.mark_utf(&dir, |filename| {\n                                let base = if primary {\n                                    filename.strip_suffix(SBOM_FILE_EXTENSION)\n                                        .or_else(|| {\n                                            filename.strip_suffix(trim_paths::UNREMAP_SUFFIX)\n                                        })\n                                        .unwrap_or(filename)\n                                } else {\n                                    filename\n                                };\n                                base.strip_prefix(&prefix)\n                                    .and_then(|s| s.strip_suffix(&suffix))\n                                    .is_some_and(is_unit_hash)\n                                    || (uplifted && unhashed_name == base)\n                            })?;\n\n                            // Remove the uplifted copy and only its actual companions.\n                            if uplifted && let Some(uplift_dir) = uplift_dir {\n                                let filename = file_type.uplift_filename(target);\n                                let uplifted_path = uplift_dir.join(&filename);\n                                clean_ctx.rm_rf(&uplifted_path)?;\n                                if primary {\n                                    clean_ctx.rm_rf(&uplifted_path.with_extension(\"d\"))?;\n                                    let unremap = trim_paths::append_unremap_suffix(&uplifted_path);\n                                    let sbom = format!(\"{filename}{SBOM_FILE_EXTENSION}\");\n                                    clean_ctx.rm_rf(&unremap)?;\n                                    clean_ctx.rm_rf(&uplift_dir.join(sbom))?;\n                                }\n                            }\n                        }"
+      },
+      {
+        "old": "                        let unhashed_dep_info = format!(\"{}.d\", crate_name);\n                        dirs_to_clean.mark_utf(dir, |filename| filename == unhashed_dep_info)?;\n\n                        dirs_to_clean.mark_utf(dir, |filename| {\n                            if filename.starts_with(&path_dash) {\n                                // Remove dep-info file generated by rustc. It is not tracked in\n                                // file_types. It does not have a prefix.\n                                filename.ends_with(\".d\")\n                                    // Unremap file emitted for `-Ztrim-paths`.\n                                    || filename.ends_with(trim_paths::UNREMAP_SUFFIX)",
+        "new": "                        if mode == CompileMode::Build && uplift_dir.is_some() {\n                            let unhashed_dep_info = format!(\"{}.d\", crate_name);\n                            dirs_to_clean.mark_utf(dir, |filename| filename == unhashed_dep_info)?;\n                        }\n\n                        dirs_to_clean.mark_utf(dir, |filename| {\n                            if let Some(rest) = filename.strip_prefix(path_dash) {\n                                // Only rustc's hashed dep-info, not a different uplifted\n                                // example whose target name happens to share our prefix.\n                                rest.strip_suffix(\".d\").is_some_and(is_unit_hash)"
+      },
+      {
+        "old": "#[derive(Default)]\nstruct DirectoriesToClean {",
+        "new": "fn is_unit_hash(s: &str) -> bool {\n    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())\n}\n\n#[derive(Default)]\nstruct DirectoriesToClean {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/compilation_files.rs",
+    "sha256": "893a993c104f9c5be709b1d276e9bf3110fb6d70933808e58f7ec55d78f894c2",
+    "edits": [
+      {
+        "old": "        const SBOM_FILE_EXTENSION: &str = \".cargo-sbom.json\";",
+        "new": "        use super::SBOM_FILE_EXTENSION;"
+      },
+      {
+        "old": "    pub fn build_unit_lock(&self, unit: &Unit) -> PathBuf {\n        let dir = self.pkg_dir(unit);",
+        "new": "    pub fn build_unit_lock(&self, unit: &Unit) -> PathBuf {\n        // Documentation for different targets in a package shares a directory,\n        // but each such unit must be able to upgrade its own lock independently.\n        if unit.mode.is_doc() {\n            return self.fingerprint_file_path(unit, \"lock-\");\n        }\n        let dir = self.pkg_dir(unit);"
+      },
+      {
+        "old": "    let mut unit_id_hasher = shared_hasher.clone();",
+        "new": "    let mut unit_id_hasher = shared_hasher.clone();\n    // An artifact dependency can also be a normal workspace root. They\n    // have different output locations and must not share a lock or fingerprint.\n    if unit.artifact.is_true() {\n        \"artifact\".hash(&mut unit_id_hasher);\n    }"
+      },
+      {
+        "old": "    if bcx.gctx.cli_unstable().build_dir_new_layout {\n        // These always use metadata.\n        return true;",
+        "new": "    if unit.artifact.is_true() || bcx.gctx.cli_unstable().build_dir_new_layout {\n        // These always use metadata.\n        return true;"
+      },
+      {
+        "old": "    outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,",
+        "new": "    outputs: HashMap<Unit, OnceCell<Arc<Vec<OutputFile>>>>,\n    /// Shared publication directories for multi-binary artifact dependencies.\n    artifact_bin_groups: HashMap<Unit, String>,"
+      },
+      {
+        "old": "        let outputs = metas",
+        "new": "        // Keep separate private outputs, fingerprints and locks. Only the\n        // published view for CARGO_BIN_DIR groups sibling executables, keyed\n        // by the selected set so a different build cannot clobber that view.\n        let mut artifact_bin_groups = HashMap::default();\n        if build_runner.bcx.gctx.cli_unstable().bindeps {\n            let mut groups = HashMap::<_, Vec<_>>::default();\n            for (unit, meta) in &metas {\n                if unit.artifact.is_true() && unit.target.is_bin() && !unit.skip_non_compile_time_dep {\n                    groups.entry((\n                        unit.pkg.package_id(), unit.kind, &unit.profile, &unit.features,\n                        &unit.rustflags, unit.dep_hash,\n                    )).or_default().push((meta.unit_id(), unit));\n                }\n            }\n            for mut bins in groups.into_values().filter(|bins| bins.len() > 1) {\n                bins.sort_unstable_by_key(|(id, _)| *id);\n                let ids: Vec<_> = bins.iter().map(|(id, _)| *id).collect();\n                let group = util::short_hash(&(\"artifact-bin-group\", ids));\n                for (_, bin) in bins {\n                    artifact_bin_groups.insert(bin.clone(), group.clone());\n                }\n            }\n        }\n        let outputs = metas"
+      },
+      {
+        "old": "            metas,\n            outputs,",
+        "new": "            metas,\n            outputs,\n            artifact_bin_groups,"
+      },
+      {
+        "old": "    fn pkg_dir(&self, unit: &Unit) -> String {",
+        "new": "    fn pkg_dir(&self, unit: &Unit) -> String {\n        self.pkg_dir_for_hash(unit, &self.unit_hash(unit))\n    }\n\n    fn pkg_dir_for_hash(&self, unit: &Unit, hash: &str) -> String {"
+      },
+      {
+        "old": "        let hash = self.unit_hash(unit);\n",
+        "new": ""
+      },
+      {
+        "old": "        pkg.push_str(&hash);",
+        "new": "        pkg.push_str(hash);"
+      },
+      {
+        "old": "    /// Directory where the fingerprint for the given unit should go.",
+        "new": "    /// Rustdoc's public JSON and its private HTML merge parts both use\n    /// <crate>.json. Never let the merger consume a public JSON document.\n    pub fn doc_json_dir(&self, unit: &Unit) -> PathBuf {\n        self.out_dir_new_layout(unit).with_file_name(\"doc-json\")\n    }\n\n    /// Directory where the fingerprint for the given unit should go."
+      },
+      {
+        "old": "                    self.out_dir_new_layout(unit)\n                        .join(format!(\"{crate_name}.json\"))",
+        "new": "                    self.doc_json_dir(unit)\n                        .join(format!(\"{crate_name}.json\"))"
+      },
+      {
+        "old": "        // Artifact dependencies are never uplifted.\n        if unit.artifact.is_true() {\n            return None;\n        }",
+        "new": "        // Never uplift artifact dependencies to a public profile directory.\n        if unit.artifact.is_true() {\n            let group = self.artifact_bin_groups.get(unit)?;\n            let dir = self.pkg_dir_for_hash(unit, group);\n            return Some(self.layout(unit.kind).build_dir().artifact(&dir, \"bin\")\n                .join(file_type.uplift_filename(&unit.target)));\n        }"
+      },
+      {
+        "old": "            let export_path = if unit.target.is_custom_build() {",
+        "new": "            let export_path = if unit.target.is_custom_build() || unit.artifact.is_true() {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "edits": [
+      {
+        "old": "            if output.hardlink.is_some() && output.path.exists() {\n                _ = paths::remove_file(&output.path).map_err(|e| {\n                    tracing::debug!(\n                        \"failed to delete previous output file `{:?}`: {e:?}\",\n                        output.path\n                    );\n                });\n            }",
+        "new": "            // A root library can become a dependency, and a group of\n            // artifact binaries can shrink to one. Previous links (including\n            // SBOMs) may exist even when this invocation won't create them.\n            let previously_publishable = mode == CompileMode::Build\n                && output.flavor != FileFlavor::Rmeta\n                && ((target.is_lib() && !artifact.is_true())\n                    || (target.is_bin() && artifact.is_true()));\n            if (output.hardlink.is_some() || previously_publishable)\n                && output.path.try_exists()? && !output.path.is_dir()\n            {\n                paths::remove_file(&output.path)?;\n            }"
+      },
+      {
+        "old": "                let outfile = BufWriter::new(paths::create(&file)?);\n                serde_json::to_writer(outfile, &sbom)?;",
+        "new": "                let mut outfile = BufWriter::new(paths::create(&file)?);\n                serde_json::to_writer(&mut outfile, &sbom)?;\n                outfile.flush()\n                    .with_context(|| format!(\"failed to flush SBOM `{}`\", file.display()))?;"
+      },
+      {
+        "old": "            if !src.exists() {",
+        "new": "            if !src.try_exists()\n                .with_context(|| format!(\"cannot inspect artifact `{}`\", src.display()))?\n            {"
+      },
+      {
+        "old": "                let dst = root.join(&output.path).with_extension(\"rlib\");\n                if dst.exists() {",
+        "new": "                let dst = root.join(&output.path).with_extension(\"rlib\");\n                if dst.try_exists()? {"
+      },
+      {
+        "old": "    let unit_mode = unit.mode;",
+        "new": "    let unit_mode = unit.mode;\n    let artifact_dependency = unit.artifact.is_true();"
+      },
+      {
+        "old": "            destinations.push(dst.clone());",
+        "new": "            if artifact_dependency {\n                paths::create_dir_all(dst.parent().expect(\"artifact bin directory\"))?;\n            }\n            destinations.push(dst.clone());"
+      },
+      {
+        "old": "        build_runner.files().out_dir_new_layout(unit)\n    } else {\n        build_runner.files().output_dir(unit)",
+        "new": "        build_runner.files().doc_json_dir(unit)\n    } else {\n        build_runner.files().output_dir(unit)"
+      },
+      {
+        "old": "    let is_json_output = build_runner.bcx.build_config.intent.wants_doc_json_output();\n    let doc_dir = build_runner.files().output_dir(unit);",
+        "new": "    let is_json_output = build_runner.bcx.build_config.intent.wants_doc_json_output();\n    let doc_dir = build_runner.files().output_dir(unit);\n    let produces_html = unit.mode.is_doc() && !is_json_output;\n    let doc_outputs = build_runner.outputs(unit)?;\n    if is_json_output {\n        paths::create_dir_all(&build_runner.files().doc_json_dir(unit))?;\n    }"
+      },
+      {
+        "old": "        if !is_json_output {\n            let crate_dir = doc_dir.join(&crate_name);\n            if crate_dir.exists() {",
+        "new": "        // JSON is published by hardlink. Break the previous link before\n        // rustdoc can truncate it, including old mixed JSON/merge outputs.\n        for output in doc_outputs.iter() {\n            if (output.hardlink.is_some() || output.flavor == FileFlavor::DocParts)\n                && output.path.try_exists()?\n            {\n                paths::remove_file(&output.path)?;\n            }\n        }\n\n        // An example scrape writes .examples, not the crate's HTML tree.\n        if produces_html {\n            let crate_dir = doc_dir.join(&crate_name);\n            if crate_dir.try_exists()? {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/output_depinfo.rs",
+    "sha256": "ca0c1686c71ddb84ae177c21eeac282cf681f61c8bbc4006902475bd550b7177",
+    "edits": [
+      {
+        "old": "/// Save a `.d` dep-info file for the given unit. This is the third kind of",
+        "new": "/// Multiple crate types or roots can produce different targets with the\n/// same .d path. Publish one complete makefile only after all rules arrive.\n#[derive(Default)]\npub(super) struct PendingRules {\n    remaining: usize,\n    failed: bool,\n    rules: BTreeSet<String>,\n}\n\nfn target(output: &super::build_runner::OutputFile) -> Option<&Path> {\n    match output.flavor {\n        FileFlavor::Normal | FileFlavor::Linkable => output.hardlink.as_deref(),\n        _ => None,\n    }\n}\n\npub(super) fn prepare(build_runner: &mut BuildRunner<'_, '_>) -> CargoResult<()> {\n    for unit in &build_runner.bcx.roots {\n        for dst in build_runner.outputs(unit)?.iter().filter_map(target) {\n            build_runner.pending_depinfo.entry(dst.with_extension(\"d\")).or_default().remaining += 1;\n        }\n    }\n    Ok(())\n}\n\n/// Save a `.d` dep-info file for the given unit. This is the third kind of"
+      },
+      {
+        "old": "    for output in build_runner.outputs(unit)?.iter().filter(|o| {\n        !matches!(\n            o.flavor,\n            FileFlavor::DebugInfo | FileFlavor::Auxiliary | FileFlavor::Sbom | FileFlavor::Unremap\n        )\n    }) {\n        if let Some(ref link_dst) = output.hardlink {\n            let output_path = link_dst.with_extension(\"d\");\n            if success {\n                let target_fn = render_filename(link_dst, basedir)?;\n\n                // Compare the entire canonical rule, including the target and escaping,\n                // so unchanged dep-info keeps its mtime.\n                let mut rule = target_fn;\n                rule.push(':');\n                for dep in &deps {\n                    rule.push(' ');\n                    rule.push_str(dep);\n                }\n                rule.push('\\n');\n                if std::fs::read(&output_path).is_ok_and(|previous| previous.as_slice() == rule.as_bytes()) {\n                    continue;\n                }\n                paths::write(&output_path, rule.as_bytes())?;\n\n            // dep-info generation failed, so delete output file. This will\n            // usually cause the build system to always rerun the build\n            // rule, which is correct if inefficient.\n            } else if output_path.exists() {\n                paths::remove_file(output_path)?;\n            }\n        }\n    }\n    Ok(())",
+        "new": "    for link_dst in build_runner.outputs(unit)?.iter().filter_map(target) {\n        let output_path = link_dst.with_extension(\"d\");\n        let pending = build_runner.pending_depinfo.get_mut(&output_path)\n            .expect(\"root dep-info prepared\");\n        pending.remaining -= 1;\n        if !success {\n            pending.failed = true;\n        } else {\n            let target_fn = render_filename(link_dst, basedir)?;\n\n            let mut rule = target_fn;\n            rule.push(':');\n            for dep in &deps {\n                rule.push(' ');\n                rule.push_str(dep);\n            }\n            rule.push('\\n');\n            pending.rules.insert(rule);\n        }\n        if pending.remaining != 0 {\n            continue;\n        }\n        // Don't claim complete dependencies if even one rule is unavailable.\n        if pending.failed {\n            if output_path.try_exists()? {\n                paths::remove_file(output_path)?;\n            }\n        } else {\n            // Compare the entire canonical file, including targets and escaping,\n            // so unchanged dep-info keeps its mtime.\n            let rules: String = std::mem::take(&mut pending.rules).into_iter().collect();\n            if std::fs::read(&output_path).is_ok_and(|prev| prev.as_slice() == rules.as_bytes()) {\n                continue;\n            }\n            paths::write_atomic(&output_path, rules.as_bytes())?;\n        }\n    }\n    Ok(())"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "    let fingerprint = Arc::new(fingerprint);",
+        "new": "    // HTML is shared across profiles, and legacy un-hashed binaries and\n    // libraries across packages. A newer output can belong to another build.\n    // Use the detailed fingerprint: -Zmtime-on-use touches the short one.\n    let shared = if unit.mode.is_doc() {\n        !build_runner.bcx.build_config.intent.wants_doc_json_output()\n    } else {\n        !unit.mode.is_run_custom_build() && build_runner.files().metadata(unit).pkg_dir().is_none()\n    };\n    if shared && let FsStatus::UpToDate { mtimes } = &fingerprint.fs_status {\n        let reference = build_runner.files().fingerprint_file_path(unit, \"\").with_extension(\"json\");\n        let stale = match paths::mtime(&reference) {\n            Ok(reference_mtime) => mtimes.iter()\n                .find(|(_, mtime)| **mtime > reference_mtime)\n                .map(|(path, &mtime)| StaleItem::ChangedFile {\n                    reference, reference_mtime, stale: path.clone(), stale_mtime: mtime,\n                }),\n            Err(_) => Some(StaleItem::FailedToReadMetadata { path: reference }),\n        };\n        if let Some(item) = stale {\n            fingerprint.fs_status = FsStatus::StaleItem(item);\n        }\n    }\n\n    let fingerprint = Arc::new(fingerprint);"
+      },
+      {
+        "old": "    let outputs = build_runner\n        .outputs(unit)?\n        .iter()",
+        "new": "    let unit_outputs = build_runner.outputs(unit)?;\n    let outputs = unit_outputs.iter()"
+      },
+      {
+        "old": "    let mut config = StableHasher::new();\n    let linker = if unit.target.for_host() && !build_runner.bcx.gctx.target_applies_to_host()? {",
+        "new": "    let mut config = StableHasher::new();\n    // Presence alone cannot distinguish a stale sidecar from an earlier\n    // build. Enabling SBOM also changes CARGO_SBOM_PATH for primary packages.\n    if unit_outputs.iter().any(|o| o.flavor == FileFlavor::Sbom) {\n        \"cargo-sbom\".hash(&mut config);\n        unit.pkg.package_id().hash(&mut config);\n        unit.kind.hash(&mut config);\n        build_runner.bcx.rustc().wrapper.hash(&mut config);\n        build_runner.bcx.rustc().workspace_wrapper.hash(&mut config);\n        if build_runner.is_primary_package(unit) {\n            build_runner.sbom_output_files(unit)?.hash(&mut config);\n        }\n    }\n    if unit_outputs.iter().any(|o| o.flavor == FileFlavor::Unremap) {\n        \"trim-paths.json\".hash(&mut config);\n        build_runner.bcx.ws.root().hash(&mut config);\n        build_root.hash(&mut config);\n    }\n    let linker = if unit.target.for_host() && !build_runner.bcx.gctx.target_applies_to_host()? {"
+      },
+      {
+        "old": "        Ok(DepFingerprint {\n            pkg_id,\n            name: dep.extern_crate_name,",
+        "new": "        // For artifact dependencies the actual path and alias are exposed\n        // through CARGO_*_FILE / CARGO_*_DIR, including to build scripts.\n        let pkg_id = if dep.unit.artifact.is_true() {\n            let outputs = build_runner.outputs(&dep.unit)?;\n            let file = outputs.iter().find(|o| o.flavor == FileFlavor::Normal)\n                .map(|o| o.bin_dst());\n            util::hash_u64((pkg_id, dep.dep_name, dep.unit.target.name(), file))\n        } else {\n            pkg_id\n        };\n        Ok(DepFingerprint {\n            pkg_id,\n            name: dep.extern_crate_name,"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/rustdoc.rs",
+    "sha256": "e4ed986a92691f759780f861f72a379d7170b392b7af05beee7a5d59759e1eb2",
+    "edits": [
+      {
+        "old": "        paths::write(&self.path, serde_json::to_string(&json)?)?;",
+        "new": "        paths::write_atomic(&self.path, serde_json::to_string(&json)?)?;"
+      },
+      {
+        "old": "        paths::write(&fingerprint_path, serde_json::to_string(new_fingerprint)?)",
+        "new": "        paths::write_atomic(&fingerprint_path, serde_json::to_string(new_fingerprint)?)"
+      },
+      {
+        "old": "        for path in &self.doc_parts {\n            let parts_mtime = match paths::mtime(&path) {",
+        "new": "        // Another profile may have merged different parts more recently.\n        // Older mtimes alone do not prove that this set was ever merged.\n        let base = self.path.parent().unwrap();\n        let merged = on_disk.doc_parts.iter()\n            .map(|path| base.join(path))\n            .collect::<crate::util::data_structures::HashSet<_>>();\n        if self.doc_parts.iter().any(|path| !merged.contains(path)) {\n            return true;\n        }\n        // Persist reuses previous crates not selected on this invocation.\n        // Their parts may have changed in an interrupted build as well.\n        for path in &merged {\n            if !path.is_file() {\n                return true;\n            }\n            let parts_mtime = match paths::mtime(path) {"
+      },
+      {
+        "old": "                    .filter(|p| p.exists())",
+        "new": "                    .filter(|p| p.is_file())"
+      },
+      {
+        "old": "        let doc_parts_dirs: Vec<_> = doc_parts.iter().map(|p| p.parent().unwrap()).collect();",
+        "new": "        let mut doc_parts_dirs: Vec<_> = doc_parts.iter().map(|p| p.parent().unwrap()).collect();\n        doc_parts_dirs.sort_unstable();\n        doc_parts_dirs.dedup();"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/paths.rs",
+    "sha256": "788f10be458b47a93740cb13a74eb65e86ada97391ea0263b488e760d34b85a1",
+    "edits": [
+      {
+        "old": "/// If the destination already exists, it is removed before linking.",
+        "new": "/// On Windows a replacement file is staged beside the destination before publication."
+      },
+      {
+        "old": "    // NB: we can't use dst.exists(), as if dst is a broken symlink,",
+        "new": "    #[cfg(windows)]\n    use std::os::windows::fs::FileTypeExt as _;\n    #[cfg(windows)]\n    if !src.is_dir()\n        && !fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink_dir())\n    {\n        // Never copy over an old hardlink: it may still be the cached source\n        // of another build. Keep the previous file until publication succeeds.\n        if fs::hard_link(src, dst).is_ok() {\n            return Ok(());\n        }\n        let publish = || -> io::Result<()> {\n            let parent = dst.parent().unwrap_or_else(|| Path::new(\".\"));\n            let stage = TempFileBuilder::new().prefix(\".cargo-link-\").tempdir_in(parent)?;\n            let file = stage.path().join(\"output\");\n            if let Err(err) = fs::hard_link(src, &file) {\n                tracing::debug!(\"link failed {}. falling back to fs::copy\", err);\n                fs::copy(src, &file)?;\n            }\n            remove_with_permission_check(|to| fs::rename(&file, to), dst)\n        };\n        return publish().with_context(|| format!(\n            \"failed to link or copy `{}` to `{}`\", src.display(), dst.display()\n        ));\n    }\n\n    // NB: we can't use dst.exists(), as if dst is a broken symlink,"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/artifact.rs",
+    "sha256": "a3c65a0c403a1ca6d85da2d16ed5ba93513d5aededfadea76731c2a796234c65",
+    "edits": [
+      {
+        "old": "            .filter_map(|f| (f.flavor == FileFlavor::Normal).then(|| &f.path))",
+        "new": "            .filter_map(|f| (f.flavor == FileFlavor::Normal).then(|| f.bin_dst()))"
+      },
+      {
+        "old": "            if unit_dep.unit.target.name() == dep_name.as_str() {\n                let var = format!(\"CARGO_{}_FILE_{}\", artifact_type_upper, dep_name_upper,);\n                env.insert(var, artifact_path.to_owned().into());\n            }",
+        "new": "            let var = format!(\"CARGO_{}_FILE_{}\", artifact_type_upper, dep_name_upper);\n            if unit_dep.unit.target.name() == dep_name.as_str() {\n                env.insert(var, artifact_path.to_owned().into());\n            } else if unit_dep.unit.target.name() == unit_dep.unit.pkg.name().as_str() {\n                // Preserve an explicitly matching alias when both names exist.\n                env.entry(var).or_insert_with(|| artifact_path.to_owned().into());\n            }"
+      }
+    ]
+  }
+]

@@ -2,6 +2,16 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "description": "One frontend-owned output occurrence, measured entirely on its own clock. Timestamps are elapsed nanoseconds from a frontend monotonic origin (not Unix epoch time), with a maximum of 2^53 - 1 to preserve JavaScript precision. Use one origin per clientClockId. Before the offset exceeds that limit, start a new clock ID and origin for new observations; an observation must not mix timestamps from two origins. Revision is a content-free revision ID or digest, never output text. An acknowledgement for a coalesced-away revision must not be reported as paint.",
+  "if": {
+    "properties": {
+      "paintedAtNs": {
+        "type": "integer"
+      }
+    },
+    "required": [
+      "paintedAtNs"
+    ]
+  },
   "properties": {
     "activeSessions": {
       "format": "uint32",
@@ -13,7 +23,15 @@
       ]
     },
     "clientClockId": {
-      "type": "string"
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "maxLength": 256,
+          "pattern": "\\S"
+        }
+      ]
     },
     "dequeuedAtNs": {
       "format": "uint64",
@@ -25,16 +43,40 @@
       ]
     },
     "displayedThreadId": {
-      "type": [
-        "string",
-        "null"
+      "allOf": [
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        {
+          "maxLength": 256,
+          "pattern": "\\S"
+        }
       ]
     },
     "observationId": {
-      "type": "string"
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "maxLength": 256,
+          "pattern": "\\S"
+        }
+      ]
     },
     "outputId": {
-      "type": "string"
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "maxLength": 256,
+          "pattern": "\\S"
+        }
+      ]
     },
     "paintedAtNs": {
       "format": "uint64",
@@ -52,7 +94,15 @@
       "type": "integer"
     },
     "revision": {
-      "type": "string"
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "maxLength": 256,
+          "pattern": "\\S"
+        }
+      ]
     },
     "scheduledAtNs": {
       "format": "uint64",
@@ -64,15 +114,39 @@
       ]
     },
     "threadId": {
-      "type": "string"
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "maxLength": 256,
+          "pattern": "\\S"
+        }
+      ]
     },
     "turnId": {
-      "type": "string"
+      "allOf": [
+        {
+          "type": "string"
+        },
+        {
+          "maxLength": 256,
+          "pattern": "\\S"
+        }
+      ]
     },
     "uiId": {
-      "type": [
-        "string",
-        "null"
+      "allOf": [
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        {
+          "maxLength": 256,
+          "pattern": "\\S"
+        }
       ]
     }
   },
@@ -85,6 +159,16 @@
     "threadId",
     "turnId"
   ],
+  "then": {
+    "properties": {
+      "displayedThreadId": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "displayedThreadId"
+    ]
+  },
   "title": "ClientOutputObservation",
   "type": "object"
 }

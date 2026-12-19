@@ -242,6 +242,14 @@ impl Admission {
     fn terminal_record(
         &self, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
     ) -> io::Result<Record> {
+        let bounded_notes = || {
+            let mut notes = diagnostics.iter().take(16).cloned().collect::<Vec<_>>();
+            if diagnostics.len() > 16 {
+                notes.truncate(15);
+                notes.push(format!("{} more reconciliation diagnostics omitted", diagnostics.len() - 15));
+            }
+            notes
+        };
         let revision = self.intent.revision;
         let id = self.id;
         let manifest = delta.manifest();
@@ -272,10 +280,10 @@ impl Admission {
             if exact {
                 Record::Proof { id, proof: Proof {
                     revision, mutation_revision, inventory_revision: None,
-                    reconciliation_at_write: diagnostics.iter().take(16).cloned().collect(),
+                    reconciliation_at_write: bounded_notes(),
                 }}
             } else {
-                let mut diagnostics = diagnostics.iter().take(16).cloned().collect::<Vec<_>>();
+                let mut diagnostics = bounded_notes();
                 if !exact {
                     diagnostics.push(
                         "mutation did not have a complete native reconciliation receipt for the prepared endpoints".into(),
@@ -333,7 +341,11 @@ impl Admission {
                 if issues.is_empty() {
                     observe(&operation, false, &mut issues);
                 }
-                issues.truncate(24);
+                if issues.len() > 24 {
+                    let omitted = issues.len() - 23;
+                    issues.truncate(23);
+                    issues.push(format!("{omitted} more verification issues omitted"));
+                }
                 issues
             }).await;
             additions.extend(observation.unwrap_or_else(|| vec![

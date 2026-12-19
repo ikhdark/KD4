@@ -8,6 +8,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 mod existing_test_changes;
+mod powershell;
 mod projections;
 mod rust_attributes;
 mod syntax_advisories;
@@ -43,9 +44,12 @@ pub(crate) struct CodeItem {
     module_discovery_incomplete: bool,
     #[serde(skip)]
     in_test_cfg: bool,
-    /// The item or a Rust owner header used for its qualified identity has errors.
+    /// The item or an owner header used for its qualified identity has errors.
     pub syntax_error: bool,
-    /// Diagnostic-only spelling for trait methods; never an executable alias.
+    /// Preserve the written generic target as well as the short inherent owner.
+    #[serde(skip)]
+    pub generic_alias: Option<String>,
+    /// Short spelling without the trait qualification.
     #[serde(skip)]
     pub trait_method_alias: Option<String>,
     #[serde(skip)]
@@ -64,17 +68,31 @@ fn has_extension(path: &str, extension: &str) -> bool {
         .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
 }
 
-fn is_javascript(path: &str) -> bool {
-    // Keep search_files' enclosing admission in sync with
-    // code-mode-runtime/src/runtime/globals/orchestration/search/search_hydration.js.
-    ["js", "mjs", "cjs", "jsx"].iter().any(|extension| has_extension(path, extension))
+// Keep these extensions in sync with Code Mode's search_hydration.js.
+pub(super) fn is_powershell(path: &str) -> bool {
+    has_extension(path, "ps1") || has_extension(path, "psm1")
 }
 
-fn source_language(path: &str) -> Option<(&'static str, tree_sitter::Language)> {
+fn is_typescript(path: &str) -> bool {
+    ["ts", "mts", "cts", "tsx"].iter().any(|extension| has_extension(path, extension))
+}
+
+fn is_javascript(path: &str) -> bool {
+    is_typescript(path)
+        || ["js", "mjs", "cjs", "jsx"].iter().any(|extension| has_extension(path, extension))
+}
+
+pub(super) fn source_language(path: &str) -> Option<(&'static str, tree_sitter::Language)> {
     if has_extension(path, "rs") {
         Some(("Rust", tree_sitter_rust::LANGUAGE.into()))
+    } else if is_powershell(path) {
+        Some(("PowerShell", tree_sitter_powershell::LANGUAGE.into()))
     } else if has_extension(path, "py") {
         Some(("Python", tree_sitter_python::LANGUAGE.into()))
+    } else if has_extension(path, "tsx") {
+        Some(("TSX", tree_sitter_typescript::LANGUAGE_TSX.into()))
+    } else if is_typescript(path) {
+        Some(("TypeScript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()))
     } else if is_javascript(path) {
         Some((JAVASCRIPT, tree_sitter_javascript::LANGUAGE.into()))
     } else {
@@ -82,18 +100,7 @@ fn source_language(path: &str) -> Option<(&'static str, tree_sitter::Language)> 
     }
 }
 
-/// A JavaScript binding is an item only when an identifier names a function
-/// or class value; destructuring patterns and other values are not indexed.
-fn javascript_binding_kind(node: tree_sitter::Node<'_>) -> Option<&'static str> {
-    if node.child_by_field_name("name")?.kind() != "identifier" {
-        return None;
-    }
-    match node.child_by_field_name("value")?.kind() {
-        "arrow_function" | "function_expression" | "generator_function" => Some("function"),
-        "class" => Some("class"),
-        _ => None,
-    }
-}
+mod frontend_bindings;
 
 /// The exact JavaScript statement owning an item: the declaration of its only
 /// binding (keyword and terminator included), then a wrapping export.
@@ -103,10 +110,17 @@ fn javascript_statement(node: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
     if node.kind() == "variable_declarator"
         && let Some(declaration) = node.parent().filter(|parent| {
             matches!(parent.kind(), "lexical_declaration" | "variable_declaration")
-                && parent.named_child_count() == 1
+                && {
+                    let mut cursor = parent.walk();
+                    parent.named_children(&mut cursor)
+                        .filter(|child| child.kind() == "variable_declarator").take(2).count() == 1
+                }
         })
     {
         statement = declaration;
+    }
+    if let Some(ambient) = statement.parent().filter(|parent| parent.kind() == "ambient_declaration") {
+        statement = ambient;
     }
     if let Some(export) = statement
         .parent()
@@ -118,14 +132,29 @@ fn javascript_statement(node: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
 }
 
 fn parse_source(path: &str, source: &str, deadline: Instant) -> Option<tree_sitter::Tree> {
+    parse_observed(path, source, deadline, None)
+}
+
+fn parse_observed(
+    path: &str, source: &str, deadline: Instant,
+    mut observation: Option<&mut super::structural_metrics::Observation>,
+) -> Option<tree_sitter::Tree> {
     if Instant::now() >= deadline {
         return None;
     }
+    let initialized = Instant::now();
     let (_, language) = source_language(path)?;
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
+    if let Some(metrics) = observation.as_deref_mut() {
+        *metrics.init_ns.get_or_insert(0) += initialized.elapsed().as_nanos() as u64;
+        metrics.cancelled.get_or_insert(false);
+    }
     let mut cancelled = |_: &tree_sitter::ParseState| {
         if Instant::now() >= deadline {
+            if let Some(metrics) = observation.as_deref_mut() {
+                metrics.cancelled = Some(true);
+            }
             std::ops::ControlFlow::Break(())
         } else {
             std::ops::ControlFlow::Continue(())
@@ -152,8 +181,8 @@ fn advance_point(mut point: tree_sitter::Point, bytes: &[u8]) -> tree_sitter::Po
 
 /// The one edit that turns `old` into `new`: everything between their common
 /// byte prefix and suffix. Both ends sit on character boundaries, as an
-/// editor's edits do. The lexer records one byte of lookahead past a token, so
-/// an edit starting deeper inside the next character would escape that token.
+/// editor's edits do. Keep the edit aligned to whole characters even when
+/// the lexer's lookahead covers the entire next code point.
 fn spanning_edit(old: &str, new: &str) -> tree_sitter::InputEdit {
     let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
     let shared = old_bytes.iter().zip(new_bytes).take_while(|(a, b)| a == b).count();
@@ -188,6 +217,13 @@ fn reparse_source(
     source: &str,
     deadline: Instant,
 ) -> Option<tree_sitter::Tree> {
+    reparse_observed(path, old_source, old_tree, source, deadline, None)
+}
+
+fn reparse_observed(
+    path: &str, old_source: &str, old_tree: &tree_sitter::Tree, source: &str, deadline: Instant,
+    mut observation: Option<&mut super::structural_metrics::Observation>,
+) -> Option<tree_sitter::Tree> {
     if old_tree.root_node().has_error() || Instant::now() >= deadline {
         return None;
     }
@@ -203,9 +239,14 @@ fn reparse_source(
     if replaced.max(inserted) > source.len() / 2 {
         return None;
     }
+    let initialized = Instant::now();
     let (_, language) = source_language(path)?;
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
+    if let Some(metrics) = observation.as_deref_mut() {
+        *metrics.init_ns.get_or_insert(0) += initialized.elapsed().as_nanos() as u64;
+        metrics.cancelled.get_or_insert(false);
+    }
     // The copy shares nodes with the caller's tree; the edit rewrites only its
     // own copies of the nodes it touches.
     let mut edited = old_tree.clone();
@@ -214,6 +255,9 @@ fn reparse_source(
         // Once every candidate parse is recovering, the result holds an error
         // and would be discarded below.
         if state.has_error() || Instant::now() >= deadline {
+            if let Some(metrics) = observation.as_deref_mut() {
+                metrics.cancelled = Some(true);
+            }
             std::ops::ControlFlow::Break(())
         } else {
             std::ops::ControlFlow::Continue(())
@@ -248,6 +292,8 @@ pub(super) fn parse_with_completeness(
     sha256: &str,
     deadline: Instant,
 ) -> Option<(Vec<CodeItem>, bool)> {
+    // Non-selector callers require a complete function or module inventory.
+    if is_powershell(path) { return None; }
     let tree = parse_source(path, source, deadline)?;
     let mut items = Vec::new();
     let complete = index_tree(path, source, sha256, deadline, &tree, |item, _, _| {
@@ -267,27 +313,32 @@ pub(super) fn parse_with_basis(
     sha256: &str,
     deadline: Instant,
     basis: Option<(&str, &tree_sitter::Tree)>,
+    metrics: &mut super::structural_metrics::Observation,
 ) -> Option<(Vec<CodeItem>, bool, tree_sitter::Tree)> {
-    let tree = basis
+    let started = Instant::now();
+    let incremental = basis
         .and_then(|(old_source, old_tree)| {
-            reparse_source(path, old_source, old_tree, source, deadline)
-        })
-        .or_else(|| parse_source(path, source, deadline))?;
+            reparse_observed(path, old_source, old_tree, source, deadline, Some(metrics))
+        });
+    let reused = incremental.is_some();
+    metrics.reused = Some(reused);
+    let tree = incremental.or_else(|| parse_observed(path, source, deadline, Some(metrics)));
+    // Includes edit preparation and any discarded incremental attempt, not parser initialization.
+    metrics.parse_ns = Some((started.elapsed().as_nanos() as u64).saturating_sub(metrics.init_ns.unwrap_or(0)));
+    if tree.is_some() {
+        metrics.mode = Some(if reused { "incremental" } else { "full" }.into());
+    }
+    let tree = tree?;
     let mut items = Vec::new();
-    let complete = index_tree(path, source, sha256, deadline, &tree, |item, _, _| {
+    let started = Instant::now();
+    let complete = walk_items(path, source, sha256, deadline, &tree, Some(metrics), |item, _, _| {
         items.push(item);
-    })?;
-    Some((items, complete, tree))
-}
-
-// An expression already represented by its named binding must not compete
-// with that same binding for enclosing lookups.
-fn is_unindexed_javascript_function(node: tree_sitter::Node<'_>) -> bool {
-    !node.parent().is_some_and(|parent| {
-        parent.kind() == "variable_declarator"
-            && parent.child_by_field_name("value") == Some(node)
-            && javascript_binding_kind(parent) == Some("function")
-    })
+    });
+    metrics.index_ns = Some(started.elapsed().as_nanos() as u64);
+    if complete.is_none() {
+        metrics.cache_rejection = Some("index_unavailable".into());
+    }
+    Some((items, complete?, tree))
 }
 
 fn index_tree<'tree>(
@@ -296,16 +347,47 @@ fn index_tree<'tree>(
     sha256: &str,
     deadline: Instant,
     tree: &'tree tree_sitter::Tree,
+    emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
+) -> Option<bool> {
+    walk_items(path, source, sha256, deadline, tree, None, emit_item)
+}
+
+fn walk_items<'tree>(
+    path: &str,
+    source: &str,
+    sha256: &str,
+    deadline: Instant,
+    tree: &'tree tree_sitter::Tree,
+    metrics: Option<&mut super::structural_metrics::Observation>,
     mut emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
 ) -> Option<bool> {
+    let selecting = metrics.is_some();
     let rust = has_extension(path, "rs");
+    let typescript = is_typescript(path);
     let javascript = is_javascript(path);
+    let shell = is_powershell(path);
+    // Borrow names along the current traversal path. PowerShell blocks need
+    // no parent rewalk or inference about runtime command visibility.
+    let mut shell_owners: Vec<(u32, powershell::Declaration<'_>)> = Vec::new();
     let complete = !tree.root_node().has_error();
     // Charge owned identities before materialization, including repeated
     // ancestor prefixes. Cache admission happens later and cannot bound this.
     let mut remaining_outline_bytes = 8 * 1024 * 1024_usize;
+    let (mut limit, mut traversal) = if let Some(metrics) = metrics {
+        (Some(&mut metrics.limit), Some((
+            metrics.nodes.insert(0), metrics.depth.insert(0),
+            metrics.errors.insert(0), metrics.missing.insert(0),
+        )))
+    } else {
+        (None, None)
+    };
     let mut charge = |bytes| {
-        remaining_outline_bytes = remaining_outline_bytes.checked_sub(bytes)?;
+        remaining_outline_bytes = remaining_outline_bytes.checked_sub(bytes).or_else(|| {
+            if let Some(slot) = limit.as_deref_mut() {
+                *slot = Some("outline_bytes".into());
+            }
+            None
+        })?;
         Some(())
     };
     let mut test_contexts = HashMap::new();
@@ -319,6 +401,12 @@ fn index_tree<'tree>(
             return None;
         }
         let node = cursor.node();
+        if let Some((nodes, depth, errors, missing)) = traversal.as_mut() {
+            **nodes += 1;
+            **depth = (**depth).max(cursor.depth() as u64);
+            **errors += u64::from(node.is_error());
+            **missing += u64::from(node.is_missing());
+        }
         let prefix = if rust && node.is_named() {
             let pending = prefixes.last_mut()?;
             if pending.observe(node, source, deadline)? {
@@ -329,10 +417,25 @@ fn index_tree<'tree>(
         } else {
             RustPrefix::default()
         };
+        let declaration = if shell {
+            powershell::declaration(node, source, deadline)
+        } else {
+            None
+        };
         let kind = match node.kind() {
+            _ if shell => declaration.map(|item| item.kind),
             "function_item" | "function_signature_item" => Some("fn"),
             "struct_item" => Some("struct"),
             "enum_item" => Some("enum"),
+            "enum_variant" if selecting && rust => Some("variant"),
+            "import_statement" | "import_from_statement" | "future_import_statement"
+                if selecting => Some("import"),
+            "assignment" if selecting && !rust && !javascript
+                && node.child_by_field_name("left").is_some_and(|left| left.kind() == "identifier")
+                && node.parent().is_some_and(|stmt| stmt.kind() == "expression_statement"
+                    && stmt.parent().is_some_and(|scope| scope.kind() == "module"
+                        || scope.kind() == "block" && scope.parent().is_some_and(|owner|
+                            owner.kind() == "class_definition"))) => Some("binding"),
             "trait_item" => Some("trait"),
             "impl_item" => Some("impl"),
             "mod_item" => Some("mod"),
@@ -347,18 +450,32 @@ fn index_tree<'tree>(
             "function_definition" => Some("def"),
             "class_definition" => Some("class"),
             "function_declaration" | "generator_function_declaration" if javascript => Some("function"),
+            "property_signature" if typescript => Some("field"),
+            "public_field_definition" if typescript =>
+                frontend_bindings::kind(node).or(Some("field")),
+            "interface_declaration" if typescript => Some("interface"),
+            "type_alias_declaration" if typescript => Some("type"),
+            "enum_declaration" if typescript => Some("enum"),
+            "internal_module" | "module" if typescript && node.is_named() => Some("namespace"),
+            "abstract_class_declaration" if typescript => Some("class"),
+            "function_signature" if typescript => Some("function"),
+            "method_signature" | "abstract_method_signature" if typescript => Some("method"),
             "class_declaration" if javascript => Some("class"),
             "method_definition" if javascript => Some("method"),
-            "variable_declarator" if javascript => javascript_binding_kind(node),
+            "variable_declarator" | "pair" | "field_definition" | "assignment_expression"
+                if javascript => frontend_bindings::kind(node),
             "arrow_function" | "function_expression" | "generator_function"
-                if javascript && is_unindexed_javascript_function(node) => Some("function_expression"),
+                if javascript && frontend_bindings::unbound(node) => Some("function_expression"),
             _ => None,
         };
         if let Some(kind) = kind {
             // A JavaScript binding's body belongs to its function or class value.
-            let body = if javascript && node.kind() == "variable_declarator" {
-                node.child_by_field_name("value")
-                    .and_then(|value| value.child_by_field_name("body"))
+            let body = if javascript && matches!(node.kind(), "variable_declarator" | "pair"
+                | "field_definition" | "public_field_definition" | "assignment_expression")
+            {
+                frontend_bindings::value(node).and_then(|value| {
+                    if value.kind() == "object" { Some(value) } else { value.child_by_field_name("body") }
+                })
             } else {
                 node.child_by_field_name("body")
             };
@@ -369,21 +486,44 @@ fn index_tree<'tree>(
             } else {
                 node
             };
-            let signature_end = body.map_or(node.end_byte(), |body| body.start_byte());
-            let signature = source[extent.start_byte()..signature_end].trim();
-            let name = node
-                .child_by_field_name("name")
-                .or_else(|| node.child_by_field_name("type"))
-                .map_or(kind, |name| &source[name.byte_range()]);
+            let signature_end = declaration.map_or_else(
+                || body.map_or(node.end_byte(), |body| body.start_byte()),
+                |item| item.header_end,
+            );
+            let mut start = declaration.map_or(extent.start_byte(), |item| item.start);
+            let signature = source[start..signature_end].trim();
+            let name = if let Some(item) = declaration {
+                item.name
+            } else {
+                node.child_by_field_name("name")
+                    .or_else(|| javascript.then(|| frontend_bindings::key(node)).flatten())
+                    .or_else(|| (kind == "binding").then(|| node.child_by_field_name("left")).flatten())
+                    .or_else(|| node.child_by_field_name("type"))
+                    .map_or(kind, |name| &source[name.byte_range()])
+            };
             charge(512 + name.len().saturating_mul(2))?;
             let name = name.to_owned();
-            let mut start = extent.start_byte();
             let mut qualifiers = Vec::new();
             let mut trait_alias = None;
+            let mut generic_owner = None;
             let mut in_test_context = prefix.test_cfg;
             let mut in_test_cfg = prefix.test_cfg;
-            let mut syntax_error = extent.has_error();
-            let mut ancestor = node.parent();
+            let mut syntax_error = extent.has_error() || declaration.is_some_and(|item| item.header_error);
+            let mut ancestor = if let Some(item) = declaration {
+                let depth = cursor.depth();
+                while shell_owners.last().is_some_and(|(owner_depth, _)| *owner_depth >= depth) {
+                    shell_owners.pop();
+                }
+                for (_, owner) in shell_owners.iter().rev() {
+                    charge(owner.name.len().saturating_add(1))?;
+                    qualifiers.push(owner.name.to_owned());
+                    syntax_error |= owner.header_error;
+                }
+                shell_owners.push((depth, item));
+                None
+            } else {
+                node.parent()
+            };
             while let Some(parent) = ancestor {
                 if Instant::now() >= deadline {
                     return None;
@@ -400,7 +540,17 @@ fn index_tree<'tree>(
                         | "function_item"
                         | "class_definition"
                         | "function_definition"
-                ) || javascript
+                ) || (kind == "variant" && parent.kind() == "enum_item")
+                || typescript
+                    && matches!(
+                        parent.kind(),
+                        "abstract_class_declaration"
+                            | "interface_declaration"
+                            | "type_alias_declaration"
+                            | "internal_module"
+                            | "module"
+                    )
+                    || javascript
                     && matches!(
                         parent.kind(),
                         "class_declaration"
@@ -408,9 +558,13 @@ fn index_tree<'tree>(
                             | "generator_function_declaration"
                             | "method_definition"
                             | "variable_declarator"
+                            | "pair"
+                            | "assignment_expression"
+                            | "field_definition"
+                            | "public_field_definition"
                     )
                 {
-                    if rust && parent.has_error() {
+                    if parent.has_error() {
                         // Qualifiers also depend on recovered owner syntax. Inspect
                         // only the header: another method's broken body must not
                         // taint this item's otherwise sound identity.
@@ -427,6 +581,7 @@ fn index_tree<'tree>(
                         parent.child_by_field_name("type")
                     } else {
                         parent.child_by_field_name("name")
+                            .or_else(|| javascript.then(|| frontend_bindings::key(parent)).flatten())
                     };
                     // A JavaScript destructuring pattern names no single owner.
                     let owner = owner.filter(|owner| {
@@ -444,7 +599,7 @@ fn index_tree<'tree>(
                                 &source[owner.byte_range()],
                                 &source[trait_name.byte_range()]
                             ));
-                            if kind == "fn" && trait_alias.is_none() {
+                            if matches!(kind, "fn" | "type" | "const") && trait_alias.is_none() {
                                 // Both the type and trait can contain generics;
                                 // recover the type from grammar nodes, not text.
                                 while owner.kind() == "generic_type" {
@@ -461,6 +616,11 @@ fn index_tree<'tree>(
                             }
                             ancestor = parent.parent();
                             continue;
+                        }
+                        if selecting && parent.kind() == "impl_item" && owner.kind() == "generic_type"
+                            && generic_owner.is_none()
+                        {
+                            generic_owner = Some((qualifiers.len(), owner.byte_range()));
                         }
                         // `impl<T> Type<T>` is addressed as Type::method.
                         while owner.kind() == "generic_type" {
@@ -499,18 +659,26 @@ fn index_tree<'tree>(
             } else {
                 name.clone()
             });
-            let qualified_name = if enclosure_only {
+            let mut generic_alias = None;
+            if let Some((index, range)) = generic_owner {
+                charge(qualifier_bytes.saturating_add(range.len()).saturating_add(name.len()))?;
+                let position = qualifiers.len() - index - 2;
+                let mut parts = qualifiers.iter().map(String::as_str).collect::<Vec<_>>();
+                parts[position] = &source[range];
+                generic_alias = Some(parts.join("::"));
+            }
+            let qualified_name = if enclosure_only || kind == "import" {
                 String::new()
             } else {
                 qualifiers.join(if rust { "::" } else { "." })
             };
-            let mut start_line = extent.start_position().row + 1;
+            let mut start_line = declaration.map_or(extent.start_position().row + 1, |item| item.start_line);
             let is_test = if rust {
                 kind == "mod" && name == "tests"
                     || prefix.test_attribute
                     || kind == "fn" && prefix.parameterized_test
-            } else if javascript {
-                // JavaScript tests are calls, not declarations named by convention.
+            } else if javascript || shell {
+                // Neither language uses Python's test naming convention.
                 false
             } else {
                 kind == "def" && name.starts_with("test_")
@@ -521,10 +689,11 @@ fn index_tree<'tree>(
                     start = byte;
                     start_line = line;
                 }
-            } else if let Some(parent) = node
+            } else if !shell && let Some(parent) = node
                 .parent()
                 .filter(|parent| parent.kind() == "decorated_definition")
             {
+                syntax_error |= parent.has_error();
                 start = parent.start_byte();
                 start_line = parent.start_position().row + 1;
             }
@@ -556,6 +725,7 @@ fn index_tree<'tree>(
                         if let Some(value) = explicit {
                             module_candidate_group_size = 1;
                             for base in bases {
+                                charge(base.as_os_str().len().saturating_add(value.len()).saturating_add(2))?;
                                 let candidate = base.join(value).to_string_lossy().into_owned();
                                 if !linked_path_candidates.contains(&candidate) {
                                     linked_path_candidates.push(candidate);
@@ -568,6 +738,7 @@ fn index_tree<'tree>(
                             module_candidate_group_size = 2;
                             let name = name.trim_start_matches("r#");
                             for base in bases {
+                                charge((base.as_os_str().len() + name.len() + 10).saturating_mul(2))?;
                                 linked_path_candidates.push(
                                     base.join(format!("{name}.rs"))
                                         .to_string_lossy()
@@ -598,11 +769,10 @@ fn index_tree<'tree>(
                 signature_truncated: signature_limit < signature.len(),
                 start_line,
                 end_line: extent.end_position().row + 1,
-                definition_line: node
-                    .child_by_field_name("name")
-                    .map_or(node.start_position().row + 1, |name| {
-                        name.start_position().row + 1
-                    }),
+                definition_line: declaration.map_or_else(
+                    || node.child_by_field_name("name").unwrap_or(node).start_position().row + 1,
+                    |item| item.line,
+                ),
                 is_test,
                 in_test_context,
                 linked_path,
@@ -611,10 +781,11 @@ fn index_tree<'tree>(
                 module_discovery_incomplete,
                 in_test_cfg,
                 syntax_error,
+                generic_alias,
                 trait_method_alias,
                 start,
                 header_end: signature_end,
-                end: extent.end_byte(),
+                end: declaration.map_or(extent.end_byte(), |item| item.end),
             }, node, body);
         }
         if cursor.goto_first_child() {

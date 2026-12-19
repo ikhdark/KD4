@@ -168,7 +168,6 @@ pub trait TryParse: Sized {
 }
 
 /// The handshake state.
-#[derive(Debug)]
 enum HandshakeState {
     /// Reading data from the peer.
     Reading(ReadBuffer, Option<HttpHead>),
@@ -176,6 +175,17 @@ enum HandshakeState {
     Writing(Cursor<Vec<u8>>),
     /// Flushing data to ensure that all intermediately buffered contents reach their destination.
     Flushing,
+}
+
+impl std::fmt::Debug for HandshakeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Neither buffered HTTP headers nor the request cursor are safe to log.
+        match self {
+            Self::Reading(buf, _) => f.debug_tuple("Reading").field(&buf.remaining()).finish(),
+            Self::Writing(buf) => f.debug_tuple("Writing").field(&buf.remaining()).finish(),
+            Self::Flushing => f.write_str("Flushing"),
+        }
+    }
 }
 
 const MAX_HEADER_BYTES: usize = 65536;

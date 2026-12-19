@@ -55,7 +55,7 @@ fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, 
     let invalid_file_target = matches!(request.method.as_str(), "fs/readFile" | "fs/readFileRange")
         && request.params.as_ref().and_then(|params| params.get("path"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|path| !std::path::Path::new(path).is_absolute());
+            .is_some_and(|path| !codex_app_server_protocol_types::is_absolute_fs_wire_path(path));
     ClientRequest::decode_jsonrpc(request).map_err(|error| match error {
         codex_app_server_protocol_types::ClientRequestDecodeError::UnknownMethod(method) => {
             unknown_client_request(&method)
@@ -162,7 +162,7 @@ impl MessageProcessor {
                         facts["params_is_object"] = serde_json::json!(params.is_some_and(serde_json::Value::is_object));
                         facts["path_present"] = serde_json::json!(path.is_some());
                         facts["path_is_absolute"] = serde_json::json!(path.and_then(serde_json::Value::as_str)
-                            .map(|path| std::path::Path::new(path).is_absolute()));
+                            .map(codex_app_server_protocol_types::is_absolute_fs_wire_path));
                         facts
                     }),
                     "directory_path_facts":(remote_observation && request_method == "fs/readDirectory").then(|| {

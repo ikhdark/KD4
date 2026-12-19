@@ -151,7 +151,11 @@ pub(crate) fn too_large_result(
                 .to_string(),
         ),
     };
-    result.continuation = result.child_selectors.first().cloned();
+    // An optional directory entry is not a byte continuation, especially
+    // the prefix preceding a bounded tail when no fragment fits.
+    if chunk_bytes != 0 {
+        result.continuation = result.child_selectors.first().cloned();
+    }
     // The first child is the existing continuation and must survive even if
     // its metadata alone is above this fragment ceiling. Size the frame once,
     // then each additional child once; removing a suffix cannot affect either.

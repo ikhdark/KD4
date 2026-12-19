@@ -322,7 +322,13 @@ where
                             // Ensure all window updates have been sent.
                             //
                             // This will also handle flushing `self.codec`
-                            ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
+                            if let Err(err) =
+                                ready!(self.inner.streams.poll_complete(cx, &mut self.codec))
+                            {
+                                let err = Error::from(err);
+                                self.inner.streams.as_dyn().handle_error(err.clone());
+                                return Poll::Ready(Err(err));
+                            }
 
                             if (self.inner.error.is_some()
                                 || self.inner.go_away.should_close_on_idle())
@@ -516,8 +522,7 @@ where
                 tracing::debug!(error = ?kind, "Connection::poll; IO error");
                 let e = Error::Io(kind, inner);
 
-                // Reset all active streams
-                self.streams.handle_error(e.clone());
+                let was_idle = self.streams.handle_error(e.clone());
 
                 // Some client implementations drop the connections without notifying its peer
                 // Attempting to read after the client dropped the connection results in UnexpectedEof
@@ -525,7 +530,7 @@ where
                 // without error
                 //
                 // See https://github.com/hyperium/hyper/issues/3427
-                if self.streams.is_buffer_empty()
+                if was_idle
                     && matches!(kind, io::ErrorKind::UnexpectedEof)
                     && (self.streams.is_server()
                         || self.error.as_ref().map(|f| f.reason() == Reason::NO_ERROR)

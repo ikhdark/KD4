@@ -197,8 +197,6 @@ pub fn uncompress2<'a>(
     input: &[u8],
     config: InflateConfig,
 ) -> (u64, &'a mut [u8], ReturnCode) {
-    let mut dest_len_ptr = output.len() as z_checksum;
-
     // for detection of incomplete stream when *destLen == 0
     let mut buf = [0u8];
 
@@ -211,7 +209,6 @@ pub fn uncompress2<'a>(
         buf.as_mut_ptr()
     } else {
         left = output.len() as u64;
-        dest_len_ptr = 0;
 
         output.as_mut_ptr() as *mut u8
     };
@@ -258,26 +255,28 @@ pub fn uncompress2<'a>(
     };
 
     let consumed = len + u64::from(stream.avail_in);
-    if !output.is_empty() {
-        dest_len_ptr = stream.total_out;
-    } else if stream.total_out != 0 && err == ReturnCode::BufError {
-        left = 1;
-    }
-
-    let avail_out = stream.avail_out;
+    // C's total_out wraps at 4 GiB on Windows. Include both unoffered
+    // and unused space, and never return the private one-byte probe.
+    let remaining = left + u64::from(stream.avail_out);
+    let written = if output.is_empty() {
+        0
+    } else {
+        output.len() - remaining as usize
+    };
 
     end(stream);
 
     let ret = match err {
+        ReturnCode::StreamEnd if output.is_empty() && remaining == 0 => ReturnCode::BufError,
         ReturnCode::StreamEnd => ReturnCode::Ok,
         ReturnCode::NeedDict => ReturnCode::DataError,
-        ReturnCode::BufError if (left + avail_out as u64) != 0 => ReturnCode::DataError,
+        ReturnCode::BufError if remaining != 0 => ReturnCode::DataError,
         _ => err,
     };
 
     // SAFETY: we have now initialized these bytes
     let output_slice = unsafe {
-        core::slice::from_raw_parts_mut(output.as_mut_ptr() as *mut u8, dest_len_ptr as usize)
+        core::slice::from_raw_parts_mut(output.as_mut_ptr() as *mut u8, written)
     };
 
     (consumed, output_slice, ret)
@@ -808,7 +807,7 @@ impl State<'_> {
                             self.back += extra;
                         }
 
-                        if INFLATE_STRICT && self.offset > self.dmax {
+                        if self.offset > self.dmax {
                             restore!();
                             self.mode = Mode::Bad;
                             return ControlFlow::Break(
@@ -973,7 +972,10 @@ impl State<'_> {
                             break 'label self.bad("invalid window size\0");
                         }
 
-                        self.dmax = 1 << len;
+                        // A smaller advertised window is only binding in strict
+                        // mode, but the caller's configured limit always applies.
+                        let limit = if INFLATE_STRICT { len } else { self.wbits };
+                        self.dmax = 1 << limit;
                         self.gzip_flags = 0; // indicate zlib header
                         self.checksum = crate::ADLER32_INITIAL_VALUE as _;
 
@@ -1526,7 +1528,7 @@ impl State<'_> {
                             self.back += extra;
                         }
 
-                        if INFLATE_STRICT && self.offset > self.dmax {
+                        if self.offset > self.dmax {
                             mode = Mode::Bad;
                             break 'label self.bad("invalid distance code too far back\0");
                         }
@@ -2022,7 +2024,7 @@ unsafe fn inflate_fast_help_impl<const FEATURES: usize>(state: &mut State, _star
                         let op = op & MAX_BITS;
                         let dist = here.val + bit_reader.bits(op as usize) as u16;
 
-                        if INFLATE_STRICT && dist as usize > state.dmax {
+                        if dist as usize > state.dmax {
                             bad = Some("invalid distance too far back\0");
                             state.mode = Mode::Bad;
                             break 'outer;
@@ -2350,7 +2352,13 @@ pub fn reset_keep(stream: &mut InflateStream) -> ReturnCode {
     state.flags.update(Flags::HAVE_DICT, false);
     state.flags.update(Flags::SANE, true);
     state.gzip_flags = -1;
-    state.dmax = 32768;
+    // The backing window is always 32 KiB. Raw streams (including
+    // permessage-deflate) have no header to supply a smaller limit.
+    state.dmax = if state.wbits == 0 {
+        1 << MAX_WBITS
+    } else {
+        1 << state.wbits
+    };
     state.head = None;
     state.bit_reader = BitReader::new(&[]);
 
@@ -2397,7 +2405,7 @@ pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> Return
     let in_read = state.bit_reader.as_ptr() as usize - stream.next_in as usize;
     let out_written = state.out_available - (state.writer.capacity() - state.writer.len());
 
-    stream.total_in += in_read as z_size;
+    stream.total_in = stream.total_in.wrapping_add(in_read as z_size);
     state.total = state.total.wrapping_add(out_written);
     stream.total_out = state.total as _;
 
@@ -2492,7 +2500,7 @@ pub fn sync(stream: &mut InflateStream) -> ReturnCode {
     // SAFETY: syncsearch() returns an index that is in-bounds of the slice.
     stream.next_in = unsafe { stream.next_in.add(len) };
     stream.avail_in -= len as u32;
-    stream.total_in += len as z_size;
+    stream.total_in = stream.total_in.wrapping_add(len as z_size);
 
     /* return no joy or set up to restart inflate() on a new block */
     if state.have != 4 {

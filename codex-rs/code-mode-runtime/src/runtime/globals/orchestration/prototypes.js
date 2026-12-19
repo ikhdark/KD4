@@ -72,7 +72,8 @@ try{
 $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
 [IO.Directory]::Move($stage,"$lane/$id")
 [pscustomobject]@{sealed=$true;path="$lane/$id";receipt=$receipt}|ConvertTo-Json -Compress`],env:{KD4_BUILD_LANE:lane,KD4_PRE:pre}});
-      if (!result.streams_complete) throw Object.assign(Error("manifest output incomplete"),{evidence:result});
+      if (result.ok !== true || result.streams_complete !== true)
+        throw Object.assign(Error("manifest command failed or output incomplete"),{evidence:result});
       return JSON.parse(result.stdout);
     };
     const before=await manifest();
@@ -80,6 +81,8 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
     const build=await run_command({workdir,program:"cargo",
       args:["build","--locked","-p","codex-cli","--bin","codex","-p","codex-code-mode-host","--bin","codex-code-mode-host"],
       env:{CARGO_TARGET_DIR:before.lane+"/target"}});
+    if (build.ok !== true)
+      throw Object.assign(Error("sealed build requires a successful fresh compilation"),{evidence:{before,build}});
     return {before,build:build.terminal,...await manifest(before.lane,before.pre)};
   });
   expose("revert_owned_changes", async ({turns,paths,dry_run=true}={})=>{
@@ -128,7 +131,7 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
       malformed:result.malformed, tail_bytes:result.pins[trace].tail_bytes,
       omitted:result.rows_omitted, missing_consumers:[...pending.keys()]};
     const incomplete = invalid || gaps.changed || gaps.malformed || gaps.tail_bytes || gaps.omitted || pending.size;
-    const status = !seen.size ? "not_exercised" :
+    const status = !seen.size ? (incomplete ? "indeterminate" : "not_exercised") :
       !invalid && !gaps.changed && outcomes.some(r => !r.matched) ? "regressed" :
       incomplete ? "exercised_but_unverified" : "verified";
     return {feature,source:before,trace:result.pins,expected,status,gaps,outcomes};
@@ -175,7 +178,9 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
     if (state.identity!==identity || active.has(k)) throw Error("different or busy run; use a fresh run ID");
     active.add(k);
     try {
-      const fresh=new Set();
+      // Receipt order must survive a failed sibling or a skipped dependent.
+      // A cell-local "fresh" set cannot detect a refresh from a previous run.
+      state.revision ??= 0;
       return await run_graph(definition.nodes.map(({id,op,args,deps=[],output})=>({
         id,deps,requires:op==="project"?[]:[op==="read"?"read_file":"inspect_files"],
         async run(values) {
@@ -191,18 +196,23 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
           };
           const request=bind(args);
           const prior=state.receipts[id];
-          if (prior?.status==="fulfilled" && deps.every(d=>!fresh.has(d))) {
+          if (prior?.status==="fulfilled" && deps.every(d=>
+              Number.isSafeInteger(prior.revision) && prior.revision > (state.receipts[d].revision ?? 0))) {
             const old=prior.value;
             if (op==="project" || (op==="read" && old.source_sha256 && !request.revision &&
                 old.source_sha256===(await digest(request.path)).sha256) ||
-                (op==="query" && !request.after && await Promise.all(request.paths.map(async path=>{
+                (op==="query" && !request.after && await Promise.allSettled(request.paths.map(async path=>{
                   const pin=old.pins[path];
                   return !path.startsWith("artifact:") && !pin.tail_bytes && pin.prefix_sha256===(await digest(path)).sha256;
-                })).then(matches=>matches.every(Boolean)))) return old;
+                })).then(checks=>{
+                  const failed=checks.find(check=>check.status==="rejected");
+                  if (failed) throw failed.reason;
+                  return checks.every(check=>check.value===true);
+                }))) return old;
           }
-          fresh.add(id);
+          const revision=++state.revision;
           const record=(status,extra={})=>{
-            Object.defineProperty(state.receipts,id,{enumerable:true,configurable:true,value:{status,op,deps,...extra}});
+            Object.defineProperty(state.receipts,id,{enumerable:true,configurable:true,value:{status,op,deps,revision,...extra}});
             store(k,state);
           };
           record("started");

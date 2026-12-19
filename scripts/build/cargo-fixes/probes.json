@@ -1,0 +1,184 @@
+[
+  {
+    "path": "src/util/rustc.rs",
+    "sha256": "1da8abc4b212ee7dbe944c427cbd3f06a2a20d71391ff604eef9428800112e4b",
+    "edits": [
+      {
+        "old": "        let mut cache = Cache::load(\n            wrapper.as_deref(),\n            workspace_wrapper.as_deref(),\n            &path,\n            rustup_rustc,\n            cache_location,\n            gctx,\n        );\n\n        let mut cmd = ProcessBuilder::new(&path)\n            .wrapped(workspace_wrapper.as_ref())\n            .wrapped(wrapper.as_deref());\n        apply_env_config(gctx, &mut cmd)?;",
+        "new": "        let mut cmd = ProcessBuilder::new(&path)\n            .wrapped(workspace_wrapper.as_ref())\n            .wrapped(wrapper.as_deref());\n        apply_env_config(gctx, &mut cmd)?;\n\n        // Keep compiler and wrapper identity for freshness even when disk\n        // probe caching is disabled. Do not mix tool paths into -Cmetadata.\n        let mut hasher = StableHasher::new();\n        let resolved = hash_exe(&mut hasher, &path);\n        let wrapper_id = wrapper_identity(wrapper.as_deref());\n        let workspace_wrapper_identity = wrapper_identity(workspace_wrapper.as_deref());\n        let executable = Hasher::finish(&hasher);\n        let compiler = resolved.and_then(|exe| rustc_fingerprint(hasher, &exe, rustup_rustc, gctx));\n        let compiler_identity = crate::util::hash_u64((\n            &path, compiler.as_ref().copied().unwrap_or(executable), wrapper_id,\n        ));\n        let unstable_env = crate::util::hash_u64((\n            cmd.get_env(\"RUSTC_BOOTSTRAP\"),\n            cmd.get_env(\"RUSTC_FORCE_UNSTABLE\"),\n        ));\n\n        // Wrappers may read arbitrary external inputs. Also avoid persisting\n        // results if [env] changes the search path for a bare compiler name.\n        let cache_location = cache_location.filter(|_| {\n            wrapper_id.is_none() && workspace_wrapper_identity.is_none()\n                && (path.is_absolute() || !cmd.has_env(\"PATH\"))\n        });\n        let mut cache = Cache::load(cache_location, compiler);"
+      },
+      {
+        "old": "                .find_map(|l| l.strip_prefix(field))",
+        "new": "                .find_map(|l| l.strip_prefix(field))\n                .filter(|value| !value.trim().is_empty())"
+      },
+      {
+        "old": "\n        let host = extract(\"host: \")?.into();\n        let version = semver::Version::parse(extract(\"release: \")?).with_context(|| {",
+        "new": "\n        // A successful exit alone does not make malformed output reusable.\n        let mut invalidate = |_: &anyhow::Error| cache.invalidate(&cmd, 0);\n        let host = extract(\"host: \").inspect_err(&mut invalidate)?.into();\n        let release = extract(\"release: \").inspect_err(&mut invalidate)?;\n        let version = semver::Version::parse(release).with_context(|| {"
+      },
+      {
+        "old": "            )\n        })?;",
+        "new": "            )\n        })\n        .inspect_err(invalidate)?;"
+      },
+      {
+        "old": "            .cached_output(cmd, extra_fingerprint)\n    }\n}",
+        "new": "            .cached_output(cmd, extra_fingerprint)\n    }\n\n    pub(crate) fn invalidate_output(&self, cmd: &ProcessBuilder, extra_fingerprint: u64) {\n        self.cache.lock().unwrap().invalidate(cmd, extra_fingerprint);\n    }\n}"
+      },
+      {
+        "old": "    fn load(\n        wrapper: Option<&Path>,\n        workspace_wrapper: Option<&Path>,\n        rustc: &Path,\n        rustup_rustc: &Path,\n        cache_location: Option<PathBuf>,\n        gctx: &GlobalContext,\n    ) -> Cache {\n        match (\n            cache_location,\n            rustc_fingerprint(wrapper, workspace_wrapper, rustc, rustup_rustc, gctx),\n        ) {",
+        "new": "    fn load(cache_location: Option<PathBuf>, compiler: CargoResult<u64>) -> Cache {\n        match (cache_location, compiler) {"
+      },
+      {
+        "old": "\n    fn cached_output(",
+        "new": "\n    fn invalidate(&mut self, cmd: &ProcessBuilder, extra_fingerprint: u64) {\n        let key = process_fingerprint(cmd, extra_fingerprint);\n        if self.data.outputs.remove(&key).is_some() {\n            self.dirty = true;\n        }\n    }\n\n    fn cached_output("
+      },
+      {
+        "old": "            let json = serde_json::to_string(&self.data).unwrap();\n            match paths::write(path, json.as_bytes()) {",
+        "new": "            let json = serde_json::to_string(&self.data).unwrap();\n            match paths::write_atomic(path, json.as_bytes()) {"
+      },
+      {
+        "old": "    cmd.get_args().for_each(|arg| arg.hash(&mut hasher));\n    let mut env = cmd.get_envs().iter().collect::<Vec<_>>();",
+        "new": "    cmd.get_program().hash(&mut hasher);\n    cmd.get_args().for_each(|arg| arg.hash(&mut hasher));\n    let mut env = cmd.get_envs().iter().collect::<Vec<_>>();"
+      },
+      {
+        "old": "    }\n    Hasher::finish(&hasher)\n}",
+        "new": "    }\n    Hasher::finish(&hasher)\n}\n\n/// A literal @path is not the complete rustc/rustdoc argument. Hash only\n/// ordinary files, relative to the child cwd. Leave errors to the tool so\n/// wrappers and build scripts can still supply their own arguments.\npub(crate) fn argfile_hashes<'a>(\n    args: impl Iterator<Item = &'a str>,\n    cwd: &Path,\n) -> Vec<Option<u64>> {\n    let mut shell = false;\n    let mut after_z = false;\n    args.filter_map(|arg| {\n        // With -Zshell-argfiles the prefix is a format selector, not\n        // part of the Windows filename. rustc still validates the option.\n        shell |= arg == \"-Zshell-argfiles\" || (after_z && arg == \"shell-argfiles\");\n        after_z = arg == \"-Z\";\n        let path = arg.strip_prefix('@')?;\n        Some(if shell { path.strip_prefix(\"shell:\").unwrap_or(path) } else { path })\n    })\n        .map(|path| {\n            let path = cwd.join(path);\n            if !path.is_file() {\n                return None;\n            }\n            crate::util::hex::hash_u64_file(&std::fs::File::open(path).ok()?).ok()\n        })\n        .collect()\n}"
+      },
+      {
+        "old": "    pub commit_hash: Option<String>,\n    cache: Mutex<Cache>,",
+        "new": "    pub commit_hash: Option<String>,\n    pub(crate) compiler_identity: u64,\n    pub(crate) workspace_wrapper_identity: Option<u64>,\n    pub(crate) unstable_env: u64,\n    cache: Mutex<Cache>,"
+      },
+      {
+        "old": "            commit_hash,\n            cache: Mutex::new(cache),",
+        "new": "            commit_hash,\n            compiler_identity,\n            workspace_wrapper_identity,\n            unstable_env,\n            cache: Mutex::new(cache),"
+      },
+      {
+        "old": "fn rustc_fingerprint(\n    wrapper: Option<&Path>,\n    workspace_wrapper: Option<&Path>,\n    rustc: &Path,\n    rustup_rustc: &Path,\n    gctx: &GlobalContext,\n) -> CargoResult<u64> {\n    let mut hasher = StableHasher::new();\n\n    let hash_exe = |hasher: &mut _, path| -> CargoResult<()> {\n        let path = paths::resolve_executable(path)?;\n        path.hash(hasher);\n\n        let meta = paths::metadata(&path)?;\n        meta.len().hash(hasher);\n\n        // Often created and modified are the same, but not all filesystems support the former,\n        // and distro reproducible builds may clamp the latter, so we try to use both.\n        FileTime::from_creation_time(&meta).hash(hasher);\n        FileTime::from_last_modification_time(&meta).hash(hasher);\n        Ok(())\n    };\n\n    hash_exe(&mut hasher, rustc)?;\n    if let Some(wrapper) = wrapper {\n        hash_exe(&mut hasher, wrapper)?;\n    }\n    if let Some(workspace_wrapper) = workspace_wrapper {\n        hash_exe(&mut hasher, workspace_wrapper)?;\n    }",
+        "new": "fn hash_exe(hasher: &mut StableHasher, path: &Path) -> CargoResult<PathBuf> {\n    let path = paths::resolve_executable(path)?;\n    path.hash(hasher);\n\n    let meta = paths::metadata(&path)?;\n    meta.len().hash(hasher);\n\n    // Often created and modified are the same, but not all filesystems support the former,\n    // and distro reproducible builds may clamp the latter, so we try to use both.\n    FileTime::from_creation_time(&meta).hash(hasher);\n    FileTime::from_last_modification_time(&meta).hash(hasher);\n    Ok(path)\n}\n\n// An empty environment override disables the configured wrapper but\n// remains meaningful when propagated to child Cargo processes.\nfn wrapper_identity(wrapper: Option<&Path>) -> Option<u64> {\n    wrapper.filter(|p| !p.as_os_str().is_empty()).map(|path| {\n        let mut hasher = StableHasher::new();\n        // A failed lookup must not replace the actual tool's launch error.\n        let resolved = hash_exe(&mut hasher, path)\n            .inspect_err(|e| warn!(\"failed to calculate rustc wrapper fingerprint: {e}\"))\n            .is_ok();\n        crate::util::hash_u64((path, resolved, Hasher::finish(&hasher)))\n    })\n}\n\nfn rustc_fingerprint(\n    mut hasher: StableHasher,\n    rustc: &Path,\n    rustup_rustc: &Path,\n    gctx: &GlobalContext,\n) -> CargoResult<u64> {"
+      },
+      {
+        "old": "        (true, _, _) => anyhow::bail!(\"probably rustup rustc, but without rustup's env vars\"),",
+        "new": "        _ if maybe_rustup || same_file::is_same_file(rustup_rustc, rustc).unwrap_or(false) => {\n            anyhow::bail!(\"probably rustup rustc, but without rustup's env vars\")\n        }"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_context/target_info.rs",
+    "sha256": "99206ddceaf357005c302704406716c13750a34b00a5a9b91ee2b1414bea3762",
+    "edits": [
+      {
+        "old": "    crate_type_process: ProcessBuilder,",
+        "new": "    crate_type_process: ProcessBuilder,\n    /// Response file inputs to the cfg query, which may use a different cwd.\n    pub(crate) probe_argfiles: Option<u64>,\n    named_spec: Option<u64>,"
+      },
+      {
+        "old": "        let mut rustflags =\n            extra_args(gctx, requested_kinds, &rustc.host, None, kind, Flags::Rust)?;\n        let mut turn = 0;\n        loop {\n            let extra_fingerprint = kind.fingerprint_hash();\n",
+        "new": "        // A bare tuple can name a mutable JSON specification. Ask the\n        // selected rustc for its builtins (which win even if a file exists).\n        // Failure of this auxiliary query must not reject a valid target.\n        let named_target = if let CompileKind::Target(CompileTarget::Tuple(name)) = kind\n            && name != rustc.host\n        {\n            let mut list = rustc.workspace_process();\n            apply_env_config(gctx, &mut list)?;\n            list.arg(\"--print\").arg(\"target-list\").env_remove(\"RUSTC_LOG\");\n            !rustc.cached_output(&list, 0).is_ok_and(|(targets, _)| {\n                if targets.trim().is_empty() {\n                    rustc.invalidate_output(&list, 0);\n                }\n                targets.lines().any(|target| target == name.as_str())\n            })\n        } else {\n            false\n        };\n        let mut rustflags =\n            extra_args(gctx, requested_kinds, &rustc.host, None, kind, Flags::Rust)?;\n        let mut turn = 0;\n        loop {\n            let argfiles = crate::util::rustc::argfile_hashes(\n                rustflags.iter().map(String::as_str),\n                gctx.cwd(),\n            );\n            let probe_argfiles = (!argfiles.is_empty()).then(|| crate::util::hash_u64(&argfiles));\n            let extra_fingerprint = match probe_argfiles {\n                None => kind.fingerprint_hash(),\n                Some(hash) => crate::util::hash_u64((kind.fingerprint_hash(), hash)),\n            };\n"
+      },
+      {
+        "old": "            let (output, error) = rustc\n                .cached_output(&process, extra_fingerprint)\n                .with_context(\n                    || \"failed to run `rustc` to learn about target-specific information\",\n                )?;",
+        "new": "            // A named target's search includes the sysroot reported by\n            // this very query. Avoid reusing a probe before resolving it.\n            let cacheable = !named_target && !argfiles.contains(&None);\n            let (output, error) = if cacheable {\n                rustc.cached_output(&process, extra_fingerprint)\n            } else {\n                process.exec_with_output().and_then(|out| {\n                    let stdout = String::from_utf8(out.stdout)\n                        .with_context(|| format!(\"invalid UTF-8 in stdout from {process}\"))?;\n                    let stderr = String::from_utf8(out.stderr)\n                        .with_context(|| format!(\"invalid UTF-8 in stderr from {process}\"))?;\n                    Ok((stdout, stderr))\n                })\n            }\n            .with_context(|| \"failed to run `rustc` to learn about target-specific information\")?;\n            let invalidate = |_: &anyhow::Error| {\n                if cacheable {\n                    rustc.invalidate_output(&process, extra_fingerprint);\n                }\n            };"
+      },
+      {
+        "old": "                let out = parse_crate_type(crate_type, &process, &output, &error, &mut lines)?;",
+        "new": "                let out = parse_crate_type(crate_type, &process, &output, &error, &mut lines)\n                    .inspect_err(invalidate)?;"
+      },
+      {
+        "old": "            let Some(line) = lines.next() else {\n                return error_missing_print_output(\"sysroot\", &process, &output, &error);",
+        "new": "            let Some(line) = lines.next().filter(|line| !line.is_empty()) else {\n                return error_missing_print_output(\"sysroot\", &process, &output, &error)\n                    .inspect_err(invalidate);"
+      },
+      {
+        "old": "                                &process,\n                                &output,\n                                &error,\n                            );",
+        "new": "                                &process,\n                                &output,\n                                &error,\n                            )\n                            .inspect_err(invalidate);"
+      },
+      {
+        "old": "                        output\n                    )\n                })?;",
+        "new": "                        output\n                    )\n                })\n                .inspect_err(invalidate)?;\n            if cfg.is_empty() {\n                return error_missing_print_output(\"cfg\", &process, &output, &error)\n                    .inspect_err(invalidate);\n            }"
+      },
+      {
+        "old": "                if let Ok(output) = target_spec_process.output() {",
+        "new": "                if let Ok(output) = target_spec_process.exec_with_output() {"
+      },
+      {
+        "old": "            return Ok(TargetInfo {\n                crate_type_process,",
+        "new": "            let named_spec = named_target.then(|| {\n                Self::named_spec_hash(kind, &crate_type_process, gctx.cwd(), &sysroot)\n            });\n            return Ok(TargetInfo {\n                crate_type_process,\n                probe_argfiles,\n                named_spec,"
+      },
+      {
+        "old": "    fn not_user_specific_cfg(cfg: &CargoResult<Cfg>) -> bool {",
+        "new": "    fn named_spec_hash(\n        kind: CompileKind,\n        process: &ProcessBuilder,\n        cwd: &std::path::Path,\n        sysroot: &std::path::Path,\n    ) -> u64 {\n        let CompileKind::Target(CompileTarget::Tuple(name)) = kind else {\n            unreachable!()\n        };\n        let name = name.as_str();\n        let search = process.get_env(\"RUST_TARGET_PATH\");\n        let paths = search.iter().flat_map(std::env::split_paths)\n            .map(|dir| cwd.join(dir).join(format!(\"{name}.json\")));\n        let installed = cwd.join(sysroot).join(\"lib/rustlib\").join(name).join(\"target.json\");\n        let candidate = std::iter::once(cwd.join(name))\n            .chain(paths)\n            .chain(std::iter::once(installed))\n            .find(|path| path.is_file());\n        let contents = candidate.and_then(|path| {\n            crate::util::hex::hash_u64_file(&std::fs::File::open(path).ok()?).ok()\n        });\n        // Keep absolute paths out of metadata, like explicit JSON targets.\n        crate::util::hash_u64((name, contents))\n    }\n\n    pub(crate) fn target_hash(&self, kind: CompileKind) -> u64 {\n        self.named_spec.unwrap_or_else(|| kind.fingerprint_hash())\n    }\n\n    pub(crate) fn unit_target_hash(&self, kind: CompileKind, cwd: &std::path::Path) -> u64 {\n        if let Some(probe) = self.named_spec {\n            let unit = Self::named_spec_hash(kind, &self.crate_type_process, cwd, &self.sysroot);\n            crate::util::hash_u64((probe, unit))\n        } else {\n            kind.fingerprint_hash()\n        }\n    }\n\n    fn not_user_specific_cfg(cfg: &CargoResult<Cfg>) -> bool {"
+      },
+      {
+        "old": "        let error = str::from_utf8(&output.stderr).unwrap();\n        let output = str::from_utf8(&output.stdout).unwrap();",
+        "new": "        let error = str::from_utf8(&output.stderr)\n            .with_context(|| format!(\"invalid UTF-8 in stderr from {process}\"))?;\n        let output = str::from_utf8(&output.stdout)\n            .with_context(|| format!(\"invalid UTF-8 in stdout from {process}\"))?;"
+      },
+      {
+        "old": "    let mut parts = line.trim().split(\"___\");\n    let prefix = parts.next().unwrap();\n    let Some(suffix) = parts.next() else {",
+        "new": "    let Some((prefix, suffix)) = line.trim().split_once(\"___\") else {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/compilation_files.rs",
+    "sha256": "893a993c104f9c5be709b1d276e9bf3110fb6d70933808e58f7ec55d78f894c2",
+    "edits": [
+      {
+        "old": "    unit.kind.fingerprint_hash().hash(&mut shared_hasher);",
+        "new": "    bcx.target_data\n        .info(unit.kind)\n        .target_hash(unit.kind)\n        .hash(&mut shared_hasher);"
+      },
+      {
+        "old": "        if let Some(path) = &build_runner.bcx.rustc().workspace_wrapper {",
+        "new": "        if let Some(path) = &build_runner.bcx.rustc().workspace_wrapper\n            && !path.as_os_str().is_empty()\n        {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "    let compile_kind = unit.kind.fingerprint_hash();",
+        "new": "    // A different compiler or wrapper can report the same rustc -vV.\n    // Mirror Compilation::rustc_process and the opt-in compiler flags.\n    let rustc = build_runner.bcx.rustc();\n    rustc.unstable_env.hash(&mut config);\n    if !is_any_doc_gen {\n        rustc.compiler_identity.hash(&mut config);\n        // The fix proxy caps lints. A successful fix must not validate\n        // an ordinary check that would have rejected the same source.\n        if let Some(primary) = &build_runner.bcx.build_config.primary_unit_rustc\n            && build_runner.is_primary_package(unit)\n        {\n            \"primary-unit-rustc\".hash(&mut config);\n            primary.get_program().hash(&mut config);\n            for arg in primary.get_args() {\n                arg.hash(&mut config);\n            }\n        }\n        if build_runner.bcx.ws.is_member(&unit.pkg) {\n            rustc.workspace_wrapper_identity.hash(&mut config);\n        }\n        let unstable = build_runner.bcx.gctx.cli_unstable();\n        if unstable.binary_dep_depinfo {\n            \"binary-dep-depinfo\".hash(&mut config);\n        }\n        if let Some(version) = unit.pkg.manifest().rust_version()\n            && unstable.hint_msrv\n        {\n            format!(\"hint-msrv={version}\").hash(&mut config);\n        }\n    }\n\n    let info = build_runner.bcx.target_data.info(unit.kind);\n    let (source, cwd) = path_args(build_runner.bcx.ws, unit);\n    let compile_kind = info.unit_target_hash(unit.kind, &cwd);\n    // The probe and the actual compiler may run in different directories.\n    // Track both inputs, including profile and trailing CLI flags not in the probe.\n    if let Some(hash) = info.probe_argfiles {\n        hash.hash(&mut config);\n    }\n    let profile_flags = unit.profile.rustflags.iter().filter(|_| !is_any_doc_gen)\n        .map(|flag| flag.as_str());\n    let cli_flags = build_runner.bcx.extra_args_for(unit).into_iter().flatten()\n        .map(String::as_str);\n    let args = profile_flags.chain(cli_flags).chain(extra_flags.iter().map(String::as_str));\n    let argfiles = util::rustc::argfile_hashes(args, &cwd);\n    if !argfiles.is_empty() {\n        argfiles.hash(&mut config);\n    }"
+      },
+      {
+        "old": "        // Note that .0 is hashed here, not .1 which is the cwd. That doesn't\n        // actually affect the output artifact so there's no need to hash it.\n        path: util::hash_u64(path_args(build_runner.bcx.ws, unit).0),",
+        "new": "        path: util::hash_u64(source),"
+      }
+    ]
+  },
+  {
+    "path": "crates/cargo-util/src/process_builder.rs",
+    "sha256": "6793dd4834f3a8de28c03f3e95f4aa6c33a28ab5d6b54fc25ff13f098e95ff3d",
+    "edits": [
+      {
+        "old": "            writeln!(buf, \"{arg}\")?;",
+        "new": "            // A literal final CR needs a separate CRLF delimiter to\n            // survive str::lines in rustc, rustdoc and Cargo's fix proxy.\n            if arg.ends_with('\\r') {\n                writeln!(buf, \"{arg}\\r\")?;\n            } else {\n                writeln!(buf, \"{arg}\")?;\n            }"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/compilation.rs",
+    "sha256": "440d5b70fc66ada51646158c32248a1c377884aee88c8ac82823baad54516541",
+    "edits": [
+      {
+        "old": "            linkers.insert(kind, target_linker(bcx, kind)?);\n        }\n        Ok(Compilation {",
+        "new": "            linkers.insert(kind, target_linker(bcx, kind)?);\n        }\n        // A per-package default/forced target or an artifact dependency\n        // may introduce a kind not on the command line. Resolve its linker\n        // for both rustc and freshness. Only roots need a target runner.\n        let additional = bcx.all_kinds.iter().copied()\n            .filter(|kind| !linkers.contains_key(kind))\n            .collect::<BTreeSet<_>>();\n        for kind in additional {\n            linkers.insert(kind, target_linker(bcx, kind)?);\n            if bcx.roots.iter().any(|unit| unit.kind == kind) {\n                runners.insert(kind, target_runner(bcx, kind)?);\n            }\n        }\n        Ok(Compilation {"
+      },
+      {
+        "old": "            self.primary_rustc_process.clone().unwrap()",
+        "new": "            let mut primary = self.primary_rustc_process.clone().unwrap();\n            if !is_workspace && primary.has_env(\"RUSTC_WORKSPACE_WRAPPER\") {\n                primary.env_remove(\"RUSTC_WORKSPACE_WRAPPER\");\n            }\n            primary"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_fix/mod.rs",
+    "sha256": "90900ad73f670bcfbb92d2e3aed16b549a74b38bb91fba37716ea40aa4af7fc3",
+    "edits": [
+      {
+        "old": "    wrapper.arg(&rustc.path);",
+        "new": "    wrapper.arg(&rustc.path);\n    // Resolve the workspace wrapper once, in the parent's config and cwd.\n    // The fix proxy intentionally does not use the general RUSTC_WRAPPER.\n    if let Some(path) = &rustc.workspace_wrapper {\n        wrapper.env(\"RUSTC_WORKSPACE_WRAPPER\", path);\n    } else {\n        wrapper.env_remove(\"RUSTC_WORKSPACE_WRAPPER\");\n    }"
+      },
+      {
+        "old": "    let workspace_rustc = gctx\n        .get_env(\"RUSTC_WORKSPACE_WRAPPER\")\n        .map(PathBuf::from)\n        .ok();",
+        "new": "    let workspace_rustc = gctx.get_env_os(\"RUSTC_WORKSPACE_WRAPPER\").map(PathBuf::from);"
+      }
+    ]
+  }
+]

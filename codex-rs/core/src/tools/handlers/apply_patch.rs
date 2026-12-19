@@ -214,9 +214,9 @@ async fn read_snapshot_note(
             continue;
         }
         let finding = if read == *current {
-            "is unchanged since this session's latest read_file snapshot of it; the patch does not match that content"
+            "has the same SHA-256 as this session's latest recorded read_file snapshot; the patch does not match that content"
         } else {
-            "changed after this session's latest read_file snapshot of it"
+            "has a different SHA-256 from this session's latest recorded read_file snapshot; compare the same source representation before reconciling"
         };
         note.push_str(&format!("\n{} {finding}.", path.display()));
     }
@@ -621,14 +621,19 @@ impl ApplyPatchHandler {
                         _ => &[],
                     };
                     let mismatch = mismatches.first();
+                    // A chained update sees an earlier hunk's in-memory result,
+                    // not a filesystem revision. Keep that distinction on the
+                    // retry receipt as well as the primary conflict diagnostic.
                     let observed_source = mismatch.map(|first| serde_json::json!({
                         "path": first.canonical_path, "sha256": first.current_content_sha256,
                         "hunk": first.hunk_ordinal, "chunk": first.chunk_ordinal,
+                        "edits_result_of_hunk": first.edits_result_of_hunk,
                         "conflicts_omitted": mismatches.len().saturating_sub(16),
                         "conflicts": mismatches.iter().take(16).map(|mismatch| serde_json::json!({
                             "path": mismatch.canonical_path, "sha256": mismatch.current_content_sha256,
                             "hunk": mismatch.hunk_ordinal, "chunk": mismatch.chunk_ordinal,
                             "kind": mismatch.kind,
+                            "edits_result_of_hunk": mismatch.edits_result_of_hunk,
                         })).collect::<Vec<_>>(),
                     }));
                     // A receipt replays the submitted revision guards, so only a

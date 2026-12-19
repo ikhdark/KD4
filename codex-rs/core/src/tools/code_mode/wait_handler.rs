@@ -207,7 +207,11 @@ impl CodeModeWaitHandler {
                 }
                 .unwrap_or_else(|error| (OwnerHeldCodeModeExit::ObservationFailure(error), 0));
                 let (wait_response, observation_failed) = match observation {
-                    OwnerHeldCodeModeExit::Runtime(response) => (response, false),
+                    OwnerHeldCodeModeExit::Runtime(response) => {
+                        // Missing lifecycle evidence cannot certify an unstarted script.
+                        let missing = matches!(&response, codex_code_mode::WaitOutcome::MissingCell(_));
+                        (response, missing)
+                    },
                     OwnerHeldCodeModeExit::InputActivity(activity) => (
                         codex_code_mode::WaitOutcome::LiveCell(input_activity_response(&cell_id, activity)),
                         false,
@@ -270,7 +274,10 @@ impl CodeModeWaitHandler {
                     .observe_packet_retention(&cell_id, args.terminate || observation_failed, &cancellation_token)
                     .await;
                 let (mut output, delivered_call_ids, delivery) =
-                    handle_runtime_response(&exec, response, observation_failed, effective_max_tokens, context_token_limit, started_at)
+                    handle_runtime_response(
+                        &exec, response, observation_failed, effective_max_tokens, context_token_limit,
+                        started_at, ("wait", args.max_tokens),
+                    )
                         .await
                         .map_err(FunctionCallError::RespondToModel)?;
                 if !retention_settled {

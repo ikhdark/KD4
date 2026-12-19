@@ -2814,7 +2814,7 @@
       "description": "Settings for app-specific controls."
     },
     "background_terminal_max_timeout": {
-      "description": "Maximum poll window for background terminal output (`manage_process/interact`), in milliseconds. Default: `300000` (5 minutes).",
+      "description": "Maximum poll window for background terminal output (`manage_process/interact`), in milliseconds. Default: `300000` (5 minutes). Values below `5000` are raised to `5000` at runtime.",
       "format": "uint64",
       "maximum": 9223372036854775807,
       "minimum": 0.0,
@@ -2827,9 +2827,11 @@
     "config_version": {
       "default": 1,
       "description": "Version of the persisted configuration shape. An absent value is the current version; any other value is rejected.",
-      "format": "uint32",
-      "maximum": 4294967295,
-      "minimum": 0.0,
+      "enum": [
+        1
+      ],
+      "maximum": 9223372036854775807,
+      "minimum": -9223372036854775808,
       "type": "integer"
     },
     "debug": {
@@ -2854,7 +2856,7 @@
       "type": "string"
     },
     "disable_paste_burst": {
-      "description": "When true, disables burst-paste detection for typed input entirely. All characters are inserted as they are received, and no buffering or placeholder replacement will occur for fast keypress bursts.",
+      "description": "Legacy TUI compatibility; not a desktop input setting. When true, disables burst-paste detection for typed input entirely. All characters are inserted as they are received, and no buffering or placeholder replacement will occur for fast keypress bursts.",
       "type": "boolean"
     },
     "experimental_thread_config_endpoint": {
@@ -2921,7 +2923,7 @@
           "$ref": "#/definitions/UriBasedFileOpener"
         }
       ],
-      "description": "Optional URI-based file opener. If set, local Markdown links in model output will be hyperlinked using the specified URI scheme."
+      "description": "Legacy client compatibility; does not configure Codex-Fork. Optional URI-based file opener. If set, local Markdown links in model output will be hyperlinked using the specified URI scheme."
     },
     "forced_chatgpt_workspace_id": {
       "allOf": [
@@ -3167,7 +3169,7 @@
           "$ref": "#/definitions/Tui"
         }
       ],
-      "description": "Collection of settings that are specific to the TUI."
+      "description": "TUI compatibility settings. Codex-Fork does not use them for desktop preferences."
     },
     "validation_mode": {
       "allOf": [

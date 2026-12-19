@@ -386,7 +386,13 @@ pub(super) fn number_range_error<'a, F: Json>(
 }
 
 macro_rules! create_numeric_validator {
-    ($validator_type:ident, $ctx:expr, $keyword:expr, $schema_keyword:expr, $limit:expr, $schema:expr) => {
+    ($validator_type:ident, $ctx:expr, $keyword:expr, $schema_keyword:expr, $limit:expr, $schema:expr) => {{
+        // Even a u64/i64 bound can lie between two f64 values. A decimal
+        // instance rounded to either neighbour may be on the wrong side.
+        #[cfg(feature = "arbitrary-precision")]
+        if let Some(result) = create_bigint_validator($ctx, $keyword, $limit, $schema) {
+            return Some(result);
+        }
         if let Some(limit) = $limit.as_u64() {
             Some(create_validator::<_, $validator_type<u64>, _>(
                 $ctx, $keyword, limit, $schema,
@@ -396,12 +402,6 @@ macro_rules! create_numeric_validator {
                 $ctx, $keyword, limit, $schema,
             ))
         } else {
-            #[cfg(feature = "arbitrary-precision")]
-            {
-                if let Some(result) = create_bigint_validator($ctx, $keyword, $limit, $schema) {
-                    return Some(result);
-                }
-            }
             if let Some(limit_f64) = checked_float_bound($limit) {
                 Some(create_validator::<_, $validator_type<f64>, _>(
                     $ctx, $keyword, limit_f64, $schema,
@@ -410,7 +410,7 @@ macro_rules! create_numeric_validator {
                 Some(number_range_error($ctx, $schema_keyword, $schema))
             }
         }
-    };
+    }};
 }
 
 #[cfg(feature = "arbitrary-precision")]

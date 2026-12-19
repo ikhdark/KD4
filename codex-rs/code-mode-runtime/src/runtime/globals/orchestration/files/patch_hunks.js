@@ -136,12 +136,14 @@ function installPatchHunks({hunkHeader, sectionList}) {
       if (!view.complete) {
         view.remaining = captured.filter(s => !s.visible)
           .map(({before, after}) => ({before:side(before), after:side(after)}));
-        registerCommandEvidence.boundReviewDisplay(view);
       }
       if (change.kind === "update") {
         const preservation = preservationMap(original, current, captured);
         if (preservation) view.preservation = preservation;
       }
+      // Bind only after all fields are final: the display and store recipes
+      // intentionally opt out when a caller modifies the view.
+      if (!view.complete) registerCommandEvidence.boundReviewDisplay(view);
     }
     return view;
   };

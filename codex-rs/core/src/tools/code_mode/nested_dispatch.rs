@@ -219,10 +219,11 @@ pub(super) async fn call_nested_tool(
     };
     // Keep result/evidence adapters on the selected original owner too.
     // Malformed groups still enter the normal failure/packet-settlement path.
-    let owner = tool_runtime.resolve_tool_call(call.clone()).unwrap_or_else(|_| call.clone());
-    let tool_name = owner.tool_name;
+    let resolved = tool_runtime.resolve_tool_call(call.clone());
+    let owner = resolved.as_ref().map(|resolved| resolved.call()).unwrap_or(&call);
+    let tool_name = owner.tool_name.clone();
     let identity = operation_evidence::CallIdentity { tool_name: &tool_name, ..identity };
-    let payload = owner.payload;
+    let payload = owner.payload.clone();
     let native_read_without_hooks =
         native_read_without_hooks && tool_runtime.is_native_file_read(&tool_name);
     // Filled by dispatch only after workspace admission, including any edits
@@ -234,6 +235,7 @@ pub(super) async fn call_nested_tool(
         .clone()
         .handle_tool_call_with_admitted_revision(
             call,
+            resolved,
             ToolCallSource::CodeMode {
                 cell_id: cell_id.to_string(),
                 parent_call_id: parent_tool_call_id.clone(),
@@ -353,6 +355,11 @@ pub(super) async fn call_nested_tool(
     };
     // Dispatch applies pre-tool hooks. All settled evidence must describe the
     // invocation the owner actually executed, not the pre-hook request.
+    // Draft hunk ordinals belong to the submitted string, not to a
+    // replacement supplied by a pre-tool hook.
+    let patch_input_unchanged = tool_name == ToolName::plain("apply_patch")
+        && matches!(&payload, crate::tools::context::ToolPayload::Custom { .. })
+        && payload == result.payload;
     let payload = result.payload.clone();
     let outcome_context = result.outcome_context();
     let mut signal = result.sampling_request_signal();
@@ -640,7 +647,7 @@ pub(super) async fn call_nested_tool(
             _ = cancellation.token().cancelled() => {}
         }
     }
-    let script_result = large_result_receipt.unwrap_or_else(|| {
+    let mut script_result = large_result_receipt.unwrap_or_else(|| {
         script_visible_nested_result(
             &tool_name,
             result_value.as_ref().clone(),
@@ -648,6 +655,13 @@ pub(super) async fn call_nested_tool(
             packet_ordinal,
         )
     });
+    if patch_input_unchanged
+        && script_result["outcome"] == "failed"
+        && script_result["historical_receipt"] != true
+        && script_result["manifest"].is_array()
+    {
+        script_result["patch_input_unchanged"] = JsonValue::Bool(true);
+    }
     let (retained_output, preview_truncated, overflow_controls) =
         retained_nested_output(&tool_name, &result_value, retained_output);
     let nested_result = CodeModeNestedResultEvidence {

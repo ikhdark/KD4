@@ -9,34 +9,59 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
     const last = offsets.length - 1;
     if (!files.has(path)) files.set(path, {info, queries:[], literals:[], spans:[]});
     const {queries, literals, spans} = files.get(path);
+    const answer = {index: index++};
+    queries.push(answer);
+    let start = 1, end = last;
     if (Array.isArray(query)) {
-      const [start, end] = query;
-      check(query.length === 2 && isLineWindow("lines", start, end) && start <= last,
-        "invalid focus range: " + path);
-      spans.push([start, Math.min(last, end)]);
-      queries.push({index, start, end:Math.min(last, end),
-        ...(end > last && {requested_end:end, selection_complete:false})});
-    } else {
-      check(typeof query === "string" && query && !/[\r\n]/.test(query),
-        "expected a line literal or [start,end]: " + path);
-      const hits = [];
-      literals.push({query, hits});
-      queries.push({index, hits});
+      // An omitted range selects the entire snapshot, even when it has
+      // no first line. Explicit starts past EOF must still fail.
+      if (query.length === 0 && !last) {
+        answer.empty = true;
+        return;
+      }
+      if (query.length) {
+        [start, end] = query;
+        check((query.length === 2 || query.length === 3) && isLineWindow("lines", start, end) && start <= last,
+          "invalid focus range: " + path);
+      }
+      if (end > last) {
+        answer.requested_end = end;
+        answer.selection_complete = false;
+        end = last;
+      }
+      answer.start = start;
+      answer.end = end;
+      if (query.length !== 3) {
+        spans.push([start, end]);
+        return;
+      }
+      query = query[2];
     }
-    index++;
+    const pattern = query instanceof RegExp ? new RegExp(query.source, query.flags) : null;
+    check(pattern || typeof query === "string" && query && !/[\r\n]/.test(query),
+      "expected a line literal, RegExp or [start,end,filter?]: " + path);
+    answer.hits = [];
+    literals.push({query, pattern, hits: answer.hits, start, end});
   });
   return Array.from(files.values(), ({info, queries, literals, spans}) => {
     const {text, offsets} = lines(info.path);
-    for (let n = 1; literals.length && n < offsets.length; n++) {
+    const first = Math.min(...literals.map(item => item.start));
+    const last = Math.max(...literals.map(item => item.end));
+    for (let n = first; n <= last; n++) {
       const line = text.slice(offsets[n - 1], offsets[n]);
-      let matched = false;
-      for (const {query, hits} of literals) {
-        if (!line.includes(query)) continue;
+      let left = Infinity, right = 0;
+      for (const {query, pattern, hits, start, end} of literals) {
+        if (n < start || n > end) continue;
+        if (pattern) {
+          pattern.lastIndex = 0;
+          if (!pattern.test(line.replace(/\r?\n$/, ""))) continue;
+        } else if (!line.includes(query)) continue;
         check(--hitsLeft >= 0, "more than 50000 focus hits; narrow the query");
         hits.push(n);
-        matched = true;
+        left = Math.min(left, start);
+        right = Math.max(right, end);
       }
-      if (matched) spans.push([Math.max(1, n - context), Math.min(offsets.length - 1, n + context)]);
+      if (right) spans.push([Math.max(left, n - context), Math.min(right, n + context)]);
     }
     const windows = [];
     for (const [start, end] of spans.sort((a, b) => a[0] - b[0])) {

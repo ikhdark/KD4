@@ -2,6 +2,7 @@
 
 use codex_config::schema::canonicalize as canonicalize_json;
 use codex_protocol::models::ResponseInputItem;
+use codex_tools::ToolExecutor;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
 use serde_json::Value;
@@ -20,7 +21,6 @@ use super::tool_outcomes::sampling_plan;
 use super::tool_outcomes::serialized_evidence_identity;
 use super::tool_outcomes::unstructured_failure_recovery;
 use super::tool_outcomes::validation_failure_excerpt;
-use super::tool_outcomes::value_evidence_identity;
 
 impl SamplingRequestSignalCollector {
     pub(super) fn failure_recovery_evidence(&self) -> Vec<Value> {
@@ -150,12 +150,44 @@ impl SamplingRequestSignalCollector {
         state.outcomes.push(outcome);
     }
 
-
-
-
-
-
-
+    /// The task owner supplies the message, never the model-visible tool output.
+    /// Check the resolved runtime only after all dispatches have drained: the
+    /// turn seal alone cannot attribute a handoff to one of several calls.
+    pub(crate) fn offer_direct_receipt_handoff(
+        &self,
+        sealed: &crate::agent::task_coordinator::AuthoredReceiptSealed,
+        hooks: &codex_hooks::Hooks,
+    ) {
+        let submit = crate::tools::handlers::multi_agents_v2::SubmitAgentReceiptHandler.tool_name();
+        // Tool hooks can attach context or reject a result without changing
+        // its success status. Leave their interpretation to the worker.
+        if hooks.has_pre_tool_use_handler_for(&submit.name, &[])
+            || !hooks.plan_post_tool_use(&submit.name, &[]).is_empty()
+        {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let [outcome] = state.outcomes.as_slice() else {
+            return;
+        };
+        if state.registered_count != 1
+            || state.runtime_semantics.len() != 1
+            || !state.runtime_semantics.contains_key(&submit)
+            || state.code_mode_nested_tool_count != 0
+            || outcome.nested_in_code_mode
+            || outcome.kind != SamplingToolOutcomeKind::Success
+            || state.call_for_ordinal(outcome.ordinal).is_none()
+            || state.explicit_completion.is_some()
+        {
+            return;
+        }
+        state.explicit_completion = Some(ExplicitCompletion {
+            ordinal: outcome.ordinal,
+            message: sealed.handoff.clone(),
+            text_tokens: codex_utils_output_truncation::model_token_count(&sealed.handoff),
+            delivery_verified: false,
+        });
+    }
 
     pub(crate) fn record_response_result(
         &self,
@@ -208,9 +240,7 @@ impl SamplingRequestSignalCollector {
             outcome.failure_repeats_unchanged_attempt = repeated;
         }
         let evidence_identity = outcome
-            .source_evidence
-            .as_ref()
-            .and_then(value_evidence_identity)
+            .observation_identity()
             .or_else(|| response_evidence_identity(response));
         outcome.canonical_artifact_required = canonical_artifact_required;
         let mut state = self

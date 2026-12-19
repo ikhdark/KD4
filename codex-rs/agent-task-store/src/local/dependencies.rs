@@ -359,7 +359,9 @@ async fn validate_direct_dependencies_tx(
             });
             continue;
         }
-        if dependency_attempt.state == AttemptState::NeedsMain {
+        if dependency_attempt.state == AttemptState::NeedsMain
+            || gates::has_negative_verdict_tx(transaction, dependency_attempt.attempt_id).await?
+        {
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::Blocked,
@@ -463,12 +465,12 @@ async fn load_dependency_gates_tx(
         if matches!(gate.kind, GateKind::Review | GateKind::Verification) {
             // Pending review remains deliberately speculative. Only an
             // explicit verdict bound to the current attempt fences it.
-            if matches!(gate.status, GateStatus::Failed | GateStatus::ChangesRequested | GateStatus::Violated) {
+            if gates::requires_main(&gate) {
                 let verdict = sqlx::query_scalar::<_, String>(
                     "SELECT body_json FROM gate_verdicts WHERE attempt_id = ? AND kind = ?",
                 ).bind(attempt_id.to_string()).bind(encode(&gate.kind)?)
                     .fetch_optional(&mut **transaction).await?;
-                if verdict.as_deref() == Some(encode(&gate)?.as_str()) {
+                if verdict.as_deref().map(decode::<AgentGate>).transpose()?.as_ref() == Some(&gate) {
                     blocking_gates.push((gate.kind, gate.status));
                 }
             }

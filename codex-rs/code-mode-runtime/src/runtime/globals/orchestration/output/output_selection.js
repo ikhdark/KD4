@@ -330,8 +330,12 @@ function installOutputSelection({
       const evidence = { initial, pages: [], selection_complete: false };
       const reject = (message) => fail(`select_output: ${message}`, evidence);
       const withinLimit = (result) => {
-        if (max_bytes !== undefined && bytes(nativeStringify(result, (_key, value) =>
-          typeof value === "bigint" ? JSON.rawJSON(value.toString()) : value)) > max_bytes) {
+        // Charge each native receipt once. command_log_text is reconstructed
+        // from those same bounded bytes, not another retrieval.
+        const limit = max_bytes ?? 8 * 1024 * 1024;
+        const size = packet => bytes(nativeStringify(packet, (_key, value) =>
+          typeof value === "bigint" ? JSON.rawJSON(value.toString()) : value));
+        if (result.pages.reduce((total, packet) => total + size(packet), size(result.initial)) > limit) {
           fail("select_output: aggregate selection byte budget exceeded",
             { ...result, selection_complete: false });
         }

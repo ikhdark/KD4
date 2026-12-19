@@ -65,11 +65,15 @@ pub(super) async fn start_uninitialized(
     args: InProcessStartArgs,
 ) -> IoResult<InProcessClientHandle> {
     let channel_capacity = args.channel_capacity.max(1);
+    let reserved_capacity = channel_capacity.checked_add(CONTROL_REQUEST_CAPACITY)
+        .filter(|&capacity| capacity <= tokio::sync::Semaphore::MAX_PERMITS)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput,
+            "channel_capacity plus control reserve exceeds Tokio's permit limit"))?;
     let installation_id = resolve_installation_id(&args.config.codex_home).await?;
     // Shutdown can run before the spawned message processor is ready.
     let _ = codex_protocol::timing::observations::prepare_runtime_async_lane();
     let (client_tx, mut client_rx) = ControlReserveSender::<InProcessClientMessage>::channel(
-        channel_capacity.saturating_add(CONTROL_REQUEST_CAPACITY),
+        reserved_capacity,
     );
     let (event_tx, event_rx) = mpsc::channel::<InProcessServerEvent>(channel_capacity);
 
@@ -213,7 +217,7 @@ pub(super) async fn start_uninitialized(
                 ),
         );
         let (processor_tx, mut processor_rx) = ControlReserveSender::<ProcessorCommand>::channel(
-            channel_capacity.saturating_add(CONTROL_REQUEST_CAPACITY),
+            reserved_capacity,
         );
         let processor_shutdown = tokio_util::sync::CancellationToken::new();
         let stop_processor = processor_shutdown.clone();

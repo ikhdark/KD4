@@ -75,26 +75,71 @@ impl RolloutWireFormat {
 
     pub(crate) fn observe_line(&mut self, line: &str) -> io::Result<()> {
         self.advance_record();
-        // The writer prefix is sufficient to check the version of an ordinary
-        // inline record here. Payload decoding still handles syntax and damage.
-        if rollout_record_tag(line.as_bytes()).is_some() || line.trim().is_empty() {
+        if line.trim().is_empty() {
             return Ok(());
         }
 
+        // A writer prefix alone cannot rule out a second envelope version.
+        if let Some((_, rest)) = rollout_record_tag(line.as_bytes()) {
+            let tail = &line[line.len() - rest.len()..];
+            if !tail.contains("format_version") && !tail.contains("\\u") {
+                return Ok(());
+            }
+        }
+        self.check_header(serde_json::Deserializer::from_str(line))
+    }
+
+    /// Check a skipped metadata line without allocating its (potentially
+    /// very large) body. Drain even a malformed record through its newline.
+    pub(crate) fn observe_skipped(
+        &mut self,
+        prefix: &[u8],
+        rest: &mut impl io::BufRead,
+    ) -> io::Result<()> {
+        use io::Read;
+        struct Line<'a, R>(&'a mut R, bool);
+        impl<R: io::BufRead> Read for Line<'_, R> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.1 || out.is_empty() { return Ok(0) }
+                let buf = self.0.fill_buf()?;
+                let bytes = &buf[..buf.len().min(out.len())];
+                let n = if let Some(at) = bytes.iter().position(|b| *b == b'\n') {
+                    self.1 = true;
+                    at + 1
+                } else {
+                    bytes.len()
+                };
+                out[..n].copy_from_slice(&bytes[..n]);
+                self.0.consume(n);
+                Ok(n)
+            }
+        }
+        self.advance_record();
+        let mut line = io::BufReader::new(prefix.chain(Line(rest, false)));
+        self.check_header(serde_json::Deserializer::from_reader(&mut line))?;
+        io::copy(&mut line, &mut io::sink())?;
+        Ok(())
+    }
+
+    fn check_header<'de, R: serde_json::de::Read<'de>>(
+        &self,
+        mut parser: serde_json::Deserializer<R>,
+    ) -> io::Result<()> {
         let mut header = RolloutWireHeader::default();
-        let mut parser = serde_json::Deserializer::from_str(line);
         let parsed = serde::Deserializer::deserialize_map(&mut parser, &mut header)
             .and_then(|()| parser.end());
         if let Err(error) = parsed {
             // Malformed JSON, including a torn tail, remains a recoverable gap
             // unless its prefix already identifies an unsupported record.
-            return if header.saw_unsupported_version {
+            return if error.is_io() {
+                Err(error.into())
+            } else if header.saw_unsupported_version || header.duplicate_version {
                 Err(self.invalid_record(error))
             } else {
                 Ok(())
             };
         }
-        if header.saw_unsupported_version && header.duplicate_version {
+        if header.duplicate_version {
             return Err(self.invalid_record("ambiguous rollout format version"));
         }
         validate_rollout_version(header.version.as_ref(), self.records)

@@ -21,6 +21,34 @@ use process_records::reconcile;
 
 pub(crate) use codex_conversation::RESUME_STATE_LOCATOR as LOCATOR;
 
+/// Only a convergence identity, never byte coverage or proof of freshness.
+/// A new inventory snapshot hashes the clock and unrelated operations too.
+/// Compare the delivered view for repeated status reads; retain every owner,
+/// incarnation, receipt, filter, omission and selected state change.
+pub(crate) fn progress_view(identity: &Value, filter: Option<&ResumeInventoryFilter>) -> Option<Value> {
+    if !identity["ranges"].as_array()?.is_empty() {
+        return None;
+    }
+    let [row] = identity["values"].as_array()?.as_slice() else { return None };
+    let selector = &row["selector"];
+    if selector["kind"] != "json_pointer" {
+        return None;
+    }
+    let mut view = row.get("value")?.clone();
+    match selector["pointer"].as_str()? {
+        "/current_process_owner" if view.is_array() => {}
+        "/outstanding" if view["kind"] == "resume_state_summary" && view["version"] == 1 => {
+            let fields = view.as_object_mut()?;
+            fields.remove("observed_at");
+            if filter.is_some_and(ResumeInventoryFilter::has_identity) {
+                fields.remove("unfiltered_durable_operations");
+            }
+        }
+        _ => return None,
+    }
+    Some(json!({"selector":selector, "selection":filter, "view":view}))
+}
+
 // Match the read_file text-snapshot limit. Reject the entire selection rather
 // than publishing a snapshot with missing rows or unresolvable exact pointers.
 const RESUME_INVENTORY_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -507,6 +535,8 @@ impl Session {
                 "parent_cell_id": record["parent_cell_id"],
                 "raw_output_artifact_id": record["raw_output_artifact_id"],
                 "terminal_receipt": record["terminal_receipt"],
+                "current_status": record["current_status"],
+                "recorded_status": record["recorded_status"],
             })).collect::<Vec<_>>();
         let invocations = inventory["unresolved_invocations"].as_array().into_iter().flatten()
             .enumerate().take(32).map(|(index, _)| json!({
@@ -570,10 +600,29 @@ impl Session {
             inventory["work_graph"] = graph;
             inventory["outstanding"]["work_graph"] = summary;
         }
+        // A process can leave the live-owner inventory before a resumed
+        // caller observes its exit. Keep recent terminal identities separate
+        // from outstanding work and expose their original receipt locations.
+        if filter.is_none() {
+            let recent = process_records::recent_terminals(&inventory["operations"]);
+            if !recent.is_empty() {
+                inventory["outstanding"]["recent_terminal_operations"] = Value::Array(recent);
+            }
+        }
         // Include the envelope, indentation and duplicated summary fields in
         // the actual output limit. The writer never emits an oversized string.
         let mut snapshot = InventoryWriter::new(Vec::new());
-        snapshot.write_json(&inventory)?;
+        if let Err(error) = snapshot.write_json(&inventory) {
+            // Optional navigation must not displace a formerly fitting snapshot.
+            let removed = inventory["outstanding"].as_object_mut()
+                .and_then(|summary| summary.remove("recent_terminal_operations"));
+            if removed.is_none() {
+                return Err(error);
+            }
+            drop(removed);
+            snapshot = InventoryWriter::new(Vec::new());
+            snapshot.write_json(&inventory)?;
+        }
         String::from_utf8(snapshot.inner).map_err(|error| error.to_string())
     }
 }

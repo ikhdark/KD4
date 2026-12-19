@@ -263,7 +263,7 @@ include_dir = "0.7.4"
 indexmap = { version = "2.14.2", features = ["serde"] }
 inventory = "0.3.25"
 jsonptr = { version = "0.8.2", default-features = false }
-jsonschema = { version = "0.60.2", default-features = false }
+jsonschema = { version = "0.60.2", default-features = false, features = ["arbitrary-precision"] }
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 # Keep SQLx's bundled SQLite on a version containing the WAL-reset corruption fix:
 # https://www.sqlite.org/wal.html#the_wal_reset_bug
@@ -278,8 +278,8 @@ multimap = "0.10.1"
 # 9.0 reports discarded Windows change details and deleted watched directories.
 notify = "9.0.0"
 nucleo = { path = "../third_party/nucleo" }
-# OAuth HTTP goes through codex-exec-server's HttpClient; the default
-# `reqwest` feature would add a second, unused reqwest/rustls stack.
+# codex-otel selects OTLP HTTP and gRPC exporters. The opentelemetry
+# patch below pins the TraceState fix without changing the SDK version.
 opentelemetry = "0.33.1"
 opentelemetry-appender-tracing = "0.33.1"
 opentelemetry-http = "0.33.1"
@@ -359,8 +359,10 @@ tonic-prost = "0.14.9"
 tree-sitter = "0.27.1"
 tree-sitter-bash = "0.25.1"
 tree-sitter-javascript = "0.25.0"
+tree-sitter-powershell = "0.26.6"
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
 ts-rs = { version = "12.0.1", features = ["indexmap-impl"] }
 tungstenite = { version = "0.27.0", features = ["deflate", "proxy"] }
 uds_windows = "1.2.1"
@@ -459,7 +461,7 @@ inherits = "release"
 incremental = false
 
 [patch.crates-io]
-# The pinned Smithy TLS client accepts the buffered CONNECT transport.
+# Match the referencing source used by the vendored jsonschema crate.
 referencing = { path = "../third_party/referencing" }
 # Local production sources for KD4's maintained dependencies.
 async-channel = { path = "../third_party/async-channel" }

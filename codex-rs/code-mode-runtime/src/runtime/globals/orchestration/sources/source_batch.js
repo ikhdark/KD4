@@ -8,6 +8,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
       };
       check(Array.isArray(rows) && rows.length <= 32, "expected up to 32 read_files rows");
       const entries = new Map();
+      const relative = new Map();
       for (const row of rows) {
         const path = row?.path;
         check(typeof path === "string" && path.trim() && !entries.has(path) &&
@@ -30,6 +31,12 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
             resolved_path: resolved, module_resolution: initial.module_resolution }),
           ...(git_source && { commit: git_source.commit_oid }) };
         entries.set(path, { row, info });
+        const alias = initial.cwd_relative_path;
+        if (state === "full" && path === resolved && !git_source && !initial.module_resolution &&
+            initial.snapshot_original_utf8 === true && typeof alias === "string" && alias &&
+            !alias.includes(":") && alias.split("/").every(part => part && part !== "." && part !== "..")) {
+          relative.set(alias, relative.has(alias) ? null : path);
+        }
       }
       const manifest = () => Array.from(entries.values(), ({ info }) => ({ ...info }));
       const delta = prior => {
@@ -80,6 +87,16 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           return project(...tuple);
         });
       };
+      // Resolve only display queries. Keep the published path on every
+      // result, and never retarget drafts or refreshes through an alias.
+      const displayGroup = (requests, width, project) => group(requests, width, (path, ...args) => {
+        if (typeof path === "string" && !entries.has(path)) {
+          const key = relative.get(path.replaceAll("\\", "/"));
+          check(key !== null, "ambiguous cwd-relative path: " + path);
+          if (key !== undefined) path = key;
+        }
+        return project(path, ...args);
+      });
       const window = (path, start, end) => {
         const { text, offsets, info } = lines(path);
         check(isLineWindow("lines", start, end) && end < offsets.length, "range outside source: " + path);
@@ -128,7 +145,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         },
         windows(requests) {
           let remaining = 8 * 1024 * 1024;
-          const windows = group(requests, 3, (path, start, end) => {
+          const windows = displayGroup(requests, 3, (path, start, end) => {
             // Display windows may clip like read_files. Drafts use strict window().
             check(isLineWindow("lines", start, end), "invalid line window: " + path);
             const result = window(path, start, Math.min(end, lines(path).offsets.length - 1));
@@ -144,11 +161,24 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           registerSourceWindows(windows, remaining, window);
           return windows;
         },
-        numbered() {
+        numbered(requests) {
           let remaining = 50000;
-          return Array.from(entries, ([path, { row, info }]) => {
-            check(Array.isArray(row.value?.line_windows), "expected line_ranges results: " + path);
-            return { ...info, windows: row.value.line_windows.map(({ text, ...range }) => {
+          // Full snapshots use the same ordered windows and clipping evidence
+          // as windows(); no request means the original line_ranges selection.
+          const selected = new Map();
+          if (requests === undefined) {
+            for (const [path, { row }] of entries) {
+              check(Array.isArray(row.value?.line_windows), "expected line_ranges results: " + path);
+              selected.set(path, row.value.line_windows);
+            }
+          } else {
+            for (const { path, source_sha256, ...range } of batch.windows(requests)) {
+              if (!selected.has(path)) selected.set(path, []);
+              selected.get(path).push(range);
+            }
+          }
+          return Array.from(selected, ([path, windows]) => {
+            return { ...entries.get(path).info, windows: windows.map(({ text, ...range }) => {
               remaining -= range.end - range.start + 1;
               check(remaining >= 0, "numbered output exceeds 50000 lines");
               const span = exactLineSpan({ text, selector: { kind: "lines", ...range } });
@@ -187,10 +217,10 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           });
         },
         focus(requests, context = 0) {
-          return focusSource({integer, group, lines, check, isLineWindow, window, bytes}, requests, context);
+          return focusSource({integer, group:displayGroup, lines, check, isLineWindow, window, bytes}, requests, context);
         },
         locate(requests) {
-          return group(requests, 2, (path, offset) => {
+          return displayGroup(requests, 2, (path, offset) => {
             const { text, offsets, info } = lines(path);
             check(Number.isSafeInteger(offset) && offset >= 0 && offset < text.length,
               "expected an in-source UTF-16 offset: " + path);
@@ -205,7 +235,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         },
         between(requests) {
           let remaining = 8 * 1024 * 1024;
-          return group(requests, 3, (path, left, right) => {
+          return displayGroup(requests, 3, (path, left, right) => {
             const { info, text } = file(path);
             const start = unique(path, left) + left.length, end = unique(path, right);
             check(start <= end, "overlapping or reversed anchors: " + path);
@@ -325,6 +355,9 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
             return {path, source_sha256:hash, text};
           });
           return {...result, expected};
+        },
+        compose(path, start, end, parts) {
+          return composeSource({check, window, lines, batch}, path, start, end, parts);
         },
         move(path, start, end, after) {
           const block = window(path, start, end);

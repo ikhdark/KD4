@@ -56,6 +56,19 @@ impl H3Client {
         key: &Key,
         dest: &http::Uri,
     ) -> Result<PoolClient, BoxError> {
+        if let Some(timeout) = self.connector.connect_timeout().filter(|_| self.connect_budget.is_some()) {
+            return tokio::time::timeout(timeout, self.acquire_client(key, dest))
+                .await
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::TimedOut, err))?;
+        }
+        self.acquire_client(key, dest).await
+    }
+
+    async fn acquire_client(
+        &mut self,
+        key: &Key,
+        dest: &http::Uri,
+    ) -> Result<PoolClient, BoxError> {
         loop {
             match self.pool.acquire(key) {
                 Acquire::Ready(client) => return Ok(client),
@@ -73,7 +86,7 @@ impl H3Client {
                         Some(budget) => Some(budget.acquire().await?),
                         None => None,
                     };
-                    match self.connector.connect(dest.clone()).await {
+                    match self.connector.connect(dest.clone(), self.connect_budget.as_deref()).await {
                         Ok(connection) => return Ok(self.pool.connected(lock, connection)),
                         Err(err) => {
                             return Err(match lock {

@@ -119,9 +119,6 @@ impl<F: Json> Validate<F> for MultipleOfIntegerValidator {
                     value % divisor == 0
                 } else if let Some(value) = item.as_i64() {
                     value.unsigned_abs() % divisor == 0
-                } else if divisor.get() <= 1_u64 << 53 {
-                    #[allow(clippy::cast_precision_loss)] // This range is exact in f64.
-                    numeric::is_multiple_of_integer(&item, divisor.get() as f64)
                 } else {
                     decimal_is_multiple_of_uint(&item.as_str(), divisor)
                 }
@@ -153,7 +150,7 @@ impl<F: Json> Validate<F> for MultipleOfIntegerValidator {
     }
 }
 
-/// Divide the written decimal coefficient modulo a large u64 divisor without rounding it
+/// Divide the written decimal coefficient modulo a u64 divisor without rounding it
 /// through binary64 or expanding a scientific exponent into a string of zeros.
 fn decimal_is_multiple_of_uint(text: &str, divisor: NonZeroU64) -> bool {
     use fraction::{BigInt, BigUint};

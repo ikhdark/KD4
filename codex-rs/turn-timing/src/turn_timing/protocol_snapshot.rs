@@ -381,6 +381,7 @@ impl TurnTimingSnapshot {
         if let Some(evidence) = measurement_evidence.as_mut() {
             evidence["operations"] = profile.measurements.operations.snapshot(
                 &profile.tool_calls, &evidence["nestedDependencies"]);
+            evidence["structural"] = profile.measurements.structural_snapshot();
         }
         if !self.activity_timeline.tail_unknown {
             let evidence = measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion": 1}));

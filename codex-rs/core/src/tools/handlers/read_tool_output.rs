@@ -296,6 +296,7 @@ async fn select_and_deliver(
         codex_protocol::protocol::TruncationPolicy::byte_budget,
     );
     let mut command_limit = max_bytes;
+    let mut search_wire_limit = command_delivery_limit;
     let mut command_identity = None;
     // Oversized envelope of the previous attempt, and whether that attempt was
     // already the halving retry after a cut that did not shrink the envelope.
@@ -303,10 +304,10 @@ async fn select_and_deliver(
     let mut halved_after_stall = false;
     attempt.phase = "command_selection";
     loop {
-        let Some(mut output) = crate::tools::command_output_artifact::capture::read_command_log_cancellable(
+        let Some(mut output) = crate::tools::command_output_artifact::capture::read_command_log_with_limits(
             invocation.step_context.turn.config.codex_home.as_path(),
             &source_thread_id.to_string(), &args.artifact_id,
-            &selectors, command_limit, Some(&invocation.cancellation_token),
+            &selectors, command_limit, search_wire_limit, Some(&invocation.cancellation_token),
         ).await.map_err(|error| FunctionCallError::RespondToModel(error.for_model()))? else {
             if command_identity.is_some() {
                 return Err(FunctionCallError::RespondToModel(
@@ -366,6 +367,10 @@ async fn select_and_deliver(
             }
             halved_after_stall = !shrunk;
             previous_envelope = envelope_bytes;
+            // Selector context can shrink even when source demand is tiny.
+            // Reduce both independent pools on an oversized mixed envelope.
+            search_wire_limit = search_wire_limit.saturating_mul(command_delivery_limit)
+                / envelope_bytes.max(1);
             command_limit = smaller;
             continue;
         }
@@ -610,7 +615,7 @@ fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOutputArgs, Fu
 /// reports only the schema's accepted selector kinds.
 pub(crate) fn file_only_selector_hint(arguments: &str) -> Option<String> {
     file_only_selector_kind(arguments).map(|kind| format!(
-        "`{kind}` selectors are read_file-only; snapshots take bytes, lines, tail, section, json_pointer, structured or search selectors. On a Rust/Python/JavaScript or Markdown snapshot saved with an outline, select {{\"kind\":\"section\",\"id\":\"outline\"}} for item IDs, then {{\"kind\":\"section\",\"id\":\"<item id>\"}}; otherwise search or select lines here, or use read_file on the current file"
+        "`{kind}` selectors are read_file-only; snapshots take bytes, lines, tail, section, json_pointer, structured or search selectors. On a Rust/Python/JavaScript/TypeScript/TSX/PowerShell, Markdown or TOML snapshot saved with structure, select {{\"kind\":\"section\",\"id\":\"outline\"}} for item IDs, then {{\"kind\":\"section\",\"id\":\"<item id>\"}}; otherwise search or select lines here, or use read_file on the current file"
     ))
 }
 

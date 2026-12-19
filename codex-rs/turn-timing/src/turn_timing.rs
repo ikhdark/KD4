@@ -63,7 +63,9 @@ use accounting::{CreditBalanceWindow, ModelUsageReceipts};
 use detail_archive::{ArchiveEvent, ArchiveProducer};
 use generation::UndispatchedGeneration;
 use legacy::LegacyProfileState;
+pub use measurements::BudgetDecision;
 pub use measurements::ModelRequestOwnerGuard;
+pub use measurements::structural_observer_for_source;
 use milestones::FinalContentObservations;
 pub use profile_types::{
     ConvergenceGuardNotice, ExclusiveTiming, LocalTiming, ModelAttemptGenerationMetadata,
@@ -406,8 +408,8 @@ struct ActiveSet {
     observed_processes: u32,
     model: u32,
     model_request_wait: u32,
+    /// Mirrors active_provider_attempt across the request-to-stream handoff.
     provider_request_dispatched: bool,
-    provider_terminal_observed: bool,
     model_stream_wait: u32,
     model_stream_processing: u32,
     tool: u32,

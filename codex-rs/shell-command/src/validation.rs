@@ -7,6 +7,8 @@ mod runner;
 mod shell;
 
 use arguments::NodeExecChild;
+pub use arguments::cargo_option;
+pub use arguments::cargo_option_args;
 use arguments::cargo_subcommand_index;
 pub use arguments::is_python_launcher;
 use arguments::just_option_value_count;
@@ -626,7 +628,7 @@ pub fn is_build_or_discovery<'a>(mut program: &'a str, mut args: &'a [String]) -
 }
 
 fn is_direct_build_or_discovery(program: &str, args: &[String]) -> bool {
-    if program != "cargo" {
+    if !matches!(program, "cargo" | "cargo-real") {
         let subcommand = args.first().map(String::as_str);
         return match program {
             "npm" | "pnpm" | "yarn" | "bun" => {

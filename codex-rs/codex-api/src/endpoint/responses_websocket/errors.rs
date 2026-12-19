@@ -149,9 +149,10 @@ pub(super) fn map_wrapped_websocket_error_event(
     ]
     .into_iter()
     .flatten()
-    .filter_map(Value::as_str);
+    .filter(|id| !id.is_null());
     if let Some(id) = ids.next()
-        && (!admits_response_id(id) || ids.any(|other| id != other))
+        && (id.as_str().is_none_or(|id| !admits_response_id(id))
+            || ids.any(|other| id != other))
     {
         return Some(ApiError::invalid_response(
             "websocket error belongs to a different response",

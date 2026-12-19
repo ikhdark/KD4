@@ -2,7 +2,7 @@
 
 pub(super) const LIBTEST_VALUE_OPTIONS: &[&str] = &["--skip", "--logfile", "--format", "--color", "--test-threads", "--shuffle-seed",
 ];
-pub(super) const CARGO_VALUE_OPTIONS: &[&str] = &["-p", "--package", "--exclude", "--test", "--bin", "--bench", "--example", "--target", "--target-dir", "--manifest-path", "--features", "-F", "--profile", "--config", "--color", "--message-format", "-j", "--jobs", "-E", "--filterset", "--skip", "--run-ignored", "--retries", "--test-threads", "--partition", "--status-level", "--final-status-level", "--success-output", "--failure-output", "--no-tests", "--binaries-metadata", "--cargo-metadata",
+pub(super) const CARGO_VALUE_OPTIONS: &[&str] = &["-p", "--package", "--exclude", "--test", "--bin", "--bench", "--example", "--target", "--target-dir", "--manifest-path", "-m", "--features", "-F", "--profile", "--config", "--color", "--message-format", "-j", "--jobs", "-E", "--filterset", "--skip", "--run-ignored", "--retries", "--test-threads", "--partition", "--status-level", "--final-status-level", "--success-output", "--failure-output", "--no-tests", "--binaries-metadata", "--cargo-metadata",
 ];
 
 pub(super) fn runner_flags<'a>(binary: &str, args: &'a [String]) -> Vec<&'a str> {
@@ -187,17 +187,55 @@ pub fn is_python_launcher(binary: &str) -> bool {
     })
 }
 
+/// Cargo accepts joined short values and clusters of switches before them.
+/// Do not search inside a value (for example, a package name starting with m).
+pub fn cargo_option(arg: &str) -> (&str, Option<&str>) {
+    if let Some(short) = arg.strip_prefix('-') {
+        let short = short.trim_start_matches(['v', 'q', 'r', 'n', 'l']);
+        for key in ["-m", "-C", "-p", "-F", "-j", "-Z"] {
+            if let Some(value) = short.strip_prefix(&key[1..]) {
+                let inline = (!value.is_empty()).then(|| value.strip_prefix('=').unwrap_or(value));
+                return (if key == "-m" { "--manifest-path" } else { key }, inline);
+            }
+        }
+    }
+    arg.split_once('=').map_or((arg, None), |(key, value)| (key, Some(value)))
+}
+
+/// These commands use clap's trailing_var_arg: once the first positional
+/// appears, even --help and --target-dir are delegated, with or without `--`.
+pub fn cargo_option_args(args: &[String], subcommand: usize) -> &[String] {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let args = &args[..end];
+    if !matches!(args.get(subcommand).map(String::as_str), Some("run" | "r" | "rustc" | "rustdoc")) {
+        return args;
+    }
+    let mut index = subcommand + 1;
+    while let Some(arg) = args.get(index) {
+        if !arg.starts_with('-') || arg == "-" {
+            return &args[..index];
+        }
+        let (key, inline) = cargo_option(arg);
+        index += if inline.is_none() && matches!(
+            key,
+            "--config" | "--color" | "-Z" | "--manifest-path" | "--target-dir" | "--target"
+                | "--profile" | "--message-format" | "-p" | "--package" | "-j" | "--jobs"
+                | "-F" | "--features" | "--bin" | "--example" | "--test" | "--bench"
+                | "--print" | "--crate-type" | "--output-format"
+        ) { 2 } else { 1 };
+    }
+    args
+}
+
 pub(super) fn cargo_subcommand_index(args: &[String]) -> Result<Option<usize>, ()> {
-    // Cargo accepts help after the subcommand too. Arguments after `--`
-    // belong to the test binary or another delegated tool, not Cargo itself.
-    if args
-        .iter()
-        .take_while(|argument| argument.as_str() != "--")
-        .any(|argument| matches!(argument.as_str(), "--help" | "-h"))
+    let (subcommand, _) = cargo_global_arguments(args)?;
+    if let Some(index) = subcommand
+        && cargo_option_args(args, index).iter()
+            .any(|argument| matches!(argument.as_str(), "--help" | "-h"))
     {
         return Ok(None);
     }
-    cargo_global_arguments(args).map(|(subcommand, _)| subcommand)
+    Ok(subcommand)
 }
 
 fn cargo_global_arguments(args: &[String]) -> Result<(Option<usize>, bool), ()> {
@@ -218,21 +256,15 @@ fn cargo_global_arguments(args: &[String]) -> Result<(Option<usize>, bool), ()> 
             index += 1;
             continue;
         }
-        if matches!(argument.as_str(), "--color" | "--config" | "-Z" | "-C") {
-            if args.get(index + 1).is_none() {
+        // Global -v/-q can precede an option that consumes the rest of
+        // the cluster. Never mistake that option's value for a subcommand.
+        let (flag, inline) = cargo_option(argument);
+        if matches!(flag, "--color" | "--config" | "-Z" | "-C") {
+            if inline.is_none() && args.get(index + 1).is_none() {
                 return Err(());
             }
-            changes_directory |= argument == "-C";
-            index += 2;
-            continue;
-        }
-        if argument.starts_with("--color=")
-            || argument.starts_with("--config=")
-            || argument.starts_with("-Z") && argument.len() > 2
-            || argument.starts_with("-C") && argument.len() > 2
-        {
-            changes_directory |= argument.starts_with("-C");
-            index += 1;
+            changes_directory |= flag == "-C";
+            index += if inline.is_some() { 1 } else { 2 };
             continue;
         }
         if argument.starts_with('-') {

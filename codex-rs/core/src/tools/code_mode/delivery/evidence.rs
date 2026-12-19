@@ -189,11 +189,11 @@ impl CodeModeService {
             let turn_id = admission
                 .metrics(cell_id.as_str())
                 .and_then(|cell| cell.turn_id.clone());
-            if let Some(turn_id) = turn_id {
+            if let Some(ref turn_id) = turn_id {
                 for cell in admission
                     .cells
                     .values_mut()
-                    .filter(|cell| cell.turn_id.as_ref() == Some(&turn_id))
+                    .filter(|cell| cell.turn_id.as_ref() == Some(turn_id))
                 {
                     if let Some(required) = cell.delivery_recovery.get_mut(id) {
                         required.observe(evidence);
@@ -205,7 +205,7 @@ impl CodeModeService {
                 for cell in admission
                     .terminal_cells
                     .values_mut()
-                    .filter(|cell| cell.turn_id.as_ref() == Some(&turn_id))
+                    .filter(|cell| cell.turn_id.as_ref() == Some(turn_id))
                 {
                     if let Some(required) = cell.delivery_recovery.get_mut(id) {
                         required.observe(evidence);
@@ -215,7 +215,10 @@ impl CodeModeService {
                     }
                 }
             }
-            admission.closed_recovery.retain(|_, cells| {
+            admission.closed_recovery.retain(|owner, cells| {
+                if turn_id.as_ref() != Some(owner) {
+                    return true;
+                }
                 cells.retain_mut(|coverage| {
                     if let Some(required) = coverage.get_mut(id) {
                         required.observe(evidence);

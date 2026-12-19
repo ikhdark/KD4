@@ -462,6 +462,13 @@
             "null"
           ]
         },
+        "outcome": {
+          "description": "Result-bearing direct exit, separate from successful validation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "output_drained": {
           "type": "boolean"
         },
@@ -4752,6 +4759,16 @@
     },
     "TurnTimingMeasurementEvidenceV1Schema": {
       "properties": {
+        "budgetDecisions": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingEvidenceInventorySchema_for_Map_of_AnyValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "causalIdentity": {
           "anyOf": [
             {

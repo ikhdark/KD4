@@ -176,8 +176,28 @@ pub(crate) fn record_tool_result_measurement(
     }
 
     let mut rendered = OutputMeasurement::default();
+    // The rendered envelope contains a unique call ID. Keep that integrity hash
+    // and also fingerprint the output alone for cross-call comparisons.
+    let mut body = None;
     let (serialized, projection) = match result {
-        Ok(result) => (serde_json::to_writer(&mut rendered, &result.response()), result.model_projection.as_ref()),
+        Ok(result) => {
+            let response = result.response();
+            let mut digest = OutputMeasurement::default();
+            let written = match &response {
+                ResponseInputItem::FunctionCallOutput { output, .. }
+                | ResponseInputItem::CustomToolCallOutput { output, .. } => {
+                    serde_json::to_writer(&mut digest, &output.body).is_ok()
+                }
+                ResponseInputItem::McpToolCallOutput { output, .. } => {
+                    serde_json::to_writer(&mut digest, output).is_ok()
+                }
+                _ => false,
+            };
+            if written {
+                body = Some((hex::encode(digest.hasher.finalize()), digest.bytes));
+            }
+            (serde_json::to_writer(&mut rendered, &response), result.model_projection.as_ref())
+        }
         Err(error) => (serde_json::to_writer(&mut rendered, &serde_json::json!({"error":error.to_string()})), None),
     };
     if serialized.is_err() {
@@ -217,13 +237,24 @@ pub(crate) fn record_tool_result_measurement(
         }
         facts
     });
-    timing.record_tool_output_measurement(call_id, execution_id, serde_json::json!({
+    let mut measurement = serde_json::json!({
         "byteAccounting":"canonical_and_rendered_v1",
         "contentSha256":canonical_hash, "originalBytes":original_bytes,
         "renderedSha256":rendered_hash, "renderedBytes":rendered.bytes,
         "truncated":truncated,
         "toolFailure":failure,
-    }));
+    });
+    if let Some((hash, bytes)) = body {
+        measurement["outputBodySha256"] = hash.into();
+        measurement["outputBodyJsonBytes"] = bytes.into();
+    }
+    if name == "apply_patch"
+        && let Ok(result) = result
+        && let Some(patch) = result.result.patch_measurement()
+    {
+        measurement["patch"] = patch;
+    }
+    timing.record_tool_output_measurement(call_id, execution_id, measurement);
 }
 
 impl AnyToolResult {
@@ -245,12 +276,10 @@ impl AnyToolResult {
     }
 
     pub(crate) fn response(&self) -> ResponseInputItem {
-        let response = self.response_before_operation_history();
-        let notice = self.operation_history.as_ref()
-            .map(|history| serde_json::json!({
-                "operation_history": crate::tools::operation_history::retry_advice_for_delivery(history)
-            }).to_string());
-        with_operation_history_notice(response, notice.as_deref())
+        with_operation_history_notice(
+            self.response_before_operation_history(),
+            self.operation_history.as_ref(),
+        )
     }
 
     pub(crate) fn response_before_operation_history(&self) -> ResponseInputItem {
@@ -516,23 +545,12 @@ impl AnyToolResult {
     }
 
     pub(crate) fn into_response(self) -> ResponseInputItem {
-        let notice = self.operation_history.as_ref()
-            .map(|history| serde_json::json!({
-                "operation_history": crate::tools::operation_history::retry_advice_for_delivery(history)
-            }).to_string());
-        if let Some(projection) = self.model_projection {
-            return with_operation_history_notice(
-                with_model_delivery_notice(projection.into_response(), self.result.model_delivery_notice()),
-                notice.as_deref(),
-            );
-        }
-        let Self {
-            call_id,
-            payload,
-            result,
-            ..
-        } = self;
-        with_operation_history_notice(result.to_response_item(&call_id, &payload), notice.as_deref())
+        let response = if let Some(projection) = self.model_projection {
+            with_model_delivery_notice(projection.into_response(), self.result.model_delivery_notice())
+        } else {
+            self.result.to_response_item(&self.call_id, &self.payload)
+        };
+        with_operation_history_notice(response, self.operation_history.as_ref())
     }
 
 

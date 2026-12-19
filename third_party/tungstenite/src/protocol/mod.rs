@@ -60,8 +60,9 @@ pub struct WebSocketConfig {
     ///
     /// Note: [`flush`](WebSocket::flush) will always fully write the buffer regardless.
     pub write_buffer_size: usize,
-    /// The max size of the application write buffer in bytes. A bounded queued Pong or Close
-    /// is flushed separately. Setting this can provide backpressure
+    /// The max size of the application write buffer in bytes. A single bounded Pong may
+    /// exceed this limit, and an automatic reply or Close can be pending separately.
+    /// Setting this can provide backpressure
     /// in the case the write buffer is filling up due to write errors.
     /// The default value is unlimited.
     ///
@@ -406,7 +407,6 @@ impl<Stream: Read + Write> WebSocket<Stream> {
 }
 
 /// A context for managing WebSocket stream.
-#[derive(Debug)]
 pub struct WebSocketContext {
     /// Server or client?
     role: Role,
@@ -429,8 +429,24 @@ pub struct WebSocketContext {
     extensions: Extensions,
 }
 
+impl std::fmt::Debug for WebSocketContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Partial messages can contain the same sensitive data as complete frames.
+        f.debug_struct("WebSocketContext")
+            .field("role", &self.role)
+            .field("frame", &self.frame)
+            .field("state", &self.state)
+            .field("incomplete_len", &self.incomplete.as_ref().map(IncompleteMessage::len))
+            .field("additional_send", &self.additional_send)
+            .field("unflushed_additional", &self.unflushed_additional)
+            .field("joined_send_len", &self.joined_send.as_ref().map(|part| part.payload.len()))
+            .field("config", &self.config)
+            .field("extensions", &self.extensions)
+            .finish()
+    }
+}
+
 /// The pieces of one outgoing message accepted so far, after extension encoding.
-#[derive(Debug)]
 struct JoinedSend {
     opcode: OpData,
     payload: Vec<u8>,
@@ -673,18 +689,20 @@ impl WebSocketContext {
             Message::Pong(data) => {
                 let frame = Frame::pong(data);
                 Self::validate_control_frame(&frame)?;
-                self.set_additional(frame);
-                // Try to write this now, but don't eagerly flush a manual Pong.
-                // Keep it pending if the write buffer is full.
-                let pong = self.additional_send.take().expect("queued pong");
-                return match self.buffer_frame(stream, pong) {
+                // Only automatic replies may be coalesced. Keep an accepted manual
+                // Pong in wire order even when it needs the bounded control allowance.
+                let result = match self.buffer_frame(stream, frame) {
                     Err(Error::WriteBufferFull(message)) => {
                         let Message::Frame(pong) = *message else { unreachable!() };
-                        self.set_additional(pong);
-                        Ok(())
+                        self.frame.queue_overflow_pong(pong)?;
+                        self.unflushed_additional = true;
+                        self.frame.write_out_buffer(stream)
                     }
                     result => result,
                 };
+                // The custom Pong replaced any unsent automatic reply on acceptance.
+                self.additional_send = None;
+                return result;
             }
             Message::Close(code) => return self.close(stream, code),
             Message::Frame(frame) => match frame.header().opcode {
@@ -716,6 +734,10 @@ impl WebSocketContext {
             }
             return Err(err);
         }
+        self.flush_if_additional(stream)
+    }
+
+    fn flush_if_additional(&mut self, stream: &mut (impl Read + Write)) -> Result<()> {
         if self.additional_send.is_some() || self.unflushed_additional {
             self.flush(stream)?;
         }
@@ -723,7 +745,7 @@ impl WebSocketContext {
     }
 
     /// Accept one piece of a [`Frame::message_part`] message. Only the final
-    /// piece queues a frame; until then the peer has been sent nothing.
+    /// piece queues its data frame. Control replies may still make progress.
     fn write_joined_part<Stream>(&mut self, stream: &mut Stream, part: Frame) -> Result<()>
     where
         Stream: Read + Write,
@@ -753,7 +775,8 @@ impl WebSocketContext {
                 }
             };
         if !is_final {
-            return Ok(());
+            // The piece is already retained if flushing a Pong would block.
+            return self.flush_if_additional(stream);
         }
 
         let JoinedSend { opcode, payload } =
@@ -770,10 +793,7 @@ impl WebSocketContext {
             }
             return Err(err);
         }
-        if self.additional_send.is_some() || self.unflushed_additional {
-            self.flush(stream)?;
-        }
-        Ok(())
+        self.flush_if_additional(stream)
     }
 
     /// Drop a joined message that was never finished. Its pieces advanced the
@@ -826,6 +846,7 @@ impl WebSocketContext {
             }
             let frame = Frame::close(code);
             Self::validate_control_frame(&frame)?;
+            self.discard_joined_send();
             self.set_additional(frame);
             self.state = WebSocketState::ClosedByUs;
         }
@@ -859,10 +880,12 @@ impl WebSocketContext {
                 Some(self.role),
                 self.config.accept_unmasked_frames,
             )
-            .check_connection_reset(self.state)?
+            .check_connection_reset(&mut self.state)?
         {
             None => {
                 // Connection closed by peer
+                self.incomplete = None;
+                self.discard_joined_send();
                 return match replace(&mut self.state, WebSocketState::Terminated) {
                     WebSocketState::ClosedByPeer | WebSocketState::CloseAcknowledged => {
                         Err(Error::ConnectionClosed)
@@ -877,6 +900,17 @@ impl WebSocketContext {
             return Err(Error::Protocol(ProtocolError::ReceivedAfterClosing));
         }
 
+        let result = self.process_frame(frame);
+        if result.is_err() {
+            // This frame has already been consumed. A subsequent continuation must
+            // not complete a message with a rejected fragment missing. By contrast,
+            // a blocked read or a frame awaiting a larger cap retains its prefix.
+            self.incomplete = None;
+        }
+        result
+    }
+
+    fn process_frame(&mut self, frame: Frame) -> Result<Option<Message>> {
         let (is_compressed, decompressor) = {
             let decompressor = self.extensions.per_message_decompressor();
             let hdr = frame.header();
@@ -1056,6 +1090,8 @@ impl WebSocketContext {
             "received close frame: code={:?}",
             close.as_ref().map(|frame| u16::from(frame.code))
         );
+        self.incomplete = None;
+        self.discard_joined_send();
         match self.state {
             WebSocketState::Active => {
                 self.state = WebSocketState::ClosedByPeer;
@@ -1096,12 +1132,13 @@ impl WebSocketContext {
         Stream: Read + Write,
     {
         let frame = self.prepare_frame_for_send(frame);
-        self.frame.buffer_frame(stream, frame).check_connection_reset(self.state)
+        self.frame.buffer_frame(stream, frame).check_connection_reset(&mut self.state)
     }
 
     fn prepare_frame_for_send(&self, mut frame: Frame) -> Frame {
         match self.role {
-            Role::Server => {}
+            // A raw frame may have retained the source connection's mask.
+            Role::Server => frame.header_mut().mask = None,
             Role::Client => {
                 // 5.  If the data is being sent by the client, the frame(s) MUST be
                 // masked as defined in Section 5.3. (RFC 6455)
@@ -1178,14 +1215,15 @@ impl WebSocketState {
 
 /// Translate "Connection reset by peer" into `ConnectionClosed` if appropriate.
 trait CheckConnectionReset {
-    fn check_connection_reset(self, state: WebSocketState) -> Self;
+    fn check_connection_reset(self, state: &mut WebSocketState) -> Self;
 }
 
 impl<T> CheckConnectionReset for Result<T> {
-    fn check_connection_reset(self, state: WebSocketState) -> Self {
+    fn check_connection_reset(self, state: &mut WebSocketState) -> Self {
         match self {
             Err(Error::Io(io_error)) => Err({
                 if !state.can_read() && io_error.kind() == io::ErrorKind::ConnectionReset {
+                    *state = WebSocketState::Terminated;
                     Error::ConnectionClosed
                 } else {
                     Error::Io(io_error)

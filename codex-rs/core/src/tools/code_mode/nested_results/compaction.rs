@@ -71,26 +71,27 @@ fn compact_emitted_source_text(row: &mut JsonValue, emitted: &[&str]) -> bool {
 /// store()d results never contain the exact JSON, so failed cells re-embedded
 /// such read_file bodies verbatim. Any other result is referenced only when
 /// its exact JSON was printed; that output remains in the canonical cell artifact.
-pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(mut entry: JsonValue, emitted: &str) -> JsonValue {
+pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(
+    entry: &mut JsonValue,
+    emitted: &str,
+) -> Option<JsonValue> {
     // This bit is attached to the owner envelope, never read from tool JSON.
     let native_artifact_read = entry
         .as_object_mut()
         .and_then(|entry| entry.remove("native_artifact_read"))
         .is_some_and(|value| value == true);
     if entry["failed"] != false {
-        return entry;
+        return None;
     }
-    let Some(result) = entry.pointer("/outcome/result") else {
-        return entry;
-    };
+    let result = entry.pointer("/outcome/result")?;
     if native_artifact_read
         && let Some(reference) = retained_artifact_reference(result)
     {
         entry["outcome"] = reference;
-        return entry;
+        return None;
     }
     if emitted.is_empty() {
-        return entry;
+        return None;
     }
     let serialized = result.to_string();
     if serialized.len() >= 32 && emitted.contains(&serialized) {
@@ -100,7 +101,7 @@ pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(mut entry: Js
             "canonical_bytes": serialized.len(),
             "notice": "Exact result appears earlier in this cell output and its canonical artifact; do not replay the call.",
         });
-    } else if entry["tool_name"] == "exec_command"
+    } else if matches!(entry["tool_name"].as_str(), Some("exec_command" | "cargo_workspace"))
         && result["process_exited"] == true
         && result["exit_code"] == 0
         && result.get("session_id").is_none_or(JsonValue::is_null)
@@ -121,9 +122,17 @@ pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(mut entry: Js
                 presentation[field] = projected;
             }
         }
+        // Keep the unmodified receipt for the existing artifact owner if
+        // a partially printed stream would still inline a bulky suffix.
+        if ["stdout", "stderr", "output"].iter().any(|key| {
+            presentation[*key]["suffix"].as_str()
+                .is_some_and(|suffix| suffix.len() as u64 > super::INLINE_RECOVERY_BYTES)
+        }) {
+            return Some(std::mem::replace(&mut entry["outcome"]["result"], presentation));
+        }
         entry["outcome"]["result"] = presentation;
     }
-    entry
+    None
 }
 
 /// JSON escaping is a display concern. The canonical directory keeps its
@@ -131,7 +140,7 @@ pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(mut entry: Js
 pub(in crate::tools::code_mode) fn compact_escaped_command_display(entry: &mut JsonValue, emitted: &str) -> bool {
     if emitted.is_empty()
         || entry["failed"] != false
-        || !matches!(entry["tool_name"].as_str(), Some("exec_command" | "write_stdin"))
+        || !matches!(entry["tool_name"].as_str(), Some("exec_command" | "cargo_workspace" | "write_stdin"))
     {
         return false;
     }
@@ -191,13 +200,13 @@ fn exact_emitted_offset(expected: &str, emitted: &str) -> Option<usize> {
     })
 }
 
-/// Fold exact stream copies only in a completed failed command's display.
-/// The canonical recovery directory keeps the original keyed streams.
+/// Compact routine launch metadata and exact stream copies only in a
+/// completed failure's display. The canonical directory retains both.
 pub(in crate::tools::code_mode) fn compact_exact_failed_command_streams(entry: &mut JsonValue) -> bool {
     if entry["failed"] != true
         || !matches!(
             entry["tool_name"].as_str(),
-            Some("exec_command" | "write_stdin")
+            Some("exec_command" | "cargo_workspace" | "write_stdin")
         )
     {
         return false;
@@ -218,19 +227,30 @@ pub(in crate::tools::code_mode) fn compact_exact_failed_command_streams(entry: &
             .all(|field| result.get(*field) == Some(&JsonValue::Bool(true)))
         || result.get("session_id").is_some_and(|value| !value.is_null())
         || result.contains_key("stream_utf8_byte_ranges_in_output")
+        || result.contains_key("stream_utf8_byte_ranges_in_output_expand_lf_to_crlf")
     {
         return false;
+    }
+    // The full environment stays in the canonical directory. Apply the
+    // same conservative launch classification as a directly printed receipt.
+    let mut compacted = false;
+    if let Some(receipt) = result.get_mut("environment_receipt")
+        && let Some(projection) = codex_code_mode::routine_launch_receipt(receipt)
+        && projection.to_string().len() < receipt.to_string().len()
+    {
+        *receipt = projection;
+        compacted = true;
     }
     let (Some(output), Some(stdout), Some(stderr)) = (
         result.get("output").and_then(JsonValue::as_str),
         result.get("stdout").and_then(JsonValue::as_str),
         result.get("stderr").and_then(JsonValue::as_str),
     ) else {
-        return false;
+        return compacted;
     };
     const MIN_STREAM_BYTES: usize = 256;
     if output.len() < MIN_STREAM_BYTES {
-        return false;
+        return compacted;
     }
     let (stdout_range, stderr_range) = if output.strip_prefix(stdout) == Some(stderr) {
         (Some([0, stdout.len()]), Some([stdout.len(), output.len()]))
@@ -238,7 +258,7 @@ pub(in crate::tools::code_mode) fn compact_exact_failed_command_streams(entry: &
         (Some([stderr.len(), output.len()]), Some([0, stderr.len()]))
     } else {
         // A range reconstructs the stream's bytes, not its position in the
-        // process's write order. Leave interleaved or normalized streams keyed.
+        // process's write order. Keep non-reconstructible streams keyed.
         let exact_range = |stream: &str| {
             (stream.len() >= MIN_STREAM_BYTES)
                 .then(|| output.find(stream))
@@ -256,16 +276,33 @@ pub(in crate::tools::code_mode) fn compact_exact_failed_command_streams(entry: &
         }
     };
     let mut ranges = serde_json::Map::new();
-    for (name, range) in [("stdout", stdout_range), ("stderr", stderr_range)] {
+    let mut crlf_ranges = serde_json::Map::new();
+    for (name, stream, range) in [("stdout", stdout, stdout_range), ("stderr", stderr, stderr_range)] {
         if let Some(range) = range {
-            result.shift_remove(name);
             ranges.insert(name.to_owned(), serde_json::json!(range));
+        } else if stream.len() >= MIN_STREAM_BYTES && stream.contains("\r\n") {
+            // Windows command displays normalize CRLF. Only reference a slice
+            // if expanding every LF in it reproduces the exact keyed stream.
+            let normalized = stream.replace("\r\n", "\n");
+            if normalized.split('\n').eq(stream.split("\r\n"))
+                && let Some(start) = output.find(&normalized)
+            {
+                crlf_ranges.insert(name.to_owned(), serde_json::json!([start, start + normalized.len()]));
+            }
         }
     }
-    if ranges.is_empty() {
-        return false;
+    if ranges.is_empty() && crlf_ranges.is_empty() {
+        return compacted;
     }
-    result.insert("stream_utf8_byte_ranges_in_output".into(), JsonValue::Object(ranges));
+    for name in ranges.keys().chain(crlf_ranges.keys()) {
+        result.shift_remove(name);
+    }
+    if !ranges.is_empty() {
+        result.insert("stream_utf8_byte_ranges_in_output".into(), JsonValue::Object(ranges));
+    }
+    if !crlf_ranges.is_empty() {
+        result.insert("stream_utf8_byte_ranges_in_output_expand_lf_to_crlf".into(), JsonValue::Object(crlf_ranges));
+    }
     true
 }
 

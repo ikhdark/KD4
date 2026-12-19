@@ -16,6 +16,10 @@ process_exited: boolean, output_drained: boolean, aggregated_output_is_exact: bo
  */
 search_no_match: boolean,
 /**
+ * Result-bearing direct exit, separate from successful validation.
+ */
+outcome?: string,
+/**
  * Explicit post-launch denial from the executor, not inferred from exit or text.
  */
 sandbox_denied?: boolean,

@@ -11,6 +11,7 @@ mod receipts;
 mod routine;
 mod structured;
 
+pub use commands::routine_launch_receipt;
 use routine::RoutineSuccess;
 
 /// The two display encodings used by Code Mode's packEvidenceSequence.
@@ -98,7 +99,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
     let local_text_tool = tool.namespace.is_none()
         && matches!(
             tool.name.as_str(),
-            "read_file" | "read_tool_output" | "exec_command" | "write_stdin"
+            "read_file" | "read_tool_output" | "exec_command" | "cargo_workspace" | "write_stdin"
         );
     if !local_text_tool && tool.namespace.is_none() && !tool.name.starts_with("mcp__") {
         // Plain-named task reads get the same first-attempt history rule as
@@ -145,7 +146,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
                 })
             });
     let command_streams = tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "write_stdin")
+        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
         && (object.get("streams_complete") == Some(&Value::Bool(true))
             || object.get("stream_chunks_complete") == Some(&Value::Bool(true)))
         && object.get("stdout").is_some_and(Value::is_string)
@@ -182,7 +183,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
         }).collect();
         projected.insert("content".into(), Value::Array(retained));
     }
-    if tool.namespace.is_none() && matches!(tool.name.as_str(), "exec_command" | "write_stdin") {
+    if tool.namespace.is_none() && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin") {
         commands::project_command(tool, object, &mut projected);
     } else if tool.namespace.is_none()
         && matches!(tool.name.as_str(), "read_file" | "read_tool_output")
@@ -345,7 +346,7 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         }
     }
     if tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "write_stdin")
+        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
         && let Some(object) = projected.as_object_mut()
     {
         compact_failed_action_echoes(raw, object);
@@ -366,7 +367,7 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         reads::compact_printed_read(tool, raw, complete_read, object);
     }
     if tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "write_stdin")
+        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
         && raw["execution_state"] == "exited"
         && raw["exit_code"] == 0
         && raw["session_id"].is_null()
@@ -575,7 +576,7 @@ fn plan_receipt(raw: &Value) -> Option<Value> {
             matches!(
                 key.as_str(),
                 "message" | "effect" | "no_progress" | "revision" | "step_ids"
-                    | "obligations" | "completion_authority" | "lineage_complete"
+                    | "obligations" | "pending" | "completion_authority" | "lineage_complete"
                     | "pinned_requirements" | "remaining_requirements" | "inventory"
             )
         })
@@ -584,10 +585,32 @@ fn plan_receipt(raw: &Value) -> Option<Value> {
     let mut projected = projected;
     // Retain literal scope here. Only request assembly can prove the
     // original user input still precedes this result after compaction.
-    if let Some(revisions) = raw["lineage"].get("step_revisions") {
+    if let Some(revisions) = raw.get("step_revisions").or_else(|| raw["lineage"].get("step_revisions")) {
         projected.insert("step_revisions".into(), revisions.clone());
     }
     if raw.get("tool_failure").is_none() {
+        // Keep pending actions and their exact IDs. Omit optional bodies only
+        // when the same receipt already carries them under the matching owner.
+        if let Some(pending) = projected.get_mut("pending").and_then(Value::as_object_mut) {
+            for (id, detail) in pending {
+                let Some(fields) = detail.as_object_mut() else { continue };
+                let inventory = id.strip_prefix("inventory:")
+                    .filter(|key| fields.get("source").and_then(Value::as_str) == Some(*key))
+                    .and_then(|key| raw["inventory"].get(key));
+                fields.retain(|key, value| {
+                    let owner = match key.as_str() {
+                        "requirement" => inventory.and_then(|row| row.get(key))
+                            .or_else(|| raw["pinned_requirements"][id].get("text"))
+                            .or_else(|| raw["remaining_requirements"].get(id)),
+                        "validation_argv" | "worker_evidence" | "disposition" => {
+                            inventory.and_then(|row| row.get(key))
+                        }
+                        _ => None,
+                    };
+                    owner != Some(&*value)
+                });
+            }
+        }
         receipts::delegation_inventory(&mut projected);
     }
     Some(Value::Object(projected))

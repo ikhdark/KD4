@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use super::code_sections;
 use super::code_sections::CodeItem;
-use super::markdown_sections;
+use super::{markdown_sections, toml_sections};
+use super::structural_metrics::{self, Observation};
 use crate::ReadToolOutputError;
 use crate::ToolOutputSelector;
 
@@ -68,11 +69,15 @@ fn retain_tree(path: &str, source: &str, tree: tree_sitter::Tree) {
 }
 
 
-fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant) -> Option<(std::sync::Arc<[CodeItem]>, bool)> {
+fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant, metrics: &mut Observation) -> Option<(std::sync::Arc<[CodeItem]>, bool)> {
+    if metrics.cache_eligible != Some(true) { return None; }
+    metrics.cache_hit = Some(false);
     if let Some(items) = PARSED_SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter().find(|entry| entry.path == path && entry.sha256 == sha256)
         .map(|entry| entry.items.clone())
     {
+        metrics.mode = Some("cache".into());
+        metrics.cache_hit = Some(true);
         return Some((items, true));
     }
     // Parsing and allocation never hold the cache lock. Concurrent cold misses
@@ -85,6 +90,7 @@ fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant) -> O
     let (items, complete, tree) = code_sections::parse_with_basis(
         path, source, sha256, deadline,
         basis.as_ref().map(|(source, tree)| (&**source, tree)),
+        metrics,
     )?;
     drop(basis);
     if Instant::now() >= deadline {
@@ -95,6 +101,7 @@ fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant) -> O
             std::mem::size_of::<CodeItem>() + item.id.capacity() + item.name.capacity()
                 + item.qualified_name.capacity() + item.signature.capacity()
                 + item.linked_path.as_ref().map_or(0, String::capacity)
+                + item.generic_alias.as_ref().map_or(0, String::capacity)
                 + item.trait_method_alias.as_ref().map_or(0, String::capacity)
                 + item.linked_path_candidates.capacity() * std::mem::size_of::<String>()
                 + item.linked_path_candidates.iter().map(String::capacity).sum::<usize>()
@@ -102,12 +109,18 @@ fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant) -> O
     );
     let items: std::sync::Arc<[CodeItem]> = items.into();
     // Timeout/failure and recovered syntax must never become a complete hit.
-    if complete && bytes <= PARSED_SOURCE_CACHE_BYTES {
+    if !complete {
+        metrics.cache_rejection = Some("recovery".into());
+    } else if bytes > PARSED_SOURCE_CACHE_BYTES {
+        metrics.cache_rejection = Some("index_size".into());
+    } else {
+        let mut displaced = Vec::new();
         let mut cache = PARSED_SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !cache.iter().any(|entry| entry.path == path && entry.sha256 == sha256) {
             while cache.len() >= 32 || cache.iter().map(|entry| entry.bytes).sum::<usize>()
                 .saturating_add(bytes) > PARSED_SOURCE_CACHE_BYTES
-            { cache.pop_front(); }
+            { displaced.extend(cache.pop_front()); }
+            metrics.cache_evictions = Some(displaced.len() as u64);
             cache.push_back(ParsedSource { path: path.into(), sha256: sha256.into(), items: items.clone(), bytes });
         }
     }
@@ -158,7 +171,7 @@ impl<'de> Deserialize<'de> for FileSelector {
             Some("symbol" | "enclosing") => structure.to_string(),
             Some("bytes" | "lines" | "tail" | "section" | "json_pointer" | "structured" | "search") => exact.to_string(),
             Some(other) => format!(
-                "unsupported read_file selector kind `{}`; use one of {FILE_SELECTOR_KINDS} ({{\"kind\":\"section\",\"id\":\"outline\"}} lists Rust/Python/JavaScript items or Markdown headings)",
+                "unsupported read_file selector kind `{}`; use one of {FILE_SELECTOR_KINDS} ({{\"kind\":\"section\",\"id\":\"outline\"}} lists Rust/Python/JavaScript/TypeScript/TSX/PowerShell items, Markdown headings or TOML tables)",
                 other.chars().take(64).collect::<String>()
             ),
             None => {
@@ -179,7 +192,7 @@ pub enum StructureSelector {
     },
 }
 
-const PARSE_LIMIT_MESSAGE: &str = "symbol, enclosing and enclosing search require .rs, .py or JavaScript (.js, .mjs, .cjs, .jsx); sections also support .md and .markdown. Parsing and selection must finish within the time limit; use lines or ordinary search otherwise";
+const PARSE_LIMIT_MESSAGE: &str = "symbol, enclosing and enclosing search require .rs, .py, JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), or PowerShell (.ps1, .psm1); sections also support .md, .markdown and TOML tables (.toml up to 256 KiB). Parsing and selection must finish within the time limit; use lines or ordinary search otherwise";
 
 pub fn resolve_batch(
     path: &str,
@@ -203,12 +216,19 @@ pub fn resolve_batch(
         selector, FileSelector::Exact(ToolOutputSelector::Section { id }) if is_outline(id)
     ));
     let source = needs_items.then(|| std::str::from_utf8(&canonical.bytes).ok()).flatten();
-    let parsed = source.and_then(|source| parsed_source(path, source, &canonical.sha256, deadline));
+    let mut metrics = if needs_items {
+        structural_metrics::request(path, &canonical.sha256, canonical.bytes.len(), "select")
+    } else {
+        Observation::default()
+    };
+    let requested = selectors.iter().filter(|selector| needs_structure(selector)).count();
+    let parsed = source.and_then(|source| parsed_source(path, source, &canonical.sha256, deadline, &mut metrics));
     let parse_complete = parsed.as_ref().map(|(_, complete)| *complete);
     let items = parsed.as_ref().map(|(items, _)| items.as_ref());
     let mut sections_ready = false;
     let mut outline_ready = false;
     let mut has_markdown = false;
+    let mut has_toml = false;
     if let Some(items) = items {
         if needs_sections && let Some(sections) =
             code_sections::item_sections(items, parse_complete == Some(true), deadline)
@@ -222,16 +242,33 @@ pub fn resolve_batch(
             canonical.sections.extend(outline);
             outline_ready = true;
         }
+    } else if needs_sections && toml_sections::supported(path) {
+        if canonical.bytes.len() > toml_sections::MAX_BYTES {
+            metrics.limit = Some("toml_bytes".into());
+        } else if needs_outline || selectors.iter().any(|selector| matches!(selector,
+            FileSelector::Exact(ToolOutputSelector::Section { .. })))
+        {
+            metrics.mode = Some("toml".into());
+            if let Some(sections) = source.and_then(|source|
+                toml_sections::sections(source, &canonical.sha256, deadline, needs_outline))
+            {
+                canonical.sections = sections;
+                has_toml = true;
+                sections_ready = true;
+                outline_ready = needs_outline;
+            }
+        }
     } else if needs_sections && let Some(sections) = source.and_then(|source|
         markdown_sections::sections(path, source, &canonical.sha256, deadline, needs_outline))
     {
         canonical.sections = sections;
         has_markdown = true;
+        metrics.mode = Some("markdown".into());
         sections_ready = true;
         outline_ready = needs_outline;
     }
 
-    if (items.is_some() || has_markdown) && !outline_ready {
+    if (items.is_some() || has_markdown || has_toml) && !outline_ready {
         // Authenticated snapshot recovery may ask for an outline or enclosing
         // search later. Persist the parse locator, not every unrequested row.
         canonical.sections.push(codex_tools::ToolProjectionSection {
@@ -245,6 +282,7 @@ pub fn resolve_batch(
         });
     }
 
+    let mut missing_sections = 0;
     let mut resolved = Vec::new();
     let mut failures = Vec::new();
     let mut bindings = Vec::new();
@@ -256,21 +294,29 @@ pub fn resolve_batch(
         let request = match &selector {
             FileSelector::Structure(StructureSelector::Symbol { name })
                 if items.is_some() && Instant::now() < deadline =>
-                Some(SymbolRequest::new(name)),
+                Some(SymbolRequest::new(name, code_sections::is_powershell(path))),
             _ => None,
         };
         let available = match &selector {
             FileSelector::Exact(ToolOutputSelector::Section { id }) =>
                 sections_ready && (!is_outline(id) || outline_ready),
             FileSelector::Exact(ToolOutputSelector::Search { enclosing: true, .. }) =>
-                sections_ready && !has_markdown,
+                sections_ready && !has_markdown && !has_toml,
             FileSelector::Structure(_) => items.is_some() && Instant::now() < deadline,
             _ => true,
         };
         let result = if available {
-            resolve_item(items.unwrap_or_default(), &selector, request.as_ref(), deadline)
+            resolve_item(items.unwrap_or_default(), &selector, request.as_ref(), deadline,
+                metrics.ambiguous_count.get_or_insert(0))
         } else {
-            Err(ReadToolOutputError::InvalidRange(PARSE_LIMIT_MESSAGE.into()))
+            let reason = match metrics.limit.as_deref() {
+                Some("outline_bytes") => "Structural index exceeded its 8 MiB metadata budget; use ordinary search or lines.",
+                _ if Instant::now() >= deadline => "Structural selection exceeded its two-second deadline; use ordinary search or lines.",
+                _ if metrics.mode.as_deref() == Some("toml") && !has_toml =>
+                    "TOML table index unavailable; check syntax or use ordinary search or lines.",
+                _ => PARSE_LIMIT_MESSAGE,
+            };
+            Err(ReadToolOutputError::InvalidRange(reason.into()))
         };
         match result {
             Ok((resolved_selector, item)) => {
@@ -287,6 +333,14 @@ pub fn resolve_batch(
                     }
                     bindings.push(binding);
                 }
+                // Exact sections pass through to the range selector. Preserve its
+                // NotFound status, but don't count an absent ID as a resolution.
+                if let ToolOutputSelector::Section { id } = &resolved_selector
+                    && !canonical.sections.iter().any(|section| section.id == *id
+                        && id != "_code_index" && id != DEFERRED_STRUCTURE)
+                {
+                    missing_sections += 1;
+                }
                 resolved.push(resolved_selector);
             }
             Err(error) => {
@@ -297,16 +351,17 @@ pub fn resolve_batch(
                     if let ToolOutputSelector::Search { enclosing, .. } = &mut search {
                         *enclosing = false;
                     }
+                    metrics.fallback = Some("text".into());
                     resolved.push(search);
                 }
                 let mut message = error.for_model();
-                let (mut candidates, candidate_count) = if let Some(items) = items
+                let (mut candidates, candidate_count, scanned) = if let Some(items) = items
                     && diagnostic_bytes > 0 && Instant::now() < deadline
                 {
                     lookup_candidates(items, request.as_ref(), &selector, source.unwrap_or_default(),
                         &mut import_bytes, deadline, &mut message)
                 } else {
-                    (Vec::new(), 0)
+                    (Vec::new(), 0, false)
                 };
                 if parse_complete == Some(false) {
                     message.push_str(" The parser recovered only part of this source; use exact bytes or lines for complete coverage.");
@@ -353,11 +408,27 @@ pub fn resolve_batch(
                     failure["message"] = detail;
                 }
                 candidates.retain(|candidate| charge(candidate, &mut diagnostic_bytes));
-                failure["omitted_candidates"] = (candidate_count - candidates.len()).into();
+                if items.is_some() && !scanned {
+                    failure["omitted_candidates"] = serde_json::Value::Null;
+                    metrics.truncated = Some(true);
+                } else {
+                    failure["omitted_candidates"] = (candidate_count - candidates.len()).into();
+                }
+                if candidate_count > candidates.len() || selector_excerpt {
+                    metrics.truncated = Some(true);
+                }
                 failure["candidates"] = candidates.into();
                 failures.push(failure);
             }
         }
+    }
+    if needs_items {
+        metrics.selector_count = Some(requested as u64);
+        let failed = failures.len() + missing_sections;
+        metrics.failed_count = Some(failed as u64);
+        metrics.result_count = Some(requested.saturating_sub(failed) as u64);
+        metrics.complete = Some(failed == 0 && (has_markdown || has_toml || parse_complete == Some(true)));
+        structural_metrics::finish(metrics, deadline);
     }
     (Some(resolved), failures, bindings)
 }
@@ -375,15 +446,25 @@ pub(crate) fn deferred_sections(
 ) -> Option<Vec<codex_tools::ToolProjectionSection>> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let source = std::str::from_utf8(snapshot).ok()?;
+    if toml_sections::supported(path) {
+        return toml_sections::sections(source, sha256, deadline, include_outline);
+    }
     if markdown {
         return markdown_sections::sections(path, source, sha256, deadline, include_outline);
     }
-    let (items, complete) = parsed_source(path, source, sha256, deadline)?;
-    let mut sections = code_sections::item_sections(&items, complete, deadline)?;
-    if include_outline {
-        sections.extend(annotated_outline(&items, complete, snapshot.len() as u64, deadline)?);
-    }
-    Some(sections)
+    let mut metrics = structural_metrics::request(path, sha256, snapshot.len(), "deferred");
+    let result = (|| {
+        let (items, complete) = parsed_source(path, source, sha256, deadline, &mut metrics)?;
+        let mut sections = code_sections::item_sections(&items, complete, deadline)?;
+        if include_outline {
+            sections.extend(annotated_outline(&items, complete, snapshot.len() as u64, deadline)?);
+        }
+        metrics.complete = Some(complete);
+        Some(sections)
+    })();
+    metrics.complete.get_or_insert(false);
+    structural_metrics::finish(metrics, deadline);
+    result
 }
 
 fn annotated_outline(

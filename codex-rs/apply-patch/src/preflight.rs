@@ -1,6 +1,7 @@
 //! Prepare verified actions and recheck the same preconditions before publication.
 pub(super) mod endpoints;
 mod hunks;
+mod rust_format;
 mod text_worker;
 
 use std::collections::HashMap;
@@ -457,9 +458,16 @@ pub(super) fn ensure_rebased_updates_keep_their_sites(
             .get(index)
             .and_then(Option::as_ref)
             .context("update was not prepared before writes")?;
-        if let Some(chunk) = chunk_without_unique_site(&source.original_contents, chunks) {
+        // A competing edit can remove the selected occurrence, leaving
+        // only a previously weaker or later match on the new snapshot.
+        // Uniqueness on just that snapshot cannot prove continuity.
+        let approved = action.prepared.get(index).and_then(Option::as_ref)
+            .context("verified update is missing its prepared source")?;
+        if let Some(chunk) = chunk_without_unique_site(&source.original_contents, chunks)
+            .or_else(|| chunk_without_unique_site(&approved.original_contents, chunks))
+        {
             anyhow::bail!(
-                "{} changed after verification, and chunk {chunk} of hunk {} no longer matches exactly one location; no files were changed. Re-read the current source and regenerate the patch.",
+                "{} changed after verification, and chunk {chunk} of hunk {} does not identify exactly one location on both revisions; no files were changed. Re-read the current source and regenerate the patch.",
                 path.inferred_native_path_string(),
                 index + 1
             );

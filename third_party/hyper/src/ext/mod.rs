@@ -66,6 +66,14 @@ pub(crate) use informational::OnInformational;
 #[cfg(all(feature = "http1", feature = "client", feature = "ffi"))]
 pub(crate) use informational::{on_informational_raw, OnInformationalCallback};
 
+#[cfg(all(feature = "client", any(feature = "http1", feature = "http2")))]
+mod upload_deadline;
+#[cfg(all(feature = "client", any(feature = "http1", feature = "http2")))]
+#[doc(hidden)]
+pub use upload_deadline::UploadDeadline;
+#[cfg(all(feature = "client", any(feature = "http1", feature = "http2")))]
+pub(crate) use upload_deadline::UploadTimer;
+
 #[cfg(feature = "http2")]
 /// Extension type representing the `:protocol` pseudo-header in HTTP/2.
 ///

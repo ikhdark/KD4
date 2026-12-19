@@ -53,6 +53,7 @@ mod otel;
 mod permission_profile_catalog;
 mod permissions;
 mod resolution;
+pub use resolution::validate_runtime_settings;
 mod resolved_permission_profile;
 mod runtime_permissions;
 pub use codex_config::ConfigLoadOptions;

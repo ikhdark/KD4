@@ -275,6 +275,12 @@ impl HttpBody for Body {
     }
 }
 
+// The timer wheel rounds up to a tick, and a busy task can be polled
+// before the driver advances. Do not let ready I/O win past the cutoff.
+pub(super) fn timeout_elapsed(timer: Pin<&mut Sleep>, cx: &mut Context<'_>) -> bool {
+    tokio::time::Instant::now() >= timer.deadline() || timer.poll(cx).is_ready()
+}
+
 // ===== impl TotalTimeoutBody =====
 
 pub(crate) fn total_timeout<B>(body: B, timeout: Pin<Box<Sleep>>) -> TotalTimeoutBody<B> {
@@ -309,7 +315,7 @@ where
             this.inner.set(None);
             return Poll::Ready(None);
         }
-        if this.timeout.as_mut().poll(cx).is_ready() {
+        if timeout_elapsed(this.timeout.as_mut(), cx) {
             this.inner.set(None);
             return Poll::Ready(Some(Err(crate::error::body(crate::error::TimedOut))));
         }
@@ -354,7 +360,7 @@ where
         }
 
         if let Some(sleep) = this.sleep.as_mut().as_pin_mut() {
-            if sleep.poll(cx).is_ready() {
+            if timeout_elapsed(sleep, cx) {
                 this.inner.set(None);
                 this.sleep.set(None);
                 return Poll::Ready(Some(Err(crate::error::body(crate::error::TimedOut))));
@@ -380,14 +386,7 @@ where
                         ))));
                     };
                     this.sleep.set(Some(tokio::time::sleep_until(deadline)));
-                    if this
-                        .sleep
-                        .as_mut()
-                        .as_pin_mut()
-                        .unwrap()
-                        .poll(cx)
-                        .is_ready()
-                    {
+                    if timeout_elapsed(this.sleep.as_mut().as_pin_mut().unwrap(), cx) {
                         this.inner.set(None);
                         this.sleep.set(None);
                         return Poll::Ready(Some(Err(crate::error::body(crate::error::TimedOut))));

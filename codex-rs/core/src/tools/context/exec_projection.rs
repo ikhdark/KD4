@@ -319,7 +319,11 @@ impl ExecCommandToolOutput {
             return ProjectedModelOutput {
                 displayed_source_bytes: Some(0),
                 represented_producer_bytes: Some(0),
-                text: QUIET_SUCCESS_SUMMARY.to_string(),
+                text: if codex_utils_string::approx_token_count(QUIET_SUCCESS_SUMMARY) <= limits.applied_limit {
+                    QUIET_SUCCESS_SUMMARY.to_string()
+                } else {
+                    String::new()
+                },
                 reduced: self
                     .raw_output_artifact
                     .as_ref()
@@ -345,7 +349,7 @@ impl ExecCommandToolOutput {
             .as_ref()
             .and_then(RawOutputArtifact::retained_bytes)
             .is_some_and(|bytes| bytes > source_bytes);
-        let (truncated, omitted_lines, spans, has_line_markers) = match summarized.as_ref() {
+        let (truncated, mut omitted_lines, mut spans, has_line_markers) = match summarized.as_ref() {
             // These coordinates are chunk-relative. The output owner translates
             // them before exposing a cumulative artifact recovery selector.
             None => {
@@ -397,9 +401,26 @@ impl ExecCommandToolOutput {
                 .map(|ranges| ranges.range.start)
                 .filter(|start| *start != 0)
         {
-            projected_text = format!(
-                "[line numbers below are relative to this output chunk, which starts at byte {start} of the retained artifact; use the recovery recipe or byte selectors]\n{projected_text}"
+            let notice = format!(
+                "[line numbers below are relative to this output chunk, which starts at byte {start} of the retained artifact; use the recovery recipe or byte selectors]\n"
             );
+            let cost = codex_utils_string::approx_token_count(&notice);
+            if cost + codex_utils_string::approx_token_count(&projected_text) <= limits.applied_limit {
+                projected_text = notice + &projected_text;
+            } else if cost < limits.applied_limit {
+                let reduced = OutputLimitResolution { applied_limit: limits.applied_limit - cost, ..limits };
+                let marked = formatted_truncate_text_with_line_markers(raw_output, reduced);
+                projected_text = notice + &marked.output.text;
+                spans = marked.displayed_source_spans;
+                omitted_lines = marked.omitted_lines;
+            } else {
+                // Never expose ambiguous chunk-local coordinates by themselves.
+                (projected_text, omitted_lines) = {
+                    let (output, gaps) = codex_utils_output_truncation::formatted_truncate_text_with_recovery(raw_output, limits);
+                    (output.text, gaps)
+                };
+                spans = None;
+            }
         }
         let displayed_source_bytes = spans.map(|spans| {
             spans.into_iter().map(|(start, end)| end - start).sum::<usize>()

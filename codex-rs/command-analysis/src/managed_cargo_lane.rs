@@ -12,6 +12,8 @@ use crate::command_syntax::extract_cmd_command;
 use crate::command_syntax::possible_cmd_commands;
 use crate::command_syntax::possible_powershell_commands;
 use crate::command_syntax::program_name;
+use codex_shell_command::validation::cargo_option;
+use codex_shell_command::validation::cargo_option_args;
 
 mod configuration;
 mod source_selection;
@@ -119,7 +121,7 @@ pub async fn check_managed_cargo_admission(
         && command.first().is_none_or(|program| {
             !matches!(
                 program_name(program).to_ascii_lowercase().as_str(),
-                "cargo" | "env" | "command" | "time" | "exec" | "call" | "rustup"
+                "cargo" | "cargo-real" | "env" | "command" | "time" | "exec" | "call" | "rustup"
                     | "start-process" | "invoke-expression" | "iex" | "start"
             )
         })
@@ -358,7 +360,7 @@ fn check(
             aliases,
         );
     }
-    if !program_name(program).eq_ignore_ascii_case("cargo") {
+    if !is_cargo_program(program) {
         return Ok(());
     }
     let Some((subcommand_index, subcommand)) = cargo_subcommand(args) else {
@@ -379,40 +381,63 @@ fn check(
     if !allow_native_filesystem_reads {
         return Err(rejected("Cargo target admission requires unrestricted host filesystem read permissions; no configuration was read and no command was started."));
     }
-    let original_cwd = cwd;
     let mut cwd = cwd.to_path_buf();
     let mut target = None;
     let mut overrides = Vec::new();
     let mut manifest = None;
-    let mut tokens = args.iter().take_while(|arg| arg.as_str() != "--");
-    while let Some(arg) = tokens.next() {
-        let (key, inline) = arg
-            .split_once('=')
-            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
-        if matches!(key, "--target-dir" | "--config" | "--manifest-path" | "-C") {
+    let mut install_path = None;
+    let mut tokens = cargo_option_args(args, subcommand_index).iter().enumerate();
+    while let Some((index, arg)) = tokens.next() {
+        let (key, inline) = cargo_option(arg);
+        // -C is a global switch, not a trailing argument of an alias.
+        if key == "-C" && index > subcommand_index {
+            continue;
+        }
+        // An external plugin can give -m unrelated semantics. Preserve the
+        // long-form check for every plugin; expand configured aliases below.
+        if key == "--manifest-path" && !arg.starts_with("--")
+            && !cargo_builtin(subcommand)
+            && !matches!(subcommand, "b" | "c" | "d" | "r" | "t" | "clippy")
+        {
+            continue;
+        }
+        if matches!(key, "--target-dir" | "--config" | "--manifest-path" | "-C")
+            || (key == "--path" && subcommand == "install")
+        {
             let value = inline
-                .or_else(|| tokens.next().map(String::as_str))
+                .or_else(|| tokens.next().map(|(_, value)| value.as_str()))
                 .ok_or_else(|| rejected("A target-affecting Cargo option has no value."))?;
             match key {
                 "--target-dir" => target = Some(value.to_string()),
                 "--config" => overrides.push(value.to_string()),
                 "--manifest-path" => manifest = Some(value.to_string()),
-                "-C" => cwd = cwd.join(value),
+                "--path" => install_path = Some(value),
+                // Cargo changes cwd before expanding aliases, not again for -C
+                // options introduced by an alias.
+                "-C" if aliases.is_none() => cwd = cwd.join(value),
+                "-C" => {}
                 _ => unreachable!(),
             }
-        } else if let Some(value) = arg.strip_prefix("-C").filter(|v| !v.is_empty()) {
-            cwd = cwd.join(value);
         }
     }
     // Even an explicit final-artifact directory does not override build-dir.
     // Unknown plugins use the same directory admission, not a name allowlist.
     let home = cargo_home(&cwd, env);
-    let (configured, walk) = match config.discovered.entry((cwd.clone(), home.clone())) {
+    // install reloads configuration at --path or Cargo home, but resolves
+    // relative CLI and environment overrides against the invocation cwd.
+    let install_root = install_path.map(|path| cwd.join(path));
+    let config_root = if subcommand == "install" {
+        install_root.as_ref().or(home.as_ref())
+            .ok_or_else(|| rejected("Cannot determine Cargo home for install configuration."))?
+    } else {
+        &cwd
+    };
+    let (configured, walk) = match config.discovered.entry((config_root.clone(), home.clone())) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => {
             let mut configured = CargoDirectories::default();
             let mut walk = ConfigWalk::default();
-            for dir in config_directories(&cwd, home.as_deref()) {
+            for dir in config_directories(config_root, home.as_deref()) {
                 if let Some(layer) = read_discovered_config(&dir, &mut config.budget, &mut walk)? {
                     configured.merge(layer);
                 }
@@ -455,9 +480,7 @@ fn check(
             let mut expanded = command[..subcommand_index + 1].to_vec();
             expanded.extend(words);
             expanded.extend_from_slice(&args[subcommand_index + 1..]);
-            // A repeated argv under the unchanged incoming cwd/env is a
-            // cycle. A repeated name alone may refer to a different alias
-            // after expansion inserts target-affecting options such as -C.
+            // Detect cycles before descending through the wrapper depth limit.
             let active = AliasExpansion { command, parent: aliases };
             if std::iter::successors(Some(&active), |entry| entry.parent)
                 .any(|entry| entry.command == expanded.as_slice())
@@ -465,9 +488,19 @@ fn check(
                 return Err(rejected("Cargo alias expansion cycle."));
             }
             return check(
-                &expanded, original_cwd, env, depth + 1, allow_native_filesystem_reads,
+                &expanded, &cwd, env, depth + 1, allow_native_filesystem_reads,
                 config, Some(&active),
             );
+        }
+    }
+    // The argv policy saw the user's alias, not this resolved Cargo leaf.
+    // Recover prohibitions only: expansion is not execution or receipt proof.
+    if aliases.is_some() {
+        let (policy, _) = codex_shell_command::validation::analyze_validation_policy_argv_with_runners(
+            program, args, &[],
+        );
+        if let Some(reason) = policy.full_dot_five_refusal() {
+            return Err(rejected(reason));
         }
     }
     if !raw_build(command) {
@@ -504,7 +537,8 @@ fn check(
             .as_ref()
             .is_some_and(|value| value.value.contains("{workspace-root}"));
     let workspace = if needs_workspace {
-        let manifest = cargo_manifest(&cwd, manifest.as_deref());
+        let manifest = install_root.as_ref().map(|root| root.join("Cargo.toml"))
+            .or_else(|| cargo_manifest(&cwd, manifest.as_deref()));
         workspace_root(&cwd, manifest.as_deref(), &mut |path| {
             read_admission_toml(path, &mut config.budget, &mut walk)
         })?
@@ -534,43 +568,59 @@ fn check(
     Ok(())
 }
 
+fn is_cargo_program(program: &str) -> bool {
+    let name = program_name(program);
+    name.eq_ignore_ascii_case("cargo") || name.eq_ignore_ascii_case("cargo-real")
+}
+
+/// Classification for direct launches only. Never persist arbitrary alias,
+/// plugin or user-supplied option strings in diagnostics.
+pub fn cargo_operation(argv: &[String]) -> Option<&'static str> {
+    let (program, args) = argv.split_first()?;
+    if !is_cargo_program(program) { return None; }
+    Some(match cargo_subcommand(args).map(|(_, name)| name) {
+        Some("check" | "c") => "check",
+        Some("build" | "b") => "build",
+        Some("run" | "r") => "run",
+        Some("rustc") => "rustc",
+        Some("clippy") => "clippy",
+        Some("metadata") => "metadata",
+        Some("tree") => "tree",
+        Some("doc" | "d") => "doc",
+        _ => "other",
+    })
+}
+
 fn raw_build(argv: &[String]) -> bool {
     let Some((program, args)) = argv.split_first() else {
         return false;
     };
-    if !program_name(program).eq_ignore_ascii_case("cargo") {
+    if !is_cargo_program(program) {
         return false;
     }
-    let mut tokens = args.iter().take_while(|arg| arg.as_str() != "--");
-    let mut subcommand = None;
-    while let Some(arg) = tokens.next() {
-        if matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V") {
-            return false;
-        }
-        if matches!(
-            arg.as_str(),
-            "--config" | "--color" | "-C" | "-Z" | "--manifest-path" | "--target-dir"
-        ) {
-            tokens.next();
-        } else if !arg.starts_with(['-', '+']) && subcommand.is_none() {
-            subcommand = Some(arg.as_str());
-        }
+    let Some((index, subcommand)) = cargo_subcommand(args) else {
+        return false;
+    };
+    let args = cargo_option_args(args, index);
+    // Unlike the global version flag, install --version selects the crate.
+    if args.iter().enumerate().any(|(position, arg)| {
+        matches!(arg.as_str(), "--help" | "-h" | "-V")
+            || arg == "--version" && (position < index || subcommand != "install")
+    }) {
+        return false;
     }
     // nextest list compiles too; `cargo test --no-run/-- --list` also compiles.
-    if subcommand == Some("nextest")
+    if subcommand == "nextest"
         && args
             .iter()
-            .take_while(|arg| arg.as_str() != "--")
             .any(|arg| arg == "--binaries-metadata" || arg.starts_with("--binaries-metadata="))
     {
         return false;
     }
     // Unknown aliases/plugins may build; do not infer read-only from their name.
-    subcommand.is_some_and(|name| {
-        // The existing fmt exception applies only after alias resolution for
-        // direct commands; opaque envelopes remain conservative.
-        cargo_builtin_touches_artifacts(name).unwrap_or(name != "fmt")
-    })
+    // The existing fmt exception applies only after alias resolution for
+    // direct commands; opaque envelopes remain conservative.
+    cargo_builtin_touches_artifacts(subcommand).unwrap_or(subcommand != "fmt")
 }
 
 fn cargo_subcommand(args: &[String]) -> Option<(usize, &str)> {
@@ -579,8 +629,9 @@ fn cargo_subcommand(args: &[String]) -> Option<(usize, &str)> {
         if arg == "--" {
             return None;
         }
-        if matches!(
-            arg.as_str(),
+        let (key, inline) = cargo_option(arg);
+        if inline.is_none() && matches!(
+            key,
             "--config" | "--color" | "-C" | "-Z" | "--manifest-path" | "--target-dir"
         ) {
             index += 2;
@@ -619,7 +670,7 @@ fn potential_build(argv: &[String]) -> bool {
     raw_build(argv)
         || argv
             .first()
-            .is_some_and(|program| program_name(program).eq_ignore_ascii_case("cargo"))
+            .is_some_and(|program| is_cargo_program(program))
             && cargo_subcommand(&argv[1..]).is_some_and(|(_, name)| !cargo_builtin(name))
 }
 

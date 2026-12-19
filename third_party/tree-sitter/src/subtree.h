@@ -136,7 +136,7 @@ typedef struct {
       uint32_t named_child_count;
       uint32_t visible_descendant_count;
       int32_t dynamic_precedence;
-      uint16_t repeat_depth;
+      uint32_t repeat_depth;
       uint16_t production_id;
       struct {
         TSSymbol symbol;
@@ -305,7 +305,8 @@ static inline uint32_t ts_subtree_child_count(Subtree self) {
 }
 
 static inline uint32_t ts_subtree_repeat_depth(Subtree self) {
-  return self.data.is_inline ? 0 : self.ptr->repeat_depth;
+  // Terminal heap nodes use this union for scanner state or lookahead.
+  return ts_subtree_child_count(self) == 0 ? 0 : self.ptr->repeat_depth;
 }
 
 static inline uint32_t ts_subtree_is_repetition(Subtree self) {

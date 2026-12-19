@@ -384,7 +384,14 @@ impl StreamingPatchParser {
                         return Ok(());
                     }
 
-                    if let Some(change_context) = update_line.strip_prefix(CHANGE_CONTEXT_MARKER) {
+                    if let Some(change_context) = line.strip_prefix(CHANGE_CONTEXT_MARKER) {
+                        // Descriptor padding is insignificant, but an ordinary
+                        // anchor's trailing whitespace can select its exact site.
+                        let change_context = match change_context.trim_end().split(' ').next() {
+                            Some("codex-range" | "codex-replace" | "codex-anchor"
+                                | "codex-anchor-exact" | "codex-json") => change_context.trim_end(),
+                            _ => change_context,
+                        };
                         chunks.push(UpdateFileChunk {
                             change_context: Some(change_context.to_string()),
                             old_lines: Vec::new(),

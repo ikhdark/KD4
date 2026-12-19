@@ -241,7 +241,7 @@ fn validation_cwd_is_unambiguous(
         {
             return false;
         }
-        if binary == "cargo" {
+        if matches!(binary.as_str(), "cargo" | "cargo-real") {
             return cargo_uses_caller_cwd(args);
         }
         if binary == "just" {

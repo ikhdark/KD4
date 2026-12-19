@@ -235,6 +235,10 @@ function installStreamSave({smallBytes}) {
       const terminal = r?.terminal ?? r;
       const streams = r?.stream_chunks_complete === true ? r : terminal;
       if (terminal?.execution_state !== "exited" || terminal.exit_code !== 0 || terminal.session_id != null ||
+          r.ok === false || r.success === false || terminal.success === false || terminal.status_only === true ||
+          terminal.session_capabilities?.shutdown === "shutdown_confirmed" ||
+          (terminal.pending_deferred_completions != null && (!Array.isArray(terminal.pending_deferred_completions) ||
+            terminal.pending_deferred_completions.length !== 0)) ||
           terminal.error != null || terminal.tool_failure != null || terminal.process_exited !== true ||
           terminal.output_drained !== true || streams.streams_complete !== true || terminal.output_encoding != null ||
           streams.stream_chunks_complete !== true || streams.stream_ranges?.length !== 2)

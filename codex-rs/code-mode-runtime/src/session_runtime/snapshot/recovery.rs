@@ -27,7 +27,7 @@ use super::Snapshot;
 use super::StateChange;
 use super::StateRecord;
 use super::trim_receipts;
-use crate::runtime::MAX_SESSION_STORED_VALUES;
+use crate::runtime::MAX_STORED_WRITES;
 use crate::runtime::StoredValue;
 use crate::runtime::stored_values_with_writes_within_limits;
 use crate::session_runtime::CellEvent;
@@ -129,7 +129,7 @@ fn load_journal(
             || !seen.insert(record.cell_id.clone())
             || !matches!(record.event, CellEvent::Completed { .. } | CellEvent::Terminated { .. })
             || (!writes.is_empty() && !matches!(record.event, CellEvent::Completed { .. }))
-            || writes.len() > 2 * MAX_SESSION_STORED_VALUES
+            || writes.len() > MAX_STORED_WRITES
             || record.completed_cell_order.last() != Some(&record.cell_id)
             || record.completed_cell_order.len() > TERMINAL_CELL_CACHE_CAPACITY
         {

@@ -285,7 +285,7 @@ impl Serialize for ResponsesInput {
         use serde::ser::SerializeSeq;
         let mut sequence = serializer.serialize_seq(Some(self.len()))?;
         for item in self.iter() {
-            sequence.serialize_element(item)?;
+            sequence.serialize_element(&codex_protocol::models::ProviderItem(item))?;
         }
         sequence.end()
     }

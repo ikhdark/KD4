@@ -10,8 +10,17 @@ use codex_protocol::protocol::TurnTimingGenerationReason;
 use super::{
     ArchiveEvent, ArchiveProducer, GuardKind, MAX_MODEL_REQUEST_PHYSICAL_ATTEMPT_IDS,
     MAX_MODEL_REQUEST_TIMINGS, ModelRequestTiming, ModelRequestTimingFields, TurnTimingGuard,
-    TurnTimingState, blocking, detail_archive, retries, u128_to_u64_ms,
+    TurnTimingState, TurnTimingStateInner, blocking, detail_archive, retries, u128_to_u64_ms,
 };
+
+impl TurnTimingStateInner {
+    pub(super) fn end_provider_activity(&mut self, observed_ns: u128) {
+        // A terminal observation can precede acquisition of the timing lock.
+        self.advance(observed_ns.max(self.last_monotonic_ns.unwrap_or_default()));
+        self.active_provider_attempt = None;
+        self.activity.provider_request_dispatched = false;
+    }
+}
 
 impl TurnTimingState {
     pub fn record_model_attempt_identity(
@@ -45,6 +54,10 @@ impl TurnTimingState {
         {
             if request.physical_attempt_ids.len() >= MAX_MODEL_REQUEST_PHYSICAL_ATTEMPT_IDS {
                 let evicted = request.physical_attempt_ids.remove(0);
+                if request.dispatched_attempt_ids.contains(&evicted) {
+                    self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain_evicted_attempt(request, &evicted);
+                }
                 detail_evicted = Some(detail_archive::ArchivedPhysicalAttempt {
                     sampling_request_id: sampling_request_id.to_owned(),
                     was_dispatched: request.dispatched_attempt_ids.remove(&evicted),
@@ -113,8 +126,17 @@ impl TurnTimingState {
             let attempt_kind = std::mem::take(&mut state.next_attempt_kind);
             let logical_request_sequence = state.measurements.logical_request();
             state.current_request_dispatched_ids.clear();
+            state.active_provider_attempt = None;
+            state.activity.provider_request_dispatched = false;
             if state.model_requests.len() >= MAX_MODEL_REQUEST_TIMINGS {
                 let request = state.model_requests.remove(0);
+                {
+                    let mut receipts = self.model_usage_receipts.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for attempt in &request.dispatched_attempt_ids {
+                        receipts.retain_evicted_attempt(&request, attempt);
+                    }
+                }
                 let archived = detail_archive::ArchivedRequest::new(request);
                 state.archive_model_record(&mut archive, || ArchiveEvent::ModelRequest { request: archived });
                 state.model_request_history_truncated = true;
@@ -148,10 +170,7 @@ impl TurnTimingState {
         }) {
             return;
         }
-        state.advance(self.clock.sample().time.monotonic_ns);
-        state.active_provider_attempt = None;
-        state.activity.provider_terminal_observed = true;
-        state.activity.provider_request_dispatched = false;
+        state.end_provider_activity(self.clock.sample().time.monotonic_ns);
     }
 
     /// Last physical entry reported by the transport dispatch owner, not stream creation.
@@ -243,7 +262,6 @@ impl TurnTimingState {
             sampling_request_id.to_owned(), physical_attempt_id.to_owned(),
         ));
         state.activity.provider_request_dispatched = true;
-        state.activity.provider_terminal_observed = false;
         let elapsed_ns = state.elapsed_since_start(sample.time.monotonic_ns);
         if let Some(elapsed_ns) = elapsed_ns {
             let at_ms = u128_to_u64_ms(elapsed_ns);

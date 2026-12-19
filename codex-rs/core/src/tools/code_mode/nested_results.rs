@@ -129,6 +129,7 @@ fn ceil_char_boundary(text: &str, index: usize) -> usize {
 
 const MAX_RETAINED_NESTED_RESULT_BYTES: usize = 1_024;
 const MAX_RETAINED_FAILURE_IDENTITY_BYTES: usize = 16 * 1_024;
+const INLINE_RECOVERY_BYTES: u64 = 2 * 1024;
 
 pub(super) fn nested_result_content_items(
     nested_results: Vec<CodeModeNestedResultEvidence>,
@@ -156,6 +157,34 @@ pub(super) fn nested_result_content_items(
         .collect()
 }
 
+/// An intact recovery directory can replace the same command's inline preview.
+pub(super) fn directory_covers_command(
+    preview: &CodeModeNestedResultEvidence,
+    entry: &JsonValue,
+) -> bool {
+    if !preview.failed || entry["failed"] != true
+        || entry["call_id"].as_str() != Some(preview.call_id.as_str())
+        || entry["tool_name"].as_str() != Some(preview.tool_name.as_str())
+        || !matches!(preview.tool_name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
+    {
+        return false;
+    }
+    let result = &entry["outcome"]["result"];
+    if result["execution_state"] != "exited" || result["process_exited"] != true
+        || result["output_drained"] != true || result["output_complete"] != true
+        || !result["session_id"].is_null() || !result["tool_failure"].is_null()
+        || !result["output"].is_string() || !result["exit_code"].as_i64().is_some_and(|code| code != 0)
+    {
+        return false;
+    }
+    // Match the actual command renderer, not just the ends of a long
+    // message. Overflow controls must stay independently visible.
+    let (rendered, _, overflow) = retained_nested_output(
+        &ToolName::plain(&preview.tool_name), result, String::new(),
+    );
+    overflow.is_none() && rendered == preview.output
+}
+
 /// Move a bulky settled result out of an error packet, not out of custody.
 pub(super) async fn retain_bulk_failed_cell_result(exec: &ExecContext, entry: &mut JsonValue) {
     use crate::tools::command_output_artifact::ToolOutputArtifactId;
@@ -172,7 +201,7 @@ pub(super) async fn retain_bulk_failed_cell_result(exec: &ExecContext, entry: &m
         {
             &["operation_id", "outcome", "environment_id", "changes_exact"]
         }
-        (Some(false), Some("exec_command" | "write_stdin"))
+        (Some(false), Some("exec_command" | "cargo_workspace" | "write_stdin"))
             if result["execution_state"] == "exited"
                 && result["process_exited"] == true
                 && result["output_drained"] == true
@@ -242,7 +271,7 @@ pub(super) async fn retain_bulk_failed_cell_result(exec: &ExecContext, entry: &m
     {
         4 * 1024
     } else {
-        2048
+        INLINE_RECOVERY_BYTES
     };
     if canonical.exact_bytes <= inline_limit {
         return;
@@ -439,7 +468,7 @@ pub(super) fn retained_nested_output(
     let failure_reference = failure.pointer("/details/output_reference")
         .filter(|reference| reference.is_object());
     let command_text = (tool_name.namespace.is_none()
-        && matches!(tool_name.name.as_str(), "exec_command" | "write_stdin"))
+        && matches!(tool_name.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin"))
         .then(|| result_value["output"].as_str())
         .flatten();
     if failure_reference.is_none() && command_text.is_none() {
@@ -531,7 +560,7 @@ pub(super) fn nested_output_fingerprints(
     value: &JsonValue,
 ) -> Vec<(String, usize, [u8; 32])> {
     if tool.namespace.is_some()
-        || !matches!(tool.name.as_str(), "exec_command" | "write_stdin")
+        || !matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
         || value["repair"]
             .as_str()
             .is_some_and(|repair| !repair.is_empty())
@@ -658,7 +687,7 @@ fn model_visible_nested_result(tool: &ToolName, value: JsonValue) -> JsonValue {
     if tool.namespace.is_some() || !value.is_object() {
         return value;
     }
-    if matches!(tool.name.as_str(), "exec_command" | "write_stdin") {
+    if matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin") {
         // The shared projection returns None when no transport fields need
         // removal. That must not trigger a second, lossy lifecycle projection.
         return value;

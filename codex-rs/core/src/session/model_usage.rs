@@ -26,7 +26,7 @@ impl Session {
     /// notification includes both total and last-turn usage.
     pub(crate) async fn token_usage_info(&self) -> Option<TokenUsageInfo> {
         let state = self.state.lock().await;
-        state.token_info()
+        state.published_token_info()
     }
 
     pub(crate) async fn record_failed_attempt_usage(
@@ -108,7 +108,7 @@ impl Session {
         // There is no await between claiming receipts and committing totals.
         state.set_token_info(Some(info));
         if let Some(usage) = published_receipt {
-            state.record_compaction_receipt(&usage);
+            state.record_non_context_receipt(&usage);
         }
         turn_context.turn_timing_state.mark_model_responses_accounted(count);
         count
@@ -133,19 +133,20 @@ impl Session {
                 estimated_context_tokens: None,
                 model_context_window: turn_context.model_context_window(),
             });
-            let published_compaction = (!replace_last).then(|| state.published_token_info())
-                .flatten()
-                .filter(|published| published.last_token_usage != info.last_token_usage)
-                .map(|published| published.last_token_usage);
+            // A missing attempt is a coverage gap, not a history rewrite.
+            // Replacing history's receipt forces a local re-estimate of all
+            // prior ciphertext even when the acknowledged prefix is intact.
+            let published = if replace_last {
+                Some(missing.clone())
+            } else {
+                state.published_token_info()
+                    .filter(|published| published.last_token_usage != info.last_token_usage)
+                    .map(|published| published.last_token_usage)
+            };
             info.total_token_usage.add_assign(&missing);
-            if replace_last {
-                // Preserve the context estimate independently, but do not present an
-                // earlier receipt as the latest attempt's observed consumption.
-                info.replace_last_usage_preserving_context(&missing);
-            }
             state.set_token_info(Some(info));
-            if let Some(usage) = published_compaction {
-                state.record_compaction_receipt(&usage);
+            if let Some(usage) = published {
+                state.record_non_context_receipt(&usage);
             }
         }
         self.services
@@ -289,7 +290,7 @@ impl Session {
                     state.set_token_info(Some(info));
                     // It is still the latest request: publish it as such so
                     // per-request readers do not repeat the prior receipt.
-                    state.record_compaction_receipt(token_usage);
+                    state.record_non_context_receipt(token_usage);
                 }
                 state.published_token_info()
             };

@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::{JAVASCRIPT, parse_source, reparse_source, source_language};
+use super::{is_javascript, parse_source, reparse_source, source_language};
 
 /// Count recovery nodes, not compiler diagnostics. Do not count nested ERROR
 /// nodes again: parser recovery can otherwise multiply one broken construct.
@@ -86,7 +86,7 @@ pub fn javascript_extra_closer(before: &str, after: &str, deadline: Instant) -> 
 ///
 /// The caller compares one receipt's files against one shared deadline and
 /// owns `budget_reported`: exhaustion is reported once, on the first file it
-/// stops; later files under that expired deadline return None.
+/// stops; later comparisons requiring the parser under that deadline return None.
 pub fn syntax_regression(
     before_path: &str,
     path: &str,
@@ -95,23 +95,25 @@ pub fn syntax_regression(
     deadline: Instant,
     budget_reported: &mut bool,
 ) -> Option<serde_json::Value> {
-    if before == after {
+    // JS-family files (including TypeScript and TSX) can use dialect syntax
+    // outside the selected grammar. Keep isolated JS checks separate.
+    // PowerShell support is retrieval-only, independent of the command safety AST.
+    if is_javascript(path) || super::is_powershell(path) {
         return None;
     }
-    let (language, _) = source_language(path)?;
-    // No whole-file JavaScript syntax verdict. Files named .js
-    // routinely carry dialect syntax this grammar recovers from, so a larger
-    // recovery count there is not evidence that the edit broke anything.
-    if language == JAVASCRIPT {
-        return None;
-    }
+    let (language, grammar) = source_language(path)?;
     let skipped = |reason| json!({
         "kind": "syntax_check_skipped", "path": path, "language": language,
         "advisory": true, "reason": reason,
         "message": "Syntax comparison unavailable; no compilation or correctness evidence.",
     });
-    if source_language(before_path).map(|(name, _)| name) != Some(language) {
+    // A move can change grammars even with identical bytes. Check the actual
+    // grammar, not just its display name, before treating a move as a no-op.
+    if source_language(before_path) != Some((language, grammar)) {
         return Some(skipped("language_changed"));
+    }
+    if before == after {
+        return None;
     }
     // Bound synchronous advisory work across the entire receipt, using the
     // caller's shared deadline. Never make patch success depend on parsing.

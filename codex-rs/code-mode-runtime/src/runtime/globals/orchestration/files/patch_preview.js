@@ -70,8 +70,16 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
   // Validate the same tuples as publication. No fresh guards, reads or
   // filesystem assertions: creates and dependencies still require admission.
   Object.defineProperty(globalThis, "preview_patch_plan", {
-    value: async function preview_patch_plan(plan, before = Array.from(originals.values(), v => v.row)) {
+    value: async function preview_patch_plan(plan, before) {
       const {draft} = await planBuilder.prepare(plan, true);
+      if (before === undefined) {
+        const sources = new Map(["guard","remove","replace","update"].flatMap(kind =>
+          draft[kind].map(([path, hash]) => [path, hash])));
+        const creates = new Set(draft.add.map(([path]) => path));
+        before = Array.from(originals.values(), v => v.row).filter(row =>
+          creates.has(row.path) || (sources.has(row.path) &&
+            sources.get(row.path) === row.value?.initial?.source_sha256));
+      }
       const rows = new Map(), endpoints = new Set(), kinds = new Map();
       for (const row of before) {
         if (rows.has(row.path)) throw new Error("ambiguous original: " + row.path);

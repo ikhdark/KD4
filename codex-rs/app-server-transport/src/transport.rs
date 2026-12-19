@@ -116,6 +116,7 @@ mod unix_socket;
 mod websocket;
 
 pub use remote_control::REMOTE_CONTROL_DISABLED_ENV_VAR;
+pub use remote_control::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
 pub use remote_control::REMOTE_PREVIEW_FIELD_BYTES;
 pub use remote_control::RemoteControlDisabledByRequirements;
 pub use remote_control::RemoteControlEnableError;

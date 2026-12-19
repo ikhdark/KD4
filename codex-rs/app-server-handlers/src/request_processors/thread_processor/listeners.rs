@@ -237,7 +237,7 @@ impl ThreadRequestProcessor {
             thread.session_configured().session_id.to_string(),
             &config_snapshot,
             thread.rollout_path(),
-            thread.fallback_metadata_timestamps(),
+            &thread,
         );
         self.thread_watch_manager
             .upsert_thread(&loaded_thread)

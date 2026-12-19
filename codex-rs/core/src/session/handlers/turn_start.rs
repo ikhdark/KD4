@@ -261,10 +261,16 @@ pub(in crate::session) async fn user_input_or_turn_inner(
             Ok(_) => return,
             Err(SteerInputError::NoActiveTurn(items)) => items,
             Err(err) => {
-                sess.send_event_raw(Event {
-                    id: sub_id,
-                    msg: EventMsg::Error(err.to_error_event()),
-                })
+                // This settles the rejected submission, not the running
+                // turn. As for settings rejection, do not replay it as a
+                // turn-scoped failure after the envelope is stripped.
+                sess.send_event_raw_with_persistence(
+                    Event {
+                        id: sub_id,
+                        msg: EventMsg::Error(err.to_error_event()),
+                    },
+                    /*persist*/ false,
+                )
                 .await;
                 return;
             }

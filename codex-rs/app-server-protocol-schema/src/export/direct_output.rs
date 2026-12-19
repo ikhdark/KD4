@@ -11,19 +11,32 @@ use std::path::PathBuf;
 /// Public exports own a fresh tree; refusing reused output avoids retired schemas
 /// and prevents postprocessing unrelated files supplied by the caller.
 pub(super) fn ensure_fresh_output_dir(out_dir: &Path, extension: &str) -> Result<()> {
-    if out_dir.exists() {
+    fn reject_link(path: &Path, info: &fs::Metadata) -> Result<()> {
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::MetadataExt::file_attributes(info) & 0x400 != 0;
+        #[cfg(not(windows))]
+        let linked = info.is_symlink();
+        anyhow::ensure!(!linked, "linked schema output is not supported: {}", path.display());
+        Ok(())
+    }
+    match fs::symlink_metadata(out_dir) {
+        Ok(info) => reject_link(out_dir, &info)?,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+    {
         let mut directories = vec![out_dir.to_path_buf()];
         while let Some(directory) = directories.pop() {
             for entry in fs::read_dir(directory)? {
                 let entry = entry?;
                 let kind = entry.file_type()?;
                 let path = entry.path();
-                anyhow::ensure!(!kind.is_symlink(), "linked schema output is not supported: {}", path.display());
+                reject_link(&path, &entry.metadata()?)?;
                 if kind.is_dir() {
                     directories.push(path);
                 } else {
                     anyhow::ensure!(
-                        path.extension().and_then(|value| value.to_str()) != Some(extension),
+                        path.extension().is_none_or(|value| !value.eq_ignore_ascii_case(extension)),
                         "schema output tree already contains {extension} files: {}", path.display()
                     );
                 }

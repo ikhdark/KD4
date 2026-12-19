@@ -7,7 +7,6 @@ use crate::rollout::truncation;
 use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::tasks::interrupted_turn_history_marker;
 use codex_app_server_protocol::ThreadHistoryBuilder;
-use codex_app_server_protocol::TurnStatus;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::MessagePhase;
@@ -101,11 +100,7 @@ pub(crate) fn resumed_rollout_unfinished_turn(
     let start = builder.active_turn_start_index()?;
     let active_turn_id = builder.active_turn_id_if_explicit();
     if active_turn_id.is_some() {
-        let finished = builder
-            .active_turn_snapshot()
-            .as_ref()
-            .is_some_and(|turn| turn.status != TurnStatus::InProgress);
-        return (!finished).then_some((active_turn_id, start));
+        return (!builder.active_turn_was_aborted()).then_some((active_turn_id, start));
     }
     (implicit_legacy_turn_is_unfinished(rollout_items, start) == Some(true))
         .then_some((None, start))
@@ -119,10 +114,7 @@ fn snapshot_turn_state(history: &InitialHistory) -> SnapshotTurnState {
     }
     let active_turn_id = builder.active_turn_id_if_explicit();
     if builder.has_active_turn() && active_turn_id.is_some() {
-        if builder
-            .active_turn_status()
-            .is_some_and(|status| status != TurnStatus::InProgress)
-        {
+        if builder.active_turn_was_aborted() {
             return SnapshotTurnState {
                 ends_mid_turn: false,
                 active_turn_id: None,

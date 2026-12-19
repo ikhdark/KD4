@@ -209,6 +209,23 @@ impl LocalAgentTaskStore {
         &self,
         attempt: AttemptId,
     ) -> StoreResult<Option<String>> {
+        self.latest_terminal_outcome_agent_path(attempt, false).await
+    }
+
+    /// Only acknowledgement of the newest retained turn proves delivery. A
+    /// previous turn on this attempt cannot suppress a later completion wake.
+    pub async fn delivered_terminal_outcome_agent_path(
+        &self,
+        attempt: AttemptId,
+    ) -> StoreResult<Option<String>> {
+        self.latest_terminal_outcome_agent_path(attempt, true).await
+    }
+
+    async fn latest_terminal_outcome_agent_path(
+        &self,
+        attempt: AttemptId,
+        acknowledged: bool,
+    ) -> StoreResult<Option<String>> {
         let row = sqlx::query(
             "SELECT binding_json, acknowledged FROM pending_terminal_outcomes WHERE attempt_id = ? ORDER BY sequence DESC LIMIT 1",
         )
@@ -218,27 +235,11 @@ impl LocalAgentTaskStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        if row.get::<i64, _>("acknowledged") != 0 {
+        if row.get::<i64, _>("acknowledged") != i64::from(acknowledged) {
             return Ok(None);
         }
         decode::<AgentTaskBinding>(&row.get::<String, _>("binding_json"))
             .map(|binding| Some(binding.agent_path))
-    }
-
-    /// Agent path of an attempt whose terminal outcome mail reached its parent.
-    pub async fn delivered_terminal_outcome_agent_path(
-        &self,
-        attempt: AttemptId,
-    ) -> StoreResult<Option<String>> {
-        let binding = sqlx::query_scalar::<_, String>(
-            "SELECT binding_json FROM pending_terminal_outcomes WHERE attempt_id = ? AND acknowledged = 1 LIMIT 1",
-        )
-        .bind(attempt.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
-        binding
-            .map(|binding| decode::<AgentTaskBinding>(&binding).map(|binding| binding.agent_path))
-            .transpose()
     }
 
     pub async fn has_retained_terminal_outcome(&self, attempt_id: AttemptId) -> StoreResult<bool> {

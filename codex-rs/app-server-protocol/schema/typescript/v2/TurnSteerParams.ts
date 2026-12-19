@@ -36,4 +36,4 @@ additionalContext?: { [key in string]: AdditionalContextEntry } | null,
  * A retry with a retained acceptance receipt can return that turn's ID
  * even if it is no longer active.
  */
-expectedTurnId: string, } & { input: [SubmittedUserInput, ...SubmittedUserInput[]] };
+expectedTurnId: string, } & { input: [SubmittedUserInput, ...SubmittedUserInput[]], toolOutput?: null };

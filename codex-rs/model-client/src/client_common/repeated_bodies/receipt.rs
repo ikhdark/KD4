@@ -176,6 +176,20 @@ impl<'a> IncludedContent<'a> {
         true
     }
 
+    fn project_capability(&mut self, value: &mut Value, origin: &mut Value, field: &str) -> bool {
+        origin["field"] = json!(field);
+        let text = value.to_string();
+        let replacement = self.project_body(&text, origin, || Cow::Owned(text.clone()), |reference| {
+            let marker = json!({"already_in_context":reference,"json_value":true});
+            json_saves_tokens(value, &marker).then_some(marker)
+        });
+        if let Some(marker) = replacement {
+            *value = marker;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn project_json(
         &mut self,
         value: &mut Value,
@@ -202,16 +216,24 @@ impl<'a> IncludedContent<'a> {
                     && object.get("overlap_warnings").is_some_and(Value::is_array)
                     && object.get("effective_capabilities").is_some_and(Value::is_object);
                 if spawn_capabilities {
-                    let text = object["effective_capabilities"].to_string();
+                    // Prefer the whole literal snapshot. Per-assignment revisions
+                    // can differ even when the backend report is identical.
+                    let snapshot = &mut object["effective_capabilities"];
+                    let text = snapshot.to_string();
                     let mut origin = location.clone();
-                    origin["field"] = json!("effective_capabilities");
-                    let original = &object["effective_capabilities"];
-                    if let Some(replacement) = self.project_body(&text, &origin, || Cow::Owned(text.clone()), |reference| {
+                    if let Some(reference) = self.exact_body_reference(&text, &Sha256::digest(text.as_bytes()).into()) {
                         let replacement = json!({"already_in_context":reference,"json_value":true});
-                        json_saves_tokens(original, &replacement).then_some(replacement)
-                    }) {
-                        object.insert("effective_capabilities".into(), replacement);
+                        if json_saves_tokens(snapshot, &replacement) {
+                            *snapshot = replacement;
+                            changed = true;
+                        }
+                    } else if let Some(report) = snapshot.get_mut("capabilities").filter(|v| v.is_object())
+                        && self.project_capability(report, &mut origin, "effective_capabilities.capabilities")
+                    {
+                        // Never register the rewritten parent as a literal.
                         changed = true;
+                    } else {
+                        changed |= self.project_capability(snapshot, &mut origin, "effective_capabilities");
                     }
                 }
                 // Indexed read frames keep their coordinates in the body label,
@@ -313,10 +335,22 @@ impl<'a> IncludedContent<'a> {
         // obligation IDs, never arbitrary text with a similarly named field.
         if !object.get("revision").and_then(Value::as_str).is_some_and(|revision| {
             revision.len() == 64 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) || !object.get("no_progress").is_some_and(Value::is_boolean)
-            || !object.get("effect").and_then(Value::as_str).is_some_and(|effect| {
-                matches!(effect, "initial" | "structural_revision" | "status_only" | "no_op")
-            })
+        }) {
+            return false;
+        }
+        let effect = object.get("effect").and_then(Value::as_str);
+        let status_only = object.get("receipt").and_then(Value::as_str) == Some("status_v1");
+        if status_only {
+            if !matches!(effect, Some("status_only" | "no_op" | "already_satisfied"))
+                || object.get("completion_authority").and_then(Value::as_str) != Some("checklist_only")
+                || !object.get("changed").is_some_and(Value::is_array)
+                || !object.get("unresolved").is_some_and(Value::is_array)
+                || object.get("unresolved") != object.get("obligations").and_then(|v| v.get("unresolved"))
+            {
+                return false;
+            }
+        } else if !object.get("no_progress").is_some_and(Value::is_boolean)
+            || !matches!(effect, Some("initial" | "structural_revision" | "status_only" | "no_op" | "already_satisfied"))
             || !object.get("step_ids").is_some_and(Value::is_array)
         {
             return false;
@@ -327,7 +361,11 @@ impl<'a> IncludedContent<'a> {
         else {
             return false;
         };
-        let mut changed = self.project_pinned_requirements(object);
+        let mut changed = self.project_pinned_requirements(object, Some(&unresolved));
+        if status_only {
+            return changed;
+        }
+        changed |= self.project_pinned_requirements(object, None);
         let Some(requirements) = object.get_mut("remaining_requirements")
             .and_then(Value::as_object_mut)
         else {
@@ -357,14 +395,29 @@ impl<'a> IncludedContent<'a> {
         changed
     }
 
-    fn project_pinned_requirements(&self, object: &mut serde_json::Map<String, Value>) -> bool {
-        let Some(pins) = object.get_mut("pinned_requirements").and_then(Value::as_object_mut)
+    fn project_pinned_requirements(
+        &self,
+        object: &mut serde_json::Map<String, Value>,
+        pending_ids: Option<&[Value]>,
+    ) -> bool {
+        let (section, field) = if pending_ids.is_some() {
+            ("pending", "requirement")
+        } else {
+            ("pinned_requirements", "text")
+        };
+        let Some(pins) = object.get_mut(section).and_then(Value::as_object_mut)
         else {
             return false;
         };
         let mut changed = false;
-        for pin in pins.values_mut() {
-            let Some(text) = pin["text"].as_str().filter(|text| text.len() >= MIN_BODY_BYTES)
+        for (key, pin) in pins {
+            if let Some(ids) = pending_ids
+                && (pin["kind"] != "pin" || pin["owner"] != "agent" || pin["next_operation"] != "resolve"
+                    || !ids.iter().any(|id| id.as_str() == Some(key)))
+            {
+                continue;
+            }
+            let Some(text) = pin[field].as_str().filter(|text| text.len() >= MIN_BODY_BYTES)
             else {
                 continue;
             };
@@ -394,8 +447,8 @@ impl<'a> IncludedContent<'a> {
                 "user_input":"this pin's source","content_index":index,
                 "starts_with":&text[..preview_end],"bytes":text.len()
             }});
-            if json_saves_tokens(&pin["text"], &marker) {
-                pin["text"] = marker;
+            if json_saves_tokens(&pin[field], &marker) {
+                pin[field] = marker;
                 changed = true;
             }
         }

@@ -48,7 +48,6 @@ pub(super) use rendering::preserved_non_text_content;
 use rendering::projected_response_item;
 use rendering::render_projection_with_exact_metrics;
 use rendering::serialize_projection_fragments;
-use rendering::serialize_projection_with_limit;
 
 const MIN_PROJECTION_ENVELOPE_TOKENS: usize = 64;
 
@@ -59,6 +58,8 @@ pub(super) struct ModelProjectionInput {
     origin_call_id: String,
     selection_facts: ProjectionSelectionFacts,
     applied_token_limit: usize,
+    cell_token_limit: Option<usize>,
+    direct_history_bytes: usize,
     projected_text: String,
     preserved_content: Vec<Value>,
     non_text_tokens: usize,
@@ -133,10 +134,12 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     let ModelProjectionInput {
         fragments,
         outcome,
-        mut essential_inline,
+        essential_inline,
         origin_call_id,
         selection_facts,
         mut applied_token_limit,
+        cell_token_limit,
+        direct_history_bytes,
         projected_text,
         mut preserved_content,
         non_text_tokens,
@@ -262,9 +265,15 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         ToolOutputOutcome::Yielded => "yielded",
         ToolOutputOutcome::Skipped => "skipped",
     };
-    if materialization == ProjectionMaterialization::InlineCarrier {
+    let inline_carrier = materialization == ProjectionMaterialization::InlineCarrier;
+    if inline_carrier {
+        let mut essential_inline = essential_inline.clone();
+        // The canonical body includes archival-only nested diagnostics.
+        // Use the cell's fitted display, including its live command controls.
+        let projected_text = &original_output_text;
         let artifact_id = persisted_artifact.as_ref().map(|(_, id, _)| id.clone());
-        let projected_text = if let Some(id) = artifact_id.as_deref() {
+        // Recovery belongs to the envelope, never to a substring of tool output.
+        if let Some(id) = artifact_id.as_deref() {
             let selector = if cell_pages.is_some() {
                 cell_recovery_section_selector(CELL_RECOVERY_START)
             } else {
@@ -280,13 +289,9 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 "tool": "read_tool_output",
                 "arguments": {"artifact_id": id, "selectors": [selector]},
             });
-            projected_text.replace("artifact_id={cell_output_artifact_id}", &format!("artifact_id={id}"))
         } else if visible_output_truncated {
             essential_inline["cell_output_recovery"] = serde_json::json!({"status":"saved_output_unavailable"});
-            projected_text.replace("artifact_id={cell_output_artifact_id}", "saved output unavailable")
-        } else {
-            projected_text
-        };
+        }
         let result_value = serde_json::json!({
             "essential": essential_inline,
             "selection": {
@@ -299,15 +304,15 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 "omitted_inline_ids": selection_facts.omitted_inline_ids,
                 "partial_ids": selection_facts.partial_ids,
             },
-            "selected_text": "",
+            "selected_text": projected_text,
             "preserved_content": preserved_content,
             "artifact": null,
         });
-        let envelope = ToolProjectionV1 {
+        let mut envelope = ToolProjectionV1 {
             version: 1,
-            tool: tool_name,
+            tool: tool_name.clone(),
             outcome: outcome.to_string(),
-            canonical_sha256: canonical.sha256,
+            canonical_sha256: canonical.sha256.clone(),
             canonical_bytes: canonical.exact_bytes,
             canonical_approximate_tokens: canonical.approximate_tokens,
             canonical_complete: canonical.complete,
@@ -318,42 +323,79 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             omitted_sections: Vec::new(),
             result: result_value,
         };
-        let bounded =
-            serialize_projection_with_limit(envelope, &projected_text, applied_token_limit)?;
-        bounded.envelope()?;
-        let rendered = bounded.rendered().to_string();
-        return Some(ModelToolProjection {
-            original_response,
-            bounded,
-            passthrough_response: false,
-            preserve_non_text_content,
-            candidate: None,
-            projected_tokens: approx_token_count(&rendered).saturating_add(retained_non_text_tokens)
-                as u64,
-            canonical_bytes: canonical.exact_bytes,
-            canonical_tokens: canonical.approximate_tokens,
-            canonical_sha256: canonical_sha256.clone(),
-            model_bytes: rendered.len().saturating_add(retained_non_text_bytes) as u64,
-            artifact_created: persisted_artifact.as_ref().is_some_and(|(_, _, created)| *created),
-            artifact_reused: persisted_artifact.as_ref().is_some_and(|(_, _, created)| !*created),
-            projection_truncated: projection_truncated || visible_output_truncated,
-            omitted_sections: 0,
-            deterministic_continuation_receipt: None,
-            deterministic_continuation_content: Vec::new(),
-            source_dependencies,
-            applied_token_limit: total_applied_token_limit,
-            response_non_text_tokens: retained_non_text_tokens,
-            response_non_text_bytes: retained_non_text_bytes,
-        });
+        let rendered = render_projection_with_exact_metrics(&mut envelope)?;
+        // If the header alone displaces producer output, use ordinary
+        // admission below, including its compact recovery notice. Recutting
+        // this packet would invalidate the producer's exact gap selectors.
+        if envelope.model_approximate_tokens <= applied_token_limit as u64
+            && cell_token_limit.is_none_or(|cap|
+                codex_utils_output_truncation::model_token_count_capped(&rendered, cap) <= cap)
+        {
+            let bounded = BoundedModelProjection::Envelope {
+                envelope: Box::new(envelope),
+                rendered,
+            };
+            let rendered = bounded.rendered();
+            let projected_tokens = approx_token_count(rendered)
+                .saturating_add(retained_non_text_tokens) as u64;
+            let model_bytes = rendered.len().saturating_add(retained_non_text_bytes) as u64;
+            return Some(ModelToolProjection {
+                original_response,
+                bounded,
+                passthrough_response: false,
+                preserve_non_text_content,
+                candidate: None,
+                projected_tokens,
+                canonical_bytes: canonical.exact_bytes,
+                canonical_tokens: canonical.approximate_tokens,
+                canonical_sha256,
+                model_bytes,
+                artifact_created: persisted_artifact.as_ref().is_some_and(|(_, _, created)| *created),
+                artifact_reused: persisted_artifact.as_ref().is_some_and(|(_, _, created)| !*created),
+                projection_truncated: visible_output_truncated,
+                omitted_sections: 0,
+                deterministic_continuation_receipt: None,
+                deterministic_continuation_content: Vec::new(),
+                source_dependencies,
+                applied_token_limit: total_applied_token_limit,
+                cell_token_limit,
+                response_non_text_tokens: retained_non_text_tokens,
+                response_non_text_bytes: retained_non_text_bytes,
+            });
+        }
     }
     // Admission preserves the producer's packet rather than applying the
     // hypothetical generic projection. Count its actual truncation, including
     // when artifact storage fails, without projecting nested results twice.
+    let producer_limit = essential_inline
+        .get("cell_output_packet_token_limit")
+        .and_then(Value::as_u64)
+        .and_then(|limit| usize::try_from(limit).ok());
+    let fit_limit = producer_limit.into_iter().chain(cell_token_limit).min();
+    let fits_cell_packet = |text: &str| fit_limit.is_none_or(|limit| {
+        codex_utils_output_truncation::model_token_count(text) <= limit
+    });
+    // A tiny soft request can leave only mandatory controls. Never recut
+    // those or widen the discretionary text budget to deliver the recovery
+    // ID. Check the entire joined control against the actual cell ceiling.
+    let append_control = |notice: &str| {
+        let text = if original_output_text.is_empty() {
+            notice.to_owned()
+        } else {
+            format!("{original_output_text}\n{notice}")
+        };
+        cell_token_limit.or(fit_limit).is_none_or(|limit| {
+            codex_utils_output_truncation::model_token_count_capped(&text, limit) <= limit
+        }).then_some(text)
+    };
     let admission_only_fallback = || {
-        let text = original_output_text.replace(
-            "artifact_id={cell_output_artifact_id}",
-            "saved output unavailable",
-        );
+        let text = if visible_output_truncated {
+            append_control("[output truncated; saved output unavailable]")
+                .or_else(|| append_control("[output truncated]"))
+                .unwrap_or_else(|| original_output_text.clone())
+        } else {
+            original_output_text.clone()
+        };
         let response = if text != original_output_text {
             projected_response_item(original_response.clone(), text.clone(), true)
         } else {
@@ -381,12 +423,13 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             deterministic_continuation_content: Vec::new(),
             source_dependencies: source_dependencies.clone(),
             applied_token_limit: total_applied_token_limit,
+            cell_token_limit,
             response_non_text_tokens: retained_non_text_tokens,
             response_non_text_bytes: retained_non_text_bytes,
         }
     };
     let Some((artifact, artifact_id, artifact_created)) = persisted_artifact else {
-        return (materialization == ProjectionMaterialization::AdmissionOnly
+        return (materialization != ProjectionMaterialization::CanonicalArtifact
             || (essential_inline.get("raw_output_artifact_id").and_then(Value::as_str).is_some()
                 && approx_token_count(&original_output_text).saturating_add(non_text_tokens)
                     <= total_applied_token_limit))
@@ -398,15 +441,15 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             canonical.sha256
         )
     });
-    if materialization == ProjectionMaterialization::AdmissionOnly {
+    if materialization != ProjectionMaterialization::CanonicalArtifact {
+        // An unmerged carrier still has pending custody. Preserve controls
+        // and never retire it as ordinary terminal history.
+        let live_code_mode_output = live_code_mode_output || inline_carrier;
         // Code mode bounds its own packet before admission. When that packet
         // dropped output, name the durable canonical artifact so the omitted
         // range is recoverable without rerunning the producer.
         let (original_response, original_output_text) = if visible_output_truncated {
-            let qualified = original_output_text.replace(
-                "artifact_id={cell_output_artifact_id}",
-                &format!("artifact_id={artifact_id}"),
-            );
+            let qualified = &original_output_text;
             let selector = missing_selector.cloned().map(|mut selector| {
                 // `ranges` is internal paging input, not a read_tool_output field.
                 if let Some(selector) = selector.as_object_mut() {
@@ -431,45 +474,47 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                     "artifact_id":artifact_id, "selectors":[compact_selector]
                 }}
             });
-            let fit_limit = essential_inline
-                .get("cell_output_packet_token_limit")
-                .and_then(Value::as_u64)
-                .and_then(|limit| usize::try_from(limit).ok());
-            let fits = |text: &str| fit_limit.is_none_or(|limit| {
-                codex_utils_output_truncation::model_token_count(text) <= limit
-            });
+            let fits = fits_cell_packet;
             let compact_text = || {
                 let full = format!("{qualified}\n{compact}");
                 if fits(&full) {
                     return full;
                 }
-                let notice = compact.to_string();
                 let minimal = serde_json::json!({"output_truncated": true, "artifact_id": artifact_id}).to_string();
-                // Do not recut a live packet through its status or continuation
-                // controls. The producer already reserved notice space. If
-                // mandatory controls exceed that estimate, keep the controls
-                // and use only the minimal recovery identity.
-                if live_code_mode_output {
-                    return format!("{qualified}\n{minimal}");
+                let Some(joined) = append_control(&minimal) else {
+                    let id = serde_json::json!({"artifact_id":artifact_id}).to_string();
+                    return append_control(&id)
+                        .or_else(|| append_control(&format!("artifact_id:{artifact_id}")))
+                        .or_else(|| append_control("[output truncated]"))
+                        .unwrap_or_else(|| qualified.clone());
+                };
+                if live_code_mode_output || !fits(&joined) {
+                    return joined;
                 }
-                let tail = if fits(&notice) { &notice } else { &minimal };
-                if !fits(tail) {
-                    // The producer normally reserves room for the artifact ID.
-                    // Keep the bound even for a malformed or tiny producer limit.
-                    return String::new();
+                // A second cut can remove lines outside the producer's gaps.
+                // In that case offer the entire canonical output, not a stale
+                // omission directory. A tiny budget may fit only the ID.
+                let mut recovery = compact.clone();
+                recovery["recovery_scope"] = "full_output".into();
+                recovery["recovery"]["arguments"]["selectors"] = serde_json::json!([
+                    {"kind":"bytes", "start":0, "end":canonical.exact_bytes}
+                ]);
+                let tail = recovery.to_string();
+                if !fits(&tail) {
+                    return joined;
                 }
                 let mut budget = fit_limit.unwrap_or(usize::MAX).saturating_sub(
-                    codex_utils_output_truncation::model_token_count(tail),
+                    codex_utils_output_truncation::model_token_count(&tail),
                 );
                 while budget > 0 {
-                    let preview = bounded_fragment_text(&qualified, budget);
+                    let preview = bounded_fragment_text(qualified, budget);
                     let joined = format!("{preview}\n{tail}");
                     if fits(&joined) {
                         return joined;
                     }
                     budget /= 2;
                 }
-                tail.to_owned()
+                tail
             };
             let text = if let Some(pages) = &cell_pages {
                 let continuation = pages.continuation();
@@ -547,6 +592,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             deterministic_continuation_content: Vec::new(),
             source_dependencies,
             applied_token_limit: total_applied_token_limit,
+            cell_token_limit,
             response_non_text_tokens: retained_non_text_tokens,
             response_non_text_bytes: retained_non_text_bytes,
         });
@@ -598,7 +644,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         let may_drain = !predetermined_ranges.is_empty() || !predetermined_json_pointers.is_empty();
         let original_envelope = may_drain.then(|| envelope.clone());
         let fitted =
-            serialize_projection_fragments(envelope, &projected_text, &fragments, applied_token_limit)?;
+            serialize_projection_fragments(envelope, &projected_text, &fragments, applied_token_limit, &[])?;
         let mut merged = None;
         if let Some(mut original_envelope) = original_envelope {
             let base = fitted.envelope()?;
@@ -651,6 +697,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                             &projected_text,
                             &fragments,
                             applied_token_limit,
+                            &content,
                         )
                     };
                     if let Some(recovered) = recovered
@@ -666,6 +713,30 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         // This fit is already final if no authenticated content was added.
         merged.unwrap_or((fitted, Vec::new(), None))
     };
+    // Mandatory controls can exceed a soft request. A hard history cut
+    // would corrupt their JSON and could falsely acknowledge a merged read.
+    // Keep only a complete recovery identity when the carrier cannot fit.
+    let history_overflow = bounded.rendered().len() > direct_history_bytes;
+    let projection_truncated = projection_truncated || history_overflow;
+    let (bounded, drained_content, deterministic_continuation_receipt) =
+        if history_overflow {
+            let mut compact = bounded.envelope()?.clone();
+            compact.result = serde_json::json!({"selected_text":""});
+            compact.omitted_sections = compact.sections.iter().map(|section| section.id.clone()).collect();
+            let notice = serde_json::json!({"complete":false,"output_truncated":true,
+                "artifact_id":artifact_id,"recovery_tool":"read_tool_output"});
+            let rendered = [
+                notice.to_string(),
+                serde_json::json!({"artifact_id":artifact_id,"complete":false}).to_string(),
+                serde_json::json!({"artifact_id":artifact_id}).to_string(),
+                r#"{"complete":false}"#.to_owned(), "{}".to_owned(),
+            ].into_iter().find(|s| s.len() <= direct_history_bytes).unwrap_or_default();
+            compact.model_bytes = rendered.len() as u64;
+            compact.model_approximate_tokens = approx_token_count(&rendered) as u64;
+            (BoundedModelProjection::Envelope { envelope: Box::new(compact), rendered }, Vec::new(), None)
+        } else {
+            (bounded, drained_content, deterministic_continuation_receipt)
+        };
     let final_envelope = bounded.envelope()?;
     let omitted_section_count = final_envelope.omitted_sections.len() as u64;
     let projection_truncated = projection_truncated
@@ -718,6 +789,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         deterministic_continuation_content,
         source_dependencies,
         applied_token_limit: total_applied_token_limit,
+        cell_token_limit,
         response_non_text_tokens: retained_non_text_tokens,
         response_non_text_bytes: retained_non_text_bytes,
     })

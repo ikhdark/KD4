@@ -47,7 +47,10 @@ pub async fn move_rollout_to_directory_with_owner(
 ) -> io::Result<PathBuf> {
     let path = path.to_path_buf();
     let directory = directory.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    // Observe settlement in the blocking owner, not in the cancellable waiter.
+    let observed_source = codex_protocol::timing::observations::prepare_runtime_async_lane()
+        .then(|| crate::diagnostic_revision::store_id(&path));
+    let move_rollout = move || {
         let home = path
             .ancestors()
             .find(|ancestor| {
@@ -134,20 +137,12 @@ pub async fn move_rollout_to_directory_with_owner(
                 duplicate = Some(destination.clone());
             }
         }
-        // The path resolved by discovery may have been compressed while we waited.
-        let compressed_path = path::compressed_rollout_path(&plain_path);
-        let source = if plain_path.is_file() {
-            // A failed materialization cleanup can leave a stale compressed sibling.
-            // Remove it before moving the authoritative plain representation.
-            match std::fs::remove_file(&compressed_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            plain_path
-        } else {
-            compressed_path
-        };
+        // An interrupted materialization can leave identical copies, but a
+        // conflicting sibling is not ours to discard on archive or restore.
+        if current_source == &plain_path {
+            super::reconcile_append_representations(&plain_path, &compressed_source)?;
+        }
+        let source = current_source;
         if let Some(destination) = duplicate {
             let source_handle = source_handle.ok_or_else(|| {
                 io::Error::other("rollout duplicate comparison retained no source descriptor")
@@ -166,7 +161,7 @@ pub async fn move_rollout_to_directory_with_owner(
                 }
             }
             // Remove only the file that was compared, not a name substituted since.
-            remove_owned_rollout_file(&source, &source_handle)?;
+            remove_owned_rollout_file(source, &source_handle)?;
             drop(source_handle);
             drop(duplicate_handles);
             return Ok(destination);
@@ -178,8 +173,24 @@ pub async fn move_rollout_to_directory_with_owner(
         let destination = directory.join(file_name);
         // Publish without clobbering a non-cooperating destination creation.
         // Archive and active collections live on the same filesystem.
-        move_rollout_no_replace(&source, &destination)?;
+        move_rollout_no_replace(source, &destination)?;
         Ok(destination)
+    };
+    tokio::task::spawn_blocking(move || {
+        let result = move_rollout();
+        if let Some(source) = observed_source {
+            let _ = codex_protocol::timing::observations::enqueue_runtime(
+                "rollout_move_settled", "", "", &source,
+                serde_json::json!({
+                    "source_store_id": source,
+                    "destination_store_id": result.as_deref().ok().map(crate::diagnostic_revision::store_id),
+                    "outcome": if result.is_ok() { "moved" } else { "error" },
+                    "error_kind": result.as_ref().err().map(|e| format!("{:?}", e.kind())),
+                    "scope": "physical_rollout_only_not_index_settlement",
+                }),
+            );
+        }
+        result
     })
     .await
     .map_err(io::Error::other)?
@@ -250,8 +261,13 @@ pub(super) fn rollouts_have_identical_bytes(
             Ok(Box::new(std::io::BufReader::new(file)))
         }
     }
-    let mut first = reader(first)?;
-    let mut second = reader(second)?;
+    readers_have_identical_bytes(reader(first)?, reader(second)?)
+}
+
+pub(super) fn readers_have_identical_bytes(
+    mut first: impl io::BufRead,
+    mut second: impl io::BufRead,
+) -> io::Result<bool> {
     loop {
         let a = first.fill_buf()?;
         let b = second.fill_buf()?;

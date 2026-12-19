@@ -69,6 +69,7 @@ pub(crate) fn edit<'a>(
     };
     if !chunk.old_lines.is_empty()
         || chunk.new_lines.len() != 1
+        || !chunk.new_lines[0].trim_start().starts_with('{')
         || chunk.is_end_of_file
         || chunk
             .line_kinds

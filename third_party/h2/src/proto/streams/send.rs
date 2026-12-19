@@ -60,6 +60,10 @@ impl Send {
         }
     }
 
+    pub fn pending_open_count(&self) -> usize {
+        self.prioritize.pending_open_count()
+    }
+
     /// Returns the initial send window size
     pub fn init_window_sz(&self) -> WindowSize {
         self.init_window_sz
@@ -252,16 +256,14 @@ impl Send {
             return;
         }
 
-        if stream.is_pending_open && !counts.peer().is_server() {
-            // A client request still needs its initial HEADERS before RST_STREAM.
-            self.prioritize.clear_except_opening_headers(buffer, stream);
-        } else {
-            // A promised stream was already reserved, so a reset does not
-            // require opening it or claiming a concurrency slot.
-            if stream.is_pending_open {
-                self.prioritize.cancel_pending_open(stream);
-            }
-            self.prioritize.clear_queue(buffer, stream);
+        let unsent_request = stream.is_pending_open && !counts.peer().is_server();
+        self.prioritize.cancel_pending_open(stream);
+        self.prioritize.clear_queue(buffer, stream);
+        if unsent_request {
+            // Do not start a canceled request just to send a reset. A
+            // server's already-promised stream still needs its RST_STREAM.
+            debug_assert_eq!(stream.send_flow.available().as_size(), 0);
+            return;
         }
 
         let frame = frame::Reset::new(stream.id, reason);
@@ -285,9 +287,7 @@ impl Send {
         }
 
         stream.state.set_scheduled_reset(reason);
-        if counts.peer().is_server() && stream.is_pending_open {
-            self.prioritize.cancel_pending_open(stream);
-        }
+        self.prioritize.cancel_pending_open(stream);
 
         self.prioritize.reclaim_reserved_capacity(stream, counts);
         self.prioritize.schedule_send(stream, task);
@@ -375,8 +375,16 @@ impl Send {
         capacity: WindowSize,
         stream: &mut store::Ptr,
         counts: &mut Counts,
+        task: &mut Option<Waker>,
     ) {
-        self.prioritize.reserve_capacity(capacity, stream, counts)
+        self.prioritize.reserve_capacity(capacity, stream, counts);
+        // Returning a reservation can unblock buffered DATA on another
+        // stream even when no new frames arrive from the peer.
+        if self.prioritize.has_pending_send() {
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
     }
 
     pub fn poll_capacity(
@@ -445,6 +453,9 @@ impl Send {
         counts: &mut Counts,
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
+        if sz == 0 {
+            return Err(Reason::PROTOCOL_ERROR);
+        }
         if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
             tracing::debug!("recv_stream_window_update !!; err={:?}", e);
 
@@ -489,7 +500,12 @@ impl Send {
         stream: &mut store::Ptr,
         counts: &mut Counts,
     ) {
-        // Clear all pending outbound frames
+        // A scheduled reset can be stalled behind flow-controlled DATA.
+        // No send-queue pass is guaranteed after a terminal error.
+        if let Some(reason) = stream.state.get_scheduled_reset() {
+            stream.set_reset(reason, Initiator::Library);
+        }
+        self.prioritize.cancel_pending_open(stream);
         self.prioritize.clear_queue(buffer, stream);
         self.prioritize.reclaim_all_capacity(stream, counts);
     }

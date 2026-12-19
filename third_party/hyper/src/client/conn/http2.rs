@@ -22,7 +22,7 @@ use crate::rt::Timer;
 
 /// The sender side of an established connection.
 pub struct SendRequest<B> {
-    dispatch: dispatch::UnboundedSender<Request<B>, Response<IncomingBody>>,
+    dispatch: dispatch::UnboundedSender<Request<B>, dispatch::PendingResponse>,
 }
 
 impl<B> Clone for SendRequest<B> {
@@ -167,7 +167,7 @@ where
         async move {
             match sent {
                 Ok(rx) => match rx.await {
-                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Ok(resp)) => Ok(resp.claim()),
                     Ok(Err(err)) => Err(err),
                     // this is definite bug if it happens, but it shouldn't happen!
                     Err(_canceled) => unreachable!("dispatch dropped without returning error"),
@@ -198,7 +198,7 @@ where
         async move {
             match sent {
                 Ok(rx) => match rx.await {
-                    Ok(Ok(res)) => Ok(res),
+                    Ok(Ok(res)) => Ok(res.claim()),
                     Ok(Err(err)) => Err(err),
                     // this is definite bug if it happens, but it shouldn't happen!
                     Err(_) => unreachable!("dispatch dropped without returning error"),

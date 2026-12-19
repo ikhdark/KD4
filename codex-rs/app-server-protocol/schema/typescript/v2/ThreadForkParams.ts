@@ -45,4 +45,4 @@ threadSource?: ThreadSource | null,
  * populating `thread.turns`. This is useful when the client plans to call
  * `thread/turns/list` immediately after forking.
  */
-excludeTurns?: boolean, };
+excludeTurns?: boolean, } & { ephemeral?: false | null };

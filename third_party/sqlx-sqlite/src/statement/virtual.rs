@@ -48,13 +48,57 @@ pub struct VirtualStatement {
 
 pub struct PreparedStatement<'a> {
     pub(crate) handle: &'a mut StatementHandle,
-    pub(crate) columns: &'a Arc<Vec<SqliteColumn>>,
-    pub(crate) column_names: &'a Arc<HashMap<UStr, usize>>,
+    pub(crate) columns: &'a mut Arc<Vec<SqliteColumn>>,
+    pub(crate) column_names: &'a mut Arc<HashMap<UStr, usize>>,
+}
+
+impl PreparedStatement<'_> {
+    pub(crate) fn refresh_if_reprepared(&mut self) {
+        // sqlite3_step can recompile a cached statement after a schema change.
+        // Replace both Arcs together; previously returned rows keep their metadata.
+        if self.handle.was_reprepared() {
+            let (columns, names) = column_metadata(self.handle);
+            *self.columns = Arc::new(columns);
+            *self.column_names = Arc::new(names);
+        }
+    }
+}
+
+fn column_metadata(statement: &StatementHandle) -> (Vec<SqliteColumn>, HashMap<UStr, usize>) {
+    let num = statement.column_count();
+
+    let mut columns = Vec::with_capacity(num);
+    let mut column_names = HashMap::with_capacity(num);
+
+    for i in 0..num {
+        let name: UStr = statement.column_name(i).to_owned().into();
+        let type_info = statement
+            .column_decltype(i)
+            // Expression values vary between rows; never cache the first row's type.
+            .unwrap_or(crate::SqliteTypeInfo(crate::type_info::DataType::Null));
+
+        columns.push(SqliteColumn {
+            ordinal: i,
+            name: name.clone(),
+            type_info,
+            origin: statement.column_origin(i),
+        });
+
+        column_names.insert(name, i);
+    }
+
+    (columns, column_names)
 }
 
 impl VirtualStatement {
     pub(crate) fn new(mut query: &str, persistent: bool) -> Result<Self, Error> {
         query = query.trim();
+
+        // SQLite stops at NUL even with an explicit byte length. Reject the whole
+        // query before executing a prefix or looping on a non-advancing tail.
+        if query.as_bytes().contains(&0) {
+            return Err(err_protocol!("query contains nul bytes"));
+        }
 
         if query.len() > i32::MAX as usize {
             return Err(err_protocol!(
@@ -89,26 +133,7 @@ impl VirtualStatement {
             }
 
             if let Some(statement) = prepare(conn.as_ptr(), &mut self.tail, self.persistent)? {
-                let num = statement.column_count();
-
-                let mut columns = Vec::with_capacity(num);
-                let mut column_names = HashMap::with_capacity(num);
-
-                for i in 0..num {
-                    let name: UStr = statement.column_name(i).to_owned().into();
-                    let type_info = statement
-                        .column_decltype(i)
-                        .unwrap_or_else(|| statement.column_type_info(i));
-
-                    columns.push(SqliteColumn {
-                        ordinal: i,
-                        name: name.clone(),
-                        type_info,
-                        origin: statement.column_origin(i),
-                    });
-
-                    column_names.insert(name, i);
-                }
+                let (columns, column_names) = column_metadata(&statement);
 
                 self.handles.push(statement);
                 self.columns.push(Arc::new(columns));
@@ -124,20 +149,24 @@ impl VirtualStatement {
             .filter(|&idx| idx < self.handles.len())
             .map(move |idx| PreparedStatement {
                 handle: &mut self.handles[idx],
-                columns: &self.columns[idx],
-                column_names: &self.column_names[idx],
+                columns: &mut self.columns[idx],
+                column_names: &mut self.column_names[idx],
             })
     }
 
     pub fn reset(&mut self) -> Result<(), Error> {
-        self.index = None;
+        if self.index.take().is_none() {
+            return Ok(());
+        }
 
+        let mut result = Ok(());
         for handle in self.handles.iter_mut() {
-            handle.reset()?;
+            // Reset every handle even if one failed, preserving the first error.
+            result = result.and(handle.reset());
             handle.clear_bindings();
         }
 
-        Ok(())
+        result.map_err(Error::from)
     }
 }
 

@@ -193,7 +193,7 @@ fn publish_envelope(
         "runtime_tool_call_id": runtime_tool_call_id,
         "tool_name": tool_name.to_string(),
     });
-    let tool_is_launch = tool_name.namespace.is_none() && tool_name.name == "exec_command";
+    let tool_is_launch = tool_name.namespace.is_none() && matches!(tool_name.name.as_str(), "exec_command" | "cargo_workspace");
     let read = tool_name.namespace.is_none() && tool_name.name == "read_file";
     // These receipts are also native lifecycle boundaries, rather than only
     // passive export evidence. Keep the plan before direct delivery and a

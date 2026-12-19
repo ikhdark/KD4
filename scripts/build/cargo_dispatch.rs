@@ -24,7 +24,8 @@ const LOCATOR: &str = "rustup-path.txt";
 const BRIDGE: &str = "KD4_CARGO_DISPATCH_BRIDGE";
 const BRIDGE_ARG: &str = "--kd4-cargo-dispatch-environment-v1";
 const HEADER: &[u8] = b"KD4 cargo environment v1\0";
-// These are the Windows environment changes made by Rustup's Toolchain::set_env.
+// Rustup's Windows environment changes, except toolchain provenance: the
+// bridge's "rustup run" is explicit even when the caller's selection wasn't.
 const TOOLCHAIN_ENV: [&str; 6] = [
     "RUSTUP_TOOLCHAIN",
     "RUSTUP_HOME",
@@ -51,6 +52,87 @@ unsafe extern "system" {
         info: *mut c_void,
         size: u32,
     ) -> i32;
+}
+
+// Cargo's own job begins inside cargo-real.exe. It cannot detect termination
+// of this waiting dispatcher. Cover the probes and the real launch from birth,
+// and, like Cargo, let surviving descendants outlive a normal return.
+mod dispatch_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::ptr;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION in Windows SDK field order.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        process_and_job_time: [i64; 2],
+        flags: u32,
+        working_set: [usize; 2],
+        active_processes: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+        io_counters: [u64; 6],
+        memory_limits_and_peaks: [usize; 4],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
+        fn GetCurrentProcess() -> RawHandle;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn SetInformationJobObject(
+            job: RawHandle,
+            class: i32,
+            info: *const Limits,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn set_limits(job: &OwnedHandle, flags: u32) -> bool {
+        let info = Limits {
+            flags,
+            ..Limits::default()
+        };
+        // The kernel copies the live, class-specific buffer synchronously.
+        unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info,
+                std::mem::size_of::<Limits>() as u32,
+            ) != 0
+        }
+    }
+
+    pub struct Job(OwnedHandle);
+
+    pub fn attach() -> Option<Job> {
+        // Null attributes create an unnamed, non-inheritable handle. Keep
+        // Cargo's best-effort behavior if an outer job forbids nested jobs.
+        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if raw.is_null() {
+            return None;
+        }
+        // The non-null returned handle is ours alone.
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if !set_limits(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+            || unsafe { AssignProcessToJobObject(raw, GetCurrentProcess()) } == 0
+        {
+            return None;
+        }
+        Some(Job(job))
+    }
+
+    impl Job {
+        pub fn disarm(&self) {
+            set_limits(&self.0, 0);
+        }
+    }
 }
 
 fn file_id(path: &Path) -> io::Result<FileId> {
@@ -179,12 +261,13 @@ fn rustup_output(mut cmd: Command) -> Result<std::result::Result<Vec<u8>, ExitSt
         Ok(Ok(stdout))
     } else {
         // Some Rustup CLI diagnostics use stdout even on errors.
-        io::stderr().write_all(&stdout)?;
+        // A closed diagnostic stream must not replace Rustup's exit code.
+        let _ = io::stderr().write_all(&stdout);
         Ok(Err(status))
     }
 }
 
-fn active_toolchain(stdout: &[u8]) -> Result<&str> {
+fn active_toolchain(stdout: &[u8]) -> Result<(&str, &'static str)> {
     let line = std::str::from_utf8(stdout)?
         .strip_suffix('\n')
         .ok_or("rustup reported no active toolchain")?;
@@ -195,19 +278,22 @@ fn active_toolchain(stdout: &[u8]) -> Result<&str> {
     // Rustup displays "<toolchain> (<reason>)". Names and absolute path-based
     // toolchains may contain spaces, so don't split on whitespace.
     let exact = [
-        " (default)",
-        " (overridden by environment variable RUSTUP_TOOLCHAIN)",
+        (" (default)", "default"),
+        (" (overridden by environment variable RUSTUP_TOOLCHAIN)", "env"),
     ];
-    let contextual = [" (directory override for '", " (overridden by '"];
+    let contextual = [
+        (" (directory override for '", "path-override"),
+        (" (overridden by '", "toolchain-file"),
+    ];
     let mut matches = exact
         .iter()
-        .filter_map(|reason| line.strip_suffix(reason))
-        .chain(contextual.iter().flat_map(|reason| {
+        .filter_map(|&(reason, source)| line.strip_suffix(reason).map(|name| (name, source)))
+        .chain(contextual.iter().flat_map(|&(reason, source)| {
             line.match_indices(reason)
-                .filter_map(|(at, _)| line.ends_with("')").then_some(&line[..at]))
+                .filter_map(move |(at, _)| line.ends_with("')").then_some((&line[..at], source)))
         }));
     match (matches.next(), matches.next()) {
-        (Some(name), None) if !name.is_empty() => Ok(name),
+        (Some((name, source)), None) if !name.is_empty() => Ok((name, source)),
         _ => Err("could not unambiguously read the active toolchain from Rustup".into()),
     }
 }
@@ -254,7 +340,7 @@ fn bridge_read(bytes: &[u8]) -> Option<[Option<OsString>; TOOLCHAIN_ENV.len()]> 
     bytes.is_empty().then_some(vars)
 }
 
-fn dispatch() -> Result<i32> {
+fn dispatch(job: &mut Option<dispatch_job::Job>) -> Result<i32> {
     let mut args = env::args_os().skip(1).peekable();
     let invoked = env::current_exe()?;
     if !named(&invoked, "cargo.exe") {
@@ -295,12 +381,15 @@ fn dispatch() -> Result<i32> {
     }
     let rustup = rustup_exe(dir, &launcher_id, &cargo_id)?;
 
+    *job = dispatch_job::attach();
     let reported;
-    let toolchain = if let Some(flag) = &explicit {
-        &flag[1..]
+    let (toolchain, source) = if let Some(flag) = &explicit {
+        (&flag[1..], "cli")
     } else {
         let mut cmd = rustup_command(&rustup);
-        cmd.args(["show", "active-toolchain"]);
+        // A forwarding rustup.exe can re-enter cargo without being a file
+        // alias. Unlike "run", "show" must never invoke even the bridge.
+        cmd.env(BRIDGE, "probe").args(["show", "active-toolchain"]);
         reported = match rustup_output(cmd)? {
             Ok(bytes) => bytes,
             Err(status) => return Ok(exit_code(status)),
@@ -336,6 +425,9 @@ fn dispatch() -> Result<i32> {
     }
 
     let mut real = Command::new(&cargo);
+    // Cargo install distinguishes implicit overrides from +toolchain. Do
+    // not inherit a stale parent reason or report the bridge as the caller.
+    real.env("RUSTUP_TOOLCHAIN_SOURCE", source);
     for (name, value) in TOOLCHAIN_ENV.iter().zip(vars) {
         if *name == "PATH" {
             let value = value.ok_or("rustup run did not set PATH")?;
@@ -362,10 +454,19 @@ fn exit_code(status: ExitStatus) -> i32 {
 }
 
 fn main() {
-    match dispatch() {
-        Ok(code) => process::exit(code),
+    // A pipe read or child wait can fail while the child is still alive.
+    // Keep the job armed on those errors, through diagnostics and ExitProcess.
+    // Closing an armed job here would also terminate the dispatcher itself.
+    let mut job = None;
+    match dispatch(&mut job) {
+        Ok(code) => {
+            if let Some(job) = &job {
+                job.disarm();
+            }
+            process::exit(code);
+        }
         Err(err) => {
-            eprintln!("cargo dispatcher: {err}");
+            let _ = writeln!(io::stderr(), "cargo dispatcher: {err}");
             process::exit(1);
         }
     }

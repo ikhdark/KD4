@@ -12,19 +12,24 @@ use crate::service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage};
 
 /// Register a write synchronously, before its future can be scheduled. Fairness
 /// of the async writer mutex alone only orders the first polls, not send calls.
+#[doc(hidden)]
 #[derive(Default)]
-pub(super) struct SendOrder {
+pub struct SendOrder {
     waiting: Arc<SyncMutex<VecDeque<Arc<Semaphore>>>>,
     pub(super) closed: CancellationToken,
 }
 
-pub(super) struct SendTurn {
+/// A reserved write. Dropping it releases the next turn, even before polling.
+#[doc(hidden)]
+#[must_use]
+pub struct SendTurn {
     waiting: Arc<SyncMutex<VecDeque<Arc<Semaphore>>>>,
     ready: Arc<Semaphore>,
 }
 
 impl SendOrder {
-    pub(super) fn enqueue(&self) -> SendTurn {
+    /// Call synchronously from Transport::send, before returning its future.
+    pub fn enqueue(&self) -> SendTurn {
         let ready = Arc::new(Semaphore::new(0));
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         if waiting.is_empty() {
@@ -39,7 +44,8 @@ impl SendOrder {
 }
 
 impl SendTurn {
-    pub(super) async fn wait(&self) {
+    /// Wait for earlier writes, then hold this turn through the full frame.
+    pub async fn wait(&self) {
         let _ = self.ready.acquire().await;
     }
 }

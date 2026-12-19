@@ -46,10 +46,18 @@ function installOutputRecovery({fail, integer, capped, bytes, capability, native
           // Native oversized/omitted owners carry no source; their successful
           // fragments and exact remaining selectors are checked separately.
           if (["selector_too_large", "aggregate_omitted"].includes(part.status) &&
-              part.complete === false && part.text === undefined) continue;
+              part.complete === false && part.text === undefined && part.data_base64 === undefined) continue;
           const r = range(part.canonical_range);
-          if (part.status !== "ok" || part.complete !== true || typeof part.text !== "string" ||
-              bytes(part.text) !== r.end - r.start || !inside(r, [selected]) ||
+          const hasText = typeof part.text === "string";
+          if (hasText === (typeof part.data_base64 === "string"))
+            reject("expected exactly one native byte representation");
+          let length;
+          try {
+            length = hasText ? bytes(part.text) :
+              Uint8Array.fromBase64(part.data_base64, { lastChunkHandling: "strict" }).length;
+          } catch { reject("invalid encoded source bytes"); }
+          if (part.status !== "ok" || part.complete !== true ||
+              length !== r.end - r.start || !inside(r, [selected]) ||
               (scope && !inside(r, scope)))
             reject("incomplete or out-of-scope source bytes");
           delivered.push(r);

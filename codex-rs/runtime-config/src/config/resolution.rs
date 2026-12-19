@@ -85,6 +85,19 @@ where
     Ok(false)
 }
 
+/// Pure checks shared by config loading and pre-commit validation.
+pub fn validate_runtime_settings(
+    cfg: &ConfigToml,
+) -> std::io::Result<(super::MultiAgentV2Config, Option<String>)> {
+    let multi_agent_v2 = resolve_multi_agent_v2_config(cfg);
+    let openai_base_url = cfg.openai_base_url.as_deref()
+        .map(validate_openai_base_url)
+        .transpose()
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
+    multi_agent_v2.validate()?;
+    Ok((multi_agent_v2, openai_base_url))
+}
+
 fn resolve_web_search_config(config_toml: &ConfigToml) -> Option<WebSearchConfig> {
     config_toml
         .tools
@@ -348,16 +361,8 @@ impl Config {
             approval_policy = constrained_approval_policy.value();
         }
         let web_search_config = resolve_web_search_config(&cfg);
-        let multi_agent_v2 = resolve_multi_agent_v2_config(&cfg);
+        let (multi_agent_v2, openai_base_url) = validate_runtime_settings(&cfg)?;
         let terminal_resize_reflow = resolve_terminal_resize_reflow_config(&cfg);
-        let openai_base_url = cfg
-            .openai_base_url
-            .as_deref()
-            .map(validate_openai_base_url)
-            .transpose()
-            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
-
-        multi_agent_v2.validate()?;
 
         let base_instructions = match base_instructions {
             Some(instructions) => Some(instructions),

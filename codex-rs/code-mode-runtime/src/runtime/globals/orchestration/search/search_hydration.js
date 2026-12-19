@@ -10,7 +10,7 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
       truncated = true;
     } else {
       // Match the native structural parser's source extensions (code_sections.rs).
-      const structural = enclosing && /\.(rs|py|js|mjs|cjs|jsx)$/i.test(entry.path);
+      const structural = enclosing && /\.(rs|py|js|mjs|cjs|jsx|ts|mts|cts|tsx|ps1|psm1)$/i.test(entry.path);
       if (enclosing && !structural) reasons.push("enclosing_unsupported");
       if (entry.count > hits.length) {
         reasons.push("match_limit");
@@ -64,6 +64,10 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
                 !source.results?.some(row => row.status === "ok" && row.complete === true &&
                   typeof row.text === "string" && row.canonical_range?.start <= range.start &&
                   row.canonical_range.end >= range.end)) continue;
+            if (binding.parse_complete !== true || binding.syntax_error === true) {
+              if (!reasons.includes("enclosing_incomplete")) reasons.push("enclosing_incomplete");
+              continue;
+            }
             bound.add(hit.line);
             const key = range.start + ":" + range.end;
             if (!spans.has(key)) spans.set(key, { start: range.start, end: range.end, lines: [] });

@@ -421,7 +421,7 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
                     });
                 }
 
-                return self.prepare_idle_interval(pool_ref);
+                return self.prepare_idle_interval(pool_ref, now);
             }
             None => trace!("put; found waiter for {:?}", key),
         }
@@ -447,8 +447,11 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
     fn prepare_idle_interval(
         &mut self,
         pool_ref: &Arc<Mutex<PoolInner<T, K>>>,
+        now: Instant,
     ) -> Option<(Exec, IdleTask<T, K>)> {
-        if self.idle_interval_ref.is_some() {
+        // A runtime may have dropped the maintenance task while clients
+        // still exist. A dead receiver must not suppress future expiration.
+        if self.idle_interval_ref.as_ref().is_some_and(|tx| !tx.is_canceled()) {
             return None;
         }
         let dur = self.timeout?;
@@ -463,6 +466,8 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
         const MIN_CHECK: Duration = Duration::from_millis(90);
 
         let dur = dur.max(MIN_CHECK);
+        // Don't spawn an interval that cannot reach its first deadline.
+        let deadline = now.checked_add(dur)?;
 
         let (tx, rx) = oneshot::channel();
         self.idle_interval_ref = Some(tx);
@@ -470,6 +475,7 @@ impl<T: Poolable, K: Key> PoolInner<T, K> {
         let interval = IdleTask {
             timer: timer.clone(),
             duration: dur,
+            deadline,
             pool: WeakOpt::downgrade(pool_ref),
             pool_drop_notifier: rx,
         };
@@ -675,8 +681,9 @@ impl<T: Poolable, K: Key> Checkout<T, K> {
     }
 
     fn checkout(&mut self, cx: &mut task::Context<'_>) -> Option<Pooled<T, K>> {
-        let entry = {
-            let mut inner = self.pool.inner.as_ref()?.lock().unwrap();
+        let pool = self.pool.inner.as_ref()?;
+        let (entry, interval) = {
+            let mut inner = pool.lock().unwrap();
             let expiration = Expiration::new(inner.timeout);
             let now = inner.now();
             let maybe_entry = inner.idle.get_mut(&self.key).and_then(|list| {
@@ -714,19 +721,33 @@ impl<T: Poolable, K: Key> Checkout<T, K> {
                 self.waiter = Some((id, rx));
             }
 
-            entry
+            let interval = if inner.idle.is_empty() {
+                None
+            } else {
+                inner.prepare_idle_interval(pool, now)
+            };
+            (entry, interval)
         };
+        if let Some((executor, interval)) = interval {
+            executor.execute(interval.run());
+        }
 
         entry.map(|e| self.pool.reuse(&self.key, e.value))
     }
-}
 
-impl<T: Poolable, K: Key> Future for Checkout<T, K> {
-    type Output = Result<Pooled<T, K>, Error>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
-        if let Some(pooled) = ready!(self.poll_waiter(cx)?) {
-            return Poll::Ready(Ok(pooled));
+    pub(super) fn poll_checkout(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        racing: bool,
+    ) -> Poll<Result<Pooled<T, K>, Error>> {
+        if let Some(result) = ready!(self.poll_waiter(cx)) {
+            match result {
+                // An independent connector may still be waiting for its
+                // permit. Rejoin the handoff queue without discarding that
+                // attempt or losing the next available connection.
+                Err(err) if racing => trace!("rearming checkout after {}", err),
+                result => return Poll::Ready(result),
+            }
         }
 
         if let Some(pooled) = self.checkout(cx) {
@@ -738,6 +759,14 @@ impl<T: Poolable, K: Key> Future for Checkout<T, K> {
             debug_assert!(self.waiter.is_some());
             Poll::Pending
         }
+    }
+}
+
+impl<T: Poolable, K: Key> Future for Checkout<T, K> {
+    type Output = Result<Pooled<T, K>, Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        self.poll_checkout(cx, false)
     }
 }
 
@@ -809,7 +838,7 @@ impl Expiration {
     fn expires(&self, instant: Instant, now: Instant) -> bool {
         match self.0 {
             // Avoid `Instant::elapsed` to avoid issues like rust-lang/rust#86470.
-            Some(timeout) => now.saturating_duration_since(instant) > timeout,
+            Some(timeout) => now.saturating_duration_since(instant) >= timeout,
             None => false,
         }
     }
@@ -818,6 +847,7 @@ impl Expiration {
 struct IdleTask<T, K: Key> {
     timer: Timer,
     duration: Duration,
+    deadline: Instant,
     pool: WeakOpt<Mutex<PoolInner<T, K>>>,
     // This allows the IdleTask to be notified as soon as the entire
     // Pool is fully dropped, and shutdown. This channel is never sent on,
@@ -829,7 +859,7 @@ impl<T: Poolable + 'static, K: Key> IdleTask<T, K> {
     async fn run(self) {
         use futures_util::future;
 
-        let mut sleep = self.timer.sleep_until(self.timer.now() + self.duration);
+        let mut sleep = self.timer.sleep_until(self.deadline);
         let mut on_pool_drop = self.pool_drop_notifier;
         loop {
             match future::select(&mut on_pool_drop, &mut sleep).await {
@@ -850,7 +880,9 @@ impl<T: Poolable + 'static, K: Key> IdleTask<T, K> {
                         }
                     }
 
-                    let deadline = self.timer.now() + self.duration;
+                    let Some(deadline) = self.timer.now().checked_add(self.duration) else {
+                        return;
+                    };
                     self.timer.reset(&mut sleep, deadline);
                 }
             }

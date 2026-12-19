@@ -22,6 +22,47 @@ pub struct FollowupSettlement {
     pub evidence: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum FollowupSeal {
+    Ineligible,
+    Deferred,
+    Accepted(AssignmentKind, usize),
+}
+
+async fn followup_seal_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+) -> StoreResult<FollowupSeal> {
+    let assignment = load_assignment_tx(tx, assignment_id).await?;
+    let attempt = load_attempt_tx(tx, attempt_id).await?;
+    if attempt.assignment_id != assignment_id {
+        return Err(StoreError::CorruptData(
+            "follow-up coverage attempt belongs to another assignment".into(),
+        ));
+    }
+    let Some((receipt, _)) = load_receipt_tx(tx, &attempt).await? else {
+        return Ok(FollowupSeal::Ineligible);
+    };
+    if !receipt.completes_current_contract(&assignment, &attempt) {
+        return Ok(FollowupSeal::Ineligible);
+    }
+    let (assessed, live) = source_inspection::assess_tx_with_freshness(
+        tx, &assignment, &attempt, &receipt.criterion_results, &receipt.validation_call_ids, false,
+    ).await?;
+    if assessed.iter().any(|criterion| !criterion.satisfied) {
+        return Ok(if live { FollowupSeal::Deferred } else { FollowupSeal::Ineligible });
+    }
+    let admitted = load_dependency_admissions_tx(tx, assignment_id).await?;
+    let mut live_dependency = false;
+    let blockers = observe_dependency_authority_tx(tx, &assignment, &admitted, &mut live_dependency).await?;
+    if !blockers.is_empty() {
+        let pending = blockers.iter().any(|blocker| blocker.state == crate::DependencyState::Incomplete);
+        return Ok(if live_dependency || pending { FollowupSeal::Deferred } else { FollowupSeal::Ineligible });
+    }
+    Ok(FollowupSeal::Accepted(assignment.assignment_kind, receipt.criterion_results.len()))
+}
+
 impl LocalAgentTaskStore {
     /// Register custody before mailbox admission. The same identity can be
     /// retried, but never rebound to a different receiver or attempt.
@@ -124,77 +165,79 @@ impl LocalAgentTaskStore {
         sender_thread_id: &str,
     ) -> StoreResult<Vec<FollowupSettlement>> {
         let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query(
-            "SELECT f.turn_id, f.call_id, f.message_id, f.consumed_turn_id,
-                    f.assignment_id, f.attempt_id
-             FROM followup_coverage f JOIN attempts a ON a.attempt_id = f.attempt_id
-             JOIN assignments s ON s.assignment_id = f.assignment_id
-             WHERE f.root_session_id = ? AND f.sender_thread_id = ?
-               AND CASE WHEN json_valid(s.body_json)
-                        THEN json_extract(s.body_json, '$.assignment_record_version') = ?
-                        ELSE 0 END
-               AND f.consumed_turn_id IS NOT NULL AND f.reviewed = 0
-               AND a.state = ?
-               AND NOT EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
-                               AND newer.ordinal > a.ordinal)
-               AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
-                               AND g.status NOT IN (?, ?))
-             ORDER BY f.message_id LIMIT 64",
-        )
-        .bind(root_session_id)
-        .bind(sender_thread_id)
-        .bind(ASSIGNMENT_RECORD_VERSION)
-        .bind(encode(&AttemptState::Completed)?)
-        .bind(encode(&GateStatus::Passed)?)
-        .bind(encode(&GateStatus::Waived)?)
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut results = Vec::with_capacity(rows.len());
+        const PAGE_SIZE: usize = 64;
+        let mut results = Vec::new();
         let mut seals = HashMap::new();
-        for row in rows {
-            let assignment_id = AssignmentId::parse(row.try_get::<&str, _>("assignment_id")?)?;
-            let attempt_id = AttemptId::parse(row.try_get::<&str, _>("attempt_id")?)?;
-            let seal = match seals.entry((assignment_id, attempt_id)) {
-                hash_map::Entry::Occupied(entry) => *entry.get(),
-                hash_map::Entry::Vacant(entry) => {
-                    let assignment = load_assignment_tx(&mut tx, assignment_id).await?;
-                    let attempt = load_attempt_tx(&mut tx, attempt_id).await?;
-                    if attempt.assignment_id != assignment_id {
-                        return Err(StoreError::CorruptData(
-                            "follow-up coverage attempt belongs to another assignment".into(),
-                        ));
+        let mut after: Option<String> = None;
+        loop {
+            let rows = sqlx::query(
+                "SELECT f.turn_id, f.call_id, f.message_id, f.consumed_turn_id,
+                        f.assignment_id, f.attempt_id
+                 FROM followup_coverage f JOIN attempts a ON a.attempt_id = f.attempt_id
+                 JOIN assignments s ON s.assignment_id = f.assignment_id
+                 WHERE f.root_session_id = ? AND f.sender_thread_id = ?
+                   AND s.root_session_id = f.root_session_id
+                   AND (? IS NULL OR f.message_id > ?)
+                   AND CASE WHEN json_valid(s.body_json)
+                            THEN json_extract(s.body_json, '$.assignment_record_version') = ?
+                            ELSE 0 END
+                   AND f.consumed_turn_id IS NOT NULL AND f.reviewed = 0
+                   AND a.state = ?
+                   AND NOT EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
+                                   AND newer.ordinal > a.ordinal)
+                   AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
+                                   AND (g.status NOT IN (?, ?) OR (g.kind IN (?, ?) AND NOT EXISTS (
+                                       SELECT 1 FROM gate_verdicts v
+                                       WHERE v.attempt_id = a.attempt_id AND v.kind = g.kind
+                                         AND v.assignment_id = g.assignment_id AND v.body_json = g.body_json))))
+                 ORDER BY f.message_id LIMIT ?",
+            )
+            .bind(root_session_id)
+            .bind(sender_thread_id)
+            .bind(after.as_deref())
+            .bind(after.as_deref())
+            .bind(ASSIGNMENT_RECORD_VERSION)
+            .bind(encode(&AttemptState::Completed)?)
+            .bind(encode(&GateStatus::Passed)?)
+            .bind(encode(&GateStatus::Waived)?)
+            .bind(encode(&GateKind::Review)?)
+            .bind(encode(&GateKind::Verification)?)
+            .bind(PAGE_SIZE as i64)
+            .fetch_all(&mut *tx)
+            .await?;
+            let full_page = rows.len() == PAGE_SIZE;
+            after = rows.last().map(|row| row.try_get("message_id")).transpose()?;
+            for row in rows {
+                let assignment_id = AssignmentId::parse(row.try_get::<&str, _>("assignment_id")?)?;
+                let attempt_id = AttemptId::parse(row.try_get::<&str, _>("attempt_id")?)?;
+                let seal = match seals.entry((assignment_id, attempt_id)) {
+                    hash_map::Entry::Occupied(entry) => *entry.get(),
+                    hash_map::Entry::Vacant(entry) => {
+                        *entry.insert(followup_seal_tx(&mut tx, assignment_id, attempt_id).await?)
                     }
-                    let receipt = load_receipt_tx(&mut tx, &attempt).await?;
-                    let mut seal = None;
-                    if let Some((receipt, _)) = receipt
-                        && receipt.completes_current_contract(&assignment, &attempt)
-                    {
-                        let assessed = source_inspection::assess_tx(
-                            &mut tx, &assignment, &attempt, &receipt.criterion_results,
-                            &receipt.validation_call_ids, false,
-                        ).await?;
-                        let admitted = load_dependency_admissions_tx(&mut tx, assignment_id).await?;
-                        if assessed.iter().all(|criterion| criterion.satisfied)
-                            && dependency_authority_blockers_tx(&mut tx, &assignment, &admitted)
-                                .await?.is_empty()
-                        {
-                            seal = Some((assignment.assignment_kind, receipt.criterion_results.len()));
-                        }
-                    }
-                    *entry.insert(seal)
-                }
-            };
-            let message_id: String = row.try_get("message_id")?;
-            let consumed_turn_id: String = row.try_get("consumed_turn_id")?;
-            let evidence = seal.map(|(assignment_kind, criterion_count)| format!(
-                "{assignment_kind:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt with all {criterion_count} criteria passed.",
-            ));
-            results.push(FollowupSettlement {
-                turn_id: row.try_get("turn_id")?,
-                call_id: row.try_get("call_id")?,
-                message_id,
-                evidence,
-            });
+                };
+                let message_id: String = row.try_get("message_id")?;
+                let consumed_turn_id: String = row.try_get("consumed_turn_id")?;
+                let evidence = match seal {
+                    // The consumer marks every returned row reviewed. Never
+                    // retire a restorable observation as an immutable failure.
+                    FollowupSeal::Deferred => continue,
+                    FollowupSeal::Ineligible => None,
+                    FollowupSeal::Accepted(assignment_kind, criterion_count) => Some(format!(
+                            "{assignment_kind:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt with all {criterion_count} criteria passed.",
+                    )),
+                };
+                results.push(FollowupSettlement {
+                    turn_id: row.try_get("turn_id")?,
+                    call_id: row.try_get("call_id")?,
+                    message_id,
+                    evidence,
+                });
+            }
+            // Skip fully deferred pages so they cannot starve later messages.
+            if !full_page || !results.is_empty() {
+                break;
+            }
         }
         tx.commit().await?;
         Ok(results)

@@ -299,7 +299,7 @@ impl Ponger {
                     trace!("received BDP ack; bytes = {}, rtt = {:?}", bytes, rtt);
 
                     let update = bdp.calculate(bytes, rtt);
-                    locked.next_bdp_at = Some(now + bdp.ping_delay);
+                    locked.next_bdp_at = now.checked_add(bdp.ping_delay);
                     if let Some(update) = update {
                         return Poll::Ready(Ponged::SizeUpdate(update));
                     }
@@ -452,19 +452,26 @@ impl KeepAlive {
     }
 
     fn schedule(&mut self, shared: &Shared) {
-        let interval = shared.last_read_at() + self.interval;
-        self.state = KeepAliveState::Scheduled(interval);
-        self.timer.reset(&mut self.sleep, interval);
+        let last_read = shared.last_read_at();
+        self.state = KeepAliveState::Scheduled(last_read);
+        self.reset_after(last_read, self.interval);
+    }
+
+    fn reset_after(&mut self, start: Instant, duration: Duration) {
+        match start.checked_add(duration) {
+            Some(deadline) => self.timer.reset(&mut self.sleep, deadline),
+            None => self.sleep = self.timer.sleep(duration),
+        }
     }
 
     fn maybe_ping(&mut self, cx: &mut task::Context<'_>, is_idle: bool, shared: &mut Shared) {
         match self.state {
-            KeepAliveState::Scheduled(at) => {
+            KeepAliveState::Scheduled(last_read) => {
                 if Pin::new(&mut self.sleep).poll(cx).is_pending() {
                     return;
                 }
-                // check if we've received a frame while we were scheduled
-                if shared.last_read_at() + self.interval > at {
+                // Check if we've received a frame while we were scheduled.
+                if shared.last_read_at() > last_read {
                     self.state = KeepAliveState::Init;
                     cx.waker().wake_by_ref(); // schedule us again
                     return;
@@ -476,8 +483,7 @@ impl KeepAlive {
                 trace!("keep-alive interval ({:?}) reached", self.interval);
                 shared.send_ping();
                 self.state = KeepAliveState::PingSent;
-                let timeout = self.timer.now() + self.timeout;
-                self.timer.reset(&mut self.sleep, timeout);
+                self.reset_after(self.timer.now(), self.timeout);
             }
             KeepAliveState::Init | KeepAliveState::PingSent => (),
         }

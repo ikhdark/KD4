@@ -668,5 +668,53 @@
         "new": ""
       }
     ]
+  },
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "pub use self::dep_info::parse_rustc_dep_info;\n",
+        "new": ""
+      }
+    ]
+  },
+  {
+    "path": "src/diagnostics/rules/missing_lints_inheritance.rs",
+    "sha256": "2701caa86b0593394edab65905a978e7ff584eab227acbb73ed16b1ea29ddbc9",
+    "edits": [
+      {
+        "old": "to inherit `workspace.lints, add:",
+        "new": "to inherit `workspace.lints`, add:"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/features.rs",
+    "sha256": "6ce4af5f59f76512b02f896a51f1dd304b462129d4e55c9c0ce7b9dd419c6215",
+    "edits": [
+      {
+        "old": "invalid `-Zfix-edition, expected start= or end=, got `{s}`",
+        "new": "invalid `-Zfix-edition`, expected `start=` or `end=`, got `{s}`"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/cli.rs",
+    "sha256": "cd88b7b4f5eb8f3cb41310615aa6250f175150e63006918eec677ebb10e52a98",
+    "edits": [
+      {
+        "old": "let is_verbose = expanded_args.verbose() > 0;",
+        "new": "let is_verbose = global_args.verbose > 0 || expanded_args.verbose() > 0;"
+      },
+      {
+        "old": "let global_args = GlobalArgs::new(sub_args);",
+        "new": "let mut global_args = GlobalArgs::new(sub_args);"
+      },
+      {
+        "old": "                let (expanded_args, _) = expand_aliases(gctx, new_args, already_expanded)?;",
+        "new": "                let (expanded_args, nested) = expand_aliases(gctx, new_args, already_expanded)?;\n                // Preserve each alias's leading globals in command-line order.\n                // The final command's own arguments are merged by configure_gctx.\n                global_args.verbose += nested.verbose;\n                global_args.quiet |= nested.quiet;\n                global_args.frozen |= nested.frozen;\n                global_args.locked |= nested.locked;\n                global_args.offline |= nested.offline;\n                global_args.color = nested.color.or(global_args.color);\n                global_args.unstable_flags.extend(nested.unstable_flags);\n                global_args.config_args.extend(nested.config_args);"
+      }
+    ]
   }
 ]

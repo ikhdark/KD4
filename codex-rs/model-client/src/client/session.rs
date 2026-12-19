@@ -40,6 +40,24 @@ const STEER_REDIAL_CONNECT_FLOOR: Duration = Duration::from_secs(5);
 /// later reconnect of the same session.
 const STEER_REDIAL_WINDOW: Duration = Duration::from_secs(30);
 
+pub(super) struct SteerRedial {
+    pub(super) expires: Instant,
+    pub(super) budget: Duration,
+    pub(super) route: Option<SteerRoute>,
+}
+
+/// A routing hint is not response ancestry. Keep only the handshake metadata
+/// and the identity needed to check the next request; never retain the socket.
+pub(super) struct SteerRoute {
+    pub(super) scope: [u8; 32],
+    pub(super) setup: super::WebsocketSetupFingerprint,
+    pub(super) session_id: String,
+    pub(super) hint: http::HeaderValue,
+    pub(super) model: String,
+    pub(super) request_tier: String,
+    pub(super) cache_key: String,
+}
+
 impl ModelClient {
     /// Attach before cloning, so regular and compaction sessions share the
     /// same once-only startup cut without retaining the owning Session.
@@ -80,6 +98,7 @@ impl ModelClient {
             tool_history_fail_open_pending: false,
             request_entered_transport: false,
             steer_redial: None,
+            dispatched_cache_scope: None,
             effective_input: None,
             effective_consumption_input: None,
             turn_timing: None,
@@ -114,6 +133,7 @@ impl ModelClient {
             tool_history_fail_open_pending: false,
             request_entered_transport: false,
             steer_redial: None,
+            dispatched_cache_scope: None,
             effective_input: None,
             effective_consumption_input: None,
             turn_timing: None,
@@ -274,8 +294,14 @@ impl ModelClientSession {
     }
 
     pub(super) fn reset_websocket_session(&mut self) {
+        self.reset_websocket_session_with_cause("client_reset");
+    }
+
+    fn reset_websocket_session_with_cause(&mut self, fallback: &'static str) {
+        self.steer_redial = None;
+        self.dispatched_cache_scope = None;
         let cause = self.websocket_session.connection.as_ref()
-            .and_then(|conn| conn.closure_reason()).unwrap_or("client_reset");
+            .and_then(|conn| conn.closure_reason()).unwrap_or(fallback);
         self.release_observation("connection_reset", cause);
         self.websocket_session.connection = None;
         self.websocket_session.diagnostic_connection_id = None;
@@ -298,19 +324,33 @@ impl ModelClientSession {
         if !self.request_entered_transport {
             return false;
         }
-        // A measured socket that carried a request proves the route.
-        let retired_dial = self
-            .websocket_session
-            .connection
-            .as_ref()
-            .and(self.websocket_session.dial_duration);
-        self.reset_websocket_session();
-        self.steer_redial = retired_dial.map(|dial| {
-            (
-                Instant::now() + STEER_REDIAL_WINDOW,
-                dial.saturating_mul(4).max(STEER_REDIAL_CONNECT_FLOOR),
-            )
+        let socket = &self.websocket_session;
+        let redial = socket.connection.as_ref().and(socket.dial_duration).map(|dial| {
+            // Cancellation during stream-open may still see the previous
+            // request. Only dispatch publishes the current scope on handoff.
+            let route = self.dispatched_cache_scope.and_then(|scope| {
+                let request = socket.last_request.as_ref()?;
+                if socket.last_response_from_untraced_warmup || socket.cached_accepted_ancestry {
+                    return None;
+                }
+                Some(SteerRoute {
+                    scope,
+                    setup: socket.setup_fingerprint?,
+                    session_id: socket.transport_session_id.clone()?,
+                    hint: socket.routing_hint.clone()?,
+                    model: request.model.clone(),
+                    request_tier: request.service_tier.clone()?,
+                    cache_key: request.prompt_cache_key.clone()?,
+                })
+            });
+            SteerRedial {
+                expires: Instant::now() + STEER_REDIAL_WINDOW,
+                budget: dial.saturating_mul(4).max(STEER_REDIAL_CONNECT_FLOOR),
+                route,
+            }
         });
+        self.reset_websocket_session_with_cause("user_steering");
+        self.steer_redial = redial;
         true
     }
 

@@ -62,32 +62,6 @@
       },
       "type": "object"
     },
-    "AdditionalPermissionProfile": {
-      "properties": {
-        "fileSystem": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AdditionalFileSystemPermissions"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "network": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AdditionalNetworkPermissions"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Partial overlay used for per-command permission requests."
-        }
-      },
-      "type": "object"
-    },
     "AttestationGenerateParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "title": "AttestationGenerateParams",
@@ -7244,53 +7218,6 @@
         },
         "type": "object"
       },
-      "AppConfig": {
-        "properties": {
-          "default_tools_approval_mode": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/AppToolApproval"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "default_tools_enabled": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "destructive_enabled": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "enabled": {
-            "default": true,
-            "type": "boolean"
-          },
-          "open_world_enabled": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "tools": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/AppToolsConfig"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "type": "object"
-      },
       "AppSummary": {
         "description": "App metadata summary for plugin responses.",
         "properties": {
@@ -7394,94 +7321,12 @@
         ],
         "type": "string"
       },
-      "AppToolApproval": {
-        "enum": [
-          "auto",
-          "prompt",
-          "writes",
-          "approve"
-        ],
-        "type": "string"
-      },
-      "AppToolConfig": {
-        "properties": {
-          "approval_mode": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/AppToolApproval"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "enabled": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "AppToolsConfig": {
-        "additionalProperties": {
-          "$ref": "#/definitions/v2/AppToolConfig"
-        },
-        "type": "object"
-      },
       "ApprovalsReviewer": {
         "description": "Approval reviewer reported to API clients. This build supports user review only.",
         "enum": [
           "user"
         ],
         "type": "string"
-      },
-      "AppsConfig": {
-        "additionalProperties": {
-          "$ref": "#/definitions/v2/AppConfig"
-        },
-        "properties": {
-          "_default": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/AppsDefaultConfig"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          }
-        },
-        "type": "object"
-      },
-      "AppsDefaultConfig": {
-        "properties": {
-          "default_tools_approval_mode": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/AppToolApproval"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "destructive_enabled": {
-            "default": true,
-            "type": "boolean"
-          },
-          "enabled": {
-            "default": true,
-            "type": "boolean"
-          },
-          "open_world_enabled": {
-            "default": true,
-            "type": "boolean"
-          }
-        },
-        "type": "object"
       },
       "AppsInstalledParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -7772,6 +7617,16 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "description": "One frontend-owned output occurrence, measured entirely on its own clock. Timestamps are elapsed nanoseconds from a frontend monotonic origin (not Unix epoch time), with a maximum of 2^53 - 1 to preserve JavaScript precision. Use one origin per clientClockId. Before the offset exceeds that limit, start a new clock ID and origin for new observations; an observation must not mix timestamps from two origins. Revision is a content-free revision ID or digest, never output text. An acknowledgement for a coalesced-away revision must not be reported as paint.",
+        "if": {
+          "properties": {
+            "paintedAtNs": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "paintedAtNs"
+          ]
+        },
         "properties": {
           "activeSessions": {
             "format": "uint32",
@@ -7783,7 +7638,15 @@
             ]
           },
           "clientClockId": {
-            "type": "string"
+            "allOf": [
+              {
+                "type": "string"
+              },
+              {
+                "maxLength": 256,
+                "pattern": "\\S"
+              }
+            ]
           },
           "dequeuedAtNs": {
             "format": "uint64",
@@ -7795,16 +7658,40 @@
             ]
           },
           "displayedThreadId": {
-            "type": [
-              "string",
-              "null"
+            "allOf": [
+              {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              {
+                "maxLength": 256,
+                "pattern": "\\S"
+              }
             ]
           },
           "observationId": {
-            "type": "string"
+            "allOf": [
+              {
+                "type": "string"
+              },
+              {
+                "maxLength": 256,
+                "pattern": "\\S"
+              }
+            ]
           },
           "outputId": {
-            "type": "string"
+            "allOf": [
+              {
+                "type": "string"
+              },
+              {
+                "maxLength": 256,
+                "pattern": "\\S"
+              }
+            ]
           },
           "paintedAtNs": {
             "format": "uint64",
@@ -7822,7 +7709,15 @@
             "type": "integer"
           },
           "revision": {
-            "type": "string"
+            "allOf": [
+              {
+                "type": "string"
+              },
+              {
+                "maxLength": 256,
+                "pattern": "\\S"
+              }
+            ]
           },
           "scheduledAtNs": {
             "format": "uint64",
@@ -7834,15 +7729,39 @@
             ]
           },
           "threadId": {
-            "type": "string"
+            "allOf": [
+              {
+                "type": "string"
+              },
+              {
+                "maxLength": 256,
+                "pattern": "\\S"
+              }
+            ]
           },
           "turnId": {
-            "type": "string"
+            "allOf": [
+              {
+                "type": "string"
+              },
+              {
+                "maxLength": 256,
+                "pattern": "\\S"
+              }
+            ]
           },
           "uiId": {
-            "type": [
-              "string",
-              "null"
+            "allOf": [
+              {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              {
+                "maxLength": 256,
+                "pattern": "\\S"
+              }
             ]
           }
         },
@@ -7855,6 +7774,16 @@
           "threadId",
           "turnId"
         ],
+        "then": {
+          "properties": {
+            "displayedThreadId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "displayedThreadId"
+          ]
+        },
         "title": "ClientOutputObservation",
         "type": "object"
       },
@@ -8552,10 +8481,17 @@
             ]
           },
           "processId": {
-            "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
-            "type": [
-              "string",
-              "null"
+            "allOf": [
+              {
+                "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              {
+                "maxLength": 8192
+              }
             ]
           },
           "size": {
@@ -8855,6 +8791,13 @@
           },
           "incarnation": {
             "description": "Identity of the process owner that observed these facts; absent in legacy records.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "Result-bearing direct exit, separate from successful validation.",
             "type": [
               "string",
               "null"
@@ -9663,151 +9606,6 @@
         ],
         "type": "object"
       },
-      "ConfiguredHookHandler": {
-        "oneOf": [
-          {
-            "properties": {
-              "async": {
-                "type": "boolean"
-              },
-              "command": {
-                "type": "string"
-              },
-              "commandWindows": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "statusMessage": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "timeoutSec": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 0,
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "type": {
-                "enum": [
-                  "command"
-                ],
-                "title": "CommandConfiguredHookHandlerType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "async",
-              "command",
-              "type"
-            ],
-            "title": "CommandConfiguredHookHandler",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "input": {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              "server": {
-                "type": "string"
-              },
-              "statusMessage": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "timeoutSec": {
-                "format": "uint64",
-                "maximum": 18446744073709551615,
-                "minimum": 0,
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "tool": {
-                "type": "string"
-              },
-              "type": {
-                "enum": [
-                  "mcp_tool"
-                ],
-                "title": "McpToolConfiguredHookHandlerType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "input",
-              "server",
-              "tool",
-              "type"
-            ],
-            "title": "McpToolConfiguredHookHandler",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "type": {
-                "enum": [
-                  "prompt"
-                ],
-                "title": "PromptConfiguredHookHandlerType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "title": "PromptConfiguredHookHandler",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "type": {
-                "enum": [
-                  "agent"
-                ],
-                "title": "AgentConfiguredHookHandlerType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "title": "AgentConfiguredHookHandler",
-            "type": "object"
-          }
-        ]
-      },
-      "ConfiguredHookMatcherGroup": {
-        "properties": {
-          "hooks": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookHandler"
-            },
-            "type": "array"
-          },
-          "matcher": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "hooks"
-        ],
-        "type": "object"
-      },
       "ConnectorMetadata": {
         "description": "Directory metadata returned by app/read; it does not indicate installation.",
         "properties": {
@@ -10162,203 +9960,6 @@
         ],
         "type": "string"
       },
-      "DynamicToolNamespaceTool": {
-        "oneOf": [
-          {
-            "properties": {
-              "deferLoading": {
-                "type": "boolean"
-              },
-              "description": {
-                "type": "string"
-              },
-              "inputSchema": {
-                "allOf": [
-                  {
-                    "anyOf": [
-                      {
-                        "additionalProperties": true,
-                        "type": "object"
-                      },
-                      {
-                        "const": true
-                      }
-                    ],
-                    "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
-                  },
-                  {
-                    "properties": {
-                      "type": {
-                        "anyOf": [
-                          {
-                            "enum": [
-                              "array",
-                              "boolean",
-                              "integer",
-                              "null",
-                              "number",
-                              "object",
-                              "string"
-                            ]
-                          },
-                          {
-                            "items": {
-                              "enum": [
-                                "array",
-                                "boolean",
-                                "integer",
-                                "null",
-                                "number",
-                                "object",
-                                "string"
-                              ]
-                            },
-                            "minItems": 1,
-                            "type": "array",
-                            "uniqueItems": true
-                          }
-                        ]
-                      }
-                    }
-                  }
-                ]
-              },
-              "name": {
-                "type": "string"
-              },
-              "type": {
-                "enum": [
-                  "function"
-                ],
-                "title": "FunctionDynamicToolNamespaceToolType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "description",
-              "inputSchema",
-              "name",
-              "type"
-            ],
-            "title": "FunctionDynamicToolNamespaceTool",
-            "type": "object"
-          }
-        ]
-      },
-      "DynamicToolSpec": {
-        "oneOf": [
-          {
-            "properties": {
-              "deferLoading": {
-                "type": "boolean"
-              },
-              "description": {
-                "type": "string"
-              },
-              "inputSchema": {
-                "allOf": [
-                  {
-                    "anyOf": [
-                      {
-                        "additionalProperties": true,
-                        "type": "object"
-                      },
-                      {
-                        "const": true
-                      }
-                    ],
-                    "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
-                  },
-                  {
-                    "properties": {
-                      "type": {
-                        "anyOf": [
-                          {
-                            "enum": [
-                              "array",
-                              "boolean",
-                              "integer",
-                              "null",
-                              "number",
-                              "object",
-                              "string"
-                            ]
-                          },
-                          {
-                            "items": {
-                              "enum": [
-                                "array",
-                                "boolean",
-                                "integer",
-                                "null",
-                                "number",
-                                "object",
-                                "string"
-                              ]
-                            },
-                            "minItems": 1,
-                            "type": "array",
-                            "uniqueItems": true
-                          }
-                        ]
-                      }
-                    }
-                  }
-                ]
-              },
-              "name": {
-                "type": "string"
-              },
-              "type": {
-                "enum": [
-                  "function"
-                ],
-                "title": "FunctionDynamicToolSpecType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "description",
-              "inputSchema",
-              "name",
-              "type"
-            ],
-            "title": "FunctionDynamicToolSpec",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "description": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "tools": {
-                "items": {
-                  "$ref": "#/definitions/v2/DynamicToolNamespaceTool"
-                },
-                "type": "array"
-              },
-              "type": {
-                "enum": [
-                  "namespace"
-                ],
-                "title": "NamespaceDynamicToolSpecType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "description",
-              "name",
-              "tools",
-              "type"
-            ],
-            "title": "NamespaceDynamicToolSpec",
-            "type": "object"
-          }
-        ]
-      },
       "ErrorNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -10543,7 +10144,7 @@
             ]
           },
           "threadId": {
-            "description": "Optional loaded thread id. Pass this when showing feature state for an existing thread so enablement is computed from that thread's refreshed config, including project-local config for the thread's cwd.",
+            "description": "Optional loaded thread id. Pass this when showing feature state for an existing thread to read its active runtime flags. Client flags use the latest layered configuration for that thread's working directory.",
             "type": [
               "string",
               "null"
@@ -11034,10 +10635,24 @@
           "destinationPath": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute destination path. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute destination path. Accepts a native path or a `file:` URI."
+            ]
           },
           "recursive": {
             "description": "Required for directory copies; ignored for file copies.",
@@ -11046,10 +10661,24 @@
           "sourcePath": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute source path. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute source path. Accepts a native path or a `file:` URI."
+            ]
           }
         },
         "required": [
@@ -11073,10 +10702,24 @@
           "path": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute directory path to create. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute directory path to create. Accepts a native path or a `file:` URI."
+            ]
           },
           "recursive": {
             "description": "Whether parent directories should also be created. Defaults to `true`.",
@@ -11106,10 +10749,24 @@
           "path": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute path to inspect. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute path to inspect. Accepts a native path or a `file:` URI."
+            ]
           }
         },
         "required": [
@@ -11256,10 +10913,24 @@
           "path": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute directory path to read. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute directory path to read. Accepts a native path or a `file:` URI."
+            ]
           }
         },
         "required": [
@@ -11316,10 +10987,24 @@
           "path": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+            ]
           }
         },
         "required": [
@@ -11350,10 +11035,24 @@
           "path": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+            ]
           },
           "start": {
             "description": "Zero-based byte offset. At EOF the result is empty. Offsets beyond EOF and ranges where `start + len` would overflow u64 are rejected.",
@@ -11455,10 +11154,24 @@
           "path": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute path to remove. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute path to remove. Accepts a native path or a `file:` URI."
+            ]
           },
           "recursive": {
             "description": "Whether directory removal should recurse. Defaults to `true`.",
@@ -11510,10 +11223,24 @@
           "path": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI. The decoded native path is limited to 128 KiB."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI. The decoded native path is limited to 128 KiB."
+            ]
           },
           "watchId": {
             "description": "Connection-scoped identifier for `fs/unwatch` and `fs/changed`, at most 1,024 UTF-8 bytes.",
@@ -11572,10 +11299,24 @@
           "path": {
             "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  }
+                ],
+                "description": "Absolute path to write. Accepts a native path or a `file:` URI."
+              },
+              {
+                "anyOf": [
+                  {
+                    "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                  },
+                  {
+                    "pattern": "^[Ff][Ii][Ll][Ee]:"
+                  }
+                ]
               }
-            ],
-            "description": "Absolute path to write. Accepts a native path or a `file:` URI."
+            ]
           }
         },
         "required": [
@@ -12862,48 +12603,6 @@
       "LegacyAppPathString": {
         "type": "string"
       },
-      "LegacyCollaborationMode": {
-        "properties": {
-          "mode": {
-            "$ref": "#/definitions/v2/ModeKind"
-          },
-          "settings": {
-            "$ref": "#/definitions/v2/LegacyCollaborationSettings"
-          }
-        },
-        "required": [
-          "mode",
-          "settings"
-        ],
-        "type": "object"
-      },
-      "LegacyCollaborationSettings": {
-        "properties": {
-          "developer_instructions": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "model": {
-            "type": "string"
-          },
-          "reasoning_effort": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ReasoningEffort"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "model"
-        ],
-        "type": "object"
-      },
       "LegacySandboxPolicy": {
         "description": "Output-only compatibility view. The permission profile remains authoritative.",
         "oneOf": [
@@ -13255,102 +12954,6 @@
           }
         ]
       },
-      "ManagedHooksRequirements": {
-        "properties": {
-          "Interrupt": {
-            "default": [],
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "PermissionRequest": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "PostCompact": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "PostToolUse": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "PreCompact": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "PreToolUse": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "SessionStart": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "Stop": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "SubagentStart": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "SubagentStop": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "UserPromptSubmit": {
-            "items": {
-              "$ref": "#/definitions/v2/ConfiguredHookMatcherGroup"
-            },
-            "type": "array"
-          },
-          "managedDir": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "windowsManagedDir": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "PermissionRequest",
-          "PostCompact",
-          "PostToolUse",
-          "PreCompact",
-          "PreToolUse",
-          "SessionStart",
-          "Stop",
-          "SubagentStart",
-          "SubagentStop",
-          "UserPromptSubmit"
-        ],
-        "type": "object"
-      },
       "MarketplaceAddParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -13608,8 +13211,17 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "description": "Reads the full resource at the supplied MCP URI. The upstream `resources/read` request has no portable range or continuation fields.",
         "properties": {
+          "connectorId": {
+            "type": "null"
+          },
+          "originCallId": {
+            "type": "null"
+          },
           "server": {
             "type": "string"
+          },
+          "target": {
+            "type": "null"
           },
           "threadId": {
             "type": [
@@ -14989,134 +14601,10 @@
         ],
         "type": "string"
       },
-      "NetworkDomainPermission": {
-        "enum": [
-          "allow",
-          "deny"
-        ],
-        "type": "string"
-      },
-      "NetworkRequirements": {
-        "properties": {
-          "allowLocalBinding": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "allowUnixSockets": {
-            "description": "Legacy compatibility view derived from `unix_sockets`.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "allowUpstreamProxy": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "allowedDomains": {
-            "description": "Legacy compatibility view derived from `domains`.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "dangerouslyAllowAllUnixSockets": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "dangerouslyAllowNonLoopbackProxy": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "deniedDomains": {
-            "description": "Legacy compatibility view derived from `domains`.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "domains": {
-            "additionalProperties": {
-              "$ref": "#/definitions/v2/NetworkDomainPermission"
-            },
-            "description": "Canonical network permission map for `experimental_network`.",
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "enabled": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "httpPort": {
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "managedAllowedDomainsOnly": {
-            "description": "When true, only managed allowlist entries are respected while managed network enforcement is active.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "socksPort": {
-            "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "unixSockets": {
-            "additionalProperties": {
-              "$ref": "#/definitions/v2/NetworkUnixSocketPermission"
-            },
-            "description": "Canonical unix socket permission map for `experimental_network`.",
-            "type": [
-              "object",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
       "NetworkSandboxPolicy": {
         "enum": [
           "restricted",
           "enabled"
-        ],
-        "type": "string"
-      },
-      "NetworkUnixSocketPermission": {
-        "enum": [
-          "allow",
-          "deny"
         ],
         "type": "string"
       },
@@ -15614,12 +15102,19 @@
         },
         "properties": {
           "marketplacePath": {
-            "anyOf": [
+            "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               {
-                "type": "null"
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
               }
             ]
           },
@@ -15685,13 +15180,22 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "cwds": {
-            "description": "Optional working directories used to discover repo marketplaces.",
-            "items": {
-              "$ref": "#/definitions/v2/AbsolutePathBuf"
-            },
-            "type": [
-              "array",
-              "null"
+            "allOf": [
+              {
+                "description": "Optional working directories used to discover repo marketplaces.",
+                "items": {
+                  "$ref": "#/definitions/v2/AbsolutePathBuf"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              {
+                "items": {
+                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                }
+              }
             ]
           },
           "installSuggestionPluginNames": {
@@ -15903,12 +15407,28 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "cwds": {
-            "description": "Optional working directories used to discover repo marketplaces. When omitted, only home-scoped marketplaces and the official curated marketplace are considered.",
-            "items": {
-              "$ref": "#/definitions/v2/AbsolutePathBuf"
-            },
+            "allOf": [
+              {
+                "description": "Optional working directories used to discover repo marketplaces. When omitted, only home-scoped marketplaces and the official curated marketplace are considered.",
+                "items": {
+                  "$ref": "#/definitions/v2/AbsolutePathBuf"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              {
+                "items": {
+                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                }
+              }
+            ]
+          },
+          "forceRefetch": {
+            "description": "Refresh the global remote directory rather than serving a cached snapshot.",
             "type": [
-              "array",
+              "boolean",
               "null"
             ]
           },
@@ -16031,12 +15551,19 @@
         },
         "properties": {
           "marketplacePath": {
-            "anyOf": [
+            "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               {
-                "type": "null"
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
               }
             ]
           },
@@ -16383,7 +15910,14 @@
             "description": "On creation, omit or pass null to leave visibility to the service default. On republishing, omit or pass null to leave visibility unchanged; other values are rejected."
           },
           "pluginPath": {
-            "$ref": "#/definitions/v2/AbsolutePathBuf"
+            "allOf": [
+              {
+                "$ref": "#/definitions/v2/AbsolutePathBuf"
+              },
+              {
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              }
+            ]
           },
           "remotePluginId": {
             "description": "Omit or pass null to create a share; supply the remote ID to republish its contents.",
@@ -16838,25 +16372,6 @@
         ],
         "type": "object"
       },
-      "ProcessOutputStream": {
-        "description": "Stream label for `process/outputDelta` notifications.",
-        "oneOf": [
-          {
-            "description": "stdout stream. PTY mode multiplexes terminal output here.",
-            "enum": [
-              "stdout"
-            ],
-            "type": "string"
-          },
-          {
-            "description": "stderr stream.",
-            "enum": [
-              "stderr"
-            ],
-            "type": "string"
-          }
-        ]
-      },
       "Project": {
         "properties": {
           "createdAt": {
@@ -16916,14 +16431,6 @@
           "updatedAt"
         ],
         "type": "object"
-      },
-      "ProjectChangeType": {
-        "enum": [
-          "created",
-          "updated",
-          "deleted"
-        ],
-        "type": "string"
       },
       "ProjectCreateParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -17526,8 +17033,8 @@
           },
           "usedPercent": {
             "format": "int32",
-            "maximum": 2147483647,
-            "minimum": -2147483648,
+            "maximum": 100.0,
+            "minimum": 0.0,
             "type": "integer"
           },
           "windowDurationMins": {
@@ -17543,27 +17050,6 @@
         "required": [
           "usedPercent"
         ],
-        "type": "object"
-      },
-      "RawResponseItemCompletedNotification": {
-        "$schema": "http://json-schema.org/draft-07/schema#",
-        "properties": {
-          "item": {
-            "$ref": "#/definitions/v2/ResponseItem"
-          },
-          "threadId": {
-            "type": "string"
-          },
-          "turnId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "item",
-          "threadId",
-          "turnId"
-        ],
-        "title": "RawResponseItemCompletedNotification",
         "type": "object"
       },
       "ReasoningEffort": {
@@ -17766,69 +17252,6 @@
         "title": "ReasoningTextDeltaNotification",
         "type": "object"
       },
-      "RemoteControlClient": {
-        "properties": {
-          "appVersion": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "clientId": {
-            "type": "string"
-          },
-          "deviceModel": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "deviceType": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "displayName": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "lastSeenAt": {
-            "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": -9223372036854775808,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "osVersion": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "platform": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "clientId"
-        ],
-        "type": "object"
-      },
-      "RemoteControlClientsListOrder": {
-        "enum": [
-          "asc",
-          "desc"
-        ],
-        "type": "string"
-      },
       "RemoteControlConnectionStatus": {
         "enum": [
           "disabled",
@@ -17837,22 +17260,6 @@
           "errored"
         ],
         "type": "string"
-      },
-      "RemoteControlDisableParams": {
-        "properties": {
-          "ephemeral": {
-            "type": "boolean"
-          }
-        },
-        "type": "object"
-      },
-      "RemoteControlEnableParams": {
-        "properties": {
-          "ephemeral": {
-            "type": "boolean"
-          }
-        },
-        "type": "object"
       },
       "RemoteControlStatusChangedNotification": {
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -19258,15 +18665,22 @@
             ]
           },
           "path": {
-            "anyOf": [
+            "allOf": [
               {
-                "$ref": "#/definitions/v2/AbsolutePathBuf"
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/AbsolutePathBuf"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Path-based selector. Omit or set to null when selecting by name."
               },
               {
-                "type": "null"
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
               }
-            ],
-            "description": "Path-based selector. Omit or set to null when selecting by name."
+            ]
           }
         },
         "required": [
@@ -19299,10 +18713,19 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "extraRoots": {
-            "items": {
-              "$ref": "#/definitions/v2/AbsolutePathBuf"
-            },
-            "type": "array"
+            "allOf": [
+              {
+                "items": {
+                  "$ref": "#/definitions/v2/AbsolutePathBuf"
+                },
+                "type": "array"
+              },
+              {
+                "items": {
+                  "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                }
+              }
+            ]
           }
         },
         "required": [
@@ -20084,6 +19507,20 @@
       },
       "ThreadCommandOutputReadResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
+        "else": {
+          "properties": {
+            "captureComplete": {
+              "type": "boolean"
+            },
+            "dataBase64": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "dataBase64",
+            "captureComplete"
+          ]
+        },
         "if": {
           "properties": {
             "status": {
@@ -20132,7 +19569,13 @@
         ],
         "then": {
           "properties": {
+            "captureComplete": {
+              "type": "null"
+            },
             "dataBase64": {
+              "type": "null"
+            },
+            "nextCursor": {
               "type": "null"
             }
           }
@@ -20272,10 +19715,6 @@
         ],
         "type": "string"
       },
-      "ThreadExtra": {
-        "description": "Extra app-server data for a thread.",
-        "type": "object"
-      },
       "ThreadForkParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
@@ -20314,6 +19753,12 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "ephemeral": {
+            "enum": [
+              false,
+              null
             ]
           },
           "excludeTurns": {
@@ -20551,12 +19996,116 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "items": {
-            "description": "Supported Responses API items to append to the thread's model-visible history. Submitting the same items in a new request appends them again. Do not retry blindly when the first request may have committed.",
-            "items": {
-              "$ref": "#/definitions/v2/InjectedResponseItem"
-            },
-            "minItems": 1,
-            "type": "array"
+            "allOf": [
+              {
+                "description": "Supported Responses API items to append to the thread's model-visible history. Submitting the same items in a new request appends them again. Do not retry blindly when the first request may have committed.",
+                "items": {
+                  "$ref": "#/definitions/v2/InjectedResponseItem"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "items": {
+                  "allOf": [
+                    {
+                      "if": {
+                        "properties": {
+                          "type": {
+                            "const": "message"
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "content": {
+                            "items": {
+                              "if": {
+                                "properties": {
+                                  "type": {
+                                    "const": "input_image"
+                                  }
+                                }
+                              },
+                              "then": {
+                                "properties": {
+                                  "image_url": {
+                                    "pattern": "^[Dd][Aa][Tt][Aa]:"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "if": {
+                        "properties": {
+                          "type": {
+                            "enum": [
+                              "function_call_output",
+                              "custom_tool_call_output"
+                            ]
+                          }
+                        }
+                      },
+                      "then": {
+                        "properties": {
+                          "output": {
+                            "items": {
+                              "if": {
+                                "properties": {
+                                  "type": {
+                                    "const": "input_image"
+                                  }
+                                }
+                              },
+                              "then": {
+                                "properties": {
+                                  "image_url": {
+                                    "pattern": "^[Dd][Aa][Tt][Aa]:"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "enum": [
+                          "message",
+                          "additional_tools"
+                        ]
+                      }
+                    }
+                  },
+                  "not": {
+                    "properties": {
+                      "type": {
+                        "enum": [
+                          "other",
+                          "compaction_trigger"
+                        ]
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "role": {
+                        "not": {
+                          "pattern": "^(?:[Ss][Yy][Ss][Tt][Ee][Mm]|[Dd][Ee][Vv][Ee][Ll][Oo][Pp][Ee][Rr])$"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           },
           "threadId": {
             "type": "string"
@@ -21661,6 +21210,7 @@
               "null"
             ]
           },
+          "projectId": false,
           "searchTerm": {
             "description": "Optional substring filter for thread summary metadata used by listing (the title and, when available, cached preview text). For persisted conversation messages and matching excerpts, use the `thread/search` method.",
             "type": [
@@ -21865,6 +21415,9 @@
       "ThreadMetadataUpdateParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
+          "daybreakEnabled": {
+            "type": "null"
+          },
           "gitInfo": {
             "anyOf": [
               {
@@ -21875,6 +21428,9 @@
               }
             ],
             "description": "Patch the stored Git metadata for this thread. Omit a field to leave it unchanged, set it to `null` to clear it, or provide a string to replace the stored value."
+          },
+          "projectId": {
+            "type": "null"
           },
           "threadId": {
             "type": "string"
@@ -21962,12 +21518,34 @@
             ]
           },
           "input": {
-            "description": "Must contain usable input. Text and inline local-path content share a 1,048,576-character limit. The durable queue is limited to 100 entries and 16 MiB of serialized state, including any sealed local image data.",
-            "items": {
-              "$ref": "#/definitions/v2/UserInput"
-            },
-            "minItems": 1,
-            "type": "array"
+            "allOf": [
+              {
+                "description": "Must contain usable input. Text and inline local-path content share a 1,048,576-character limit. The durable queue is limited to 100 entries and 16 MiB of serialized state, including any sealed local image data.",
+                "items": {
+                  "$ref": "#/definitions/v2/UserInput"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "items": {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "image"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "url": {
+                        "pattern": "^[Dd][Aa][Tt][Aa]:"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           },
           "threadId": {
             "minLength": 1,
@@ -22226,12 +21804,34 @@
             "type": "integer"
           },
           "input": {
-            "description": "Replacement input must contain usable content.",
-            "items": {
-              "$ref": "#/definitions/v2/UserInput"
-            },
-            "minItems": 1,
-            "type": "array"
+            "allOf": [
+              {
+                "description": "Replacement input must contain usable content.",
+                "items": {
+                  "$ref": "#/definitions/v2/UserInput"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "items": {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "image"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "url": {
+                        "pattern": "^[Dd][Aa][Tt][Aa]:"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           },
           "omitEchoedInput": {
             "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Older servers may still echo the full input. Omitted, null or false keeps the legacy response.",
@@ -22497,12 +22097,34 @@
             ]
           },
           "input": {
-            "description": "Replacement input must contain usable content.",
-            "items": {
-              "$ref": "#/definitions/v2/UserInput"
-            },
-            "minItems": 1,
-            "type": "array"
+            "allOf": [
+              {
+                "description": "Replacement input must contain usable content.",
+                "items": {
+                  "$ref": "#/definitions/v2/UserInput"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "items": {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "image"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "url": {
+                        "pattern": "^[Dd][Aa][Tt][Aa]:"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           },
           "queuedSubmissionId": {
             "minLength": 1,
@@ -22650,18 +22272,37 @@
               "null"
             ]
           },
+          "dynamicToolExecutor": {
+            "const": false
+          },
           "excludeTurns": {
             "description": "When true, return only thread metadata and live-resume state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after resuming.",
             "type": "boolean"
           },
           "history": {
-            "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. Use this history instead of loading from disk. Not allowed when `threadId` identifies a loaded thread.",
-            "items": {
-              "$ref": "#/definitions/v2/ResponseItem"
-            },
-            "type": [
-              "array",
-              "null"
+            "allOf": [
+              {
+                "default": null,
+                "description": "[UNSTABLE] FOR CODEX CLOUD - DO NOT USE. Use this history instead of loading from disk. Not allowed when `threadId` identifies a loaded thread.",
+                "items": {
+                  "$ref": "#/definitions/v2/ResponseItem"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              {
+                "items": {
+                  "not": {
+                    "properties": {
+                      "type": {
+                        "const": "other"
+                      }
+                    }
+                  }
+                }
+              }
             ]
           },
           "initialTurnsPage": {
@@ -23073,113 +22714,6 @@
         "title": "ThreadSetNameResponse",
         "type": "object"
       },
-      "ThreadSettings": {
-        "properties": {
-          "activePermissionProfile": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ActivePermissionProfile"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "approvalPolicy": {
-            "$ref": "#/definitions/v2/AskForApproval"
-          },
-          "approvalsReviewer": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/ApprovalsReviewer"
-              }
-            ],
-            "default": "user",
-            "description": "Reviewer currently used for approval requests on this thread."
-          },
-          "collaborationMode": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/LegacyCollaborationMode"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "cwd": {
-            "$ref": "#/definitions/v2/AbsolutePathBuf"
-          },
-          "effort": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ReasoningEffort"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "model": {
-            "type": "string"
-          },
-          "modelProvider": {
-            "type": "string"
-          },
-          "permissionProfile": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/v2/PermissionProfile_for_AbsolutePathBuf"
-              }
-            ],
-            "description": "Effective permission profile. KD4 rejects profiles requiring sandbox isolation."
-          },
-          "personality": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/Personality"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "sandboxPolicy": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/LegacySandboxPolicy"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "serviceTier": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "summary": {
-            "anyOf": [
-              {
-                "$ref": "#/definitions/v2/ReasoningSummary"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "approvalPolicy",
-          "cwd",
-          "model",
-          "modelProvider",
-          "permissionProfile"
-        ],
-        "type": "object"
-      },
       "ThreadShellCommandParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -23267,9 +22801,21 @@
               "null"
             ]
           },
-          "experimentalRawEvents": {
-            "description": "If true, opt into emitting raw Responses API items on the event stream. This is for internal use only (e.g. Codex Cloud).",
-            "type": "boolean"
+          "disabledPluginIds": {
+            "maxItems": 0,
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "dynamicTools": {
+            "type": "null"
+          },
+          "ephemeral": {
+            "enum": [
+              false,
+              null
+            ]
           },
           "model": {
             "type": [
@@ -23293,6 +22839,9 @@
                 "type": "null"
               }
             ]
+          },
+          "projectId": {
+            "type": "null"
           },
           "runtimeWorkspaceRoots": {
             "allOf": [
@@ -24956,13 +24505,23 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "additionalContext": {
-            "additionalProperties": {
-              "$ref": "#/definitions/v2/AdditionalContextEntry"
-            },
-            "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
-            "type": [
-              "object",
-              "null"
+            "allOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/definitions/v2/AdditionalContextEntry"
+                },
+                "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              {
+                "maxProperties": 64,
+                "propertyNames": {
+                  "maxLength": 256
+                }
+              }
             ]
           },
           "allowNoProse": {
@@ -24990,11 +24549,55 @@
               "null"
             ]
           },
+          "collaborationMode": {
+            "properties": {
+              "mode": {
+                "const": "default"
+              },
+              "settings": {
+                "properties": {
+                  "model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reasoning_effort": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/definitions/v2/ReasoningEffort"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Override the reasoning effort for this turn and subsequent turns."
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "mode",
+              "settings"
+            ],
+            "type": [
+              "null",
+              "object"
+            ]
+          },
           "cwd": {
             "description": "Override the local working directory for this and subsequent turns.",
             "type": [
               "string",
               "null"
+            ]
+          },
+          "disabledPluginIds": {
+            "maxItems": 0,
+            "type": [
+              "null",
+              "array"
             ]
           },
           "effort": {
@@ -25009,10 +24612,32 @@
             "description": "Override the reasoning effort for this turn and subsequent turns."
           },
           "input": {
-            "items": {
-              "$ref": "#/definitions/v2/UserInput"
-            },
-            "type": "array"
+            "allOf": [
+              {
+                "items": {
+                  "$ref": "#/definitions/v2/UserInput"
+                },
+                "type": "array"
+              },
+              {
+                "items": {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "image"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "url": {
+                        "pattern": "^[Dd][Aa][Tt][Aa]:"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           },
           "model": {
             "description": "Override the model for this turn and subsequent turns.",
@@ -25135,6 +24760,9 @@
           },
           "threadId": {
             "type": "string"
+          },
+          "toolOutput": {
+            "type": "null"
           }
         },
         "required": [
@@ -25187,13 +24815,23 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
           "additionalContext": {
-            "additionalProperties": {
-              "$ref": "#/definitions/v2/AdditionalContextEntry"
-            },
-            "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
-            "type": [
-              "object",
-              "null"
+            "allOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/definitions/v2/AdditionalContextEntry"
+                },
+                "description": "Optional client-provided context fragments keyed by an opaque source identifier.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              {
+                "maxProperties": 64,
+                "propertyNames": {
+                  "maxLength": 256
+                }
+              }
             ]
           },
           "clientUserMessageId": {
@@ -25209,12 +24847,34 @@
             "type": "string"
           },
           "input": {
-            "description": "New steering requires nonempty input.",
-            "items": {
-              "$ref": "#/definitions/v2/UserInput"
-            },
-            "minItems": 1,
-            "type": "array"
+            "allOf": [
+              {
+                "description": "New steering requires nonempty input.",
+                "items": {
+                  "$ref": "#/definitions/v2/UserInput"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "items": {
+                  "if": {
+                    "properties": {
+                      "type": {
+                        "const": "image"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "url": {
+                        "pattern": "^[Dd][Aa][Tt][Aa]:"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
           },
           "responsesapiClientMetadata": {
             "additionalProperties": {
@@ -25228,6 +24888,9 @@
           },
           "threadId": {
             "type": "string"
+          },
+          "toolOutput": {
+            "type": "null"
           }
         },
         "required": [
@@ -27316,6 +26979,16 @@
       },
       "TurnTimingMeasurementEvidenceV1Schema": {
         "properties": {
+          "budgetDecisions": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingEvidenceInventorySchema_for_Map_of_AnyValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "causalIdentity": {
             "anyOf": [
               {

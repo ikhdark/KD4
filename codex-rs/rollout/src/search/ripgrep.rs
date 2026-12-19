@@ -307,6 +307,10 @@ fn rollout_ripgrep_command(rg_command: &Path) -> Command {
     command
         .arg("--json")
         .arg("--no-ignore")
+        // Match the canonical walk, including hidden subdirectories and
+        // valid JSONL records after a damaged line containing NUL.
+        .arg("--hidden")
+        .arg("--text")
         .arg("--glob")
         .arg("*.jsonl");
     command

@@ -31,9 +31,9 @@ fn match_query(query: &str) -> Cow<'_, str> {
     let mut after_negation = false;
     while let Some(c) = chars.next() {
         if c == '\\' {
-            if chars.peek() == Some(&' ') {
-                normalized.push_str("\\ ");
-                chars.next();
+            if let Some(space) = chars.next_if(|c| c.is_whitespace()) {
+                normalized.push('\\');
+                normalized.push(space);
             } else {
                 let is_escape = match chars.peek() {
                     Some('!') => at_start,

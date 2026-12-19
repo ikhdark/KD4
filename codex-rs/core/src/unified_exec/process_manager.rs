@@ -234,6 +234,13 @@ fn failure_handback_bound(nested_deadline: Option<std::time::Instant>) -> Instan
 }
 
 impl UnifiedExecProcessManager {
+    /// A passive wait must not re-enter during the finalization reserve:
+    /// the next observation would already be out of time.
+    pub(crate) fn nested_output_wait_exhausted(deadline: Option<std::time::Instant>) -> bool {
+        output_observation_bound(nested_poll_bound(deadline))
+            .is_some_and(|bound| Instant::now() >= bound)
+    }
+
     pub(crate) async fn exec_command(
         &self,
         mut request: ExecCommandRequest,
@@ -565,7 +572,11 @@ impl UnifiedExecProcessManager {
             context
                 .turn
                 .turn_timing_state
-                .record_executed_validation_duration(executor_started_at.elapsed());
+                .record_validation_exit(
+                    Some(&context.call_id),
+                    executor_started_at.elapsed(),
+                    process.exit_code(),
+                );
         }
         drop(tool_execution_timing_guard);
         let wall_time = Instant::now().saturating_duration_since(start);

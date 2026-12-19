@@ -14,13 +14,13 @@ use futures_channel::{mpsc, oneshot};
 use futures_core::{ready, FusedFuture, FusedStream, Stream};
 use h2::client::{Builder, Connection, SendRequest};
 use h2::SendStream;
-use http::{Method, StatusCode};
+use http::Method;
 use pin_project_lite::pin_project;
 
 use super::ping::{Ponger, Recorder};
 use super::{ping, PipeToSendStream, SendBuf};
 use crate::body::{Body, Incoming as IncomingBody};
-use crate::client::dispatch::{Callback, SendWhen, TrySendError};
+use crate::client::dispatch::{Callback, PendingResponse, SendWhen, TrySendError};
 use crate::common::either::Either;
 use crate::common::io::Compat;
 use crate::common::time::Time;
@@ -32,7 +32,7 @@ use crate::upgrade::Upgraded;
 use crate::{Request, Response};
 use h2::client::ResponseFuture;
 
-type ClientRx<B> = crate::client::dispatch::Receiver<Request<B>, Response<IncomingBody>>;
+type ClientRx<B> = crate::client::dispatch::Receiver<Request<B>, PendingResponse>;
 
 ///// An mpsc channel is used to help notify the `Connection` task when *all*
 ///// other handles to it have been dropped, so that it can shutdown.
@@ -418,8 +418,9 @@ where
     eos: bool,
     fut: ResponseFuture,
     body_tx: SendStream<SendBuf<B::Data>>,
+    upload_deadline: Option<crate::ext::UploadDeadline>,
     body: B,
-    cb: Callback<Request<B>, Response<IncomingBody>>,
+    cb: Callback<Request<B>, PendingResponse>,
 }
 
 impl<B: Body> Unpin for FutCtx<B> {}
@@ -469,7 +470,8 @@ pin_project! {
         conn_drop_ref: Option<Sender<Infallible>>,
         #[pin]
         ping: Option<Recorder>,
-        cancel_rx: Option<oneshot::Receiver<()>>,
+        delivered: Option<oneshot::Receiver<()>>,
+        upload_timer: Option<crate::ext::UploadTimer>,
     }
 }
 
@@ -483,22 +485,28 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> std::task::Poll<Self::Output> {
         let mut this = self.project();
 
-        // Check if the client cancelled the request (e.g. dropped the
-        // response future due to a timeout). If so, reset the h2 stream
-        // so that a RST_STREAM is sent and flow-control capacity is freed.
-        let cancel_result = this.cancel_rx.as_mut().map(|rx| Pin::new(rx).poll(cx));
-        match cancel_result {
-            Some(Poll::Ready(Ok(()))) => {
+        // Keep polling the deadline after delivery, even if the send
+        // window is closed and the body future is never polled again.
+        if this.upload_timer.as_mut().is_some_and(|timer| timer.expired(cx)) {
+            debug!("request body deadline elapsed, resetting stream");
+            this.pipe.as_mut().send_reset(h2::Reason::CANCEL);
+            return Poll::Ready(());
+        }
+
+        // Until the response head is claimed, a dropped request future
+        // cancels the upload even if the producer or send window is stalled.
+        let delivery = this.delivered.as_mut().map(|rx| Pin::new(rx).poll(cx));
+        match delivery {
+            Some(Poll::Ready(Err(_))) => {
                 debug!("client request body send cancelled, resetting stream");
                 this.pipe.as_mut().send_reset(h2::Reason::CANCEL);
                 drop(this.conn_drop_ref.take().expect("Future polled twice"));
                 drop(this.ping.take().expect("Future polled twice"));
                 return Poll::Ready(());
             }
-            Some(Poll::Ready(Err(_))) => {
-                // Sender dropped without cancelling (normal response or error).
-                // Stop polling the receiver.
-                *this.cancel_rx = None;
+            Some(Poll::Ready(Ok(()))) => {
+                // A delivered response can coexist with a duplex upload.
+                *this.delivered = None;
             }
             Some(Poll::Pending) | None => {}
         }
@@ -526,12 +534,19 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     T: Read + Write + Unpin,
 {
-    fn poll_pipe(&mut self, f: FutCtx<B>, cx: &mut Context<'_>) {
+    fn poll_pipe(&mut self, mut f: FutCtx<B>, cx: &mut Context<'_>) {
+        // The stream may have waited for capacity since header admission.
+        if f.upload_deadline.as_ref().is_some_and(crate::ext::UploadDeadline::elapsed) {
+            f.body_tx.send_reset(h2::Reason::CANCEL);
+            f.cb.send(Err(TrySendError {
+                error: crate::Error::new_body_write(crate::error::TimedOut),
+                message: None,
+            }));
+            return;
+        }
         let ping = self.ping.clone();
 
-        // A one-shot channel so that send_task can tell pipe_task to
-        // reset the stream when the client cancels the request.
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let mut delivered = None;
 
         let send_stream = if !f.is_connect {
             if !f.eos {
@@ -548,11 +563,14 @@ where
                         // still sending...
                         let ping = ping.clone();
 
+                        let (tx, rx) = oneshot::channel();
+                        delivered = Some(tx);
                         let pipe = PipeMap {
                             pipe,
                             conn_drop_ref: Some(conn_drop_ref),
                             ping: Some(ping),
-                            cancel_rx: Some(cancel_rx),
+                            delivered: Some(rx),
+                            upload_timer: f.upload_deadline.map(crate::ext::UploadDeadline::arm),
                         };
                         // Clear send task
                         self.executor
@@ -574,8 +592,8 @@ where
                     ping: Some(ping),
                     send_stream: Some(send_stream),
                     exec: self.executor.clone(),
-                    cancel_tx: Some(cancel_tx),
                 },
+                delivered,
                 call_back: Some(f.cb),
             },
         });
@@ -595,16 +613,6 @@ pin_project! {
         #[pin]
         send_stream: Option<Option<SendStream<SendBuf<<B as Body>::Data>>>>,
         exec: E,
-        cancel_tx: Option<oneshot::Sender<()>>,
-    }
-}
-
-impl<B: Body + 'static, E> ResponseFutMap<B, E> {
-    /// Signal the `pipe_task` to reset the stream (e.g. on client cancellation).
-    pub(crate) fn cancel(self: Pin<&mut Self>) {
-        if let Some(cancel_tx) = self.project().cancel_tx.take() {
-            let _ = cancel_tx.send(());
-        }
     }
 }
 
@@ -634,35 +642,43 @@ where
                 } else {
                     headers::content_length_parse_all(res.headers())
                 };
-                if let (Some(mut send_stream), StatusCode::OK) = (send_stream, res.status()) {
-                    if content_length.map_or(false, |len| len != 0) {
-                        warn!("h2 connect response with non-zero body not supported");
+                match send_stream {
+                    Some(mut send_stream) if res.status().is_success() => {
+                        if content_length.map_or(false, |len| len != 0) {
+                            warn!("h2 connect response with non-zero body not supported");
 
-                        send_stream.send_reset(h2::Reason::INTERNAL_ERROR);
-                        return Poll::Ready(Err((
-                            crate::Error::new_h2(h2::Reason::INTERNAL_ERROR.into()),
-                            None::<Request<B>>,
-                        )));
+                            send_stream.send_reset(h2::Reason::INTERNAL_ERROR);
+                            return Poll::Ready(Err((
+                                crate::Error::new_h2(h2::Reason::INTERNAL_ERROR.into()),
+                                None::<Request<B>>,
+                            )));
+                        }
+                        let (parts, recv_stream) = res.into_parts();
+                        let mut res = Response::from_parts(parts, IncomingBody::empty());
+
+                        let (pending, on_upgrade) = crate::upgrade::pending();
+
+                        let (h2_up, up_task) = super::upgrade::pair(send_stream, recv_stream, ping);
+                        self.exec.execute_upgrade(up_task);
+                        let upgraded = Upgraded::new(h2_up, Bytes::new());
+
+                        pending.fulfill(upgraded);
+                        res.extensions_mut().insert(on_upgrade);
+
+                        Poll::Ready(Ok(res))
                     }
-                    let (parts, recv_stream) = res.into_parts();
-                    let mut res = Response::from_parts(parts, IncomingBody::empty());
-
-                    let (pending, on_upgrade) = crate::upgrade::pending();
-
-                    let (h2_up, up_task) = super::upgrade::pair(send_stream, recv_stream, ping);
-                    self.exec.execute_upgrade(up_task);
-                    let upgraded = Upgraded::new(h2_up, Bytes::new());
-
-                    pending.fulfill(upgraded);
-                    res.extensions_mut().insert(on_upgrade);
-
-                    Poll::Ready(Ok(res))
-                } else {
-                    let res = res.map(|stream| {
-                        let ping = ping.for_stream(&stream);
-                        IncomingBody::h2(stream, content_length.into(), ping)
-                    });
-                    Poll::Ready(Ok(res))
+                    send_stream => {
+                        // A rejected CONNECT carries a normal response. Close
+                        // only our request half; keep the response readable.
+                        if let Some(mut tx) = send_stream {
+                            let _ = tx.send_data(SendBuf::None, true);
+                        }
+                        let res = res.map(|stream| {
+                            let ping = ping.for_stream(&stream);
+                            IncomingBody::h2(stream, content_length.into(), ping)
+                        });
+                        Poll::Ready(Ok(res))
+                    }
                 }
             }
             Err(err) => {
@@ -704,31 +720,32 @@ where
     T: Read + Write + Unpin,
 {
     fn poll_dispatch(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<Dispatched>> {
+        let mut dispatch_budget = 64;
         loop {
-            match ready!(self.h2_tx.poll_ready(cx)) {
-                Ok(()) => (),
-                Err(err) => {
+            if let Some(f) = self.fut_ctx.as_mut() {
+                // A peer's stream limit can park a request indefinitely.
+                // Register for cancellation before waiting for a slot.
+                if f.cb.poll_canceled(cx).is_ready() {
+                    f.body_tx.send_reset(h2::Reason::CANCEL);
+                    self.fut_ctx = None;
+                }
+            }
+
+            match self.h2_tx.poll_ready(cx) {
+                Poll::Ready(Ok(())) => (),
+                Poll::Pending => {
+                    self.req_rx.watch_cancellations(cx);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(err)) => {
+                    // Readiness governs the *next* request. A GOAWAY may
+                    // still allow this stream to complete; only its own
+                    // response future can report a retryable rejection.
+                    if let Some(f) = self.fut_ctx.take() {
+                        self.poll_pipe(f, cx);
+                    }
                     self.ping.ensure_not_timed_out()?;
                     let graceful = err.reason() == Some(::h2::Reason::NO_ERROR);
-                    // A request may be parked in fut_ctx waiting for its
-                    // stream to open. Fail it here with the connection
-                    // error instead of letting it fall through to
-                    // Callback::drop, which reports a misleading
-                    // DispatchGone user error.
-                    if let Some(f) = self.fut_ctx.take() {
-                        let cb_err = if graceful {
-                            crate::Error::new_canceled().with("connection closed")
-                        } else {
-                            match err.reason() {
-                                Some(reason) => crate::Error::new_h2(reason.into()),
-                                None => crate::Error::new_canceled().with("connection closed"),
-                            }
-                        };
-                        f.cb.send(Err(TrySendError {
-                            error: cb_err,
-                            message: None,
-                        }));
-                    }
                     return if graceful {
                         trace!("connection gracefully shutdown");
                         Poll::Ready(Ok(Dispatched::Shutdown))
@@ -745,6 +762,13 @@ where
                 continue;
             }
 
+            // The waiting FIFO can become ready all at once without
+            // touching Tokio's cooperative channel budget.
+            if dispatch_budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            dispatch_budget -= 1;
             match self.req_rx.poll_recv(cx) {
                 Poll::Ready(Some((req, cb))) => {
                     // check that future hasn't been canceled already
@@ -781,6 +805,14 @@ where
                         req.extensions_mut().insert(protocol.into_inner());
                     }
 
+                    let upload_deadline = req.extensions_mut().remove::<crate::ext::UploadDeadline>();
+                    if upload_deadline.as_ref().is_some_and(crate::ext::UploadDeadline::elapsed) {
+                        cb.send(Err(TrySendError {
+                            error: crate::Error::new_body_write(crate::error::TimedOut),
+                            message: None,
+                        }));
+                        continue;
+                    }
                     let (fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos) {
                         Ok(ok) => ok,
                         Err(err) => {
@@ -793,35 +825,18 @@ where
                         }
                     };
 
-                    let f = FutCtx {
+                    self.fut_ctx = Some(FutCtx {
                         is_connect,
                         is_head,
                         eos,
                         fut,
                         body_tx,
+                        upload_deadline,
                         body,
                         cb,
-                    };
-
-                    // Check poll_ready() again.
-                    // If the call to send_request() resulted in the new stream being pending open
-                    // we have to wait for the open to complete before accepting new requests.
-                    match self.h2_tx.poll_ready(cx) {
-                        Poll::Pending => {
-                            // Save Context
-                            self.fut_ctx = Some(f);
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(Ok(())) => (),
-                        Poll::Ready(Err(err)) => {
-                            f.cb.send(Err(TrySendError {
-                                error: crate::Error::new_h2(err),
-                                message: None,
-                            }));
-                            continue;
-                        }
-                    }
-                    self.poll_pipe(f, cx);
+                    });
+                    // Recheck readiness and cancellation at the top of the
+                    // loop before accepting another request.
                 }
 
                 Poll::Ready(None) => {

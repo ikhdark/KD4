@@ -18,6 +18,7 @@ use crate::info::get_git_repo_root;
 use crate::info::is_dubious_ownership_stderr;
 
 pub(crate) use process::DEFAULT_GIT_OUTPUT_LIMIT;
+pub(crate) use process::GIT_COMMAND_TIMEOUT;
 pub(crate) use process::GitCommandControl;
 pub(crate) use process::check_git_output_limits;
 pub(crate) use process::read_git_output;

@@ -194,7 +194,8 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             }
             Err(error) => (Err(error), Some(runtime.committed_delta().clone())),
         };
-        let event_ctx = ToolEventCtx::new(
+        let mut workspace_bridges = Vec::new();
+        let mut event_ctx = ToolEventCtx::new(
             tool_ctx.session.as_ref(),
             tool_ctx.turn.as_ref(),
             &tool_ctx.call_id,
@@ -245,12 +246,12 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                         .filter(|id| id != &owner)
                 });
             match workspace::record(home, &owner, parent, &tool_ctx.turn.sub_id, runtime.committed_delta()).await {
-                Ok(bridges) => if let Some(tracker) = &tracker {
-                    tracker.lock().await.workspace_bridges = bridges;
-                },
+                Ok(bridges) => workspace_bridges = bridges,
                 Err(error) => tracing::warn!(target: super::APPLY_PATCH_TRACE_TARGET, %error, "workspace journal unavailable; no ownership inferred"),
             }
         }
+        // Disjoint patches can finish concurrently on the same turn tracker.
+        event_ctx.workspace_bridges = &workspace_bridges;
         let mut result = emitter.finish(event_ctx, out, delta.as_ref()).await;
         if let Err(FunctionCallError::RespondToModel(text)) = &mut result
             && let Some(note) = reconciliation_note

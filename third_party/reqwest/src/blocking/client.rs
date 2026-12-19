@@ -6,7 +6,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::task::{ready, Poll};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
@@ -1480,6 +1480,9 @@ impl ClientHandle {
                     let mut rx = rx;
 
                     while let Some((req, req_tx)) = rx.recv().await {
+                        if req_tx.is_closed() {
+                            continue;
+                        }
                         let req_fut = client.execute(req);
                         tokio::spawn(forward(req_fut, req_tx));
                     }
@@ -1568,16 +1571,12 @@ where
 {
     futures_util::pin_mut!(fut);
 
-    // "select" on the sender being canceled, and the future completing
+    // Do not start or resume dispatch after the waiting caller has gone away.
     let res = std::future::poll_fn(|cx| {
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(val) => Poll::Ready(Some(val)),
-            Poll::Pending => {
-                // check if the callback is canceled
-                ready!(tx.poll_closed(cx));
-                Poll::Ready(None)
-            }
+        if tx.poll_closed(cx).is_ready() {
+            return Poll::Ready(None);
         }
+        fut.as_mut().poll(cx).map(Some)
     })
     .await;
 

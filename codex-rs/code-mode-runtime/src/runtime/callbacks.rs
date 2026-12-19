@@ -57,9 +57,22 @@ pub(super) fn tool_callback(
                 let timeout_override = match (name.namespace.as_deref(), name.name.as_str()) {
                     // Agent waits own their deadlines and cleanup.
                     (_, "wait_agent") => Some(0),
-                    // The producer supplies the configured poll deadline on
-                    // the group, but its other operations use the cell default.
-                    (None, "write_stdin") => tool.default_timeout_ms,
+                    // Only these grouped operations inherit the producer's deadline.
+                    (None, "write_stdin" | "list_mcp_resources" | "read_mcp_resource" | "file_search") => tool.default_timeout_ms,
+                    (None, "wait_for_file") => arguments["timeout_ms"].as_u64()
+                        .filter(|ms| (1..=300_000).contains(ms))
+                        .map(codex_code_mode_protocol::tool_owned_timeout_with_grace),
+                    (None, "git_status") => arguments["wait_ms"].as_u64()
+                        .or_else(|| (arguments["include_ownership"] == true).then_some(0))
+                        .filter(|ms| *ms <= 300_000)
+                        .map(|ms| {
+                            // The producer allowance already includes grace. Older
+                            // producers supplied none, so still protect the wait.
+                            tool.default_timeout_ms.map_or_else(
+                                || codex_code_mode_protocol::tool_owned_timeout_with_grace(ms),
+                                |base| if base == 0 { 0 } else { base.saturating_add(ms) },
+                            )
+                        }),
                     _ => None,
                 };
                 (name, Some(arguments), timeout_override)

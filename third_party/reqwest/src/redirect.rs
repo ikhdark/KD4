@@ -267,6 +267,7 @@ pub(crate) struct TowerRedirectPolicy {
     referer: bool,
     urls: Vec<Url>,
     next_url: Option<Url>,
+    deadline: Option<async_impl::request::RequestDeadline>,
     strip_credentials: bool,
     https_only: bool,
 }
@@ -278,6 +279,7 @@ impl TowerRedirectPolicy {
             referer: false,
             urls: Vec::new(),
             next_url: None,
+            deadline: None,
             strip_credentials: false,
             https_only: false,
         }
@@ -344,6 +346,12 @@ impl TowerPolicy<async_impl::body::Body, crate::Error> for TowerRedirectPolicy {
     }
 
     fn on_request(&mut self, req: &mut http::Request<async_impl::body::Body>) {
+        // Tower builds a fresh request without extensions for each redirect.
+        if let Some(deadline) = self.deadline {
+            req.extensions_mut().insert(deadline);
+        } else {
+            self.deadline = req.extensions().get().copied();
+        }
         let Some(next_url) = self.next_url.take() else {
             return;
         };

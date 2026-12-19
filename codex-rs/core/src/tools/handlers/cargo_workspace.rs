@@ -60,6 +60,22 @@ impl ToolExecutor<ToolInvocation> for CargoWorkspaceHandler {
 }
 
 impl CoreToolRuntime for CargoWorkspaceHandler {
+    // Nested command receipts are classified by the public tool before
+    // expansion. Only Unified Exec can produce a result for this wrapper.
+    fn is_native_command(&self) -> bool {
+        true
+    }
+
+    // Cancellation ownership is selected before prepare_invocation delegates
+    // to exec_command. Its process must still be settled on interruption.
+    fn waits_for_runtime_cancellation(&self) -> bool {
+        true
+    }
+
+    fn owns_unified_exec_processes(&self) -> bool {
+        true
+    }
+
     fn prepare_invocation<'a>(
         &'a self,
         mut invocation: ToolInvocation,

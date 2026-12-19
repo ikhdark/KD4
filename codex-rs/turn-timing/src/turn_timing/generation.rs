@@ -44,6 +44,13 @@ pub(super) struct UndispatchedGeneration {
     next_attempt_kind: TurnTimingAttemptKind,
 }
 
+impl UndispatchedGeneration {
+    fn same_purpose_count(&self, purpose: Option<TurnTimingGenerationPurpose>) -> u32 {
+        let repeated = self.index > 0 && purpose.is_some() && self.current_generation_purpose == purpose;
+        self.same_purpose_continuation_count.saturating_add(u32::from(repeated))
+    }
+}
+
 impl TurnTimingState {
     pub fn begin_model_generation_with_metadata(
         &self,
@@ -239,13 +246,22 @@ impl TurnTimingState {
     }
 
     pub fn record_executed_validation_duration(&self, duration: Duration) {
+        self.record_validation_exit(None, duration, None);
+    }
+
+    pub fn record_validation_exit(&self, call: Option<&str>, duration: Duration, exit: Option<i32>) {
         let mut state = self.state();
+        if state.completed_snapshot.is_some() {
+            return;
+        }
+        let duration_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        state.measurements.operations.validation(call, duration_ns, exit);
         state.counters.executed_validation_count =
             state.counters.executed_validation_count.saturating_add(1);
         state.counters.executed_validation_duration_ns = state
             .counters
             .executed_validation_duration_ns
-            .saturating_add(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX));
+            .saturating_add(duration_ns);
     }
 
     pub fn record_ready_startup_prewarm(&self) {
@@ -331,6 +347,11 @@ impl TurnTimingState {
                 .saturating_add(1);
             state.current_generation_purpose =
                 Some(TurnTimingGenerationPurpose::TerminalCompletionReasoning);
+            // Replace the provisional adjacency, even if the previous row was evicted.
+            if let Some(before) = &state.undispatched_generation {
+                state.counters.same_purpose_continuation_count =
+                    before.same_purpose_count(state.current_generation_purpose);
+            }
         }
     }
 
@@ -533,12 +554,7 @@ impl TurnTimingStateInner {
                     .saturating_add(1);
             }
         }
-        if generation_index > 0 && purpose.is_some() && self.current_generation_purpose == purpose {
-            self.counters.same_purpose_continuation_count = self
-                .counters
-                .same_purpose_continuation_count
-                .saturating_add(1);
-        }
+        self.counters.same_purpose_continuation_count = undo.same_purpose_count(purpose);
         self.current_generation_index = Some(generation_index);
         self.current_generation_reason = reason;
         self.current_generation_purpose = purpose;

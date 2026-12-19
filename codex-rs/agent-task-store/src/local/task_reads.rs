@@ -37,7 +37,7 @@ impl LocalAgentTaskStore {
                 .bind(encode(&gate.kind)?)
                 .fetch_optional(&mut *transaction)
                 .await?;
-                if verdict.as_deref() != Some(encode(gate)?.as_str()) {
+                if verdict.as_deref().map(decode::<AgentGate>).transpose()?.as_ref() != Some(&*gate) {
                     gate.status = GateStatus::Pending;
                     gate.sealed_at = None;
                     gate.reason = "current attempt has no matching gate verdict".into();
@@ -163,10 +163,10 @@ impl LocalAgentTaskStore {
             .filter(|gate| gate.status == GateStatus::Pending)
             .map(|gate| gate.kind)
             .collect::<Vec<_>>();
-        let mut next_required_action = pending_gates
-            .iter()
-            .any(|kind| !kind.is_waivable())
-            .then(|| "resolve pending gates before completion".to_string());
+        let mut actions = Vec::new();
+        if pending_gates.iter().any(|kind| !kind.is_waivable()) {
+            actions.push("resolve pending gates before completion".to_string());
+        }
         let dependency_admissions = load_dependency_admissions_tx(&mut transaction, assignment_id).await?;
         let dependency_blockers = dependency_authority_blockers_tx(
             &mut transaction, &assignment, &dependency_admissions,
@@ -182,20 +182,17 @@ impl LocalAgentTaskStore {
         ).await?;
         if receipt.as_ref().is_some_and(|receipt| receipt.status.is_success()) {
             if applicable_receipt.is_none() {
-                next_required_action = Some("historical receipt did not retain the original assignment contract; reconcile its requirements with current evidence".into());
-            } else if criterion_assessments.iter().any(|assessment| !assessment.satisfied) {
-                next_required_action = Some("source-inspection evidence is no longer applicable; recover the criterion assessment before consuming this result".into());
+                actions.push("historical receipt did not retain the original assignment contract; reconcile its requirements with current evidence".into());
+            } else if let Some(index) = criterion_assessments.iter().position(|assessment| !assessment.satisfied) {
+                actions.push(format!(
+                    "criterion evidence is not applicable; inspect /task/criterion_assessments/{index} and any other unsatisfied assessments before consuming this result",
+                ));
             }
         }
         if !dependency_blockers.is_empty() {
-            let dependency_action = "prerequisite authority is unavailable or changed; recover dependency_blockers before consuming this result or create a replacement assignment against current prerequisites";
-            if let Some(action) = &mut next_required_action {
-                action.push_str("; ");
-                action.push_str(dependency_action);
-            } else {
-                next_required_action = Some(dependency_action.into());
-            }
+            actions.push("prerequisite authority is unavailable or changed; recover dependency_blockers before consuming this result or create a replacement assignment against current prerequisites".into());
         }
+        let next_required_action = (!actions.is_empty()).then(|| actions.join("; "));
         let stale_reason = (!dependency_blockers.is_empty())
             .then(|| "dependency authority no longer matches admission".to_string());
         transaction.commit().await?;

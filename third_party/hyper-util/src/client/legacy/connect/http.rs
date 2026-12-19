@@ -1133,7 +1133,7 @@ async fn connect_batches(
 
     let deadline = config
         .happy_eyeballs_timeout
-        .map(|delay| tokio::time::Instant::now() + delay);
+        .and_then(|delay| tokio::time::Instant::now().checked_add(delay));
     let preferred = pin!(first.connect(config));
     let arrival = pin!(next());
     match futures_util::future::select(preferred, arrival).await {

@@ -178,9 +178,9 @@ pub(crate) fn lookup_static<'r>(
             reference_at_canonical.push('#');
             reference_at_canonical.push_str(fragment);
         }
-        resolver.lookup(&reference_at_canonical)
+        resolver.lookup_static(&reference_at_canonical)
     } else {
-        resolver.lookup(reference)
+        resolver.lookup_static(reference)
     }
 }
 

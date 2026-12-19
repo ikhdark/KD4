@@ -155,18 +155,31 @@ impl H3Connector {
         })
     }
 
-    pub(super) async fn connect(&mut self, dest: Uri) -> Result<H3Connection, BoxError> {
-        if let Some(timeout) = self.client_config.connect_timeout {
-            match tokio::time::timeout(timeout, self.connect_inner(dest)).await {
+    pub(super) fn connect_timeout(&self) -> Option<Duration> {
+        self.client_config.connect_timeout
+    }
+
+    pub(super) async fn connect(
+        &mut self,
+        dest: Uri,
+        budget: Option<&tokio::sync::Semaphore>,
+    ) -> Result<H3Connection, BoxError> {
+        // Budgeted callers time the whole acquisition, including checkout.
+        if let Some(timeout) = self.connect_timeout().filter(|_| budget.is_none()) {
+            match tokio::time::timeout(timeout, self.connect_inner(dest, budget)).await {
                 Ok(result) => result,
                 Err(err) => Err(io::Error::new(io::ErrorKind::TimedOut, err).into()),
             }
         } else {
-            self.connect_inner(dest).await
+            self.connect_inner(dest, budget).await
         }
     }
 
-    async fn connect_inner(&mut self, dest: Uri) -> Result<H3Connection, BoxError> {
+    async fn connect_inner(
+        &mut self,
+        dest: Uri,
+        budget: Option<&tokio::sync::Semaphore>,
+    ) -> Result<H3Connection, BoxError> {
         let host = dest
             .host()
             .ok_or("destination must have a host")?
@@ -180,7 +193,7 @@ impl H3Connector {
             resolve(&self.resolver, Name::from_str(host)?).await?
         };
 
-        staggered_connect(addrs, |addr| self.endpoints.allows(addr), |addr| {
+        staggered_connect(addrs, budget, |addr| self.endpoints.allows(addr), |addr| {
             self.connect_address(apply_resolver_port(addr, explicit_port, 443), host)
         })
         .await
@@ -225,6 +238,7 @@ impl H3Connector {
 
 async fn staggered_connect<F, C>(
     mut addrs: AddressBatches,
+    budget: Option<&tokio::sync::Semaphore>,
     allows: impl Fn(&SocketAddr) -> bool,
     mut start: impl FnMut(SocketAddr) -> F,
 ) -> Result<C, BoxError>
@@ -237,12 +251,16 @@ where
     let mut more_dns = true;
     let mut start_now = true;
     let mut last_error = None;
+    // The acquisition permit covers one active dial. Hold one spare per
+    // additional concurrent dial and drop attempts before releasing permits.
+    let mut spare_permits = Vec::new();
     let mut attempts = Vec::new();
     let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
     tokio::pin!(delay);
 
     loop {
-        if start_now && attempts.len() < MAX_CONCURRENT_ATTEMPTS {
+        let has_permit = budget.is_none() || spare_permits.len() == attempts.len();
+        if start_now && has_permit && attempts.len() < MAX_CONCURRENT_ATTEMPTS {
             let (first, second) = if try_v6 { (&mut v6, &mut v4) } else { (&mut v4, &mut v6) };
             if let Some(addr) = first.pop_front().or_else(|| second.pop_front()) {
                 try_v6 = !SocketAddr::is_ipv6(&addr);
@@ -273,6 +291,7 @@ where
                 Ok(connection) => return Ok(connection),
                 Err(error) => {
                     drop(attempts.swap_remove(index));
+                    drop(spare_permits.pop());
                     last_error = Some(error);
                     start_now = true;
                 }
@@ -289,7 +308,10 @@ where
                 }
                 None => more_dns = false,
             },
-            _ = &mut delay, if can_start => start_now = true,
+            _ = &mut delay, if can_start && !start_now => start_now = true,
+            // Keep polling in-flight attempts while waiting for spare capacity.
+            Ok(permit) = async { budget.expect("budgeted dial").acquire().await },
+                if can_start && start_now && !has_permit => spare_permits.push(permit),
         }
     }
 }

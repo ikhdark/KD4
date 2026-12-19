@@ -436,7 +436,7 @@ impl<'a> Ptr<'a> {
     /// Remove the stream from the store
     pub fn remove(self) -> StreamId {
         // The stream must have been unlinked before this point
-        debug_assert!(!self.store.ids.contains_key(&self.key.stream_id));
+        debug_assert!(!self.is_linked());
 
         // Remove the stream state
         let stream = self.store.slab.remove(self.key.index.0 as usize);
@@ -445,7 +445,7 @@ impl<'a> Ptr<'a> {
     }
 
     pub fn is_linked(&self) -> bool {
-        self.store.ids.contains_key(&self.key.stream_id)
+        self.store.ids.get(&self.key.stream_id) == Some(&self.key.index)
     }
 
     /// Remove the StreamId -> stream state association.
@@ -453,8 +453,11 @@ impl<'a> Ptr<'a> {
     /// This will effectively remove the stream as far as the H2 protocol is
     /// concerned.
     pub fn unlink(&mut self) {
-        let id = self.key.stream_id;
-        self.store.ids.swap_remove(&id);
+        // Late frames can create a reset entry for the same ID while an
+        // application still holds the original, already unlinked stream.
+        if self.is_linked() {
+            self.store.ids.swap_remove(&self.key.stream_id);
+        }
     }
 }
 

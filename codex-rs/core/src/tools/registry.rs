@@ -221,7 +221,8 @@ impl ToolRegistry {
         // Direct registry callers do not pass through ToolCallRuntime's prepare
         // phase. Resolve their executable before selecting its handler/schema.
         let original_name = invocation.tool_name.clone();
-        if PREPARED_HOOK_INPUT.try_with(|_| ()).is_err()
+        let prepared = PREPARED_HOOK_INPUT.try_with(Clone::clone).ok();
+        if prepared.is_none()
             && let Some(registered) = self.tools.get(&invocation.tool_name)
         {
             invocation = registered.runtime().prepare_invocation(invocation).await?;
@@ -399,7 +400,7 @@ impl ToolRegistry {
             return Err(error);
         }
 
-        let prepared = PREPARED_HOOK_INPUT.try_with(Clone::clone).ok();
+        let prepared_before_validation = prepared.is_some();
         let (prepared_invocation, hook_input_notice) = match prepared {
             Some(notice) => (invocation, notice),
             None => match self.prepare_hook_input_with_outcome(invocation.clone()).await {
@@ -423,7 +424,9 @@ impl ToolRegistry {
             *attempt = self.capture_operation_attempt(&invocation).await;
         }
         if hook_rewrote_input {
-            parsed_function_arguments = ParsedFunctionArguments::from_payload(&invocation.payload);
+            if !prepared_before_validation {
+                parsed_function_arguments = ParsedFunctionArguments::from_payload(&invocation.payload);
+            }
             let name = flat_tool_name(&invocation.tool_name);
             if crate::tool_history::tool_observes_workspace(name.as_ref()) {
                 rewritten_source_dependencies = Some(
@@ -465,10 +468,11 @@ impl ToolRegistry {
             .turn
             .record_dispatched_tool_name(tool_name_flat.as_ref());
 
-        // PreToolUse hooks may replace the arguments after the initial
-        // admission check. Validate the final payload that will reach the
-        // handler so a hook cannot turn a schema-valid call into an invalid one.
+        // The normal dispatch lane already parsed and validated the final
+        // post-hook input above. Only a registry-local hook ran after that
+        // check and can require another validation before handler entry.
         if hook_rewrote_input
+            && !prepared_before_validation
             && validate_arguments
             && let Err(failure) = code_mode_argument_preflight.validate(
                 &tool_name,
@@ -1064,7 +1068,12 @@ async fn handle_any_tool(
     mark_tool_handler_entry();
     // Keep the reservation through the first poll: constructing an async
     // handler future alone does not start its body.
-    let mut handler = Box::pin(tool.handle(invocation.clone()));
+    let observer = invocation
+        .step_context
+        .turn
+        .turn_timing_state
+        .structural_observer(&invocation.call_id);
+    let mut handler = Box::pin(observer.scope(tool.handle(invocation.clone())));
     let first_poll = std::future::poll_fn(|cx| {
         let result = std::future::Future::poll(handler.as_mut(), cx);
         crate::elicitation::settle_pending_dispatch();

@@ -10,6 +10,7 @@ use std::time::Instant;
 
 pub(crate) const DEFAULT_GIT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const GIT_STDERR_LIMIT: usize = 1024 * 1024;
+pub(crate) const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One deadline/cancellation owner across the subprocesses of a Git operation.
 #[derive(Clone)]
@@ -21,7 +22,7 @@ pub(crate) struct GitCommandControl {
 impl GitCommandControl {
     pub(crate) fn new() -> Self {
         Self {
-            deadline: Instant::now() + Duration::from_secs(30),
+            deadline: Instant::now() + GIT_COMMAND_TIMEOUT,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }

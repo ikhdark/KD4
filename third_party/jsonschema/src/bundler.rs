@@ -246,11 +246,13 @@ impl<'r> Work<'r> {
         self.structural.insert(std::ptr::from_ref(schema));
         budget.visit(depth, base.as_str())?;
         if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-            let resolved = resolver.lookup(reference)?;
+            let resolved = resolver.lookup_static(reference)?;
             self.enqueue(resource_uri(resolver, reference)?);
             if reference
                 .split_once('#')
-                .is_some_and(|(_, fragment)| fragment.starts_with('/'))
+                .is_some_and(|(_, fragment)| {
+                    percent_encoding::percent_decode_str(fragment).next() == Some(b'/')
+                })
             {
                 self.pointers.push_back(resolved.into_inner());
             }

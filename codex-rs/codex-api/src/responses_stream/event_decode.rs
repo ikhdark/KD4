@@ -87,10 +87,10 @@ pub(super) fn parse_usage(value: Option<Value>) -> Option<TokenUsage> {
             cached.checked_add(write).is_none_or(|sum| sum > input)
         });
     invalid |= total.is_some_and(|total| {
-        [input, output, cached, cache_write, reasoning]
-            .into_iter()
-            .flatten()
-            .any(|component| component > total)
+        // Partial receipts still establish disjoint lower bounds.
+        let input_floor = i128::from(cached.unwrap_or(0)) + i128::from(cache_write.unwrap_or(0));
+        let output_floor = output.or(reasoning).unwrap_or(0);
+        input.map(i128::from).unwrap_or(input_floor) + i128::from(output_floor) > i128::from(total)
             || input.zip(output).is_some_and(|(input, output)| {
                 input.checked_add(output).is_none_or(|sum| sum != total)
             })
@@ -313,18 +313,14 @@ pub(super) fn process_responses_event(
                 envelope_advice,
                 received_at,
             );
+            // An admitted failure is terminal even if the provider omitted both
+            // optional receipts. Absence of usage does not imply a lost stream.
             let token_usage = parse_usage(response.and_then(|response| response.usage));
-            return Err(ResponsesEventError::Api(
-                if response_id.is_some() || token_usage.is_some() {
-                    ApiError::TerminalResponse {
-                        source: Box::new(error),
-                        response_id,
-                        token_usage,
-                    }
-                } else {
-                    error
-                },
-            ));
+            return Err(ResponsesEventError::Api(ApiError::TerminalResponse {
+                source: Box::new(error),
+                response_id,
+                token_usage,
+            }));
         }
         "response.incomplete" => {
             let response = event.response;

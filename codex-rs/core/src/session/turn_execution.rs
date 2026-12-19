@@ -201,6 +201,8 @@ struct SamplingToolOutcome {
     validation_failure_excerpt: Option<String>,
     command_log_capture_incomplete: bool,
     process_observation_progress: bool,
+    /// Per-handle observations from a settled group, never proof of collection.
+    settled_process_wait: Vec<String>,
     validation_mutation_revision: Option<u64>,
     background_process_id: Option<u64>,
     observed_process_id: Option<u64>,
@@ -719,7 +721,7 @@ pub(crate) struct TurnExecutionControl {
     continuations_without_progress: u32,
     source_actions_since_progress: u32,
     next_assessment_at: u32,
-    /// Consecutive continuations that issued exactly one non-mutating observation.
+    /// Productive single observations, including local cells with no nested action.
     serial_single_action_streak: u32,
     /// Consecutive exec-only generations with no nested calls. Diagnostic only.
     tool_free_exec_streak: u32,

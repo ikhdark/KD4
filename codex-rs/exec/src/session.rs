@@ -624,6 +624,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
     }
     if cleanup_finished && shutdown_error.is_none()
         && !tokio::task::spawn_blocking(|| {
+            codex_protocol::timing::client_probe::seal_after_normal_drain();
             codex_protocol::timing::observations::drain_after_normal_shutdown(
                 std::time::Duration::from_secs(2),
             )

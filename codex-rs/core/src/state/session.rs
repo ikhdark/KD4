@@ -42,7 +42,7 @@ use codex_utils_output_truncation::TruncationPolicy;
 /// Ephemeral calibration: resume starts with the local estimator until a fresh
 /// completed request supplies a matching provider measurement. The largest of
 /// four recent ratios avoids reacting optimistically to one cheap prompt.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PromptTokenCalibration {
     basis: Option<String>,
     samples: VecDeque<(u64, u64)>,
@@ -74,18 +74,39 @@ impl PromptTokenCalibration {
         self.covered_prompt = Some(prompt);
     }
 
+    pub(crate) fn has_measured_prefix(&self, model: &str) -> bool {
+        self.basis.as_deref() == Some(model)
+            && !self.samples.is_empty()
+            && self.covered_prompt.is_some()
+    }
+
+    /// The pending planner may replace its scalar estimate only if every
+    /// eligible representation has a measured prefix for this model.
+    pub(crate) fn estimate_bound_prompt(
+        &self,
+        model: &str,
+        prompt: &crate::client_common::PromptCalibrationBasis,
+    ) -> Option<i64> {
+        if !self.has_measured_prefix(model) {
+            return None;
+        }
+        self.estimate_extension(model, prompt)
+    }
+
     pub(crate) fn estimate_prompt(
         &self,
         model: &str,
         prompt: &crate::client_common::PromptCalibrationBasis,
     ) -> i64 {
-        let Some(previous) = self
-            .covered_prompt
-            .as_ref()
-            .filter(|previous| prompt.extends(previous))
-        else {
-            return prompt.local_tokens;
-        };
+        self.estimate_extension(model, prompt).unwrap_or(prompt.local_tokens)
+    }
+
+    fn estimate_extension(
+        &self,
+        model: &str,
+        prompt: &crate::client_common::PromptCalibrationBasis,
+    ) -> Option<i64> {
+        let previous = self.covered_prompt.as_ref().filter(|previous| prompt.extends(previous))?;
         // Only the observed prefix is calibrated. Newly appended content has
         // independent cost, and changed schemas/projections cannot reuse it.
         let observed = self
@@ -94,19 +115,21 @@ impl PromptTokenCalibration {
             .filter(|basis| *basis == model)
             .and(self.observed_input_tokens)
             .unwrap_or(0);
-        self.estimate_ratio(model, previous.local_tokens)
+        Some(self.estimate_ratio(model, previous.local_tokens)
             .max(observed)
             .saturating_add(
                 prompt
                     .local_tokens
                     .saturating_sub(previous.local_tokens)
                     .max(0),
-            )
+            ))
     }
 
     pub(crate) fn observe(&mut self, model: &str, sample: Option<(u64, u64)>) {
         if self.basis.as_deref() != Some(model) {
             self.samples.clear();
+            self.covered_prompt = None;
+            self.observed_input_tokens = None;
             self.basis = Some(model.to_owned());
         }
         let Some((local, measured)) = sample.filter(|(local, measured)| {
@@ -145,10 +168,10 @@ impl PromptTokenCalibration {
     }
 }
 
-/// Usage of the latest compaction request, with the stored cumulative and
-/// conversation usage it was counted into. Compaction never becomes the
-/// context baseline, yet it stays the latest request until either changes.
-struct CompactionReceipt {
+/// Latest request that cannot establish a conversation prefix (compaction,
+/// late recovery or missing usage). Bind publication to both ledger totals
+/// and the conversation receipt, never to the mutable local estimate.
+struct NonContextReceipt {
     total_token_usage: TokenUsage,
     last_token_usage: TokenUsage,
     usage: TokenUsage,
@@ -169,8 +192,8 @@ pub(crate) struct SessionState {
     active_rate_limit_id: Option<String>,
     account_only_rate_limits: Option<RateLimitSnapshot>,
     rate_limit_account: Option<crate::responses_retry::AccountChangeIdentity>,
-    /// Latest compaction request usage; see `published_token_info`.
-    latest_compaction_receipt: Option<CompactionReceipt>,
+    /// Latest receipt independent of the active history; see `published_token_info`.
+    latest_non_context_receipt: Option<NonContextReceipt>,
     /// Usage and rate limits carried by the last published `TokenCount`.
     last_published_token_info: Option<TokenUsageInfo>,
     last_published_rate_limits: Option<RateLimitSnapshot>,
@@ -216,7 +239,7 @@ impl SessionState {
             active_rate_limit_id: None,
             account_only_rate_limits: None,
             rate_limit_account: None,
-            latest_compaction_receipt: None,
+            latest_non_context_receipt: None,
             last_published_token_info: None,
             last_published_rate_limits: None,
             prompt_token_calibration: PromptTokenCalibration::default(),
@@ -429,28 +452,31 @@ impl SessionState {
         self.history.token_info()
     }
 
-    /// Records compaction usage after it was added to the cumulative total
-    /// without replacing the context baseline.
-    pub(crate) fn record_compaction_receipt(&mut self, usage: &TokenUsage) {
-        self.latest_compaction_receipt = self.token_info().map(|info| CompactionReceipt {
+    /// Call after charging the ledger, without changing the last metered
+    /// conversation extent or reclassifying it as a local estimate.
+    pub(crate) fn record_non_context_receipt(&mut self, usage: &TokenUsage) {
+        self.latest_non_context_receipt = self.token_info().map(|info| NonContextReceipt {
             total_token_usage: info.total_token_usage,
             last_token_usage: info.last_token_usage,
             usage: usage.clone(),
         });
     }
 
-    /// Usage as published to clients, rollouts, and usage contributors. History
-    /// keeps the conversation receipt as its context baseline, but a compaction
-    /// is reported as the latest request until another receipt is recorded.
+    /// Publish the latest attempt, including an explicit gap, while history
+    /// continues to account for the metered prefix and its unacknowledged tail.
     pub(crate) fn published_token_info(&self) -> Option<TokenUsageInfo> {
         let mut info = self.token_info()?;
-        if let Some(receipt) = &self.latest_compaction_receipt
+        if let Some(receipt) = &self.latest_non_context_receipt
             && receipt.total_token_usage == info.total_token_usage
             && receipt.last_token_usage == info.last_token_usage
         {
             // Keep the conversation's context size independent of the receipt.
-            info.estimated_context_tokens = Some(info.context_tokens());
-            info.last_token_usage = receipt.usage.clone();
+            if receipt.usage.known_total().is_some() {
+                // Even without a prior conversation receipt, a metered
+                // compactor or recovered request cannot supply its baseline.
+                info.estimated_context_tokens = Some(info.context_tokens());
+            }
+            info.replace_last_usage_preserving_context(&receipt.usage);
         }
         Some(info)
     }

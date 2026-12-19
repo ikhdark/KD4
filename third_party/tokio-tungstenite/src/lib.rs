@@ -194,13 +194,14 @@ where
 #[derive(Debug)]
 pub struct WebSocketStream<S> {
     inner: WebSocket<AllowStd<S>>,
-    closing: bool,
-    ended: bool,
-    /// Tungstenite is probably ready to receive more data.
-    ///
-    /// `false` once start_send hits `WouldBlock` errors.
-    /// `true` initially and after `flush`ing.
-    ready: bool,
+    state: StreamState,
+}
+
+#[derive(Debug)]
+enum StreamState {
+    Open,
+    Closed,
+    Failed,
 }
 
 impl<S> WebSocketStream<S> {
@@ -234,7 +235,7 @@ impl<S> WebSocketStream<S> {
     }
 
     pub(crate) fn new(ws: WebSocket<AllowStd<S>>) -> Self {
-        Self { inner: ws, closing: false, ended: false, ready: true }
+        Self { inner: ws, state: StreamState::Open }
     }
 
     fn with_context<F, R>(&mut self, ctx: Option<(ContextWaker, &mut Context<'_>)>, f: F) -> R
@@ -248,6 +249,45 @@ impl<S> WebSocketStream<S> {
             self.inner.get_mut().set_waker(kind, ctx.waker());
         }
         f(&mut self.inner)
+    }
+
+    fn write_ready(&self) -> Result<bool, WsError> {
+        if !matches!(self.state, StreamState::Open) {
+            return Err(WsError::AlreadyClosed);
+        }
+        if !self.inner.can_write() {
+            return Err(WsError::Protocol(tungstenite::error::ProtocolError::SendAfterClosing));
+        }
+        self.inner.get_ref().write_ready().map_err(WsError::Io)
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>, close: bool) -> Poll<Result<(), WsError>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        // The reader can finish the server's close reply while the sink is pending.
+        match self.state {
+            StreamState::Closed => return Poll::Ready(Ok(())),
+            StreamState::Failed => return Poll::Ready(Err(WsError::AlreadyClosed)),
+            StreamState::Open => {}
+        }
+        let blocked = !self.inner.get_ref().write_ready()?;
+        let result = self.with_context(Some((ContextWaker::Write, cx)), |s| {
+            // Tungstenite queues Close only in the active state; retries just flush.
+            if close { s.close(None) } else { s.flush() }
+        });
+        let drained = match result {
+            Err(WsError::ConnectionClosed) => {
+                self.state = StreamState::Closed;
+                Poll::Ready(Ok(()))
+            }
+            other => cvt(other),
+        };
+        // A client reading after Close may be waiting solely on its reply write.
+        if drained.is_ready() && (blocked || matches!(self.state, StreamState::Closed)) {
+            self.inner.get_ref().wake(ContextWaker::Read);
+        }
+        drained
     }
 
     /// Consumes the `WebSocketStream` and returns the underlying stream.
@@ -276,11 +316,15 @@ impl<S> WebSocketStream<S> {
         self.inner.get_config()
     }
 
-    /// Close the underlying web socket
+    /// Close the underlying web socket. If a Close is already queued (including
+    /// a peer reply or a cancelled close), finish that one rather than sending another.
     pub async fn close(&mut self, msg: Option<CloseFrame>) -> Result<(), WsError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if !self.inner.can_write() {
+            return self.flush().await;
+        }
         self.send(Message::Close(msg)).await
     }
 }
@@ -297,7 +341,7 @@ where
         // The connection has been closed or a critical error has occurred.
         // We have already returned the error to the user, the `Stream` is unusable,
         // so we assume that the stream has been "fused".
-        if self.ended {
+        if self.is_terminated() {
             return Poll::Ready(None);
         }
 
@@ -305,17 +349,29 @@ where
         // rejecting a valid message, and don't depend on socket readiness to resume.
         const FRAMES_PER_POLL: std::num::NonZeroUsize =
             std::num::NonZeroUsize::new(32).unwrap();
-        match futures_util::ready!(self.with_context(Some((ContextWaker::Read, cx)), |s| {
+        let blocked = matches!(self.inner.get_ref().write_ready(), Ok(false));
+        let result = self.with_context(Some((ContextWaker::Read, cx)), |s| {
             cvt(s.read_with_frame_budget(FRAMES_PER_POLL))
-        })) {
+        });
+        if blocked
+            && (!matches!(self.inner.get_ref().write_ready(), Ok(false))
+                || matches!(&result, Poll::Ready(Err(_) | Ok(Some(Message::Close(_))))))
+        {
+            self.inner.get_ref().wake(ContextWaker::Write);
+        }
+        match futures_util::ready!(result) {
             Ok(Some(message)) => Poll::Ready(Some(Ok(message))),
             Ok(None) => {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
+            Err(WsError::ConnectionClosed) => {
+                self.state = StreamState::Closed;
+                Poll::Ready(None)
+            }
             Err(e) => {
-                self.ended = true;
-                if matches!(e, WsError::AlreadyClosed | WsError::ConnectionClosed) {
+                self.state = StreamState::Failed;
+                if matches!(e, WsError::AlreadyClosed) {
                     Poll::Ready(None)
                 } else {
                     Poll::Ready(Some(Err(e)))
@@ -330,7 +386,7 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     fn is_terminated(&self) -> bool {
-        self.ended
+        !matches!(self.state, StreamState::Open)
     }
 }
 
@@ -340,32 +396,25 @@ where
 {
     type Error = WsError;
 
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.ready {
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.write_ready()? {
             Poll::Ready(Ok(()))
         } else {
-            // Currently blocked so try to flush the blockage away
-            (*self).with_context(Some((ContextWaker::Write, cx)), |s| cvt(s.flush())).map(|r| {
-                self.ready = true;
-                r
-            })
+            // Includes cancelled flushes and automatic replies blocked during a read.
+            self.poll_flush(cx)
         }
     }
 
     fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        self.write_ready()?;
         match (*self).with_context(None, |s| s.write(item)) {
-            Ok(()) => {
-                self.ready = true;
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(WsError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 // the message was accepted and queued so not an error
                 // but `poll_ready` will now start trying to flush the block
-                self.ready = false;
                 Ok(())
             }
             Err(e) => {
-                self.ready = true;
                 debug!("websocket start_send error: {}", e);
                 Err(e)
             }
@@ -373,39 +422,14 @@ where
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let result = (*self).with_context(Some((ContextWaker::Write, cx)), |s| cvt(s.flush()));
-        // A cancelled flush can leave buffered bytes even if start_send returned Ok.
-        // Drive that flush to completion before accepting another message.
-        self.ready = result.is_ready();
-        result.map(|r| match r {
-            // WebSocket connection has just been closed. Flushing completed, not an error.
-            Err(WsError::ConnectionClosed) => Ok(()),
-            other => other,
-        })
+        self.poll_drain(cx, false)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.ready = true;
-        let res = if self.closing {
-            // After queueing it, we call `flush` to drive the close handshake to completion.
-            (*self).with_context(Some((ContextWaker::Write, cx)), |s| s.flush())
-        } else {
-            (*self).with_context(Some((ContextWaker::Write, cx)), |s| s.close(None))
-        };
-
-        match res {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(WsError::ConnectionClosed) => Poll::Ready(Ok(())),
-            Err(WsError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                trace!("WouldBlock");
-                self.closing = true;
-                Poll::Pending
-            }
-            Err(err) => {
-                debug!("websocket close error: {}", err);
-                Poll::Ready(Err(err))
-            }
-        }
+        self.poll_drain(cx, true).map_err(|err| {
+            debug!("websocket close error: {}", err);
+            err
+        })
     }
 }
 

@@ -1,0 +1,110 @@
+[
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "mod rustdoc;",
+        "new": "mod rustdoc;\n\n// Codes describe Cargo's existing decisions, not a second freshness policy.\n// UnitIndex is build-local and may be zero. Never log the reason payloads.\nmod kd4 {\n    use super::{DirtyReason, Fingerprint, FsStatus, StaleItem, Unit, util};\n\n    // 200: decision, dependency index (code 23 only), flags (1 force requested,\n    // 2 mtime-on-use, 4 fine-grained locking). Codes 0 and 2 passed comparison;\n    // only 0 selects the fresh job. Code 1 is a new build, not a cache hit.\n    pub(super) fn decision(reason: Option<&DirtyReason>) -> (u64, u64) {\n        use DirtyReason::*;\n        let Some(reason) = reason else { return (0, 0) };\n        let code = match reason {\n            FreshBuild => 1,\n            Forced => 2,\n            RustcChanged => 3,\n            FeaturesChanged { .. } => 4,\n            DeclaredFeaturesChanged { .. } => 5,\n            TargetConfigurationChanged => 6,\n            PathToSourceChanged => 7,\n            ProfileConfigurationChanged => 8,\n            RustflagsChanged { .. } => 9,\n            ConfigSettingsChanged => 10,\n            CompileKindChanged => 11,\n            LocalLengthsChanged => 12,\n            PrecalculatedComponentsChanged { .. } => 13,\n            FingerprintMethodChanged { .. } => 14,\n            DepInfoOutputChanged { .. } => 15,\n            RerunIfChangedOutputFileChanged { .. } => 16,\n            RerunIfChangedOutputPathsChanged { .. } => 17,\n            EnvVarsChanged { .. } => 18,\n            EnvVarChanged { .. } => 19,\n            LocalFingerprintTypeChanged { .. } => 20,\n            NumberOfDependenciesChanged { .. } => 21,\n            UnitDependencyNameChanged { .. } => 22,\n            UnitDependencyInfoChanged { unit } => return (23, unit.0),\n            FsStatusOutdated(_) => 24,\n            NothingObvious => 25,\n            FingerprintLoadFailed { stage, .. } => match stage.as_str() {\n                \"reading short fingerprint\" => 26,\n                \"reading detailed fingerprint\" => 27,\n                \"decoding detailed fingerprint\" => 28,\n                \"validating detailed fingerprint\" => 29,\n                _ => 30,\n            },\n        };\n        (code, 0)\n    }\n\n    // 201: previous short hash (only states 0/1), pre-build hash, state.\n    // Decode Cargo's lowercase little-endian hex, not a big-endian integer.\n    pub(super) fn compared(unit: u64, current: u64, short: &str, equal: bool) {\n        let mut bytes = [0; 8];\n        let (previous, state) = if equal {\n            (current, 0)\n        } else if short.is_empty() {\n            (0, 4) // truncated\n        } else if short.len() == 16 && !short.bytes().any(|b| b.is_ascii_uppercase())\n            && hex::decode_to_slice(short, &mut bytes).is_ok()\n        {\n            (u64::from_le_bytes(bytes), 1)\n        } else {\n            (0, 5) // malformed\n        };\n        util::kd4_event(201, unit, previous, current, state);\n    }\n\n    // 202: own index, filesystem state, causal dependency index (2/3 only).\n    // 203: child index, zero-based fingerprint edge ordinal, flags (1 rmeta,\n    // 2 public). These are fingerprint inputs, not all scheduling edges.\n    pub(super) fn calculated(unit: &Unit, fp: &Fingerprint) {\n        let id = util::kd4_unit(unit);\n        let (state, cause) = match &fp.fs_status {\n            FsStatus::UpToDate { .. } => (0, 0),\n            FsStatus::Stale => (1, 0),\n            FsStatus::StaleDependency { unit, .. } => (2, unit.0),\n            FsStatus::StaleDepFingerprint { unit } => (3, unit.0),\n            FsStatus::StaleItem(item) => (match item {\n                StaleItem::MissingFile { .. } => 4,\n                StaleItem::UnableToReadFile { .. } => 5,\n                StaleItem::FailedToReadMetadata { .. } => 6,\n                StaleItem::FileSizeChanged { .. } => 7,\n                StaleItem::ChangedFile { .. } => 8,\n                StaleItem::ChangedChecksum { .. } => 9,\n                StaleItem::MissingChecksum { .. } => 10,\n                StaleItem::ChangedEnv { .. } => 11,\n            }, 0),\n        };\n        util::kd4_event(202, id, fp.index.0, state, cause);\n        for (ordinal, dep) in fp.deps.iter().enumerate() {\n            let flags = u64::from(dep.only_requires_rmeta) | (u64::from(dep.public) << 1);\n            util::kd4_event(203, id, dep.fingerprint.index.0, ordinal as u64, flags);\n        }\n    }\n}"
+      },
+      {
+        "old": "    let dirty_reason = match compare_old_fingerprint(unit, &loc, &*fingerprint, mtime_on_use, force)",
+        "new": "    let id = util::kd4_unit(unit);\n    let dirty_reason = match compare_old_fingerprint(id, unit, &loc, &*fingerprint, mtime_on_use, force)"
+      },
+      {
+        "old": "        FingerprintComparison::Dirty { reason } => Some(reason),\n    };",
+        "new": "        FingerprintComparison::Dirty { reason } => Some(reason),\n    };\n    let (code, cause) = kd4::decision(dirty_reason.as_ref());\n    let flags = u64::from(force)\n        | (u64::from(mtime_on_use) << 1)\n        | (u64::from(bcx.gctx.cli_unstable().fine_grain_locking) << 2);\n    util::kd4_event(200, id, code, cause, flags);"
+      },
+      {
+        "old": "    source.verify(unit.pkg.package_id())?;",
+        "new": "    source.verify(unit.pkg.package_id())?;\n    // 204: verified dirty unit -> opaque location key, own index, reserved.\n    // The exclusive-lock worker only receives a path; never log it.\n    util::kd4_event(204, id, util::hash_u64(loc.as_path()), fingerprint.index.0, 0);"
+      },
+      {
+        "old": "            write_fingerprint(&loc, &fingerprint)",
+        "new": "            write_fingerprint(id, &loc, &fingerprint)"
+      },
+      {
+        "old": "        Work::new(move |_| write_fingerprint(&loc, &fingerprint))",
+        "new": "        Work::new(move |_| write_fingerprint(id, &loc, &fingerprint))"
+      },
+      {
+        "old": "    if loc.exists() {",
+        "new": "    // 205 (unit 0): location key, outcome (0 exists() false, 1 truncated,\n    // 2 write failed), reserved. Runs under the existing write lock.\n    let key = util::hash_u64(loc);\n    if loc.exists() {"
+      },
+      {
+        "old": "        paths::write(loc, b\"\")?;\n    }",
+        "new": "        paths::write(loc, b\"\").inspect_err(|_| util::kd4_event(205, 0, key, 2, 0))?;\n        util::kd4_event(205, 0, key, 1, 0);\n    } else {\n        util::kd4_event(205, 0, key, 0, 0);\n    }"
+      },
+      {
+        "old": "    build_runner\n        .fingerprints\n        .insert(unit.clone(), Arc::clone(&fingerprint));",
+        "new": "    kd4::calculated(unit, &fingerprint);\n    build_runner\n        .fingerprints\n        .insert(unit.clone(), Arc::clone(&fingerprint));"
+      },
+      {
+        "old": "fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {",
+        "new": "fn write_fingerprint(id: u64, loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {"
+      },
+      {
+        "old": "    paths::write(loc, util::to_hex(hash).as_bytes())?;",
+        "new": "    // 206: own index, final hash after build scripts, persistence outcome\n    // (0 both writes returned Ok, 1 short write error, 2 detail write error).\n    let record = |status| util::kd4_event(206, id, fingerprint.index.0, hash, status);\n    paths::write(loc, util::to_hex(hash).as_bytes()).inspect_err(|_| record(1))?;"
+      },
+      {
+        "old": "    paths::write(&loc.with_extension(\"json\"), json.as_bytes())?;",
+        "new": "    paths::write(&loc.with_extension(\"json\"), json.as_bytes()).inspect_err(|_| record(2))?;\n    record(0);"
+      },
+      {
+        "old": "fn compare_old_fingerprint(\n    unit: &Unit,",
+        "new": "fn compare_old_fingerprint(\n    id: u64,\n    unit: &Unit,"
+      },
+      {
+        "old": "    let compare = _compare_old_fingerprint(old_hash_path, new_fingerprint);",
+        "new": "    let compare = _compare_old_fingerprint(id, old_hash_path, new_fingerprint);"
+      },
+      {
+        "old": "fn _compare_old_fingerprint(\n    old_hash_path: &Path,",
+        "new": "fn _compare_old_fingerprint(\n    id: u64,\n    old_hash_path: &Path,"
+      },
+      {
+        "old": "        let reason = if error.kind() == std::io::ErrorKind::NotFound {",
+        "new": "        // 201 states 2/3: no short hash (not found / other read failure).\n        let state = if error.kind() == std::io::ErrorKind::NotFound { 2 } else { 3 };\n        util::kd4_event(201, id, 0, new_fingerprint.hash_u64(), state);\n        let reason = if error.kind() == std::io::ErrorKind::NotFound {"
+      },
+      {
+        "old": "    if util::to_hex(new_hash) == old_fingerprint_short && new_fingerprint.fs_status.up_to_date() {",
+        "new": "    let equal = util::to_hex(new_hash) == old_fingerprint_short;\n    kd4::compared(id, new_hash, &old_fingerprint_short, equal);\n    if equal && new_fingerprint.fs_status.up_to_date() {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/rustdoc.rs",
+    "sha256": "e4ed986a92691f759780f861f72a379d7170b392b7af05beee7a5d59759e1eb2",
+    "edits": [
+      {
+        "old": "    pub fn is_dirty(&self) -> bool {",
+        "new": "    pub fn is_dirty(&self) -> bool {\n        // 211 (unit 0): location key, merge dirty, requested part count.\n        let dirty = self.merge_is_dirty();\n        crate::util::kd4_event(211, 0, crate::util::hash_u64(&self.path), u64::from(dirty), self.doc_parts.len() as u64);\n        dirty\n    }\n\n    fn merge_is_dirty(&self) -> bool {"
+      },
+      {
+        "old": "    let fingerprint_path = fingerprint_path(build_runner, kind);",
+        "new": "    let fingerprint_path = fingerprint_path(build_runner, kind);\n    // 210 (unit 0): location key, prior and current rustc+rustdoc identity.\n    // 212 (unit 0): location key, check outcome (0 reusable, 1 unreadable,\n    // 2 identity mismatch, 3 invalid JSON, 4 doc cleanup succeeded), reserved.\n    let key = crate::util::hash_u64(&fingerprint_path);\n    let status = |code| crate::util::kd4_event(212, 0, key, code, 0);"
+      },
+      {
+        "old": "    let Ok(rustdoc_data) = paths::read(&fingerprint_path) else {",
+        "new": "    let Ok(rustdoc_data) = paths::read(&fingerprint_path) else {\n        status(1);"
+      },
+      {
+        "old": "        Ok(on_disk_fingerprint) => {",
+        "new": "        Ok(on_disk_fingerprint) => {\n            let identity = |fp: &RustdocFingerprintJson| {\n                crate::util::hash_u64((&fp.rustc_vv, fp.rustdoc_tool))\n            };\n            crate::util::kd4_event(210, 0, key, identity(&on_disk_fingerprint), identity(new_fingerprint));"
+      },
+      {
+        "old": "            if on_disk_fingerprint.rustc_vv == new_fingerprint.rustc_vv\n                && on_disk_fingerprint.rustdoc_tool == new_fingerprint.rustdoc_tool\n            {\n                return Ok(());\n            } else {",
+        "new": "            if on_disk_fingerprint.rustc_vv == new_fingerprint.rustc_vv\n                && on_disk_fingerprint.rustdoc_tool == new_fingerprint.rustdoc_tool\n            {\n                status(0);\n                return Ok(());\n            } else {\n                status(2);"
+      },
+      {
+        "old": "            tracing::debug!(\"could not deserialize {:?}: {}\", fingerprint_path, e);",
+        "new": "            status(3);\n            tracing::debug!(\"could not deserialize {:?}: {}\", fingerprint_path, e);"
+      },
+      {
+        "old": "        clean_doc(doc_dir)?;",
+        "new": "        clean_doc(doc_dir)?;\n        status(4);"
+      }
+    ]
+  }
+]

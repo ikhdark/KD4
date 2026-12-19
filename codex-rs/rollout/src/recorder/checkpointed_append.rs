@@ -299,6 +299,9 @@ async fn verify_checkpointed_metadata(
     let recipient = (checkpoint.recipient, checkpoint.source_session);
     tokio::task::spawn_blocking(move || {
         use crate::payload_artifact::HydratedRecord;
+        // IDs identify a recipient, not its immutable update. A checkpoint
+        // from another intent for the same session must never settle this one.
+        let expected = serde_json::to_value(&session_meta)?;
         let record = String::from_utf8(record)?;
         let hydrated = match crate::payload_artifact::hydrate_record(
             &path, record.clone(), true, true, None,
@@ -331,8 +334,13 @@ async fn verify_checkpointed_metadata(
             HydratedRecord::Parsed(value) => serde_json::from_value(value)?,
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-            matches!(line.item, RolloutItem::SessionMeta(meta)
-                if (meta.meta.id, meta.meta.session_id) == recipient),
+            match line.item {
+                RolloutItem::SessionMeta(meta) => {
+                    (meta.meta.id, meta.meta.session_id) == recipient
+                        && serde_json::to_value(&meta)? == expected
+                }
+                _ => false,
+            },
         )
     })
     .await

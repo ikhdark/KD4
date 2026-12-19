@@ -525,6 +525,7 @@ impl ModelClientSession {
                     responses_metadata,
                     auth_context,
                     routing_hint,
+                    steer_request: None,
                     transport_session_id,
                     preconnect: true,
                     progress_deadline: None,

@@ -154,6 +154,14 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
     fn call(&mut self, req: hyper::Request<crate::async_impl::body::Body>) -> Self::Future {
         let clone = self.hyper.clone();
         let mut inner = std::mem::replace(&mut self.hyper, clone);
+        let mut req = req;
+        if let Some(deadline) = req.extensions().get::<super::request::RequestDeadline>().copied() {
+            // A response head can outlive the request future's ownership of
+            // the upload. Carry the same cutoff, not a new relative timeout.
+            req.extensions_mut().insert(
+                hyper::ext::UploadDeadline::new::<hyper_util::rt::TokioTimer>(deadline.0.into_std()),
+            );
+        }
         Box::pin(async move { inner.call(req).await.map_err(crate::error::request) })
     }
 }
@@ -185,7 +193,13 @@ where
                     .ok_or(crate::error::ReadDeadlineUnrepresentable(timeout))
             })
             .transpose();
+        // Tower can start another protocol attempt in the same outer poll.
+        let expired = req
+            .extensions()
+            .get::<super::request::RequestDeadline>()
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline.0);
         let (inner, timeout) = match cutoff {
+            Ok(_) if expired => (None, Ok(None)),
             Ok(cutoff) => (
                 Some(self.inner.call(req)),
                 Ok(cutoff.map(tokio::time::sleep_until).map(Box::pin)),
@@ -219,13 +233,16 @@ where
                 )));
             }
             Ok(Some(timer)) => {
-                if timer.as_mut().poll(cx).is_ready() {
+                if super::body::timeout_elapsed(timer.as_mut(), cx) {
                     return Poll::Ready(Err(crate::error::Error::request_timeout()));
                 }
             }
             Ok(None) => {}
         }
-        this.inner.as_pin_mut().expect("request was dispatched").poll(cx)
+        match this.inner.as_pin_mut() {
+            Some(inner) => inner.poll(cx),
+            None => Poll::Ready(Err(crate::error::Error::request_timeout())),
+        }
     }
 }
 
@@ -1700,8 +1717,8 @@ impl ClientBuilder {
 
     /// Set a timeout for only the connect phase of a `Client`.
     ///
-    /// For TCP connections with a shared connection budget, waiting for a usable
-    /// connection also counts toward this timeout.
+    /// For TCP and HTTP/3 connections with a shared connection budget, waiting
+    /// for a usable connection also counts toward this timeout.
     ///
     /// Default is `None`.
     ///
@@ -1767,6 +1784,7 @@ impl ClientBuilder {
     /// Reusing a pooled connection does not consume a permit. After a complete
     /// DNS lookup, a still-pending TCP dial can race the next address after
     /// the fallback delay if another permit is available.
+    /// Each additional concurrent HTTP/3 dial also needs a spare permit.
     pub fn connect_budget(mut self, budget: Arc<tokio::sync::Semaphore>) -> ClientBuilder {
         self.config.connect_budget = Some(budget);
         self
@@ -2944,7 +2962,6 @@ impl Client {
             _ => version,
         };
 
-        let timeout = self.inner.total_timeout.fetch(&extensions).copied();
         let mut req = hyper::Request::builder()
             .method(method.clone())
             .uri(uri)
@@ -2954,6 +2971,7 @@ impl Client {
         *req.headers_mut() = headers;
         *req.extensions_mut() = extensions;
 
+        let total_timeout;
         let in_flight = if version == http::Version::HTTP_3 {
             #[cfg(feature = "http3")]
             {
@@ -2962,22 +2980,15 @@ impl Client {
                         error::request("HTTP/3 transport is unavailable").with_url(url),
                     );
                 };
+                total_timeout = self.apply_timeout(&mut req, deadline);
                 ResponseFuture::H3(h3.call(req))
             }
             #[cfg(not(feature = "http3"))]
             return Pending::new_err(error::request("HTTP/3 transport is unavailable").with_url(url));
         } else {
             let mut hyper = self.inner.hyper.clone();
+            total_timeout = self.apply_timeout(&mut req, deadline);
             ResponseFuture::Default(hyper.call(req))
-        };
-        let total_timeout = match deadline {
-            Some(deadline) => {
-                let cutoff = timeout
-                    .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout))
-                    .map_or(deadline, |relative| deadline.min(relative));
-                Some(Box::pin(tokio::time::sleep_until(cutoff)))
-            }
-            None => timeout.map(tokio::time::sleep).map(Box::pin),
         };
 
         Pending {
@@ -2992,6 +3003,28 @@ impl Client {
                 read_timeout: self.inner.read_timeout,
             })),
         }
+    }
+
+    fn apply_timeout(
+        &self,
+        req: &mut http::Request<Body>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<Pin<Box<Sleep>>> {
+        let timeout = self.inner.total_timeout.fetch(req.extensions()).copied();
+        let total_timeout = match deadline {
+            Some(deadline) => {
+                let cutoff = timeout
+                    .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout))
+                    .map_or(deadline, |relative| deadline.min(relative));
+                Some(Box::pin(tokio::time::sleep_until(cutoff)))
+            }
+            None => timeout.map(tokio::time::sleep).map(Box::pin),
+        };
+        if let Some(timer) = &total_timeout {
+            req.extensions_mut()
+                .insert(super::request::RequestDeadline(timer.deadline()));
+        }
+        total_timeout
     }
 
     fn proxy_headers(&self, dst: &Uri, headers: &mut HeaderMap) -> crate::Result<()> {
@@ -3369,7 +3402,7 @@ impl Future for PendingRequest {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(delay) = self.as_mut().total_timeout().as_mut().as_pin_mut() {
-            if let Poll::Ready(()) = delay.poll(cx) {
+            if super::body::timeout_elapsed(delay.get_mut().as_mut(), cx) {
                 return Poll::Ready(Err(
                     crate::error::request(crate::error::TimedOut).with_url(self.url.clone())
                 ));

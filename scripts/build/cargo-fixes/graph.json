@@ -1,0 +1,442 @@
+[
+  {
+    "path": "src/ops/cargo_compile/mod.rs",
+    "sha256": "7162d543cf9448ac51fe7a5c41315f64e23fecc32890e9188111abeff8f75635",
+    "edits": [
+      {
+        "old": "use crate::workspace::{PackageId, PackageSet, SourceId, TargetKind, Workspace};\n",
+        "new": "use crate::workspace::{PackageId, PackageIdSpecQuery, PackageSet, SourceId, TargetKind, Workspace};\n"
+      },
+      {
+        "old": "    let specs = spec.to_package_id_specs(ws)?;\n    let has_dev_units = {\n        // Rustdoc itself doesn't need dev-dependencies. But to scrape examples from packages in the\n        // workspace, if any of those packages need dev-dependencies, then we need include dev-dependencies\n        // to scrape those packages.\n        let any_pkg_has_scrape_enabled = ws\n            .members_with_features(&specs, cli_features)?\n",
+        "new": "    let specs = spec.to_package_id_specs(ws)?;\n    let members = ws.members_with_features(&specs, cli_features)?;\n    // If `--target` has not been specified, then the unit graph is built\n    // assuming `--target $HOST` was specified. See\n    // `rebuild_unit_graph_shared` for more on why this is done.\n    let explicit_host_kind = CompileKind::Target(CompileTarget::new(\n        &target_data.rustc.host,\n        gctx.cli_unstable().json_target_spec,\n    )?);\n    let mut explicit_host_kinds: Vec<_> = build_config\n        .requested_kinds\n        .iter()\n        .map(|kind| match kind {\n            CompileKind::Host => explicit_host_kind,\n            CompileKind::Target(t) => CompileKind::Target(*t),\n        })\n        .collect();\n    // Workspace unification must resolve every member's platforms, even\n    // when only a subset of those members will become compilation roots.\n    let workspace_unified = matches!(\n        ws.resolve_feature_unification(),\n        crate::context::FeatureUnification::Workspace\n    );\n    let platforms = || {\n        if workspace_unified {\n            itertools::Either::Left(ws.members())\n        } else {\n            itertools::Either::Right(members.iter().map(|(pkg, _)| *pkg))\n        }\n    };\n    if platforms().any(|pkg| {\n        pkg.manifest().forced_kind().is_some() || pkg.manifest().default_kind().is_some()\n    }) {\n        explicit_host_kinds = platforms()\n            .flat_map(|pkg| {\n                unit_generator::effective_kinds(pkg, &build_config.requested_kinds, explicit_host_kind)\n            })\n            .unique()\n            .collect();\n    }\n    let has_dev_units = {\n        // Rustdoc itself doesn't need dev-dependencies. But to scrape examples from packages in the\n        // workspace, if any of those packages need dev-dependencies, then we need include dev-dependencies\n        // to scrape those packages.\n        let any_pkg_has_scrape_enabled = members\n"
+      },
+      {
+        "old": "    let resolve = ops::resolve_ws_with_opts(\n        ws,\n        &mut target_data,\n        &build_config.requested_kinds,\n        cli_features,\n",
+        "new": "    let resolve = ops::resolve::resolve_ws_for_targets(\n        ws,\n        &mut target_data,\n        &explicit_host_kinds,\n        cli_features,\n"
+      },
+      {
+        "old": "    let std_resolve_features = if let Some(crates) = &gctx.cli_unstable().build_std {\n        let (std_package_set, std_resolve, std_features) = standard_lib::resolve_std(\n            ws,\n            &mut target_data,\n            &build_config,\n            crates,\n            &build_config.requested_kinds,\n        )?;\n",
+        "new": "    let std_resolve_features = if let Some(crates) = &gctx.cli_unstable().build_std {\n        // A forced artifact target can introduce another platform outside\n        // the roots. Only include activated artifacts in the sysroot graph.\n        for pkg in resolve.iter() {\n            for (id, dep) in resolve.bindeps(pkg) {\n                let Some(target) = dep.artifact()\n                    .and_then(|a| a.target())\n                    .and_then(|t| t.to_compile_target())\n                else {\n                    continue;\n                };\n                let kind = CompileKind::Target(target);\n                if !explicit_host_kinds.contains(&kind)\n                    && target_data.get_info(kind).is_some()\n                    && specs_and_features.iter().any(|group| {\n                        group.resolved_features\n                            .activated_features_unverified(id, FeaturesFor::ArtifactDep(target))\n                            .is_some()\n                    })\n                {\n                    explicit_host_kinds.push(kind);\n                }\n            }\n        }\n        let (std_package_set, std_resolve, std_features) = standard_lib::resolve_std(\n            ws,\n            &mut target_data,\n            &build_config,\n            crates,\n            &explicit_host_kinds,\n        )?;\n"
+      },
+      {
+        "old": "    let mut to_builds = pkg_set.get_many(to_build_ids)?;\n",
+        "new": "    let mut to_builds = pkg_set.get_many(to_build_ids.into_iter().unique())?;\n"
+      },
+      {
+        "old": "    // If `--target` has not been specified, then the unit graph is built\n    // assuming `--target $HOST` was specified. See\n    // `rebuild_unit_graph_shared` for more on why this is done.\n    let explicit_host_kind = CompileKind::Target(CompileTarget::new(\n        &target_data.rustc.host,\n        gctx.cli_unstable().json_target_spec,\n    )?);\n    let explicit_host_kinds: Vec<_> = build_config\n        .requested_kinds\n        .iter()\n        .map(|kind| match kind {\n            CompileKind::Host => explicit_host_kind,\n            CompileKind::Target(t) => CompileKind::Target(*t),\n        })\n        .collect();\n\n",
+        "new": ""
+      },
+      {
+        "old": "    for SpecsAndResolvedFeatures {\n        specs,\n        resolved_features,\n    } in &specs_and_features\n    {\n        // Passing `build_config.requested_kinds` instead of\n        // `explicit_host_kinds` here so that `generate_root_units` can do\n        // its own special handling of `CompileKind::Host`. It will\n        // internally replace the host kind by the `explicit_host_kind`\n        // before setting as a unit.\n        let spec_names = specs.iter().map(|spec| spec.name()).collect::<Vec<_>>();\n        let packages = to_builds\n            .iter()\n            .filter(|package| spec_names.contains(&package.name().as_str()))\n            .cloned()\n            .collect::<Vec<_>>();\n        let generator = UnitGenerator {\n            ws,\n            packages: &packages,\n",
+        "new": "    // target = \"target\" on a build dependency follows the root platform\n    // even through a proc macro or build dependency compiled for the host.\n    let track_artifact_root = gctx.cli_unstable().bindeps && resolve.iter().any(|id| {\n        resolve.bindeps(id).any(|(_, dep)| {\n            matches!(\n                dep.artifact().and_then(|a| a.target()),\n                Some(crate::workspace::dependency::ArtifactTarget::BuildDependencyAssumeTarget)\n            )\n        })\n    });\n    let mut planned = HashSet::default();\n    for (partition, group) in specs_and_features.iter().enumerate() {\n        let SpecsAndResolvedFeatures {\n            specs,\n            resolved_features,\n        } = group;\n        // Match the full package ID, not every version with the same name.\n        // Overlapping selectors must not introduce another set of roots.\n        let packages = to_builds\n            .iter()\n            .copied()\n            .filter(|pkg| {\n                specs_and_features.len() == 1\n                    || (specs.iter().any(|spec| spec.matches(pkg.package_id()))\n                        && planned.insert(pkg.package_id()))\n            })\n            .collect::<Vec<_>>();\n        if packages.is_empty() {\n            continue;\n        }\n        let generator = UnitGenerator {\n            ws,\n            packages: &packages,\n            selected_packages: &to_builds,\n            // Keep identical intermediate units separate until their transitive\n            // dependencies are known and rebuild_unit_graph_shared can merge them.\n            feature_partition: partition as u64,\n            track_artifact_root,\n"
+      },
+      {
+        "old": "\n    // TODO: In theory, Cargo should also dedupe the roots, but I'm uncertain\n    // what heuristics to use in that case.\n",
+        "new": "\n    UnitGenerator::unmatched_target_filters(ws, filter, &root_units)?;\n\n"
+      },
+      {
+        "old": "            let plural = if incompatible.len() == 1 { \"\" } else { \"s\" };\n            let mut message = format!(\n                \"rustc {rustc_version} is not supported by the following package{plural}:\\n\"\n            );\n            incompatible.sort_by_key(|(unit, _)| (unit.pkg.name(), unit.pkg.version()));\n            for (unit, msrv) in incompatible {\n",
+        "new": "            // A package can produce multiple units (library, binary, build script, etc.).\n            incompatible.sort_by_key(|(unit, _)| {\n                (unit.pkg.name(), unit.pkg.version(), unit.pkg.package_id())\n            });\n            incompatible.dedup_by_key(|(unit, _)| unit.pkg.package_id());\n            let plural = if incompatible.len() == 1 { \"\" } else { \"s\" };\n            let mut message = format!(\n                \"rustc {rustc_version} is not supported by the following package{plural}:\\n\"\n            );\n            for (unit, msrv) in incompatible {\n"
+      },
+      {
+        "old": "    let mut result = UnitGraph::default();\n    // Map of the old unit to the new unit, used to avoid recursing into units\n",
+        "new": "    let mut result = UnitGraph::default();\n    // A dependency can be reached through both a skipped root and a required\n    // build script or proc-macro. Compute its status before memoizing units.\n    let required = compile_time_deps_only.then(|| {\n        let mut required = HashSet::default();\n        for dep in unit_graph.values().flatten() {\n            if dep.unit.target.is_compile_time_dependency() {\n                visit_dependencies(&dep.unit, &unit_graph, &mut required);\n            }\n        }\n        required\n    });\n    // Map of the old unit to the new unit, used to avoid recursing into units\n"
+      },
+      {
+        "old": "                root,\n                true,\n                false,\n                to_host,\n                compile_time_deps_only,\n",
+        "new": "                root,\n                false,\n                to_host,\n                required.as_ref(),\n"
+      },
+      {
+        "old": "        .map(|unit| memo.get(unit).unwrap().clone())\n",
+        "new": "        .filter_map(|unit| memo.get(unit).cloned())\n"
+      },
+      {
+        "old": "    unit_is_root: bool,\n    unit_is_for_host: bool,\n    to_host: Option<CompileKind>,\n    compile_time_deps_only: bool,\n) -> Unit {\n",
+        "new": "    unit_is_for_host: bool,\n    to_host: Option<CompileKind>,\n    required: Option<&HashSet<Unit>>,\n) -> Unit {\n"
+      },
+      {
+        "old": "    let skip_non_compile_time_deps = compile_time_deps_only\n        && (!unit.target.is_compile_time_dependency() ||\n        // Root unit is not a dependency unless other units are dependant\n        // to it.\n        unit_is_root);\n",
+        "new": "    let skip_non_compile_time_deps = required.is_some_and(|units| !units.contains(unit));\n"
+      },
+      {
+        "old": "                &dep.unit,\n                false,\n                dep.unit_for.is_for_host(),\n                to_host,\n                // If we should compile the current unit, we should also compile\n                // its dependencies. And if not, we should compile compile time\n                // dependencies only.\n                skip_non_compile_time_deps,\n",
+        "new": "                &dep.unit,\n                dep.unit_for.is_for_host(),\n                to_host,\n                required,\n"
+      },
+      {
+        "old": "    if !unit_is_root || !compile_time_deps_only {\n        assert!(memo.insert(unit.clone(), new_unit.clone()).is_none());\n    }\n",
+        "new": "    assert!(memo.insert(unit.clone(), new_unit.clone()).is_none());\n"
+      },
+      {
+        "old": "    fn visit(unit: &Unit, graph: &UnitGraph, visited: &mut HashSet<Unit>) {\n        if !visited.insert(unit.clone()) {\n            return;\n        }\n        for dep in &graph[unit] {\n            visit(&dep.unit, graph, visited);\n        }\n    }\n    for unit in root_units {\n        visit(unit, unit_graph, &mut visited);\n    }\n    unit_graph.retain(|unit, _| visited.contains(unit));\n}\n",
+        "new": "    for unit in root_units {\n        visit_dependencies(unit, unit_graph, &mut visited);\n    }\n    unit_graph.retain(|unit, _| visited.contains(unit));\n}\n\nfn visit_dependencies(unit: &Unit, graph: &UnitGraph, visited: &mut HashSet<Unit>) {\n    if !visited.insert(unit.clone()) {\n        return;\n    }\n    for dep in &graph[unit] {\n        visit_dependencies(&dep.unit, graph, visited);\n    }\n}\n"
+      },
+      {
+        "old": "        let is_proc_macro = package_set\n            .get_one(dep_id)\n            .expect(\"packages downloaded\")\n            .proc_macro();\n",
+        "new": "        let is_proc_macro = package_set\n            .get_one(dep_id)\n            .expect(\"packages downloaded\")\n            .library()\n            .is_some_and(|lib| lib.proc_macro());\n"
+      },
+      {
+        "old": "        &explicit_host_kinds,\n        cli_features,\n        &specs,\n        has_dev_units,\n        ForceAllTargets::No,\n",
+        "new": "        &explicit_host_kinds,\n        Some(explicit_host_kind),\n        cli_features,\n        &specs,\n        has_dev_units,\n        ForceAllTargets::No,\n"
+      },
+      {
+        "old": "            unit.skip_non_compile_time_dep,\n        );\n",
+        "new": "            unit.skip_non_compile_time_dep,\n        );\n        let unit_probe = interner.with_artifact_root(unit_probe, unit.artifact_root);\n"
+      },
+      {
+        "old": "        interner.intern(\n            &unit.pkg,\n",
+        "new": "        let replacement = interner.intern(\n            &unit.pkg,\n"
+      },
+      {
+        "old": "            unit.skip_non_compile_time_dep,\n        )\n    };\n",
+        "new": "            unit.skip_non_compile_time_dep,\n        );\n        interner.with_artifact_root(replacement, unit.artifact_root)\n    };\n"
+      },
+      {
+        "old": "            )\n        })\n        .collect();\n",
+        "new": "            )\n        })\n        .unique()\n        .collect();\n"
+      },
+      {
+        "old": "        .filter_map(|unit| memo.get(unit).cloned())\n        .collect();\n",
+        "new": "        .filter_map(|unit| memo.get(unit).cloned())\n        .unique()\n        .collect();\n"
+      },
+      {
+        "old": "            new_dep_unit.hash(&mut dep_hash);\n",
+        "new": "            // Unit::hash hashes an allocation address. dep_hash breaks\n            // ordering ties in graph JSON, SBOM and analysis indices, so\n            // use the normalized unit contents, including its child hash.\n            (*new_dep_unit).hash(&mut dep_hash);\n"
+      },
+      {
+        "old": "    if build_config.intent.wants_deps_docs() {\n        remove_duplicate_doc(build_config, &root_units, &mut unit_graph);\n    }\n\n    let host_kind_requested = build_config\n        .requested_kinds\n        .iter()\n        .any(CompileKind::is_host);\n",
+        "new": "    let host_kind_requested = build_config\n        .requested_kinds\n        .iter()\n        .any(CompileKind::is_host);\n    if build_config.intent.wants_deps_docs() {\n        remove_duplicate_doc(\n            host_kind_requested.then_some(explicit_host_kind),\n            &root_units,\n            &mut unit_graph,\n        );\n    }\n\n"
+      },
+      {
+        "old": "fn remove_duplicate_doc(\n    build_config: &BuildConfig,\n    root_units: &[Unit],\n    unit_graph: &mut UnitGraph,\n) {\n    // First, create a mapping of crate_name -> Unit so we can see where the\n    // duplicates are.\n    let mut all_docs: HashMap<String, Vec<Unit>> = HashMap::default();\n",
+        "new": "fn remove_duplicate_doc(\n    to_host: Option<CompileKind>,\n    root_units: &[Unit],\n    unit_graph: &mut UnitGraph,\n) {\n    // Rustdoc outputs are shared by crate name within a single layout.\n    let mut all_docs: HashMap<(String, CompileKind), Vec<Unit>> = HashMap::default();\n"
+      },
+      {
+        "old": "        if unit.mode.is_doc() {\n            all_docs\n                .entry(unit.target.crate_name())\n",
+        "new": "        if unit.mode.is_doc() {\n            let kind = if Some(unit.kind) == to_host { CompileKind::Host } else { unit.kind };\n            all_docs\n                .entry((unit.target.crate_name(), kind))\n"
+      },
+      {
+        "old": "        // Prefer target over host if --target was not specified.\n        if build_config\n            .requested_kinds\n            .iter()\n            .all(CompileKind::is_host)\n        {\n",
+        "new": "        // Only prefer a target when it actually shares the host layout.\n        // Two host-only proc macros must not eliminate one another.\n        if units.iter().any(|unit| Some(unit.kind) == to_host) {\n"
+      },
+      {
+        "old": "                units.sort_by(|a, b| a.pkg.version().partial_cmp(b.pkg.version()).unwrap());\n",
+        "new": "                // Multiple feature partitions can document the same package.\n                // Retain a requested root, otherwise a deterministic variant.\n                units.sort_by(|a, b| {\n                    a.pkg.version().cmp(b.pkg.version())\n                        .then_with(|| root_units.contains(a).cmp(&root_units.contains(b)))\n                        .then_with(|| a.cmp(b))\n                });\n"
+      },
+      {
+        "old": "                // Remove any entries with version < newest.\n                let newest_version = units.last().unwrap().pkg.version().clone();\n                let keep_units = remove(units, \"older version\", &|unit| {\n                    unit.pkg.version() < &newest_version\n",
+        "new": "                let newest = units.last().unwrap().clone();\n                for duplicate in &units {\n                    if duplicate != &newest && duplicate.pkg == newest.pkg\n                        && duplicate.target == newest.target && !root_units.contains(duplicate)\n                    {\n                        alternate_docs.insert(duplicate.clone(), newest.clone());\n                    }\n                }\n                let keep_units = remove(units, \"duplicate package documentation\", &|unit| {\n                    unit.pkg.version() < newest.pkg.version()\n                        || (unit.pkg == newest.pkg && unit.target == newest.target && unit != &newest)\n"
+      },
+      {
+        "old": ") -> HashSet<String> {\n    let mut features: HashSet<String> = resolved_features\n        .activated_features(package_id, FeaturesFor::NormalOrDev)\n",
+        "new": ") -> HashSet<String> {\n    resolve_features_for_unit(\n        resolve_with_overrides, resolved_features, package_set, package_id,\n        has_dev_units, requested_kinds, target_data, force_all_targets,\n        FeaturesFor::NormalOrDev,\n    )\n}\n\nfn resolve_features_for_unit(\n    resolve_with_overrides: &Resolve,\n    resolved_features: &features::ResolvedFeatures,\n    package_set: &PackageSet<'_>,\n    package_id: PackageId,\n    has_dev_units: HasDevUnits,\n    requested_kinds: &[CompileKind],\n    target_data: &RustcTargetData<'_>,\n    force_all_targets: ForceAllTargets,\n    parent: FeaturesFor,\n) -> HashSet<String> {\n    let mut features: HashSet<String> = resolved_features\n        .activated_features(package_id, parent)\n"
+      },
+      {
+        "old": "        for dep in deps {\n            let features_for = FeaturesFor::from_for_host(is_proc_macro || dep.is_build());\n            for feature in resolved_features\n                .activated_features_unverified(dep_id, features_for)\n                .unwrap_or_default()\n            {\n                features.insert(format!(\"{}/{}\", dep.name_in_toml(), feature));\n            }\n",
+        "new": "        for dep in deps {\n            // filter_deps is a conservative download filter. It retains the\n            // entire group when any declaration matches any target or host.\n            if (has_dev_units == HasDevUnits::No && !dep.is_transitive())\n                || (dep.is_optional()\n                    && !resolved_features.is_dep_activated(package_id, parent, dep.name_in_toml()))\n                || (force_all_targets == ForceAllTargets::No\n                    && !requested_kinds.iter().any(|kind| {\n                        let kind = if dep.is_build() { CompileKind::Host } else { *kind };\n                        target_data.dep_platform_activated(dep, kind)\n                    }))\n            {\n                continue;\n            }\n            let mut include = |features_for| {\n                for feature in resolved_features\n                    .activated_features_unverified(dep_id, features_for)\n                    .unwrap_or_default()\n                {\n                    features.insert(format!(\"{}/{}\", dep.name_in_toml(), feature));\n                }\n            };\n            if let Some(artifact) = dep.artifact()\n                && let Some(target) = artifact.target()\n            {\n                for &kind in requested_kinds {\n                    if let Some(triple) = target.to_resolved_compile_target(kind) {\n                        include(FeaturesFor::ArtifactDep(triple));\n                    }\n                }\n                if !artifact.is_lib() {\n                    continue;\n                }\n            }\n            include(if is_proc_macro || dep.is_build() { FeaturesFor::HostDep } else { parent });\n"
+      },
+      {
+        "old": "    let mut removed_units: HashSet<Unit> = HashSet::default();\n",
+        "new": "    let mut removed_units: HashSet<Unit> = HashSet::default();\n    let mut alternate_docs = HashMap::default();\n"
+      },
+      {
+        "old": "        unit_deps.retain(|unit_dep| !removed_units.contains(&unit_dep.unit));\n",
+        "new": "        // Keep the chosen documentation reachable if its own parent\n        // was removed. Library build/check edges remain partition-local.\n        for dep in unit_deps.iter_mut() {\n            if let Some(replacement) = alternate_docs.get(&dep.unit) {\n                dep.unit = replacement.clone();\n            }\n        }\n        unit_deps.retain(|unit_dep| !removed_units.contains(&unit_dep.unit));\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_compile/unit_generator.rs",
+    "sha256": "6f64e47032269764bfdb13cb45571ecd61a9607964ce5bef5f2b18ba3347255d",
+    "edits": [
+      {
+        "old": "    pub packages: &'a [&'a Package],\n",
+        "new": "    pub packages: &'a [&'a Package],\n    /// All selected packages, before per-package feature resolution.\n    pub selected_packages: &'a [&'a Package],\n    pub feature_partition: u64,\n    pub track_artifact_root: bool,\n"
+      },
+      {
+        "old": "impl<'a> UnitGenerator<'a, '_> {\n",
+        "new": "/// Compute the platforms used by both feature resolution and unit generation.\npub(in crate::ops) fn effective_kinds(\n    pkg: &Package,\n    requested: &[CompileKind],\n    explicit_host: CompileKind,\n) -> Vec<CompileKind> {\n    if let Some(kind) = pkg.manifest().forced_kind() {\n        return vec![kind];\n    }\n    requested\n        .iter()\n        .map(|kind| match kind {\n            CompileKind::Host => pkg.manifest().default_kind().unwrap_or(explicit_host),\n            CompileKind::Target(_) => *kind,\n        })\n        .collect()\n}\n\nimpl<'a> UnitGenerator<'a, '_> {\n"
+      },
+      {
+        "old": "        // If `--target` has not been specified, then the unit\n        // graph is built almost like if `--target $HOST` was\n        // specified. See `rebuild_unit_graph_shared` for more on\n        // why this is done. However, if the package has its own\n        // `package.target` key, then this gets used instead of\n        // `$HOST`\n        let explicit_kinds = if let Some(k) = pkg.manifest().forced_kind() {\n            vec![k]\n        } else {\n            self.requested_kinds\n                .iter()\n                .map(|kind| match kind {\n                    CompileKind::Host => pkg\n                        .manifest()\n                        .default_kind()\n                        .unwrap_or(self.explicit_host_kind),\n                    CompileKind::Target(t) => CompileKind::Target(*t),\n                })\n                .collect()\n        };\n\n        explicit_kinds\n",
+        "new": "        effective_kinds(pkg, self.requested_kinds, self.explicit_host_kind)\n"
+      },
+      {
+        "old": "                let profile = self.profiles.get_profile(\n                    pkg.package_id(),\n                    self.ws.is_member(pkg),\n                    is_local,\n                    unit_for,\n                    kind,\n                );\n                let kind = kind.for_target(target);\n",
+        "new": "                let artifact_root = self.track_artifact_root.then_some(kind);\n                let kind = kind.for_target(target);\n                let profile = self.profiles.get_profile(\n                    pkg.package_id(),\n                    self.ws.is_member(pkg),\n                    is_local,\n                    unit_for,\n                    kind,\n                );\n"
+      },
+      {
+        "old": "                    /*dep_hash*/ 0,\n",
+        "new": "                    self.feature_partition,\n"
+      },
+      {
+        "old": "        let proposals = self.filter_targets(filter, true, mode);\n        if proposals.is_empty() {\n            let mut targets = std::collections::BTreeMap::new();\n            for (pkg, target) in self.packages.iter().flat_map(|pkg| {\n",
+        "new": "        let proposals = self.filter_targets(filter, true, mode);\n        if proposals.is_empty() {\n            // A named selector need only match once across all feature partitions.\n            if self.selected_packages.len() != self.packages.len()\n                && self.selected_packages\n                    .iter()\n                    .any(|pkg| pkg.targets().iter().any(filter))\n            {\n                return Ok(proposals);\n            }\n            let mut targets = std::collections::BTreeMap::new();\n            for (pkg, target) in self.selected_packages.iter().flat_map(|pkg| {\n"
+      },
+      {
+        "old": "                    if !all_targets && libs.is_empty() && *lib == LibRule::True {\n                        let names = self\n                            .packages\n",
+        "new": "                    if !all_targets && libs.is_empty() && *lib == LibRule::True\n                        && !self.selected_packages.iter().any(|pkg| {\n                            pkg.library().is_some_and(|lib| {\n                                !matches!(self.intent, UserIntent::Doctest) || lib.doctestable()\n                            })\n                        })\n                    {\n                        let names = self\n                            .selected_packages\n"
+      },
+      {
+        "old": "    fn unmatched_target_filters(&self, units: &[Unit]) -> CargoResult<()> {\n        let mut shell = self.ws.gctx().shell();\n        if let CompileFilter::Only {\n            all_targets,\n            lib: _,\n            ref bins,\n            ref examples,\n            ref tests,\n            ref benches,\n        } = *self.filter\n        {\n",
+        "new": "    pub(super) fn unmatched_target_filters(\n        ws: &Workspace<'_>,\n        filter: &CompileFilter,\n        units: &[Unit],\n    ) -> CargoResult<()> {\n        let mut shell = ws.gctx().shell();\n        if let CompileFilter::Only {\n            all_targets,\n            lib: _,\n            ref bins,\n            ref examples,\n            ref tests,\n            ref benches,\n        } = *filter\n        {\n"
+      },
+      {
+        "old": "                            self.has_dev_units,\n                            self.requested_kinds,\n                            self.target_data,\n",
+        "new": "                            self.has_dev_units,\n                            &effective_kinds(pkg, self.requested_kinds, self.explicit_host_kind),\n                            self.target_data,\n"
+      },
+      {
+        "old": "        self.unmatched_target_filters(&units)?;\n\n",
+        "new": ""
+      },
+      {
+        "old": "                self.interner.intern(\n                    pkg,\n",
+        "new": "                let unit = self.interner.intern(\n                    pkg,\n"
+      },
+      {
+        "old": "                    IsArtifact::No,\n                    None,\n                    false,\n                )\n            })\n            .collect()\n    }\n\n",
+        "new": "                    IsArtifact::No,\n                    None,\n                    false,\n                );\n                self.interner.with_artifact_root(unit, artifact_root)\n            })\n            .collect())\n    }\n\n"
+      },
+      {
+        "old": "        initial_target_mode: CompileMode,\n    ) -> Vec<Unit> {\n",
+        "new": "        initial_target_mode: CompileMode,\n    ) -> CargoResult<Vec<Unit>> {\n"
+      },
+      {
+        "old": "            .activated_features(pkg.package_id(), features_for);\n",
+        "new": "            .activated_features_unverified(pkg.package_id(), features_for)\n            .ok_or_else(|| anyhow::anyhow!(\n                \"package `{}` is not active for the requested target `{}`\",\n                pkg.package_id(), target.name()\n            ))?;\n"
+      },
+      {
+        "old": "        effective_kinds(pkg, self.requested_kinds, self.explicit_host_kind)\n            .into_iter()\n",
+        "new": "        Ok(effective_kinds(pkg, self.requested_kinds, self.explicit_host_kind)\n            .into_iter()\n"
+      },
+      {
+        "old": "        // `features_map` is a map of &Package -> enabled_features\n        // It is computed by the set of enabled features for the package plus\n        // every enabled feature of every enabled dependency.\n",
+        "new": "        // A package can have different active dependency edges per platform\n        // and separate host features for proc-macro targets.\n"
+      },
+      {
+        "old": "            let unavailable_features = match target.required_features() {\n                Some(rf) => {\n                    self.validate_required_features(target.name(), rf, pkg.summary())?;\n\n                    let features = features_map.entry(pkg).or_insert_with(|| {\n                        super::resolve_all_features(\n                            self.resolve,\n                            self.resolved_features,\n                            self.package_set,\n                            pkg.package_id(),\n                            self.has_dev_units,\n                            &effective_kinds(pkg, self.requested_kinds, self.explicit_host_kind),\n                            self.target_data,\n                            ForceAllTargets::No,\n                        )\n                    });\n                    rf.iter().filter(|f| !features.contains(*f)).collect()\n                }\n                None => Vec::new(),\n            };\n            if target.is_lib() || unavailable_features.is_empty() {\n                units.extend(self.new_units(pkg, target, mode));\n            } else if requires_features {\n                let required_features = target.required_features().unwrap();\n",
+        "new": "            let Some(required_features) = target.required_features() else {\n                units.extend(self.new_units(pkg, target, mode)?);\n                continue;\n            };\n            self.validate_required_features(target.name(), required_features, pkg.summary())?;\n            for unit in self.new_units(pkg, target, mode)? {\n                let parent = FeaturesFor::from_for_host(target.proc_macro());\n                let features = features_map\n                    .entry((pkg, unit.kind, parent))\n                    .or_insert_with(|| {\n                        super::resolve_features_for_unit(\n                            self.resolve,\n                            self.resolved_features,\n                            self.package_set,\n                            pkg.package_id(),\n                            self.has_dev_units,\n                            &[unit.kind],\n                            self.target_data,\n                            ForceAllTargets::No,\n                            parent,\n                        )\n                    });\n                if target.is_lib() || required_features.iter().all(|f| features.contains(f)) {\n                    units.insert(unit);\n                    continue;\n                }\n                if !requires_features {\n                    continue;\n                }\n"
+      },
+      {
+        "old": "            }\n            // else, silently skip target.\n        }\n",
+        "new": "            }\n        }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/unit_dependencies.rs",
+    "sha256": "588e625a14ce971f1aeda87a639eef299ac0c7065d02817214af8d706e0b1d12",
+    "edits": [
+      {
+        "old": "    fn deps(&self, unit: &Unit, unit_for: UnitFor) -> Vec<(PackageId, Vec<&Dependency>)> {",
+        "new": "    fn deps(&self, unit: &Unit, unit_for: UnitFor) -> Vec<(PackageId, Vec<&'a Dependency>)> {"
+      },
+      {
+        "old": "        state.is_std,\n        /*dep_hash*/ 0,\n        artifact.map_or(IsArtifact::No, |_| IsArtifact::Yes),\n",
+        "new": "        state.is_std,\n        parent.dep_hash,\n        artifact.map_or(IsArtifact::No, |_| IsArtifact::Yes),\n"
+      },
+      {
+        "old": "        let pkg_id = unit.pkg.package_id();\n        let kind = unit.kind;\n        self.resolve()\n",
+        "new": "        let pkg_id = unit.pkg.package_id();\n        // RunCustomBuild carries the output target, but its build-dependency\n        // platform predicates are evaluated for the host by the resolver.\n        let kind = if unit.target.is_custom_build() {\n            CompileKind::Host\n        } else {\n            unit.kind\n        };\n        self.resolve()\n"
+      },
+      {
+        "old": "        // examples are `Build` mode here.\n        let root_compile_kind = unit.kind;\n",
+        "new": "        // examples are `Build` mode here.\n        let root_compile_kind = unit.artifact_root.unwrap_or(unit.kind);\n"
+      },
+      {
+        "old": "        false,\n    );\n    Ok(UnitDep {\n",
+        "new": "        false,\n    );\n    let unit = state.interner.with_artifact_root(unit, parent.artifact_root);\n    Ok(UnitDep {\n"
+      },
+      {
+        "old": "        for scrape_unit in state.scrape_units.iter() {\n            let scrape_unit_for = UnitFor::new_normal(scrape_unit.kind);\n",
+        "new": "        for scrape_unit in state.scrape_units.iter().filter(|scrape| scrape.kind == unit.kind) {\n            let scrape_unit_for = UnitFor::new_normal(scrape_unit.artifact_root.unwrap_or(scrape_unit.kind));\n"
+      },
+      {
+        "old": "        if deps.iter().all(|d| !d.is_transitive()) {\n            for dep in ret[start..].iter() {\n                dev_deps.push((unit.clone(), dep.unit.clone()));\n",
+        "new": "        if !deps.iter().any(|d| d.maybe_lib() && d.is_transitive()) {\n            for dep in ret[start..].iter() {\n                dev_deps.push((unit.clone(), dep.unit.clone()));\n"
+      },
+      {
+        "old": "        let dep_pkg = state.get(id);\n        // Rustdoc only needs rmeta files for regular dependencies.\n",
+        "new": "        let start = ret.len();\n        let dep_pkg = state.get(id);\n        // Rustdoc only needs rmeta files for regular dependencies.\n"
+      },
+      {
+        "old": "            )?;\n            ret.push(doc_unit_dep);\n        }\n",
+        "new": "            )?;\n            ret.push(doc_unit_dep);\n        }\n        // Documented examples can have dev edges back into the normal\n        // graph. Neither the library nor its doc edge may form a metadata\n        // dependency between their build scripts.\n        if !deps.iter().any(|d| d.maybe_lib() && d.is_transitive()) {\n            for dep in &ret[start..] {\n                state.dev_dependency_edges.insert((unit.clone(), dep.unit.clone()));\n            }\n        }\n"
+      },
+      {
+        "old": "    deps: &[&Dependency],\n    state: &State<'a, '_>,\n    ret: &mut Vec<UnitDep>,\n",
+        "new": "    deps: &[&Dependency],\n    state: &mut State<'a, '_>,\n    ret: &mut Vec<UnitDep>,\n"
+      },
+      {
+        "old": "    let artifact_pkg = state.get(dep_id);\n    for dep in deps {\n",
+        "new": "    let artifact_pkg = state.get(dep_id);\n    let mut dev_artifacts = HashMap::default();\n    for dep in deps {\n"
+      },
+      {
+        "old": "            ret.extend(artifact_targets_to_unit_deps(\n                unit,\n                unit_for.with_artifact_features(artifact),\n",
+        "new": "            let artifacts = artifact_targets_to_unit_deps(\n                unit,\n                unit_for.with_artifact_features(artifact),\n"
+      },
+      {
+        "old": "                artifact_pkg,\n                dep,\n            )?);\n        }\n    }\n    if has_artifact_lib || maybe_non_artifact_lib {\n",
+        "new": "                artifact_pkg,\n                dep,\n            )?;\n            // The same artifact can be requested by both a normal and\n            // a dev declaration. Only exclusively dev edges are excluded.\n            for item in &artifacts {\n                *dev_artifacts.entry(item.unit.clone()).or_insert(true) &= !dep.is_transitive();\n            }\n            ret.extend(artifacts);\n        }\n    }\n    for (item, dev_only) in dev_artifacts {\n        if dev_only {\n            state.dev_dependency_edges.insert((unit.clone(), item));\n        }\n    }\n    if has_artifact_lib || maybe_non_artifact_lib {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/unit.rs",
+    "sha256": "e7e347e5f13ba422665697ae5703d40b95d90a366d3c7869ecb0121353c5d976",
+    "edits": [
+      {
+        "old": "    /// This value initially starts as 0, and then is filled in via a\n    /// second-pass after all the unit dependencies have been computed.\n",
+        "new": "    /// Initially distinguishes independent feature-resolution partitions\n    /// (zero for the ordinary single graph). Replaced by the dependency\n    /// hash in the second pass, so equivalent units can still be shared.\n"
+      },
+      {
+        "old": "    pub artifact_target_for_features: Option<CompileTarget>,\n",
+        "new": "    pub artifact_target_for_features: Option<CompileTarget>,\n\n    /// Provisional identity for target-relative build artifacts. Unlike\n    /// artifact_target_for_features, this survives transitions to the host.\n    pub(crate) artifact_root: Option<CompileKind>,\n"
+      },
+      {
+        "old": "            artifact_target_for_features,\n            skip_non_compile_time_dep,\n",
+        "new": "            artifact_root: None,\n            artifact_target_for_features,\n            skip_non_compile_time_dep,\n"
+      },
+      {
+        "old": "    fn intern_inner(&self, item: &UnitInner) -> Rc<UnitInner> {\n",
+        "new": "    pub(crate) fn with_artifact_root(&self, unit: Unit, root: Option<CompileKind>) -> Unit {\n        if root.is_none() {\n            return unit;\n        }\n        let inner = self.intern_inner(&UnitInner {\n            artifact_root: root,\n            ..(*unit).clone()\n        });\n        Unit { inner }\n    }\n\n    fn intern_inner(&self, item: &UnitInner) -> Rc<UnitInner> {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/standard_lib.rs",
+    "sha256": "260e01d0a4973ee9f7cd524e75e4bd7b46a4a63052f7491839818015455240fe",
+    "edits": [
+      {
+        "old": "    build_config: &BuildConfig,\n",
+        "new": "    _build_config: &BuildConfig,\n"
+      },
+      {
+        "old": "    std_ws.set_require_optional_deps(false);\n",
+        "new": "    std_ws.set_require_optional_deps(false);\n    // These are roots of one sysroot, not independent user packages.\n    if matches!(\n        std_ws.resolve_feature_unification(),\n        crate::context::FeatureUnification::Package\n    ) {\n        std_ws.set_resolve_feature_unification(crate::context::FeatureUnification::Selected);\n    }\n"
+      },
+      {
+        "old": "    let mut resolve = ops::resolve_ws_with_opts(\n        &std_ws,\n        target_data,\n        &build_config.requested_kinds,\n        &cli_features,\n        &specs,\n",
+        "new": "    let mut resolve = ops::resolve_ws_with_opts(\n        &std_ws,\n        target_data,\n        kinds,\n        &cli_features,\n        &specs,\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/parser/targets.rs",
+    "sha256": "161f7e20249978100a4be60c453b945f8a412fc546ca4ed3201893265ed3a1ab",
+    "edits": [
+      {
+        "old": "use crate::workspace::{Edition, Feature, Features, Target};\n",
+        "new": "use crate::workspace::{Edition, Feature, Features, Target, TargetKind};\n"
+      },
+      {
+        "old": "    let t2 = target.clone();\n",
+        "new": "    let t2 = target.clone();\n    // The accepted crate-type spelling must use the same host, feature and\n    // --extern proc_macro handling as the manifest's proc-macro flag.\n    let proc_macro = toml.proc_macro().unwrap_or_else(|| t2.proc_macro())\n        || matches!(\n            t2.kind(),\n            TargetKind::Lib(kinds) | TargetKind::ExampleLib(kinds)\n                if kinds.contains(&CrateType::ProcMacro)\n        );\n"
+      },
+      {
+        "old": "        .set_proc_macro(toml.proc_macro().unwrap_or_else(|| t2.proc_macro()))\n",
+        "new": "        .set_proc_macro(proc_macro)\n"
+      },
+      {
+        "old": "        .set_for_host(toml.proc_macro().unwrap_or_else(|| t2.for_host()));\n",
+        "new": "        .set_for_host(proc_macro || t2.for_host());\n"
+      },
+      {
+        "old": "        let crate_types = match toml.crate_types() {\n            Some(kinds) => kinds.iter().map(|s| s.into()).collect(),\n            None => Vec::new(),\n        };\n",
+        "new": "        let crate_types = match toml.crate_types() {\n            Some(kinds) => kinds.iter().map(|s| s.into()).collect(),\n            None if toml.proc_macro() == Some(true) => vec![CrateType::ProcMacro],\n            None => Vec::new(),\n        };\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/resolve.rs",
+    "sha256": "3302af07266100866626c029c3db04c9a99cb6ff708a64e7aa6a590344066ee8",
+    "edits": [
+      {
+        "old": ") -> CargoResult<WorkspaceResolve<'gctx>> {\n",
+        "new": ") -> crate::util::CargoResult<WorkspaceResolve<'gctx>> {\n    resolve_ws_for_targets(\n        ws, target_data, requested_targets, None, cli_features, specs,\n        has_dev_units, force_all_targets, dry_run,\n    )\n}\n\n/// The compiler supplies its synthetic host target. Other callers (in\n/// particular metadata filters) must retain their explicit selection.\npub(super) fn resolve_ws_for_targets<'gctx>(\n    ws: &Workspace<'gctx>,\n    target_data: &mut RustcTargetData<'gctx>,\n    requested_targets: &[CompileKind],\n    explicit_host: Option<CompileKind>,\n    cli_features: &CliFeatures,\n    specs: &[PackageIdSpec],\n    has_dev_units: HasDevUnits,\n    force_all_targets: ForceAllTargets,\n    dry_run: bool,\n) -> CargoResult<WorkspaceResolve<'gctx>> {\n"
+      },
+      {
+        "old": "                narrowed_features.features = Rc::new(enabled_features);\n",
+        "new": "                narrowed_features.features = Rc::new(enabled_features);\n\n                // The download pass needs the union of platforms. Independent\n                // feature graphs must not enable another member's cfg edges.\n                let package_targets = explicit_host.filter(|_| requested_targets.len() > 1).and_then(|host| {\n                    members_with_features.iter().find_map(|(member, _)| {\n                        package.matches(member.package_id()).then(|| {\n                            ops::cargo_compile::unit_generator::effective_kinds(\n                                member, target_data.requested_kinds(), host,\n                            )\n                        })\n                    })\n                });\n"
+      },
+      {
+        "old": "                        std::slice::from_ref(package),\n                        requested_targets,\n",
+        "new": "                        std::slice::from_ref(package),\n                        package_targets.as_deref().unwrap_or(requested_targets),\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/profiles.rs",
+    "sha256": "19736414938161add80130206d7e3f6c8c785d3297e37ce0729417d3f837d078",
+    "edits": [
+      {
+        "old": "    pub(crate) fn with_artifact_features(mut self, artifact: &Artifact) -> UnitFor {\n        self.artifact_target_for_features = artifact.target().and_then(|t| t.to_compile_target());\n        self\n",
+        "new": "    pub(crate) fn with_artifact_features(mut self, artifact: &Artifact) -> UnitFor {\n        self.artifact_target_for_features = artifact\n            .target()\n            .and_then(|t| t.to_compile_target())\n            .or(self.artifact_target_for_features);\n        self\n"
+      },
+      {
+        "old": "                Some(artifact) => artifact\n                    .target()\n                    .and_then(|t| t.to_resolved_compile_target(self.root_compile_kind)),\n                None => self.artifact_target_for_features,\n",
+        "new": "                Some(artifact) => artifact\n                    .target()\n                    .and_then(|t| t.to_resolved_compile_target(self.root_compile_kind))\n                    .or(self.artifact_target_for_features),\n                None => self.artifact_target_for_features,\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "edits": [
+      {
+        "old": "            build_runner\n                .bcx\n                .scrape_units\n                .iter()\n                .map(|unit| {\n",
+        "new": "            build_runner\n                .unit_deps(unit)\n                .iter()\n                .map(|dep| &dep.unit)\n                .filter(|unit| unit.mode.is_doc_scrape())\n                .map(|unit| {\n"
+      },
+      {
+        "old": "    unit.mode.is_doc() && bcx.scrape_units.len() > 0 && bcx.ws.unit_needs_doc_scrape(unit)\n",
+        "new": "    unit.mode.is_doc() && !bcx.scrape_units.is_empty()\n        && bcx.unit_graph[unit].iter().any(|dep| dep.unit.mode.is_doc_scrape())\n"
+      },
+      {
+        "old": "    if unit.target.proc_macro() {\n        // Automatically import `proc_macro`.\n",
+        "new": "    // cargo rustc --crate-type can request a proc macro without a\n    // manifest flag. Include the same implicit extern as a declared macro.\n    if unit.target.proc_macro()\n        || matches!(\n            unit.target.kind(),\n            TargetKind::Lib(kinds) | TargetKind::ExampleLib(kinds)\n                if kinds.contains(&CrateType::ProcMacro)\n        )\n    {\n        // Automatically import `proc_macro`.\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/compilation.rs",
+    "sha256": "440d5b70fc66ada51646158c32248a1c377884aee88c8ac82823baad54516541",
+    "edits": [
+      {
+        "old": "    pub root_crate_names: Vec<String>,\n",
+        "new": "    pub root_crate_names: Vec<String>,\n    /// Actual output kind for each root, including proc macros and\n    /// packages with a forced or default target.\n    pub(crate) root_crate_kinds: Vec<CompileKind>,\n"
+      },
+      {
+        "old": "            root_crate_names: Vec::new(),\n",
+        "new": "            root_crate_names: Vec::new(),\n            root_crate_kinds: Vec::new(),\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "edits": [
+      {
+        "old": "            .extend(self.bcx.roots.iter().map(|u| u.target.crate_name()));\n",
+        "new": "            .extend(self.bcx.roots.iter().map(|u| u.target.crate_name()));\n        self.compilation\n            .root_crate_kinds\n            .extend(self.bcx.roots.iter().map(|u| u.kind));\n"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_doc.rs",
+    "sha256": "1247686ceb30e580434b746ded17a111fe7f025e66daeeece7f81e588e93987e",
+    "edits": [
+      {
+        "old": "    if let Some(kind) = open_kind {\n        let name = &compilation.root_crate_names.get(0).ok_or_else(|| {\n",
+        "new": "    let mut roots = compilation.root_crate_names.iter().zip(&compilation.root_crate_kinds);\n    if open_kind.is_some() {\n        let (name, kind) = roots.next().ok_or_else(|| {\n"
+      },
+      {
+        "old": "        let path = path_by_output_format(&compilation, &kind, &name, &options.output_format);\n",
+        "new": "        let path = path_by_output_format(&compilation, kind, name, &options.output_format);\n"
+      },
+      {
+        "old": "        for name in &compilation.root_crate_names {\n            for kind in &options.compile_opts.build_config.requested_kinds {\n                let path =\n                    path_by_output_format(&compilation, &kind, &name, &options.output_format);\n                if path.exists() {\n                    let mut shell = ws.gctx().shell();\n                    let link = shell.err_file_hyperlink(&path);\n                    shell.status(\"Generated\", format!(\"{link}{}{link:#}\", path.display()))?;\n                }\n            }\n        }\n    } else {\n        let mut output = compilation.root_crate_names.iter().flat_map(|name| {\n            options\n                .compile_opts\n                .build_config\n                .requested_kinds\n                .iter()\n                .map(|kind| path_by_output_format(&compilation, kind, name, &options.output_format))\n                .filter(|path| path.exists())\n        });\n",
+        "new": "        for (name, kind) in roots {\n            let path = path_by_output_format(&compilation, kind, name, &options.output_format);\n            if path.exists() {\n                let mut shell = ws.gctx().shell();\n                let link = shell.err_file_hyperlink(&path);\n                shell.status(\"Generated\", format!(\"{link}{}{link:#}\", path.display()))?;\n            }\n        }\n    } else {\n        let mut output = roots\n            .map(|(name, kind)| path_by_output_format(&compilation, kind, name, &options.output_format))\n            .filter(|path| path.exists());\n"
+      }
+    ]
+  }
+]

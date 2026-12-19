@@ -40,15 +40,22 @@
       ]
     },
     "path": {
-      "anyOf": [
+      "allOf": [
         {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Path-based selector. Omit or set to null when selecting by name."
         },
         {
-          "type": "null"
+          "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
         }
-      ],
-      "description": "Path-based selector. Omit or set to null when selecting by name."
+      ]
     }
   },
   "required": [

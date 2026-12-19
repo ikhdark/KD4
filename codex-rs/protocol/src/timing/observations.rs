@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 mod async_lanes;
+pub mod structural;
 
 pub use async_lanes::{
     AgentJoinObservation, AgentJoinState, ClientRenderReceipt, CoreTerminalOutcome,
@@ -131,6 +132,7 @@ pub fn journal_directory() -> Option<&'static Path> {
 pub struct JournalIdentity {
     pub pid: u32,
     pub clock_id: &'static str,
+    pub home_relative: bool,
 }
 
 /// A path-free locator for the selected journal family. Appending this
@@ -140,6 +142,7 @@ pub fn journal_identity() -> Option<JournalIdentity> {
     Some(JournalIdentity {
         pid: std::process::id(),
         clock_id: super::process_clock_domain_id(),
+        home_relative: selection().create_at_home,
     })
 }
 

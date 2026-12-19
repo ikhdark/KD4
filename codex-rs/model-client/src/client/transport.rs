@@ -294,7 +294,8 @@ impl ModelClientSession {
             include_attestation,
             responses_metadata,
             auth_context,
-            routing_hint,
+            mut routing_hint,
+            steer_request,
             transport_session_id,
             preconnect,
             progress_deadline,
@@ -315,17 +316,35 @@ impl ModelClientSession {
                 Some("rotation_age"),
             Some(conn) => conn.closure_reason(),
         };
+        // Consume on selection, including reuse of an adopted transport. A
+        // failed dial or later retry must not inherit the retired route.
+        let redial = self.steer_redial.take().filter(|dial| Instant::now() < dial.expires);
 
         if let Some(reason) = replacement {
             let age = socket.connected_at.map(|at| at.elapsed());
             self.invalidate_incremental_history_for_transport("websocket reconnect");
             self.websocket_session.preconnected_timing = None;
             // The first dial after a steer is the one the user is waiting on.
-            let connect_budget = self
-                .steer_redial
-                .take()
-                .filter(|(expires, _)| Instant::now() < *expires)
-                .map(|(_, budget)| budget);
+            let connect_budget = redial.as_ref().map(|dial| dial.budget);
+            // A reused socket can have a different handshake tier from the
+            // current response. Preserve that route across steering just as
+            // ordinary socket reuse would, without changing response billing
+            // preferences or sending an abandoned previous_response_id.
+            if let Some(route) = redial.and_then(|dial| dial.route)
+                && let Some((model, request)) = steer_request
+                && setup_fingerprint == Some(route.setup)
+                && route.session_id == transport_session_id
+                && route.model == request.model
+                && request.service_tier.as_ref() == Some(&route.request_tier)
+                && request.prompt_cache_key.as_ref() == Some(&route.cache_key)
+                && let Some(current) = routing_hint.as_ref()
+                && routing_hint_model(current) == routing_hint_model(&route.hint)
+                && let Ok(prior) = route.hint.to_str()
+                && let Some((_, tier)) = prior.split_once(";tier=")
+                && model.accepts_configured_service_tier(tier)
+            {
+                routing_hint = Some(route.hint);
+            }
             let dial_started = Instant::now();
             let connect = self.client.connect_websocket(
                 session_telemetry,

@@ -1,0 +1,334 @@
+[
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "edits": [
+      {
+        "old": "            let layout = files.layout(kind);\n            if let Some(artifact_dir) = layout.artifact_dir() {",
+        "new": "            let layout = files.layout(kind);\n            self.compilation.script_roots.insert(kind, layout.build_dir().build().to_owned());\n            if let Some(artifact_dir) = layout.artifact_dir() {"
+      },
+      {
+        "old": "                    if kind != unit.kind {\n                        continue;\n                    }\n                    let dep_dir = self.files().deps_dir(unit);",
+        "new": "                    // For script executions this is OUT_DIR. Only the dirty\n                    // worker can recreate a lost generation after invalidation.\n                    if kind != unit.kind\n                        || (unit.mode.is_run_custom_build()\n                            && !unit.pkg.manifest().links().is_some_and(|name| {\n                                unit.links_overrides.contains_key(name)\n                            }))\n                    {\n                        continue;\n                    }\n                    let dep_dir = self.files().deps_dir(unit);"
+      },
+      {
+        "old": "        for fingerprint in self.fingerprints.values() {\n            fingerprint.clear_memoized();\n        }",
+        "new": "        for fingerprint in self.fingerprints.values() {\n            fingerprint.clear_memoized();\n        }\n        // Fingerprinting is done. The fresh jobs now own their validated snapshots.\n        for deps in self.build_explicit_deps.values_mut() {\n            deps.previous_output = None;\n        }"
+      },
+      {
+        "old": "            for dep in &self.bcx.unit_graph[unit] {\n                if dep.unit.mode.is_run_custom_build() {",
+        "new": "            let mut first_script = true;\n            for dep in &self.bcx.unit_graph[unit] {\n                if dep.unit.mode.is_run_custom_build() {\n                    let first = std::mem::take(&mut first_script);"
+      },
+      {
+        "old": "                            vec![(\"OUT_DIR\".to_string(), out_dir.display().to_string())]",
+        "new": "                            // Match the compiler's OUT_DIR selection for run and rustdoc.\n                            let mut vars = Vec::new();\n                            if first {\n                                vars.push((\"OUT_DIR\".to_string(), out_dir.display().to_string()));\n                            }\n                            if unit.pkg.manifest().unstable_features()\n                                .require(crate::workspace::Feature::multiple_build_scripts()).is_ok()\n                            {\n                                vars.push((compiler::script_out_dir_var(&dep.unit), out_dir.display().to_string()));\n                            }\n                            vars"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/compilation.rs",
+    "sha256": "440d5b70fc66ada51646158c32248a1c377884aee88c8ac82823baad54516541",
+    "edits": [
+      {
+        "old": "    pub root_output: HashMap<CompileKind, PathBuf>,",
+        "new": "    pub root_output: HashMap<CompileKind, PathBuf>,\n\n    /// Profile-specific directories containing generated native libraries.\n    pub(super) script_roots: HashMap<CompileKind, PathBuf>,"
+      },
+      {
+        "old": "            root_output: HashMap::default(),",
+        "new": "            root_output: HashMap::default(),\n            script_roots: HashMap::default(),"
+      },
+      {
+        "old": "        let builder = if !self.gctx.target_applies_to_host()?\n            && let Some((runner, args)) = self\n                .runners\n                .get(&CompileKind::Host)\n                .and_then(|x| x.as_ref())\n        {",
+        "new": "        let builder = if let Some((runner, args)) = self.host_runner()? {"
+      },
+      {
+        "old": "    pub fn target_runner(&self, kind: CompileKind) -> Option<&(PathBuf, Vec<String>)> {",
+        "new": "    pub(super) fn host_runner(&self) -> CargoResult<Option<&(PathBuf, Vec<String>)>> {\n        if self.gctx.target_applies_to_host()? {\n            return Ok(None);\n        }\n        Ok(self.runners.get(&CompileKind::Host).and_then(Option::as_ref))\n    }\n\n    pub fn target_runner(&self, kind: CompileKind) -> Option<&(PathBuf, Vec<String>)> {"
+      },
+      {
+        "old": "                    &self.root_output[&CompileKind::Host],",
+        "new": "                    self.root_output.get(&CompileKind::Host).map(PathBuf::as_path),\n                    self.script_roots.get(&CompileKind::Host).map(PathBuf::as_path),"
+      },
+      {
+        "old": "            if let Some(path) = self.root_output.get(&kind) {\n                search_path.extend(super::filter_dynamic_search_path(\n                    self.native_dirs.iter(),\n                    path,\n                ));",
+        "new": "            search_path.extend(super::filter_dynamic_search_path(\n                self.native_dirs.iter(),\n                self.root_output.get(&kind).map(PathBuf::as_path),\n                self.script_roots.get(&kind).map(PathBuf::as_path),\n            ));\n            if let Some(path) = self.root_output.get(&kind) {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/custom_build.rs",
+    "sha256": "559c1a20e9ee0d1b17d72b4e99febe47a70e254b1c509925d79a276cf57a5bba",
+    "edits": [
+      {
+        "old": "    pub build_script_output: PathBuf,",
+        "new": "    pub build_script_output: PathBuf,\n    /// Missing or unusable previous output, including the generated directory.\n    pub invalid_output: Option<PathBuf>,\n    /// Reuse exactly the parsed snapshot checked under the build locks.\n    pub previous_output: Option<Arc<BuildOutput>>,\n    previous_root: PathBuf,\n    pub previous_generation: Option<u64>,\n    /// Filled by the successful dirty worker before the fingerprint commit.\n    pub generation: Arc<std::sync::OnceLock<u64>>,"
+      },
+      {
+        "old": "    let host_target_root = build_runner.files().host_dest().map(|v| v.to_path_buf());",
+        "new": "    let host_target_root = build_runner.files().host_dest().map(|v| v.to_path_buf());\n    let host_script_root = build_runner.files().layout(super::CompileKind::Host).build_dir().build().to_owned();"
+      },
+      {
+        "old": "    let (prev_output, prev_script_out_dir) = prev_build_output(build_runner, unit);",
+        "new": "    let previous = &build_runner.build_explicit_deps[unit];\n    let prev_output = previous.previous_output.clone();\n    let prev_script_out_dir = previous.previous_root.clone();\n    let generation = Arc::clone(&previous.generation);"
+      },
+      {
+        "old": "    paths::create_dir_all(&script_dir)?;\n    paths::create_dir_all(&script_out_dir)?;\n    paths::create_dir_all(&run_files.root)?;",
+        "new": "    paths::create_dir_all(&script_dir)?;\n    paths::create_dir_all(&run_files.root)?;"
+      },
+      {
+        "old": "            if let Some(build_scripts) = build_scripts\n                && let Some(ref host_target_root) = host_target_root\n            {\n                super::add_plugin_deps(\n                    &mut cmd,\n                    &build_script_outputs,\n                    &build_scripts,\n                    host_target_root,\n                )?;",
+        "new": "            if let Some(build_scripts) = build_scripts {\n                super::add_plugin_deps(\n                    &mut cmd,\n                    &build_script_outputs,\n                    &build_scripts,\n                    host_target_root.as_deref(),\n                    &host_script_root,\n                )?;"
+      },
+      {
+        "old": "                    if let Some(error) = stdout.strip_prefix(CARGO_ERROR_SYNTAX) {\n                        log_messages_in_case_of_panic.push((Severity::Error, error.to_owned()));\n                    }\n                    if let Some(warning) = stdout\n                        .strip_prefix(OLD_CARGO_WARNING_SYNTAX)\n                        .or(stdout.strip_prefix(NEW_CARGO_WARNING_SYNTAX))",
+        "new": "                    // Keep the diagnostic scan in sync with BuildOutput::parse.\n                    let instruction = stdout.trim_start();\n                    if let Some(error) = instruction.strip_prefix(CARGO_ERROR_SYNTAX) {\n                        log_messages_in_case_of_panic.push((Severity::Error, error.to_owned()));\n                    }\n                    if let Some(warning) = instruction\n                        .strip_prefix(OLD_CARGO_WARNING_SYNTAX)\n                        .or(instruction.strip_prefix(NEW_CARGO_WARNING_SYNTAX))"
+      },
+      {
+        "old": "                .find(|d| d.unit.pkg.name().as_str() == name.as_str())\n                .map(|d| d.unit.target.crate_name())",
+        "new": "                .find(|d| {\n                    d.unit.target.is_linkable()\n                        && d.dep_name.unwrap_or(d.unit.pkg.name()).as_str() == name.as_str()\n                })\n                .map(|d| d.extern_crate_name)"
+      },
+      {
+        "old": "        BuildDeps {\n            build_script_output: output_file.to_path_buf(),",
+        "new": "        BuildDeps {\n            build_script_output: output_file.to_path_buf(),\n            invalid_output: None,\n            previous_output: None,\n            previous_root: PathBuf::new(),\n            previous_generation: None,\n            generation: Arc::default(),"
+      },
+      {
+        "old": "                    let metadata = build_runner.get_run_build_script_metadata(unit);\n                    build_runner.build_script_outputs.lock().unwrap().insert(\n                        unit.pkg.package_id(),\n                        metadata,\n                        output.clone(),",
+        "new": "                    let metadata = build_runner.get_run_build_script_metadata(unit);\n                    // A links override replaces the entire package's output,\n                    // not one copy of its linker arguments per script.\n                    let first = unit.pkg.targets().iter().find(|t| t.is_custom_build());\n                    let output = if first == Some(&unit.target) {\n                        output.clone()\n                    } else {\n                        BuildOutput::default()\n                    };\n                    build_runner.build_script_outputs.lock().unwrap().insert(\n                        unit.pkg.package_id(),\n                        metadata,\n                        output,"
+      },
+      {
+        "old": "            } else if dep_unit.target.is_linkable() {\n                for &(pkg, metadata) in dep_scripts.to_link.iter() {",
+        "new": "            } else if dep_unit.target.is_linkable() {\n                // A library may re-export a proc macro to its consumers.\n                ret.plugins.extend(dep_scripts.plugins.iter().cloned());\n                for &(pkg, metadata) in dep_scripts.to_link.iter() {"
+      },
+      {
+        "old": "        let (prev_output, _) = prev_build_output(build_runner, unit);\n        let deps = BuildDeps::new(&run_files.stdout, prev_output.as_ref());",
+        "new": "        let (prev_output, root, invalid_output, signature) = prev_build_output(build_runner, unit);\n        let mut deps = BuildDeps::new(&run_files.stdout, prev_output.as_ref());\n        deps.previous_output = prev_output.map(Arc::new);\n        deps.previous_root = root;\n        deps.invalid_output = invalid_output;\n        deps.previous_generation = signature;"
+      },
+      {
+        "old": "/// Also returns the directory containing the output, typically used later in\n/// processing.\nfn prev_build_output(\n    build_runner: &mut BuildRunner<'_, '_>,\n    unit: &Unit,\n) -> (Option<BuildOutput>, PathBuf) {",
+        "new": "/// Also returns the directory containing the output, typically used later in\n/// processing, the first unusable cache path and the prior generation signature.\nfn prev_build_output(\n    build_runner: &mut BuildRunner<'_, '_>,\n    unit: &Unit,\n) -> (Option<BuildOutput>, PathBuf, Option<PathBuf>, Option<u64>) {"
+      },
+      {
+        "old": "    let prev_script_out_dir = paths::read_bytes(&run_files.root_output)\n        .and_then(|bytes| paths::bytes2path(&bytes))\n        .unwrap_or_else(|_| script_out_dir.clone());\n\n    (\n        BuildOutput::parse_file(\n            &run_files.stdout,\n            unit.pkg.library().map(|t| t.crate_name()),\n            &unit.pkg.to_string(),\n            &prev_script_out_dir,\n            &script_out_dir,\n            build_runner.bcx.gctx.nightly_features_allowed,\n            unit.pkg.targets(),\n            &unit.pkg.rust_version().cloned(),\n        )\n        .ok(),\n        prev_script_out_dir,\n    )",
+        "new": "    let prev_script_out_dir = paths::read_bytes(&run_files.root_output)\n        .and_then(|bytes| paths::bytes2path(&bytes))\n        .ok()\n        .filter(|dir| dir.is_absolute());\n    let mut invalid_output = if !script_out_dir.is_dir() {\n        Some(script_out_dir.clone())\n    } else if prev_script_out_dir.is_none() {\n        Some(run_files.root_output)\n    } else {\n        None\n    };\n    let prev_script_out_dir = prev_script_out_dir.unwrap_or_else(|| script_out_dir.clone());\n\n    let bytes = paths::read_bytes(&run_files.stdout).ok();\n    let output = bytes.as_deref().and_then(|bytes| BuildOutput::parse(\n        bytes,\n        unit.pkg.library().map(|t| t.crate_name()),\n        &unit.pkg.to_string(),\n        &prev_script_out_dir,\n        &script_out_dir,\n        build_runner.bcx.gctx.nightly_features_allowed,\n        unit.pkg.targets(),\n        &unit.pkg.rust_version().cloned(),\n    )\n    .ok());\n    if output.as_ref().is_none_or(|out| {\n        out.log_messages.iter().any(|(level, _)| *level == Severity::Error)\n    }) {\n        invalid_output = Some(run_files.stdout);\n    }\n    let signature = bytes.as_deref().and_then(|bytes| {\n        if invalid_output.is_some() {\n            return None;\n        }\n        generation::signature(bytes, &prev_script_out_dir, &script_out_dir)\n    });\n    if signature.is_none() && invalid_output.is_none() {\n        invalid_output = Some(script_out_dir);\n    }\n    (output, prev_script_out_dir, invalid_output, signature)"
+      },
+      {
+        "old": "        paths::set_file_time_no_err(run_files.stdout, timestamp);",
+        "new": "        paths::set_file_time_no_err(&run_files.stdout, timestamp);"
+      },
+      {
+        "old": "        build_script_outputs\n            .lock()\n            .unwrap()\n            .insert(id, metadata_hash, parsed_output);",
+        "new": "        // A failed rewind must not bless an input edited during execution.\n        // Unsupported filesystems can still build, but cannot reuse this result.\n        if (parsed_output.rerun_if_changed.is_empty()\n            || paths::mtime(&run_files.stdout).ok() == Some(timestamp))\n            && let Some(signature) = generation::signature(&output.stdout, &script_out_dir, &script_out_dir)\n        {\n            let _ = generation.set(signature);\n        }\n        build_script_outputs\n            .lock()\n            .unwrap()\n            .insert(id, metadata_hash, parsed_output);"
+      },
+      {
+        "old": "            Some(output) => output,\n            None => BuildOutput::parse_file(",
+        "new": "            Some(output) => Arc::unwrap_or_clone(output),\n            None => BuildOutput::parse_file("
+      },
+      {
+        "old": "                    if key == \"RUSTC_BOOTSTRAP\" {",
+        "new": "                    if cargo_util::ProcessBuilder::env_key_eq(&key, \"RUSTC_BOOTSTRAP\") {"
+      },
+      {
+        "old": "/// Files with information about a running build script.",
+        "new": "/// Bind persisted instructions and generated artifacts to the script fingerprint.\n/// Do not follow links, read arbitrary generated file contents or clear OUT_DIR.\nmod generation {\n    use std::hash::{Hash, Hasher};\n    use std::path::Path;\n\n    pub(super) fn signature(stdout: &[u8], original: &Path, current: &Path) -> Option<u64> {\n        let mut hash = crate::util::StableHasher::new();\n        // Hash before path rewriting, so moving an intact build tree still works.\n        stdout.hash(&mut hash);\n        original.as_os_str().hash(&mut hash);\n        for entry in walkdir::WalkDir::new(current).follow_root_links(false).sort_by_file_name() {\n            let entry = entry.ok()?;\n            let path = entry.path();\n            path.strip_prefix(current).ok()?.hash(&mut hash);\n            let kind = entry.file_type();\n            (kind.is_dir(), kind.is_file(), kind.is_symlink()).hash(&mut hash);\n            if !kind.is_dir() {\n                let metadata = entry.metadata().ok()?;\n                metadata.len().hash(&mut hash);\n                filetime::FileTime::from_last_modification_time(&metadata).hash(&mut hash);\n            }\n        }\n        Some(Hasher::finish(&hash))\n    }\n}\n\n/// Files with information about a running build script."
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "        let output_path = build_runner.build_explicit_deps[unit]\n            .build_script_output\n            .clone();\n        Work::new(move |_| {\n            let outputs = build_script_outputs.lock().unwrap();\n            let output = outputs\n                .get(metadata)\n                .expect(\"output must exist after running\");\n            let deps = BuildDeps::new(&output_path, Some(output));\n\n            // FIXME: it's basically buggy that we pass `None` to `call_box`\n            // here. See documentation on `build_script_local_fingerprints`\n            // below for more information. Despite this just try to proceed and\n            // hobble along if it happens to return `Some`.\n            if let Some(new_local) = (gen_local)(&deps, None)? {\n                *fingerprint.local.lock().unwrap() = new_local;\n            }",
+        "new": "        let previous = &build_runner.build_explicit_deps[unit];\n        let was_explicit = !previous.rerun_if_changed.is_empty()\n            || !previous.rerun_if_env_changed.is_empty();\n        let output_path = previous.build_script_output.clone();\n        let generation = Arc::clone(&previous.generation);\n        Work::new(move |state| {\n            let outputs = build_script_outputs.lock().unwrap();\n            let output = outputs\n                .get(metadata)\n                .expect(\"output must exist after running\");\n            let deps = BuildDeps::new(&output_path, Some(output));\n            // The coordinator also needs this map while draining other jobs.\n            drop(outputs);\n\n            if let Some(new_local) = (gen_local)(&deps, None)? {\n                *fingerprint.local.lock().unwrap() = new_local;\n            } else if was_explicit {\n                // Only the explicit -> implicit transition lacks a pre-run\n                // package fingerprint. Never overwrite an existing snapshot.\n                let Some(value) = state.script_fingerprint()? else {\n                    // A mid-build edit may have affected the result. Leave\n                    // the short fingerprint invalid for the next invocation.\n                    return Ok(());\n                };\n                *fingerprint.local.lock().unwrap() = vec![LocalFingerprint::Precalculated(value)];\n            } else {\n                // Still implicit: retain the pre-run package snapshot alone.\n                fingerprint.local.lock().unwrap().truncate(1);\n            }\n            if !overridden {\n                let Some(signature) = generation.get() else {\n                    // Keep the short hash invalid if a generation could not be verified.\n                    return Ok(());\n                };\n                fingerprint.local.lock().unwrap().push(LocalFingerprint::Precalculated(\n                    format!(\"script generation: {signature}\"),\n                ));\n            }"
+      },
+      {
+        "old": "    let fingerprint = Arc::new(fingerprint);",
+        "new": "    // Propagate a lost generation or interrupted run to consumers. In\n    // particular, an empty short fingerprint can coexist with intact\n    // stdout and partially regenerated files.\n    if unit.mode.is_run_custom_build() && !fingerprint.outputs.is_empty()\n        && fingerprint.fs_status.up_to_date()\n    {\n        let invalid = if let Some(path) = &build_runner.build_explicit_deps[unit].invalid_output {\n            Some(StaleItem::UnableToReadFile { path: path.clone() })\n        } else {\n            let path = build_runner.files().fingerprint_file_path(unit, \"\");\n            let old_size = (size_of::<u64>() * 2) as u64; // util::to_hex\n            match fs::metadata(&path) {\n                Ok(meta) if !meta.is_file() => Some(StaleItem::UnableToReadFile { path }),\n                Ok(meta) if meta.len() != old_size => Some(StaleItem::FileSizeChanged {\n                    path,\n                    old_size,\n                    new_size: meta.len(),\n                }),\n                Ok(_) => None,\n                Err(_) => Some(StaleItem::FailedToReadMetadata { path }),\n            }\n        };\n        if let Some(item) = invalid {\n            fingerprint.fs_status = FsStatus::StaleItem(item);\n        }\n    }\n\n    let fingerprint = Arc::new(fingerprint);"
+      },
+      {
+        "old": "    let mut config = StableHasher::new();",
+        "new": "    let mut config = StableHasher::new();\n    if unit.target.is_custom_build()\n        && let Some(deps) = unit.pkg.manifest().metabuild()\n    {\n        // Generated source is prepared after initial freshness computation.\n        deps.hash(&mut config);\n    }"
+      },
+      {
+        "old": "    let rustflags = unit.rustflags.to_vec();\n\n    Ok(Fingerprint {",
+        "new": "    let rustflags = unit.rustflags.to_vec();\n    // These variables and settings are supplied by Cargo, not by the\n    // environment observed by rerun-if-env-changed. Keep in sync with\n    // Compilation::host_process and custom_build::build_work.\n    let mut config = StableHasher::new();\n    if !overridden {\n        let bcx = build_runner.bcx;\n        for pair in unit.pkg.manifest().metadata().env_vars() {\n            pair.hash(&mut config);\n        }\n        unit.pkg.manifest().links().hash(&mut config);\n        (unit.profile.root == crate::workspace::profiles::ProfileRoot::Release).hash(&mut config);\n        bcx.target_data.cfg(unit.kind).hash(&mut config);\n        bcx.target_data.short_name(&unit.kind).hash(&mut config);\n        bcx.gctx.cargo_exe()?.hash(&mut config);\n        bcx.rustc().path.hash(&mut config);\n        bcx.rustc().wrapper.hash(&mut config);\n        bcx.rustc().compiler_identity.hash(&mut config);\n        bcx.rustc().unstable_env.hash(&mut config);\n        if bcx.ws.is_member(&unit.pkg) {\n            bcx.rustc().workspace_wrapper.hash(&mut config);\n            bcx.rustc().workspace_wrapper_identity.hash(&mut config);\n        }\n        RustdocFingerprint::tool_identity(build_runner).hash(&mut config);\n        if !unit.profile.trim_paths.is_none() {\n            super::trim_paths::trim_paths_remap(build_runner, unit).hash(&mut config);\n        }\n        build_runner.compilation.host_runner()?.hash(&mut config);\n        build_runner.compilation.target_linker(unit.kind).hash(&mut config);\n        for dep in build_runner.unit_deps(unit) {\n            if dep.unit.artifact.is_true() {\n                dep.dep_name.unwrap_or(dep.unit.pkg.name()).hash(&mut config);\n            }\n            if dep.unit.mode.is_run_custom_build() {\n                dep.unit.pkg.manifest().links().hash(&mut config);\n                if bcx.gctx.cli_unstable().any_build_script_metadata {\n                    dep.dep_name.unwrap_or(dep.unit.pkg.name()).hash(&mut config);\n                }\n            }\n        }\n    }\n\n    Ok(Fingerprint {"
+      },
+      {
+        "old": "        // Most of the other info is blank here as we don't really include it\n        // in the execution of the build script, but... this may be a latent\n        // bug in Cargo.\n        ..Fingerprint::new()",
+        "new": "        config: if overridden { 0 } else { Hasher::finish(&config) },\n        ..Fingerprint::new()"
+      },
+      {
+        "old": "/// The second argument is the weirdest, it's *optionally* a closure to\n/// call [`pkg_fingerprint`]. The `pkg_fingerprint` requires access to\n/// \"source map\" located in `Context`. That's very non-`'static` and\n/// non-`Send`, so it can't be used on other threads, such as when we invoke\n/// this after a build script has finished. The `Option` allows us to for sure\n/// calculate it on the main thread at the beginning, and then swallow the bug\n/// for now where a worker thread after a build script has finished doesn't\n/// have access. Ideally there would be no second argument or it would be more\n/// \"first class\" and not an `Option` but something that can be sent between\n/// threads. In any case, it's a bug for now.\n///\n/// This isn't the greatest of interfaces, and if there's suggestions to\n/// improve please do so!\n///\n/// FIXME(#6779) - see all the words above",
+        "new": "/// Only the coordinator can access the package source map. Before a run\n/// it supplies the second argument to fingerprint an implicit dependency\n/// set. After a run the worker passes None, keeping the pre-run package\n/// snapshot unless the last explicit directive disappeared. In that case\n/// it requests a guarded snapshot from the coordinator."
+      },
+      {
+        "old": "    // whether it prints `rerun-if-*`. If it *doesn't* print this it's where the\n    // magical second argument comes into play, which fingerprints a whole\n    // package. Remember that the fact that this is an `Option` is a bug, but a\n    // longstanding bug, in Cargo. Recent refactorings just made it painfully\n    // obvious.",
+        "new": "    // whether it prints `rerun-if-*`. Without those directives, only\n    // the coordinator can fingerprint the whole package."
+      },
+      {
+        "old": "/// Calculates the fingerprint of a unit thats contains no dep-info files.",
+        "new": "/// On-demand fallback when a successful script stops emitting rerun\n/// directives. Only called on the coordinator, before the worker commits.\npub(super) fn transition_fingerprint(\n    build_runner: &BuildRunner<'_, '_>,\n    unit: &Unit,\n) -> CargoResult<Option<String>> {\n    let snapshot = pkg_fingerprint(build_runner.bcx, &unit.pkg)\n        .with_context(|| format!(\"failed to fingerprint {} after running build script\", unit.pkg))?;\n    if unit.pkg.package_id().source_id().is_path() {\n        // A post-run snapshot must not hide edits made during execution.\n        // Check directory times as well, so removals and renames count.\n        // Both PathSource walks exclude the root Cargo target directory.\n        let run = build_runner.files().build_script_run_dir(unit);\n        let started = paths::mtime(&run.join(\"invoked.timestamp\"))?;\n        let entries = walkdir::WalkDir::new(unit.pkg.root())\n            .into_iter()\n            .filter_entry(|entry| {\n                entry.depth() != 1\n                    || !entry.file_type().is_dir()\n                    || (entry.file_name() != \"target\"\n                        && (entry.file_name() != \".git\" || !unit.pkg.manifest().include().is_empty()))\n            });\n        for entry in entries {\n            let Ok(entry) = entry else { return Ok(None) };\n            if entry.path_is_symlink()\n                || !paths::mtime(entry.path()).is_ok_and(|time| time < started)\n            {\n                return Ok(None);\n            }\n        }\n    }\n    Ok(Some(snapshot))\n}\n\n/// Calculates the fingerprint of a unit thats contains no dep-info files."
+      },
+      {
+        "old": "        let (gen_local, _overridden) = build_script_local_fingerprints(build_runner, unit)?;",
+        "new": "        let (gen_local, overridden) = build_script_local_fingerprints(build_runner, unit)?;"
+      },
+      {
+        "old": "    let local = (gen_local)(",
+        "new": "    let mut local = (gen_local)("
+      },
+      {
+        "old": "    let output = deps.build_script_output.clone();",
+        "new": "    if !overridden && let Some(signature) = deps.previous_generation {\n        local.push(LocalFingerprint::Precalculated(format!(\"script generation: {signature}\")));\n    }\n    let output = deps.build_script_output.clone();"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/job_queue/job_state.rs",
+    "sha256": "20b5f2751ae8e3cc79368261f4c1244947835ed512b0e29729c942153b148f64",
+    "edits": [
+      {
+        "old": "    /// Manages locks for build units when fine grain locking is enabled.\n    lock_manager: Arc<LockManager>,",
+        "new": "    /// Manages locks for build units when fine grain locking is enabled.\n    lock_manager: Arc<LockManager>,\n    coordinator: std::sync::Weak<()>,"
+      },
+      {
+        "old": "        lock_manager: Arc<LockManager>,\n        warning_handling: WarningHandling,",
+        "new": "        lock_manager: Arc<LockManager>,\n        warning_handling: WarningHandling,\n        coordinator: std::sync::Weak<()>,"
+      },
+      {
+        "old": "            lock_manager,\n            warning_handling,",
+        "new": "            lock_manager,\n            warning_handling,\n            coordinator,"
+      },
+      {
+        "old": "    pub fn running(&self, cmd: &ProcessBuilder) {",
+        "new": "    /// Dirty workers request a package fingerprint only after the last\n    /// rerun directive disappears. Never wait on a fresh coordinator job.\n    pub fn script_fingerprint(&self) -> CargoResult<Option<String>> {\n        anyhow::ensure!(self.output.is_none(), \"cannot request a fingerprint on the coordinator\");\n        let (reply, receiver) = std::sync::mpsc::channel();\n        self.messages.push(Message::ScriptFingerprint(self.id, reply));\n        loop {\n            match receiver.recv_timeout(std::time::Duration::from_millis(500)) {\n                Ok(result) => return result,\n                Err(std::sync::mpsc::RecvTimeoutError::Timeout)\n                    if self.coordinator.strong_count() != 0 => continue,\n                Err(_) => anyhow::bail!(\"build coordinator stopped during package fingerprinting\"),\n            }\n        }\n    }\n\n    pub fn running(&self, cmd: &ProcessBuilder) {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/job_queue/mod.rs",
+    "sha256": "fe9ec76d64336c6a89fdcb6df95d8e6e2c61528b512d708d5b0201e405c5c3e6",
+    "edits": [
+      {
+        "old": "    messages: Arc<Queue<Message>>,\n    /// Diagnostic deduplication support.",
+        "new": "    messages: Arc<Queue<Message>>,\n    /// The queue itself can outlive the drain loop (workers own Arcs).\n    coordinator: Arc<()>,\n    /// Diagnostic deduplication support."
+      },
+      {
+        "old": "    FixDiagnostic(diagnostic_server::Message),",
+        "new": "    FixDiagnostic(diagnostic_server::Message),\n    ScriptFingerprint(JobId, std::sync::mpsc::Sender<CargoResult<Option<String>>>),"
+      },
+      {
+        "old": "            messages: Arc::new(Queue::new(100)),",
+        "new": "            messages: Arc::new(Queue::new(100)),\n            coordinator: Arc::new(()),"
+      },
+      {
+        "old": "            Message::Run(id, cmd, when) => {",
+        "new": "            Message::ScriptFingerprint(id, reply) => {\n                let result = super::fingerprint::transition_fingerprint(build_runner, &self.active[&id]);\n                // The worker forwards failures through the normal Finish path.\n                let _ = reply.send(result);\n            }\n            Message::Run(id, cmd, when) => {"
+      },
+      {
+        "old": "        let lock_manager = build_runner.lock_manager.clone();",
+        "new": "        let coordinator = Arc::downgrade(&self.coordinator);\n        let lock_manager = build_runner.lock_manager.clone();"
+      },
+      {
+        "old": "                lock_manager,\n                warning_handling,",
+        "new": "                lock_manager,\n                warning_handling,\n                coordinator,"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "edits": [
+      {
+        "old": "    let root_output = build_runner.files().host_dest().map(|v| v.to_path_buf());",
+        "new": "    let root_output = build_runner.files().host_dest().map(|v| v.to_path_buf());\n    let host_script_root = build_runner.files().layout(CompileKind::Host).build_dir().build().to_owned();"
+      },
+      {
+        "old": "            if let Some(ref root_output) = root_output {\n                add_plugin_deps(&mut rustc, &script_outputs, &build_scripts, root_output)?;\n            }",
+        "new": "            add_plugin_deps(\n                &mut rustc,\n                &script_outputs,\n                &build_scripts,\n                root_output.as_deref(),\n                &host_script_root,\n            )?;"
+      },
+      {
+        "old": "    root_output: &Path,\n) -> CargoResult<()> {",
+        "new": "    root_output: Option<&Path>,\n    host_script_root: &Path,\n) -> CargoResult<()> {\n    if build_scripts.plugins.is_empty() {\n        return Ok(());\n    }"
+      },
+      {
+        "old": "        search_path.append(&mut filter_dynamic_search_path(\n            output.library_paths.iter().map(AsRef::as_ref),\n            root_output,\n        ));",
+        "new": "        search_path.append(&mut filter_dynamic_search_path(\n            output.library_paths.iter().map(AsRef::as_ref),\n            root_output,\n            Some(host_script_root),\n        ));"
+      },
+      {
+        "old": "fn filter_dynamic_search_path<'a, I>(paths: I, root_output: &Path) -> Vec<PathBuf>",
+        "new": "fn filter_dynamic_search_path<'a, I>(\n    paths: I,\n    root_output: Option<&Path>,\n    script_root: Option<&Path>,\n) -> Vec<PathBuf>"
+      },
+      {
+        "old": "        if dir.starts_with(&root_output) {\n            search_path.push(dir.to_path_buf());\n        } else {\n            debug!(\n                \"Not including path {} in runtime library search path because it is \\\n                 outside target root {}\",\n                dir.display(),\n                root_output.display()",
+        "new": "        if root_output.into_iter().chain(script_root).any(|root| {\n            dir.starts_with(root) && cargo_util::paths::normalize_path(dir).starts_with(root)\n        })\n        {\n            search_path.push(dir.to_path_buf());\n        } else {\n            debug!(\n                \"Not including path {} in runtime library search path because it is \\\n                 outside the target and build-script output roots\",\n                dir.display()"
+      },
+      {
+        "old": "    let mut output_options = OutputOptions::for_dirty(build_runner, unit);\n    let script_metadatas = build_runner.find_build_script_metadatas(unit);",
+        "new": "    let mut output_options = OutputOptions::for_dirty(build_runner, unit);\n    let script_metadatas = build_runner.find_build_script_metadatas(unit);\n    let build_scripts = build_runner.build_scripts.get(unit).cloned();\n    let host_target_root = build_runner.files().host_dest().map(Path::to_owned);\n    let host_script_root = build_runner.files().layout(CompileKind::Host).build_dir().build().to_owned();"
+      },
+      {
+        "old": "        add_custom_flags(\n            &mut rustdoc,\n            &build_script_outputs.lock().unwrap(),\n            script_metadatas,\n        )?;",
+        "new": "        {\n            let outputs = build_script_outputs.lock().unwrap();\n            add_custom_flags(&mut rustdoc, &outputs, script_metadatas)?;\n            if let Some(scripts) = build_scripts {\n                add_plugin_deps(\n                    &mut rustdoc,\n                    &outputs,\n                    &scripts,\n                    host_target_root.as_deref(),\n                    &host_script_root,\n                )?;\n            }\n        }"
+      },
+      {
+        "old": "                let target_name = dep.unit.target.name();\n                let out_dir_prefix = target_name\n                    .strip_prefix(\"build-script-\")\n                    .unwrap_or(target_name);\n                let out_dir_name = format!(\"{out_dir_prefix}_OUT_DIR\");",
+        "new": "                let out_dir_name = script_out_dir_var(&dep.unit);"
+      },
+      {
+        "old": "/// Adds extra rustc flags and environment variables collected from the output",
+        "new": "pub(super) fn script_out_dir_var(unit: &Unit) -> String {\n    let name = unit.target.name();\n    let prefix = name.strip_prefix(\"build-script-\").unwrap_or(name);\n    format!(\"{prefix}_OUT_DIR\")\n}\n\n/// Adds extra rustc flags and environment variables collected from the output"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/unit_dependencies.rs",
+    "sha256": "588e625a14ce971f1aeda87a639eef299ac0c7065d02817214af8d706e0b1d12",
+    "edits": [
+      {
+        "old": "        if is_multiple_build_scripts_enabled {",
+        "new": "        if unit.mode.is_run_custom_build()\n            && (is_multiple_build_scripts_enabled\n                || list.iter().any(|dep| {\n                    dep.unit.mode.is_run_custom_build()\n                        && dep.unit.pkg.manifest().unstable_features()\n                            .require(Feature::multiple_build_scripts()).is_ok()\n                }))\n        {\n            // Metadata edges come from a set. Keep a deterministic package\n            // order and the declared script order within each dependency.\n            list.sort_by_key(|dep| {\n                let ordinal = dep.unit.pkg.targets().iter().position(|t| t == &dep.unit.target);\n                (dep.unit.pkg.package_id(), ordinal, dep.clone())\n            });\n        } else if is_multiple_build_scripts_enabled {"
+      },
+      {
+        "old": "            // This list of dependencies all depend on `unit`, an execution of\n            // the build script.",
+        "new": "            if let Some(name) = unit.pkg.manifest().links()\n                && unit.links_overrides.contains_key(name)\n            {\n                continue;\n            }\n            // This list of dependencies all depend on `unit`, an execution of\n            // the build script."
+      },
+      {
+        "old": "                // Get the RunCustomBuild for other lib.\n                .filter_map(|other| {\n                    state.unit_dependencies[&other.unit]\n                        .iter()\n                        .find(|other_dep| other_dep.unit.mode == CompileMode::RunCustomBuild)\n                        .map(|other_dep| {",
+        "new": "                // Every script of an immediate dependency can emit metadata.\n                .flat_map(|other| {\n                    state.unit_dependencies[&other.unit]\n                        .iter()\n                        .filter(|other_dep| other_dep.unit.mode == CompileMode::RunCustomBuild)\n                        .map(move |other_dep| {"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_tree/format/mod.rs",
+    "sha256": "225ee8a983fd804461681e41e16ed515e727acc447490aa0063120efa9a270f6",
+    "edits": [
+      {
+        "old": "                            let proc_macro_suffix = if package.proc_macro() {",
+        "new": "                            let proc_macro_suffix = if super::graph::is_proc_macro(package) {"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_tree/graph.rs",
+    "sha256": "6d6e229340632adb2e6571f12d5ac9a2fd22a895524aaac4fc6f97b6db35e7b0",
+    "edits": [
+      {
+        "old": "/// Builds the graph.",
+        "new": "// Match feature resolution: a proc-macro example does not turn the\n// package's regular library into a host dependency.\npub(super) fn is_proc_macro(pkg: &Package) -> bool {\n    pkg.library().map_or_else(|| pkg.proc_macro(), |lib| lib.proc_macro())\n}\n\n/// Builds the graph."
+      },
+      {
+        "old": "        let features_for = FeaturesFor::from_for_host(member.proc_macro());",
+        "new": "        let features_for = FeaturesFor::from_for_host(is_proc_macro(member));"
+      },
+      {
+        "old": "                if opts.no_proc_macro && graph.package_for_id(dep_id).proc_macro() {",
+        "new": "                if opts.no_proc_macro && is_proc_macro(graph.package_for_id(dep_id)) {"
+      },
+      {
+        "old": "                    if dep.is_build() || dep_pkg.proc_macro() {",
+        "new": "                    if dep.is_build() || is_proc_macro(dep_pkg) {"
+      }
+    ]
+  }
+]

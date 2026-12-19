@@ -10,6 +10,7 @@ use sha2::Sha256;
 
 use super::PreflightConflicts;
 use super::finish_preflight;
+use super::rust_format;
 use super::text_worker::estimated_chunk_work;
 use super::text_worker::run_patch_text_work;
 use super::update_roots;
@@ -81,9 +82,9 @@ pub(crate) async fn preflight_hunks_interruptible(
                     },
                 };
                 let hunk_path = hunk.path().to_path_buf();
-                let json_first = final_updates[ordinal];
+                let first = final_updates[ordinal];
                 let extra_source_bytes =
-                    prior_json_source(json_first, ordinal, &prepared).map_or(0, str::len);
+                    prior_source(first, ordinal, &prepared).map_or(0, str::len);
                 // Only same-request candidates derived from byte-identical sources
                 // (including in-memory chain predecessors) can skip matching.
                 let reused = verified.and_then(|items| items.get(ordinal)?.as_ref())
@@ -109,21 +110,17 @@ pub(crate) async fn preflight_hunks_interruptible(
                                     original_contents,
                                     new_contents,
                                 };
-                                // Validate the complete candidate before any hunk is
-                                // published. Existing JSONC and malformed documents can
-                                // still be edited; only strict-JSON regressions fail.
-                                if let Some(error) = update_json_regression(
+                                // Validate only the final result of a chain, before any write.
+                                if let Some(error) = update_regression(
                                     &hunk_path,
                                     ordinal,
-                                    json_first,
+                                    first,
                                     &prepared,
                                     &update,
+                                    worker_cancel,
                                 ) {
                                     rejected_source = Some(observed_preimage(ordinal, previous_update, &update.original_contents));
-                                    failures.push(ApplyPatchError::ComputeReplacements(format!(
-                                        "{} was valid JSON before this patch; candidate is invalid: {}. No files were changed.",
-                                        hunk_path.display(), json_edit::bounded_json_error(&error)
-                                    )), false);
+                                    failures.push(error, false);
                                     prepared.push(None);
                                 } else {
                                     prepared.push(Some(update));
@@ -228,9 +225,24 @@ pub(crate) async fn preflight_hunks_interruptible(
                     prepared.push(None);
                 }
             },
-            Hunk::AddFile { .. } => {
+            Hunk::AddFile { contents, .. } => {
                 match fs.get_metadata(&path, sandbox).await {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        // Add contents are immutable between verification and publication.
+                        if verified.is_none() && rust_format::rust_path(hunk.path()) && rust_format::candidate(contents) {
+                            let target = hunk.path().to_path_buf();
+                            let error = run_patch_text_work(
+                                &path, Arc::from(contents.as_str()), &[], 0, is_cancelled,
+                                move |_, after, _, cancel| Ok(rust_format::regression(&target, "", &after, cancel)),
+                            ).await?;
+                            if let Some(error) = error {
+                                failures.rejected.push(PreflightEndpointFailure {
+                                    hunk_index: ordinal, destination: false, observed: Some(PatchByteIdentity::Absent),
+                                });
+                                failures.push(error, false);
+                            }
+                        }
+                    }
                     Ok(_) => {
                         failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
                         failures.push(ApplyPatchError::ComputeReplacements(format!(
@@ -277,7 +289,9 @@ fn final_update_roots(hunks: &[Hunk], previous_updates: &[Option<usize>]) -> Vec
     let roots = update_roots(previous_updates);
     let mut final_updates = vec![None; hunks.len()];
     for (index, hunk) in hunks.iter().enumerate() {
-        if hunk.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+        if rust_format::rust_path(hunk.path())
+            || hunk.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
             final_updates[index] = Some(roots[index]);
         }
     }
@@ -301,7 +315,7 @@ fn mark_chained_mismatch(error: &mut ApplyPatchError, previous_update: Option<us
     }
 }
 
-fn prior_json_source(
+fn prior_source(
     first: Option<usize>,
     index: usize,
     prepared: &[Option<AppliedPatch>],
@@ -310,21 +324,29 @@ fn prior_json_source(
     Some(&prepared.get(first)?.as_ref()?.original_contents)
 }
 
-/// The strict-JSON regression an update introduces. Repeated updates of one
-/// file are checked once, from the source the first read to the last result.
-fn update_json_regression(
+/// Compare the initial source with the final candidate, never intermediate hunks.
+fn update_regression(
     path: &std::path::Path,
     index: usize,
     first: Option<usize>,
     prepared: &[Option<AppliedPatch>],
     update: &AppliedPatch,
-) -> Option<serde_json::Error> {
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<ApplyPatchError> {
     let source = if first? == index {
         update.original_contents.as_ref()
     } else {
-        prior_json_source(first, index, prepared)?
+        prior_source(first, index, prepared)?
     };
-    invalid_json_candidate(path, source, &update.new_contents)
+    if rust_format::rust_path(path) {
+        return rust_format::regression(path, source, &update.new_contents, cancelled);
+    }
+    invalid_json_candidate(path, source, &update.new_contents).map(|error| {
+        ApplyPatchError::ComputeReplacements(format!(
+            "{} was valid JSON before this patch; candidate is invalid: {}. No files were changed.",
+            path.display(), json_edit::bounded_json_error(&error)
+        ))
+    })
 }
 
 fn invalid_json_candidate(

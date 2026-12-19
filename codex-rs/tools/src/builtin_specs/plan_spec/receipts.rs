@@ -14,8 +14,9 @@ pub(super) fn update_plan_output_schema() -> Value {
     let obligations = json!({"type":"object","description":"Derived from the existing requirement owner. Inventory IDs need explicit dispositions or authorized supersession; checklist requirements retain their completion and resolve rules.","properties":{
         "completed":{"type":"integer","minimum":0},
         "superseded":{"type":"integer","minimum":0},
-        "unresolved":{"type":"array","items":{"type":"string"}}
-    },"required":["completed","superseded","unresolved"],"additionalProperties":false});
+        "unresolved":{"type":"array","items":{"type":"string"}},
+        "items":unresolved
+    },"required":["completed","superseded","unresolved","items"],"additionalProperties":false});
     let pending = json!({
         "type":"object",
         "description":"When no checklist step remains unfinished, open obligations by exact ID. For resolve-only use revision as expected_revision. For inventory.dispositions use the qualified key. No entry authorizes automatic closure.",

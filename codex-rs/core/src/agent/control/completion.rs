@@ -5,7 +5,9 @@
 //! loss). A follow-up cannot overwrite the terminal result being awaited.
 
 use super::AgentControl;
+use codex_agent_task_store::AgentReceipt;
 use codex_agent_task_store::AgentTaskBinding;
+use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptState;
 use codex_agent_task_store::StoreError;
 use codex_agent_task_store::StoreResult;
@@ -26,6 +28,39 @@ const ATTEMPT_READS_IN_FLIGHT: usize = 8;
 const ATTEMPT_READS_BUFFERED: usize = 64;
 // Share one budget across the selected set, never a partial receipt.
 const INLINE_RECEIPT_BYTES: usize = 12 * 1024;
+
+/// The same exact-attempt snapshot for agent_task/get and automatic handoff.
+/// Neither path asserts current gate state or workspace freshness.
+#[derive(Debug, Serialize)]
+pub(crate) struct AgentAttemptResult {
+    attempt: Attempt,
+    receipt: Option<AgentReceipt>,
+    acceptance: &'static str,
+}
+
+impl AgentAttemptResult {
+    pub(crate) fn new(attempt: Attempt, receipt: Option<AgentReceipt>) -> Self {
+        Self { attempt, receipt, acceptance: "not_evaluated" }
+    }
+
+    pub(crate) fn inline(&self, binding: &AgentTaskBinding) -> Option<String> {
+        let receipt = self.receipt.as_ref()?;
+        if self.attempt.assignment_id != binding.assignment_id
+            || self.attempt.attempt_id != binding.attempt_id
+            || receipt.assignment_id != binding.assignment_id
+            || receipt.attempt_id != binding.attempt_id
+            || self.attempt.sealed_at != Some(receipt.sealed_at)
+        {
+            return None;
+        }
+        let mut bytes = vec![0; INLINE_RECEIPT_BYTES];
+        let mut space = bytes.as_mut_slice();
+        serde_json::to_writer(&mut space, self).ok()?;
+        let used = INLINE_RECEIPT_BYTES - space.len();
+        bytes.truncate(used);
+        String::from_utf8(bytes).ok()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +89,7 @@ impl AgentControl {
         mode: CompletionMode,
         cancellation: &CancellationToken,
         deadline: Option<Instant>,
+        mut on_omitted_receipt: impl FnMut(codex_agent_task_store::AgentReceipt),
     ) -> StoreResult<ChildCompletionWait> {
         let coordinator = self.task_coordinator();
         let root = coordinator.root_session_id().ok_or_else(|| {
@@ -218,6 +254,17 @@ impl AgentControl {
                                 receipt_budget = remaining;
                             }
                         }
+                    }
+                    // Keep the same inline budget and exact per-attempt fallback. Allow
+                    // the waiting handler to retain overflow from this read as a batch.
+                    if !matches!(mode, CompletionMode::Any)
+                        && result.pending.len() > 1
+                        && outcome.get("receipt").is_none()
+                        && let Some(receipt) = receipt
+                        && receipt.assignment_id == binding.assignment_id
+                        && receipt.attempt_id == binding.attempt_id
+                    {
+                        on_omitted_receipt(receipt);
                     }
                     result.outcomes.push(outcome);
                     // No await separates publication from resolving this

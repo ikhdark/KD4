@@ -228,7 +228,7 @@ fn rg_glob_option_after_separator(argv: &[String]) -> Option<(&str, Option<Vec<S
                 .filter(|value| !value.starts_with('-'))
         });
         let movable = match (flag, value) {
-            ("-g" | "--glob" | "--iglob", Some(value)) => {
+            ("-g" | "--glob" | "--iglob" | "-G" | "--glob-not", Some(value)) => {
                 if misplaced_glob.is_none() && looks_like_unexpanded_glob_path(value) {
                     misplaced_glob = Some(arg);
                 }

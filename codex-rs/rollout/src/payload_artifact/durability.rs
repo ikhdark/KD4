@@ -190,7 +190,8 @@ impl Drop for PayloadSyncOwner {
 
 /// Sync payloads before their rollout references. Failed barriers retain their
 /// work; concurrent publications retain newer enrollments for the next barrier.
-pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<()> {
+/// Returns (enrollments covered, body syncs executed) on full success only.
+pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<(usize, usize)> {
     #[cfg(unix)]
     let directory = super::root(path);
     let rollout = crate::compression::plain_rollout_path(path);
@@ -201,7 +202,7 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<()> {
             .get(&rollout)
             .map(|state| Arc::clone(&state.payloads));
         let Some(payloads) = payloads else {
-            return Ok(());
+            return Ok((0, 0));
         };
         let pending = payloads
             .lock()
@@ -214,7 +215,7 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<()> {
         let generation = Arc::downgrade(&payloads);
         drop(payloads);
         if pending.is_empty() {
-            return Ok(());
+            return Ok((0, 0));
         }
         // Verify the published identity before skipping any body flush. Keep
         // all enrollments pending until the namespace barrier also succeeds.
@@ -245,7 +246,7 @@ pub(crate) async fn sync_payload_artifacts(path: &Path) -> io::Result<()> {
                 }
             }
         }
-        Ok(())
+        Ok((pending.len(), unsynced.len()))
     })
     .await
     .map_err(io::Error::other)?

@@ -1,0 +1,251 @@
+[
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "events": {
+      "400": "rustc Executor::exec attempt (not proof of child launch). a=profile incremental; b=flags 1 Cargo requests --emit link, 2 rmeta required by a pipelined dependent, 4 compiling a build script; c=planned output count. Profile/base settings precede user flags and executor overrides.",
+      "401": "rustc Executor::exec return before error decoration. a=Ok; b=ProcessError.code present on Err; c=code as u32 if present else 0. Includes callback and I/O failures, not overall unit result.",
+      "402": "rustdoc streaming attempt. a=doc JSON requested; b=rustdoc depinfo enabled; c=docscrape.",
+      "403": "rustdoc streaming return. Same fields as 401.",
+      "406": "Live compiler artifact notification. a=ends with .rmeta; b=c=0. Not a scheduler release or file verification.",
+      "407": "Live compiler section notification if supplied. a=0 unknown, 1 frontend, 2 backend, 3 codegen, 4 link/linker/linking; b=1 start, 0 end; c=0. Receipt time, not child process time.",
+      "408": "Cargo linker selection during rustc preparation. a=explicit linker inserted; b=used host linker lookup; c=0. Not proof of linker execution.",
+      "410": "link_targets publication begins. a=fresh; b=planned output count; c=JSON enabled.",
+      "411": "link_targets returns. a=Ok; b=0 success, 1 uplift error, 2 export directory error, 3 export error, 4 JSON output error; c=zero-based output index for 1..3 else 0.",
+      "412": "Output disposition. a=zero-based index; b=1 normal, 2 auxiliary, 3 linkable, 4 rmeta, 5 debug info, 6 SBOM, 7 unremap, 8 doc parts; c=0 source does not pass exists(), 1 in place, 2 uplift succeeded, 3 export succeeded (additional to 2). link_or_copy does not identify underlying operation.",
+      "414": "Translate internal dep-info begins. a=1 rustc, 2 rustdoc; b=local; c=0.",
+      "415": "Translate internal dep-info returns. a=1 rustc, 2 rustdoc; b=Ok; c=0.",
+      "416": "Check-mode output mtime adjustments attempted (best effort). a=output count; b=c=0."
+    },
+    "edits": [
+      {
+        "old": "const RUSTDOC_CRATE_VERSION_FLAG: &str = \"--crate-version\";",
+        "new": "const RUSTDOC_CRATE_VERSION_FLAG: &str = \"--crate-version\";\n\nmod process_events {\n    use super::{BuildOutput, CargoResult, FileFlavor, ProcessError};\n    use crate::util::kd4_event;\n\n    pub(super) fn finish<T>(kind: u32, unit: u64, result: &CargoResult<T>) {\n        let code = result.as_ref().err()\n            .and_then(|err| err.downcast_ref::<ProcessError>())\n            .and_then(|err| err.code);\n        kd4_event(kind, unit, result.is_ok() as u64, code.is_some() as u64,\n            code.unwrap_or_default() as u32 as u64);\n    }\n\n    pub(super) fn script_output(unit: u64, output: &BuildOutput) {\n        kd4_event(422, unit, output.rerun_if_changed.len() as u64,\n            output.rerun_if_env_changed.len() as u64, output.metadata.len() as u64);\n        kd4_event(423, unit, output.library_links.len() as u64,\n            output.library_paths.len() as u64, output.linker_args.len() as u64);\n    }\n\n    pub(super) fn flavor(flavor: &FileFlavor) -> u64 {\n        match flavor {\n            FileFlavor::Normal => 1,\n            FileFlavor::Auxiliary => 2,\n            FileFlavor::Linkable => 3,\n            FileFlavor::Rmeta => 4,\n            FileFlavor::DebugInfo => 5,\n            FileFlavor::Sbom => 6,\n            FileFlavor::Unremap => 7,\n            FileFlavor::DocParts => 8,\n        }\n    }\n}"
+      },
+      {
+        "old": "    let mut output_options = OutputOptions::for_dirty(build_runner, unit);\n    let package_id = unit.pkg.package_id();",
+        "new": "    let kd4 = crate::util::kd4_unit(unit);\n    let incremental = unit.profile.incremental;\n    let emit_flags = (!unit.mode.is_check()) as u64\n        | ((build_runner.rmeta_required(unit) as u64) << 1)\n        | ((unit.target.is_custom_build() as u64) << 2);\n    let mut output_options = OutputOptions::for_dirty(build_runner, unit, kd4);\n    let package_id = unit.pkg.package_id();"
+      },
+      {
+        "old": "    let mut output_options = OutputOptions::for_dirty(build_runner, unit);\n    let script_metadatas = build_runner.find_build_script_metadatas(unit);",
+        "new": "    let kd4 = crate::util::kd4_unit(unit);\n    let doc_scrape = unit.mode.is_doc_scrape();\n    let mut output_options = OutputOptions::for_dirty(build_runner, unit, kd4);\n    let script_metadatas = build_runner.find_build_script_metadatas(unit);"
+      },
+      {
+        "old": "        let result = exec",
+        "new": "        crate::util::kd4_event(400, kd4, incremental as u64, emit_flags, outputs.len() as u64);\n        let result = exec"
+      },
+      {
+        "old": "        let result = rustdoc",
+        "new": "        crate::util::kd4_event(402, kd4, is_json_output as u64,\n            rustdoc_depinfo_enabled as u64, doc_scrape as u64);\n        let result = rustdoc"
+      },
+      {
+        "old": "                },\n            )\n            .map_err(|e| verbose_if_simple_exit_code(e, output_options.errors_seen))",
+        "new": "                },\n            );\n        process_events::finish(401, kd4, &result);\n        let result = result\n            .map_err(|e| verbose_if_simple_exit_code(e, output_options.errors_seen))"
+      },
+      {
+        "old": "                false,\n            )\n            .map_err(|e| verbose_if_simple_exit_code(e, output_options.errors_seen))",
+        "new": "                false,\n            );\n        process_events::finish(403, kd4, &result);\n        let result = result\n            .map_err(|e| verbose_if_simple_exit_code(e, output_options.errors_seen))"
+      },
+      {
+        "old": "        if rustc_dep_info_loc.exists() {",
+        "new": "        if rustc_dep_info_loc.exists() {\n            crate::util::kd4_event(414, kd4, 1, is_local as u64, 0);"
+      },
+      {
+        "old": "            fingerprint::translate_dep_info(\n                &rustc_dep_info_loc,",
+        "new": "            let translated = fingerprint::translate_dep_info(\n                &rustc_dep_info_loc,"
+      },
+      {
+        "old": "                &rustc,\n                // Do not track source files in the fingerprint for registry dependencies.\n                is_local,\n                &env_config,\n            )",
+        "new": "                &rustc,\n                // Do not track source files in the fingerprint for registry dependencies.\n                is_local,\n                &env_config,\n            );\n            crate::util::kd4_event(415, kd4, 1, translated.is_ok() as u64, 0);\n            translated"
+      },
+      {
+        "old": "        if rustdoc_depinfo_enabled && rustdoc_dep_info_loc.exists() {",
+        "new": "        if rustdoc_depinfo_enabled && rustdoc_dep_info_loc.exists() {\n            crate::util::kd4_event(414, kd4, 2, is_local as u64, 0);"
+      },
+      {
+        "old": "            fingerprint::translate_dep_info(\n                &rustdoc_dep_info_loc,",
+        "new": "            let translated = fingerprint::translate_dep_info(\n                &rustdoc_dep_info_loc,"
+      },
+      {
+        "old": "                &rustdoc,\n                // Should we track source file for doc gen?\n                is_local,\n                &env_config,\n            )",
+        "new": "                &rustdoc,\n                // Should we track source file for doc gen?\n                is_local,\n                &env_config,\n            );\n            crate::util::kd4_event(415, kd4, 2, translated.is_ok() as u64, 0);\n            translated"
+      },
+      {
+        "old": "                paths::set_file_time_no_err(&output.path, timestamp);\n            }",
+        "new": "                paths::set_file_time_no_err(&output.path, timestamp);\n            }\n            crate::util::kd4_event(416, kd4, outputs.len() as u64, 0, 0);"
+      },
+      {
+        "old": "    let executable = build_runner.get_executable(unit)?;",
+        "new": "    let kd4 = crate::util::kd4_unit(unit);\n    let executable = build_runner.get_executable(unit)?;"
+      },
+      {
+        "old": "        let mut destinations = vec![];\n        for output in outputs.iter() {",
+        "new": "        crate::util::kd4_event(410, kd4, fresh as u64, outputs.len() as u64, json_messages as u64);\n        let mut destinations = vec![];\n        for (index, output) in outputs.iter().enumerate() {\n            let index = index as u64;\n            let flavor = process_events::flavor(&output.flavor);"
+      },
+      {
+        "old": "            if !src.try_exists()\n                .with_context(|| format!(\"cannot inspect artifact `{}`\", src.display()))?\n            {",
+        "new": "            if !src.try_exists()\n                .with_context(|| format!(\"cannot inspect artifact `{}`\", src.display()))?\n            {\n                crate::util::kd4_event(412, kd4, index, flavor, 0);"
+      },
+      {
+        "old": "                destinations.push(src.clone());",
+        "new": "                destinations.push(src.clone());\n                crate::util::kd4_event(412, kd4, index, flavor, 1);"
+      },
+      {
+        "old": "            paths::link_or_copy(src, dst)?;",
+        "new": "            paths::link_or_copy(src, dst)\n                .inspect_err(|_| crate::util::kd4_event(411, kd4, 0, 1, index))?;\n            crate::util::kd4_event(412, kd4, index, flavor, 2);"
+      },
+      {
+        "old": "                paths::create_dir_all(export_dir)?;",
+        "new": "                paths::create_dir_all(export_dir)\n                    .inspect_err(|_| crate::util::kd4_event(411, kd4, 0, 2, index))?;"
+      },
+      {
+        "old": "                paths::link_or_copy(src, path)?;",
+        "new": "                paths::link_or_copy(src, path)\n                    .inspect_err(|_| crate::util::kd4_event(411, kd4, 0, 3, index))?;\n                crate::util::kd4_event(412, kd4, index, flavor, 3);"
+      },
+      {
+        "old": "            state.stdout(msg)?;\n        }",
+        "new": "            state.stdout(msg).inspect_err(|_| crate::util::kd4_event(411, kd4, 0, 4, 0))?;\n        }\n        crate::util::kd4_event(411, kd4, 1, 0, 0);"
+      },
+      {
+        "old": "    let linker = if unit.target.for_host() && !target_applies_to_host {",
+        "new": "    let host_lookup = unit.target.for_host() && !target_applies_to_host;\n    let linker = if host_lookup {"
+      },
+      {
+        "old": "    if let Some(linker) = linker {",
+        "new": "    crate::util::kd4_event(408, crate::util::kd4_unit(unit),\n        linker.is_some() as u64, host_lookup as u64, 0);\n    if let Some(linker) = linker {"
+      },
+      {
+        "old": "struct OutputOptions {",
+        "new": "struct OutputOptions {\n    kd4_live_unit: Option<u64>,"
+      },
+      {
+        "old": "    fn for_dirty(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {",
+        "new": "    fn for_dirty(build_runner: &BuildRunner<'_, '_>, unit: &Unit, kd4: u64) -> OutputOptions {"
+      },
+      {
+        "old": "        let show_diagnostics = true;\n\n        let format = build_runner.bcx.build_config.message_format;\n\n        OutputOptions {",
+        "new": "        let show_diagnostics = true;\n\n        let format = build_runner.bcx.build_config.message_format;\n\n        OutputOptions {\n            kd4_live_unit: Some(kd4),"
+      },
+      {
+        "old": "        let show_diagnostics = unit.show_warnings(build_runner.bcx.gctx);\n\n        let format = build_runner.bcx.build_config.message_format;\n\n        OutputOptions {",
+        "new": "        let show_diagnostics = unit.show_warnings(build_runner.bcx.gctx);\n\n        let format = build_runner.bcx.build_config.message_format;\n\n        OutputOptions {\n            kd4_live_unit: None,"
+      },
+      {
+        "old": "    if let Ok(timing_record) = res {",
+        "new": "    if let Ok(timing_record) = res {\n        if let Some(unit) = options.kd4_live_unit {\n            let phase = match timing_record.name.as_str() {\n                \"frontend\" => 1,\n                \"backend\" => 2,\n                \"codegen\" => 3,\n                \"link\" | \"linker\" | \"linking\" => 4,\n                _ => 0,\n            };\n            let start = matches!(timing_record.event, timings::SectionTimingEvent::Start);\n            crate::util::kd4_event(407, unit, phase, start as u64, 0);\n        }"
+      },
+      {
+        "old": "        if artifact.artifact.ends_with(\".rmeta\") {",
+        "new": "        let rmeta = artifact.artifact.ends_with(\".rmeta\");\n        if let Some(unit) = options.kd4_live_unit {\n            crate::util::kd4_event(406, unit, rmeta as u64, 0, 0);\n        }\n        if rmeta {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/custom_build.rs",
+    "sha256": "559c1a20e9ee0d1b17d72b4e99febe47a70e254b1c509925d79a276cf57a5bba",
+    "events": {
+      "404": "Build script streaming attempt. unit=run unit; a=compiled script unit ID; b=c=0.",
+      "405": "Build script streaming return. Same fields as 401. Script-reported errors are separate.",
+      "420": "Script output processing begins. a=0 newly executed, 1 reused in memory, 2 read from file; b,c=stdout,stderr captured bytes only for 0, otherwise unused.",
+      "421": "Script output processing ends. a=Ok (inserted); b=0 success, 1 stdout write, 2 stderr write, 3 root encoding/write, 4 parse, 5 JSON output, 6 fresh file parse; c=0.",
+      "422": "Parsed or reused script output. a=rerun-if-changed count; b=rerun-if-env-changed count; c=metadata count.",
+      "423": "Parsed or reused script link declarations. a=library links; b=library paths; c=linker arguments (counts, not proof of use).",
+      "424": "Script override observed during preparation. a=b=c=0.",
+      "425": "Successful script process rejected for reported errors. a=b=c=0."
+    },
+    "edits": [
+      {
+        "old": "        // The output is already set, thus the build script is overridden.",
+        "new": "        // The output is already set, thus the build script is overridden.\n        crate::util::kd4_event(424, crate::util::kd4_unit(unit), 0, 0, 0);"
+      },
+      {
+        "old": "    let script_dir = build_runner.files().build_script_dir(build_script_unit);",
+        "new": "    let script_dir = build_runner.files().build_script_dir(build_script_unit);\n    let kd4 = crate::util::kd4_unit(unit);\n    let kd4_script = crate::util::kd4_unit(build_script_unit);"
+      },
+      {
+        "old": "        let output = span.in_scope(|| {",
+        "new": "        let output = span.in_scope(|| {\n            crate::util::kd4_event(404, kd4, kd4_script, 0, 0);"
+      },
+      {
+        "old": "            cmd.exec_with_streaming(",
+        "new": "            let result = cmd.exec_with_streaming("
+      },
+      {
+        "old": "                true,\n            )",
+        "new": "                true,\n            );\n            super::process_events::finish(405, kd4, &result);\n            result"
+      },
+      {
+        "old": "            .any(|(severity, _)| *severity == Severity::Error)\n        {",
+        "new": "            .any(|(severity, _)| *severity == Severity::Error)\n        {\n            crate::util::kd4_event(425, kd4, 0, 0, 0);"
+      },
+      {
+        "old": "        let output = output.unwrap();",
+        "new": "        let output = output.unwrap();\n        crate::util::kd4_event(420, kd4, 0, output.stdout.len() as u64, output.stderr.len() as u64);"
+      },
+      {
+        "old": "        paths::write(&run_files.stdout, &output.stdout)?;",
+        "new": "        paths::write(&run_files.stdout, &output.stdout)\n            .inspect_err(|_| crate::util::kd4_event(421, kd4, 0, 1, 0))?;"
+      },
+      {
+        "old": "        paths::write(&run_files.stderr, &output.stderr)?;",
+        "new": "        paths::write(&run_files.stderr, &output.stderr)\n            .inspect_err(|_| crate::util::kd4_event(421, kd4, 0, 2, 0))?;"
+      },
+      {
+        "old": "        paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;",
+        "new": "        paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)\n            .inspect_err(|_| crate::util::kd4_event(421, kd4, 0, 3, 0))?)\n            .inspect_err(|_| crate::util::kd4_event(421, kd4, 0, 3, 0))?;"
+      },
+      {
+        "old": "            &targets,\n            &msrv,\n        )?;",
+        "new": "            &targets,\n            &msrv,\n        )\n            .inspect_err(|_| crate::util::kd4_event(421, kd4, 0, 4, 0))?;"
+      },
+      {
+        "old": "        if json_messages {\n            emit_build_output(state, &parsed_output, script_out_dir.as_path(), id)?;",
+        "new": "        super::process_events::script_output(kd4, &parsed_output);\n        if json_messages {\n            emit_build_output(state, &parsed_output, script_out_dir.as_path(), id)\n                .inspect_err(|_| crate::util::kd4_event(421, kd4, 0, 5, 0))?;"
+      },
+      {
+        "old": "                &targets_fresh,\n                &msrv_fresh,\n            )?,",
+        "new": "                &targets_fresh,\n                &msrv_fresh,\n            )\n                .inspect_err(|_| crate::util::kd4_event(421, kd4, 0, 6, 0))?,"
+      },
+      {
+        "old": "        if json_messages {\n            emit_build_output(state, &output, script_out_dir.as_path(), id)?;",
+        "new": "        super::process_events::script_output(kd4, &output);\n        if json_messages {\n            emit_build_output(state, &output, script_out_dir.as_path(), id)\n                .inspect_err(|_| crate::util::kd4_event(421, kd4, 0, 5, 0))?;"
+      },
+      {
+        "old": "            .insert(id, metadata_hash, parsed_output);",
+        "new": "            .insert(id, metadata_hash, parsed_output);\n        crate::util::kd4_event(421, kd4, 1, 0, 0);"
+      },
+      {
+        "old": "            .insert(id, metadata_hash, output);",
+        "new": "            .insert(id, metadata_hash, output);\n        crate::util::kd4_event(421, kd4, 1, 0, 0);"
+      },
+      {
+        "old": "        let output = match prev_output {",
+        "new": "        let source = if prev_output.is_some() { 1 } else { 2 };\n        crate::util::kd4_event(420, kd4, source, 0, 0);\n        let output = match prev_output {"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_runner/mod.rs",
+    "sha256": "c16822f3a09cfc769a4e1543a18a7b57712dc0c23a8a975867f85d15acccf05e",
+    "events": {
+      "417": "External root output_depinfo call begins. a=b=c=0.",
+      "418": "External root output_depinfo returns. a=Ok; b=c=0. Does not prove file creation.",
+      "430": "compile_with_timing begins. unit=0; a=root count; b=retain doc locks requested; c=0.",
+      "431": "compile_with_timing result after validation, timing and JSON output. unit=0; a=Ok; b=c=0. Not overall command result."
+    },
+    "edits": [
+      {
+        "old": "        let mut timings = None;",
+        "new": "        crate::util::kd4_event(430, 0, self.bcx.roots.len() as u64, retain_doc_locks as u64, 0);\n        let mut timings = None;"
+      },
+      {
+        "old": "        if let Some(error) = error {\n            return Err(error);",
+        "new": "        crate::util::kd4_event(431, 0, error.is_none() as u64, 0, 0);\n        if let Some(error) = error {\n            return Err(error);"
+      },
+      {
+        "old": "            super::output_depinfo(self, unit)?;",
+        "new": "            let kd4 = crate::util::kd4_unit(unit);\n            crate::util::kd4_event(417, kd4, 0, 0, 0);\n            let depinfo = super::output_depinfo(self, unit);\n            crate::util::kd4_event(418, kd4, depinfo.is_ok() as u64, 0, 0);\n            depinfo?;"
+      }
+    ]
+  }
+]

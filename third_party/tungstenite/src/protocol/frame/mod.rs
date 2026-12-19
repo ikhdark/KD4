@@ -320,6 +320,17 @@ impl FrameCodec {
         }
     }
 
+    /// Allow one validated Pong past the application limit, never a second
+    /// overflow while the first is still holding the buffer above the limit.
+    pub(super) fn queue_overflow_pong(&mut self, pong: Frame) -> Result<()> {
+        if self.out_buffer.len() > self.max_out_buffer_len {
+            // A retry must retain the manual Pong allowance even for tiny limits.
+            return Err(Error::WriteBufferFull(Message::Pong(pong.into_payload()).into()));
+        }
+        self.queue_frame(pong);
+        Ok(())
+    }
+
     pub(super) fn queue_frame(&mut self, frame: Frame) {
         trace!(
             "writing frame: opcode={}, final={}, payload_len={}",

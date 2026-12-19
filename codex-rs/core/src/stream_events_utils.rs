@@ -235,12 +235,20 @@ pub(crate) async fn handle_output_item_done(
         .normalize_call_id(&ctx.sess, &mut item)
         .await;
 
-    match ToolRouter::build_tool_call(&item) {
+    let tool_call = ToolRouter::build_tool_call(&item);
+    // Malformed client searches must hit the same terminal-only fence as
+    // valid calls, before recording a rejection or a synthetic tool result.
+    if !matches!(&tool_call, Ok(None))
+        || matches!(&item, ResponseItem::ToolSearchCall { execution, .. } if execution == "client")
+    {
+        ctx.tool_runtime
+            .ensure_execution_allowed()
+            .map_err(|error| CodexErr::Fatal(error.to_string()))?;
+    }
+
+    match tool_call {
         // The model emitted a tool call; admit it, persist it, and queue the tool execution.
         Ok(Some(call)) => {
-            ctx.tool_runtime
-                .ensure_execution_allowed()
-                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
             ctx.turn_context
                 .turn_timing_state
                 .record_model_emitted_tool_call();

@@ -170,6 +170,10 @@ impl UnifiedExecProcess {
     pub(super) fn validation(&self) -> Option<crate::validation::CommandValidation> {
         self.validation.get().cloned()
     }
+    pub(super) fn take_cargo(&self) -> Option<codex_utils_pty::process_observation::CargoObservation> {
+        self.launch_observation.as_ref()?.take_cargo()
+    }
+
     pub(super) fn environment_receipt(&self) -> Option<codex_utils_pty::process_observation::ProcessStartSnapshot> {
         self.launch_observation.as_ref().map(codex_utils_pty::process_observation::ProcessObservationContext::snapshot)
     }

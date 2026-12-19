@@ -292,6 +292,12 @@ pub(super) fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, 
                 gaps.insert("recovery_telemetry_incomplete");
             }
             for attempt in telemetry["attempts"].as_array().into_iter().flatten() {
+                // An owner-exit span can close local work without establishing
+                // whether the transport failed. Do not report complete recovery
+                // coverage just because every dispatch was retained.
+                if !matches!(attempt["outcome"].as_str(), Some("success" | "failed" | "cancelled")) {
+                    gaps.insert("model_attempt_outcome_missing");
+                }
                 // A cancelled attempt (for example a user interrupt) is not a
                 // failure; a retry it triggered is still recovery-induced.
                 let failed = attempt["outcome"] == "failed";
@@ -307,11 +313,15 @@ pub(super) fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, 
                     } else {
                         recovery.push(attempt_span);
                     }
+                } else {
+                    gaps.insert("recovery_attempt_endpoint_missing_or_invalid");
                 }
             }
             for event in telemetry["events"].as_array().into_iter().flatten() {
                 if let Some(event_span) = span(seconds(&event["start_time"]), seconds(&event["end_time"])) {
                     recovery.push(event_span);
+                } else {
+                    gaps.insert("recovery_event_endpoint_missing_or_invalid");
                 }
             }
         }

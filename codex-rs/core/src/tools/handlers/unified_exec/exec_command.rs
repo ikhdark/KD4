@@ -567,7 +567,7 @@ impl ExecCommandHandler {
         {
             return Err(FunctionCallError::structured(refusal));
         }
-        let _suite_permit = match crate::validation_task::reserve_policy(
+        let reservation = crate::validation_task::reserve_policy(
             &session, &turn, &call_id, policy_classification,
             validation_launch,
             policy_selection,
@@ -580,7 +580,20 @@ impl ExecCommandHandler {
             !tty && !pipe_stdin,
             &effective_environment,
             fs.as_ref(),
-        ).await {
+        ).await;
+        if let Some(operation) = codex_command_analysis::command_preflight::cargo_operation(&command) {
+            let decision = match &reservation {
+                Err(_) => "refused",
+                Ok(None) => "no_reservation",
+                Ok(Some(permit)) if permit.interruption_retry() => "interruption_retry",
+                Ok(Some(_)) => "reserved",
+            };
+            session.record_diagnostic("cargo_admission", serde_json::json!({
+                "version": 1, "turn_id": turn.sub_id, "call_id": call_id,
+                "operation": operation, "validation": validation_launch, "decision": decision,
+            })).await;
+        }
+        let _suite_permit = match reservation {
             Ok(permit) => permit,
             Err(refusal) => return Ok(refusal),
         };

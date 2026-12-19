@@ -26,6 +26,35 @@ mod model_transition;
 mod pressure_retirement;
 mod proactive_retirement;
 
+// Both retirement paths aim for the same two-thirds steady state.
+// Multiply before dividing without saturating valid large model windows.
+fn retirement_target(limit: i64) -> i64 {
+    (i128::from(limit) * 2 / 3) as i64
+}
+
+/// Discounting a retirement marks context usage as estimated. The next active
+/// check then prices the whole rewritten history, not the provider's previous
+/// total minus local savings. Keep that check in addition to the trigger.
+fn rewritten_history_reclaim(
+    turn: &TurnContext,
+    status: &context_window::ContextWindowTokenStatus,
+    tokens: i64,
+) -> u64 {
+    let scope_tokens = match turn.config.model_auto_compact_token_limit_scope {
+        AutoCompactTokenLimitScope::Total => tokens,
+        AutoCompactTokenLimitScope::BodyAfterPrefix => {
+            tokens.saturating_sub(status.auto_compact_window_prefill_tokens.unwrap_or(tokens))
+        }
+    };
+    let required = |used: i64, limit: Option<i64>| {
+        limit
+            .filter(|limit| used >= *limit)
+            .map_or(0, |limit| used.abs_diff(limit).saturating_add(1))
+    };
+    required(tokens, status.full_context_window_limit)
+        .max(required(scope_tokens, status.auto_compact_scope_limit))
+}
+
 pub(super) use model_transition::run_history_pre_sampling_compact;
 use pressure_retirement::retire_consumed_tool_outputs_for_context_pressure;
 pub(super) use proactive_retirement::retire_consumed_tool_outputs_before_limit;
@@ -197,6 +226,7 @@ pub(super) async fn run_pending_input_pre_sampling_compact(
         /*prefetched_world_state*/ None,
         CompactionReason::ContextLimit,
         CompactionPhase::PreTurn,
+        /*allow_remote*/ true,
         // This trigger is the local projection of the next prompt, not a
         // provider rejection, so free retirement of consumed results is tried
         // first against that same projection.
@@ -219,7 +249,7 @@ async fn remote_checkpoint_tail_below_reserve(sess: &Session, pending_tokens: i6
         if matches!(item, ResponseItem::Compaction { .. }) {
             return Some(tokens);
         }
-        tokens = tokens.saturating_add(crate::context_manager::estimate_item_token_count(item));
+        tokens = tokens.saturating_add(history.estimate_history_item_tokens(item));
         if tokens >= FINAL_ANSWER_TOKEN_RESERVE {
             return None;
         }
@@ -229,7 +259,7 @@ async fn remote_checkpoint_tail_below_reserve(sess: &Session, pending_tokens: i6
 
 /// Outputs first consumed by the newest generations stay inline as the active
 /// working set when consumed results are retired under context pressure.
-const CONTEXT_PRESSURE_KEPT_GENERATIONS: usize = 3;
+pub(crate) const CONTEXT_PRESSURE_KEPT_GENERATIONS: usize = 3;
 
 /// Whether a compaction may first retire consumed tool results to their
 /// recovery pins, which costs no model request.
@@ -255,15 +285,15 @@ pub(super) enum ContextPressureRelief {
     /// generations: the operation proactive retirement performs before the
     /// limit, which a spawned agent's compaction budget does not count.
     RoutineRetirement,
-    /// Retired past the kept generations after a summary failed. This spends
-    /// the worker's context budget but does not apply a summary or replacement.
+    /// The worker must hand back without opening a further context window.
+    BudgetExhausted,
     /// Summarized or replaced history.
     Compaction,
 }
 
 impl ContextPressureRelief {
     pub(super) fn counts_as_context_pressure_event(self) -> bool {
-        self != Self::RoutineRetirement
+        self == Self::Compaction
     }
 }
 
@@ -408,6 +438,7 @@ pub(super) fn run_auto_compact<'a>(
     prefetched_world_state: Option<Arc<WorldState>>,
     reason: CompactionReason,
     phase: CompactionPhase,
+    allow_remote: bool,
     retire_consumed_outputs: ConsumedOutputRetirement,
     cancellation_token: &'a CancellationToken,
 ) -> BoxFuture<'a, CodexResult<ContextPressureRelief>> {
@@ -457,6 +488,9 @@ pub(super) fn run_auto_compact<'a>(
         }
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
+        }
+        if !allow_remote {
+            return Ok(ContextPressureRelief::BudgetExhausted);
         }
         tracing::debug!(
             target: "codex_core::session::turn",

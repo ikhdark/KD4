@@ -203,6 +203,7 @@ fn value_heap_bytes(value: &Value, depth: u8) -> usize {
     }
     match value {
         Value::String(value) => value.capacity(),
+        Value::Number(value) => value.as_str().len(),
         Value::Array(values) => {
             let mut bytes = vector_bytes(values);
             for value in values {

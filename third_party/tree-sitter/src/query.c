@@ -1529,14 +1529,17 @@ static void ts_query__perform_analysis(
 
           // Use the subgraph to determine what alias and field will eventually be applied
           // to this child node.
-          TSSymbol alias = ts_language_alias_at(self->language, node->production_id, child_index);
+          // A shift of an extra does not consume a structural child slot.
+          bool is_extra = successor.child_index == child_index;
+          TSSymbol alias = is_extra ? 0 :
+            ts_language_alias_at(self->language, node->production_id, child_index);
           TSSymbol visible_symbol = alias
             ? alias
             : self->language->symbol_metadata[sym].visible
               ? self->language->public_symbol_map[sym]
               : 0;
-          TSFieldId field_id = parent_field_id;
-          if (!field_id) {
+          TSFieldId field_id = is_extra ? 0 : parent_field_id;
+          if (!is_extra && !field_id) {
             const TSFieldMapEntry *field_map, *field_map_end;
             ts_language_field_map(self->language, node->production_id, &field_map, &field_map_end);
             for (; field_map != field_map_end; field_map++) {

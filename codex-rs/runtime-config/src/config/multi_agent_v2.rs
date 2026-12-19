@@ -42,6 +42,7 @@ impl MultiAgentV2Config {
     /// The root consumes one of the configured session slots.
     pub fn child_capacity(&self) -> usize {
         self.max_concurrent_threads_per_session.saturating_sub(1)
+            .min(tokio::sync::Semaphore::MAX_PERMITS)
     }
 
     pub(super) fn validate(&self) -> std::io::Result<()> {

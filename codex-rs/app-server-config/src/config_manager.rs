@@ -56,7 +56,7 @@ pub struct ConfigManager {
     // updates first and move previous loader destructors outside the lock.
     runtime_feature_enablement: Arc<RwLock<BTreeMap<String, bool>>>,
     loader_overrides: LoaderOverrides,
-    strict_config: bool,
+    pub(crate) strict_config: bool,
     cloud_config_bundle: Arc<RwLock<CloudConfigLoader>>,
     arg0_paths: Arg0DispatchPaths,
     thread_config_loader: Arc<RwLock<Arc<dyn ThreadConfigLoader>>>,

@@ -1,6 +1,5 @@
-# CODEX_SCCACHE_CACHE_SIZE overrides this default for sccache-perf and
-# sccache-enabled local publishing. Direct Just and package compiler
-# environments do not apply this cache size.
+# CODEX_SCCACHE_CACHE_SIZE overrides this default for sccache-perf.
+# Managed builds and local publishing do not start the cache server.
 $script:CodexRustSccacheCacheSizeDefault = "80G"
 
 
@@ -55,13 +54,23 @@ namespace CodexRust {
     }
 }
 
+function Get-CodexRustDirectCompilerWrapper {
+    param([string]$Name)
+
+    $value = [Environment]::GetEnvironmentVariable($Name, "Process")
+    if ($null -eq $value) {
+        $value = [Environment]::GetEnvironmentVariable("CARGO_BUILD_$Name", "Process")
+    }
+    # Match rust_tool_env.is_sccache_wrapper, not arbitrary sccache.* tools.
+    if ($null -eq $value -or [IO.Path]::GetFileName($value) -in @("sccache", "sccache.exe")) {
+        return $null
+    }
+    return $value
+}
+
 function Set-CodexRustDirectCompilerEnvironment {
     foreach ($name in @("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")) {
-        $value = [Environment]::GetEnvironmentVariable($name, "Process")
-        if ($null -eq $value) {
-            $value = [Environment]::GetEnvironmentVariable("CARGO_BUILD_$name", "Process")
-        }
-        if ($null -eq $value -or [IO.Path]::GetFileNameWithoutExtension($value) -ieq "sccache") {
+        if ($null -eq (Get-CodexRustDirectCompilerWrapper -Name $name)) {
             # An empty override also disables Cargo's configured wrapper.
             Set-CodexRustEmptyProcessEnvironmentVariable -Name $name
         }
@@ -164,7 +173,8 @@ function Get-CodexRustCargoPath {
 }
 
 function Get-CodexRustLldLinkPath {
-    $lldLink = Get-Command lld-link -ErrorAction SilentlyContinue
+    $lldLink = Get-Command lld-link -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
     if ($null -ne $lldLink) {
         return $lldLink.Source
     }

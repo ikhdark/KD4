@@ -5,10 +5,9 @@ use super::history::TaskInputCheckpoint;
 use super::history::bind_omission_receipts_to_recovery;
 use super::history::build_task_input_checkpoint_with_details;
 use super::history::compaction_context_message;
-use super::history::compaction_output_call_id;
-use super::history::consumed_source_items;
 use super::history::new_omission_receipt_ids;
 use super::history::omission_receipt_envelope_tokens;
+use super::history::source_observations;
 use super::history::task_compaction_items;
 use crate::session::session::Session;
 use crate::tools::command_output_artifact::CanonicalOutputArtifact;
@@ -35,13 +34,7 @@ pub(crate) async fn prepare_remote_task_input_checkpoint(
             ResponseItem::Compaction { .. }
         ))
         .map_or(0, |index| index + 1);
-    let observations = consumed_source_items(&untrimmed_items[window_start..])
-        .into_iter()
-        .filter(|item| {
-            matches!(item, ResponseItem::Message { role, .. } if role == "assistant")
-                || compaction_output_call_id(item).is_some()
-        })
-        .collect::<Vec<_>>();
+    let observations = source_observations(untrimmed_items, window_start, source_items);
     let task_items = task_compaction_items(source_items);
     let mut retained =
         build_task_input_checkpoint_with_details(&task_items, !observations.is_empty());
@@ -452,7 +445,7 @@ fn compaction_text_recovery_sidecar_text(
         value["summary_is_lossless"] = false.into();
         value["source_selector"] =
             serde_json::json!({"kind":"json_pointer", "pointer":"/summarized_items"});
-        value["instruction"] = "Generated summary completeness is unverified; omission is not resolution. Exact consumed assistant/tool text survives under /summarized_items; task input under /items. Recover only missing decision-relevant details with read_tool_output, not producers or irrelevant history.".into();
+        value["instruction"] = "Generated summary completeness is unverified; omission is not resolution. Recover archived assistant/tool observations and interruption notices under /summarized_items; omitted task input under /items. Recover only missing decision-relevant details with read_tool_output, not producers or irrelevant history.".into();
     }
     if has_omissions {
         value["omission_selector"] =

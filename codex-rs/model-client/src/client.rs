@@ -43,6 +43,7 @@ pub use retained_capture::RetainedRequestCapture;
 pub use retained_capture::RetainedRequestCaptureCallback;
 pub use retained_capture::RetainedRequestEvidence;
 pub use retained_capture::RetainedRequestIdentity;
+pub(crate) use history::websocket_history_items_match;
 pub(crate) use retained_capture::PendingRequestCapture;
 
 use std::sync::Arc;
@@ -179,6 +180,13 @@ pub fn validate_request_effort_for_model(
     let Some(effort) = effort else {
         return Ok(());
     };
+    // An empty list may still advertise a specific default. Inheritance
+    // and an implicit selection both send that same normalized wire value.
+    if model.supported_reasoning_levels.is_empty()
+        && request_effort_for_model(model, None).as_ref() == Some(effort)
+    {
+        return Ok(());
+    }
     validate_reasoning_effort(&model.slug, &model.supported_reasoning_levels, effort)
 }
 
@@ -403,9 +411,10 @@ pub struct ModelClientSession {
     tool_history_fail_open_pending: bool,
     // Per stream-open call; cancellation is conservative after transport handoff.
     request_entered_transport: bool,
-    /// Connect budget for the dial that replaces a socket retired by steering,
-    /// and when that budget stops applying.
-    steer_redial: Option<(Instant, Duration)>,
+    /// Managed route, seat and credential epoch for the handed-off stream.
+    dispatched_cache_scope: Option<[u8; 32]>,
+    /// One-shot replacement dial for this turn's interrupted response.
+    steer_redial: Option<session::SteerRedial>,
     effective_input: Option<codex_api::ResponsesInput>,
     /// Exact source of the selected full logical input, before lossless request-local
     /// body sharing. Transport suffixes and unselected fallbacks are not consumption.
@@ -461,7 +470,7 @@ struct WebsocketSession {
     connected_at: Option<Instant>,
     /// How long `connection`'s handshake took, whichever owner dialed it.
     dial_duration: Option<Duration>,
-    /// `x-codex-routing-hint` sent in this connection's handshake (diagnostic receipt only).
+    /// Actual handshake hint, independent of the per-response service tier.
     routing_hint: Option<HeaderValue>,
     /// `session-id` sent in this connection's handshake.
     transport_session_id: Option<String>,
@@ -672,6 +681,8 @@ struct WebsocketConnectParams<'a> {
     responses_metadata: &'a CodexResponsesMetadata,
     auth_context: AuthRequestTelemetryContext,
     routing_hint: Option<HeaderValue>,
+    /// Only a foreground continuation can inherit the interrupted handshake.
+    steer_request: Option<(&'a ModelInfo, &'a ResponsesApiRequest)>,
     transport_session_id: String,
     preconnect: bool,
     /// Longest silence the request about to use this connection may take.

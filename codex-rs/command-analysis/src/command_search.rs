@@ -33,6 +33,7 @@ pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: b
     // empty stderr are checked by the command owner before accepting exit 1.
     roles.searches
         && !roles.uses_stdin
+        && !roles.has_path_list
         // Only direct argv has the prepared process environment unchanged.
         // CommandAttemptKey::with_search_environment vetoes ambient configs.
         && (codex_shell_command::is_safe_command::is_known_safe_direct_argv(argv)
@@ -442,6 +443,7 @@ struct RgArgumentRoles<'a> {
     type_list: bool,
     explicit_pattern: bool,
     uses_stdin: bool,
+    has_path_list: bool,
     numbered: bool,
     matching_paths: bool,
     unmodeled_output: bool,
@@ -454,6 +456,7 @@ impl<'a> RgArgumentRoles<'a> {
         let mut unresolved = Vec::new();
         for (present, reason) in [
             (self.uses_stdin, "stdin"),
+            (self.has_path_list, "ripgrep_path_list"),
             (self.follows_links, "symlink_targets"),
             (!self.no_ignore_global, "global_ignore_configuration"),
             (!self.no_ignore_parent, "parent_ignore_files"),
@@ -480,7 +483,7 @@ impl<'a> RgArgumentRoles<'a> {
             "-N" | "--no-line-number" => self.numbered = false,
             "-l" | "--files-with-matches" => self.matching_paths = true,
             "--color" if value == Some("never") => {}
-            "--files" | "--no-config" | "-e" | "--regexp" | "-g" | "--glob" | "--iglob"
+            "--files" | "--no-config" | "-e" | "--regexp" | "-g" | "--glob" | "--iglob" | "-G" | "--glob-not"
             | "-i" | "--ignore-case" | "-s" | "--case-sensitive" | "-S" | "--smart-case"
             | "-F" | "--fixed-strings" | "-w" | "--word-regexp" | "-x" | "--line-regexp"
             | "-H" | "--with-filename" | "--no-heading" | "--hidden" | "-." | "--no-hidden"
@@ -537,6 +540,17 @@ impl<'a> RgArgumentRoles<'a> {
                     self.input_files.extend(value);
                 }
             }
+            "--in" | "--in0" => {
+                // The list itself is an input; its entries are additional
+                // operands, not covered by the literal argv dependency set.
+                self.has_path_list = true;
+                self.hidden_advice_has_unmodeled_filters = true;
+                if value == Some("-") {
+                    self.uses_stdin = true;
+                } else {
+                    self.input_files.extend(value);
+                }
+            }
             "--ignore-file" => {
                 self.input_files.extend(value);
                 self.hidden_advice_has_unmodeled_filters = true;
@@ -548,7 +562,7 @@ impl<'a> RgArgumentRoles<'a> {
             // The diagnostic walk does not reconstruct rg's ordered glob,
             // type or other explicit path filters. A candidate would not be
             // attributable to --hidden alone, so do not run the walk.
-            "-g" | "--glob" | "--iglob" | "-t" | "--type" | "-T" | "--type-not"
+            "-g" | "--glob" | "--iglob" | "-G" | "--glob-not" | "-t" | "--type" | "-T" | "--type-not"
             | "--max-filesize" | "--one-file-system" => {
                 self.hidden_advice_has_unmodeled_filters = true;
             }
@@ -581,6 +595,7 @@ impl<'a> RgArgumentRoles<'a> {
             type_list: false,
             explicit_pattern: false,
             uses_stdin: false,
+            has_path_list: false,
             numbered: false,
             matching_paths: false,
             unmodeled_output: false,
@@ -629,7 +644,7 @@ impl<'a> RgArgumentRoles<'a> {
             roles.path_indices.remove(0);
         }
         // With no explicit path, rg may select a readable stdin stream.
-        roles.uses_stdin |= !roles.files_mode && roles.path_indices.is_empty();
+        roles.uses_stdin |= !roles.files_mode && roles.path_indices.is_empty() && !roles.has_path_list;
         roles.path_indices.retain(|&index| {
             if argv[index] == "-" {
                 roles.uses_stdin = true;

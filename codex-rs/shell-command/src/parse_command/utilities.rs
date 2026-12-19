@@ -182,41 +182,8 @@ fn parse_grep_like(main_cmd: &[String], args: &[String], tool: GrepTool) -> Pars
             ],
         ),
         GrepTool::Ripgrep => (
-            "ABCEMefgjmrtT",
-            &[
-                "after-context",
-                "before-context",
-                "color",
-                "colors",
-                "context",
-                "context-separator",
-                "dfa-size-limit",
-                "encoding",
-                "engine",
-                "field-context-separator",
-                "field-match-separator",
-                "file",
-                "glob",
-                "hyperlink-format",
-                "iglob",
-                "ignore-file",
-                "max-columns",
-                "max-count",
-                "max-depth",
-                "max-filesize",
-                "path-separator",
-                "pre-glob",
-                "regex-size-limit",
-                "regexp",
-                "replace",
-                "sort",
-                "sortr",
-                "threads",
-                "type",
-                "type-add",
-                "type-clear",
-                "type-not",
-            ],
+            crate::is_safe_command::RG_SHORT_VALUES,
+            crate::is_safe_command::RG_LONG_VALUES,
         ),
     };
     let Some(args) = utility_args(args, short_values, long_values) else {
@@ -231,6 +198,9 @@ fn parse_grep_like(main_cmd: &[String], args: &[String], tool: GrepTool) -> Pars
             UtilityArg::Operand(value) => {
                 operands.push(value);
                 continue;
+            }
+            UtilityArg::Long("in" | "in0" | "generate", _) if matches!(tool, GrepTool::Ripgrep) => {
+                return unknown_command(main_cmd);
             }
             UtilityArg::Long("files", None) if matches!(tool, GrepTool::Ripgrep) => {
                 has_files_flag = true;

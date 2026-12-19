@@ -69,6 +69,19 @@ fn trim_trailing_line_whitespace(content: &str) -> String {
 // ts-rs emits the shared payload shapes. Narrow only the messages whose wire
 // contracts constrain those shapes, keeping the generated fields and imports.
 pub(super) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Result<()> {
+    let root = v2.parent().context("missing protocol export root")?;
+    for name in ["ClientRequest", "ServerRequest", "ClientNotification", "ServerNotification"] {
+        let path = root.join(format!("{name}.ts"));
+        let content = fs::read_to_string(&path)?;
+        let (prefix, body, suffix) = split_type_alias(&content)
+            .with_context(|| format!("Expected a generated type alias for {name}"))?;
+        let fields = if name.ends_with("Request") {
+            r#"trace?: import("./W3cTraceContext").W3cTraceContext | null"#
+        } else {
+            "id?: never"
+        };
+        fs::write(path, format!("{prefix}({body}) & {{ {fields}, result?: never, error?: never }}{suffix}"))?;
+    }
     let stdin = "({ deltaBase64: string } | { closeStdin: true })";
     let marketplace = "({ marketplacePath: string, remoteMarketplaceName?: null } | { marketplacePath?: null, remoteMarketplaceName: string })";
     let hook_scope = r#"({ run: { scope: "thread" } } | { run: { scope: "turn" }, turnId: string })"#;
@@ -77,13 +90,22 @@ pub(super) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Resul
     );
     let nonempty_input = "{ input: [SubmittedUserInput, ...SubmittedUserInput[]] }";
     let stable = [
+        ("ThreadCommandOutputReadResponse", r#"({ status: "available", dataBase64: string, captureComplete: boolean } | { status: "incomplete" | "unavailable", dataBase64: null, captureComplete: null, nextCursor: null })"#),
+        // Preserve the existing internal desktop/cloud binding, without making
+        // an omitted serde-default bool mandatory for ordinary clients.
+        ("ThreadStartParams", "{ ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean }"),
+        ("ThreadForkParams", "{ ephemeral?: false | null }"),
+        ("ThreadResumeParams", r#"{ history?: Array<Exclude<ResponseItem, { type: "other" }>> | null }"#),
+        ("TurnStartParams", r#"{ toolOutput?: null, disabledPluginIds?: [] | null, collaborationMode?: { mode: "default", settings: { model?: string | null, reasoning_effort?: ReasoningEffort | null } } | null }"#),
+        ("ThreadMetadataUpdateParams", "{ daybreakEnabled?: null }"),
+        ("McpResourceReadParams", "{ originCallId?: null, target?: null, connectorId?: null }"),
         ("ThreadQueueAddParams", nonempty_input),
         ("ThreadQueueReplaceParams", nonempty_input),
         ("ThreadQueueUpdateParams", nonempty_input),
-        ("TurnSteerParams", nonempty_input),
+        ("TurnSteerParams", "{ input: [SubmittedUserInput, ...SubmittedUserInput[]], toolOutput?: null }"),
         (
             "ThreadInjectItemsParams",
-            "{ items: [InjectedResponseItem, ...InjectedResponseItem[]] }",
+            r#"{ items: [Exclude<InjectedResponseItem, { type: "other" | "compaction_trigger" }>, ...Exclude<InjectedResponseItem, { type: "other" | "compaction_trigger" }>[]] }"#,
         ),
         ("ThreadListParams", "({ parentThreadId?: null } | { ancestorThreadId?: null })"),
         ("ProjectListParams", "({ sortKey: ProjectSortKey } | { sortDirection?: null })"),
@@ -133,6 +155,7 @@ pub(super) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Resul
         ),
     ];
     let experimental = [
+        ("ThreadSettingsUpdateParams", r#"{ disabledPluginIds?: [] | null, collaborationMode?: { mode: "default", settings: { model?: string | null, reasoning_effort?: ReasoningEffort | null } } | null }"#),
         ("ProcessWriteStdinParams", stdin),
         (
             "ProcessSpawnParams",
@@ -772,11 +795,14 @@ pub(super) fn generate_index_ts(out_dir: &Path, v2_out_dir: Option<&Path>) -> Re
         Some(dir) => !ts_files_in(dir)?.is_empty(),
         None => false,
     };
-    let content = generated_index_ts_with_header(index_ts_entries(
+    let mut content = generated_index_ts_with_header(index_ts_entries(
         &files.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
         has_v2_ts,
     ));
 
+    if out_dir.join("serde_json/JsonValue.ts").is_file() {
+        content.push_str("export type { JsonValue } from \"./serde_json/JsonValue\";\n");
+    }
     let index_path = out_dir.join("index.ts");
     let mut f = fs::File::create(&index_path)
         .with_context(|| format!("Failed to create {}", index_path.display()))?;

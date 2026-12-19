@@ -15,12 +15,13 @@ use std::path::Path;
 #[derive(Clone, Debug)]
 pub(crate) struct HaystackBuilder {
     strip_dot_prefix: bool,
+    require_unicode_paths: bool,
 }
 
 impl HaystackBuilder {
     /// Return a new haystack builder with a default configuration.
-    pub(crate) fn new() -> HaystackBuilder {
-        HaystackBuilder { strip_dot_prefix: false }
+    pub(crate) fn new(require_unicode_paths: bool) -> HaystackBuilder {
+        HaystackBuilder { strip_dot_prefix: false, require_unicode_paths }
     }
 
     /// Create a new haystack from a possibly missing directory entry.
@@ -35,7 +36,7 @@ impl HaystackBuilder {
         match result {
             Ok(dent) => self.build(dent),
             Err(err) => {
-                err_message!("{}", crate::messages::stderr_error(err));
+                crate::messages::walk_error(err);
                 None
             }
         }
@@ -49,18 +50,20 @@ impl HaystackBuilder {
     fn build(&self, dent: ignore::DirEntry) -> Option<Haystack> {
         let hay = Haystack { dent, strip_dot_prefix: self.strip_dot_prefix };
         if let Some(err) = hay.dent.error() {
-            ignore_message!("{}", crate::messages::stderr_error(err.clone()));
+            crate::messages::walk_error(err.clone());
         }
-        // If this entry was explicitly provided by an end user, then we always
-        // want to search it.
-        if hay.is_explicit() {
-            return Some(hay);
-        }
-        // At this point, we only want to search something if it's explicitly a
-        // file. This omits symlinks. (If ripgrep was configured to follow
-        // symlinks, then they have already been followed by the directory
-        // traversal.)
-        if hay.is_file() {
+        // Explicit inputs are always eligible. For recursive traversal only
+        // regular files are eligible (followed symlinks are resolved already).
+        if hay.is_explicit() || hay.is_file() {
+            // Windows permits unpaired surrogates. Both the JSON and path
+            // printers replace them with U+FFFD, aliasing a different file.
+            if self.require_unicode_paths && hay.path().to_str().is_none() {
+                err_message!(
+                    "cannot represent Windows path losslessly: {:?}",
+                    hay.path()
+                );
+                return None;
+            }
             return Some(hay);
         }
         // We got nothing. Emit a debug message, but only if this isn't a

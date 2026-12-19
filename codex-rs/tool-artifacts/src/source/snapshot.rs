@@ -148,34 +148,40 @@ fn visit_recovery_selectors(output: &Value, mut visit: impl FnMut(&Value)) {
     {
         let children = result["child_selectors"].as_array();
         let is_search = result["selector"]["kind"] == "search" && result["status"] == "ok";
+        let missing = result["value"]["missing_context"].as_array();
         if is_search {
-            // Coordinates and earlier hydration may both fit while a later
-            // context range still needs an exact source-bound continuation.
-            result["value"]["missing_context"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .for_each(&mut visit);
+            missing.into_iter().flatten().for_each(&mut visit);
         }
+        // With no hydration the search owner maps each normalized child
+        // to its exact byte extent (or the child itself). Do not also
+        // request those lines. Keep the fallback for absent/partial maps.
         let missing_context = is_search
-            && result["value"]["hydrated_ranges"]
-                .as_array()
-                .is_some_and(Vec::is_empty);
+            && result["value"]["hydrated_ranges"].as_array().is_some_and(Vec::is_empty)
+            && children.is_some_and(|children| missing.is_none_or(|map| map.len() != children.len()));
         if missing_context || result["status"] != "ok" {
-            children.into_iter().flatten().for_each(&mut visit);
-            // Direct overflow may advertise just the first bounded byte child.
-            // Include its unconsumed suffix rather than silently losing it.
-            if let Some(end) = result["canonical_range"]["end"].as_u64()
-                && let Some(last) = children
-                    .into_iter()
-                    .flatten()
-                    .filter(|child| child["kind"] == "bytes")
-                    .filter_map(|child| child["end"].as_u64())
-                    .max()
-                && last < end
+            // Exact overflow children can include navigation outside the
+            // selection (notably a tail's earlier prefix). A recovery recipe
+            // must carry the original extent, not unrelated directory entries.
+            if matches!(result["status"].as_str(), Some("selector_too_large" | "aggregate_omitted"))
+                && let (Some(mut start), Some(end)) = (
+                    result["canonical_range"]["start"].as_u64(),
+                    result["canonical_range"]["end"].as_u64(),
+                )
             {
-                visit(&json!({"kind":"bytes", "start":last, "end":end}));
+                // Keep the fitted first fragment and cover its exact suffix.
+                if let Some(first) = children.and_then(|children| children.first())
+                    && first["kind"] == "bytes"
+                    && first["start"].as_u64() == Some(start)
+                    && let Some(next) = first["end"].as_u64()
+                    && start < next && next < end
+                {
+                    visit(first);
+                    start = next;
+                }
+                visit(&json!({"kind":"bytes", "start":start, "end":end}));
+                continue;
             }
+            children.into_iter().flatten().for_each(&mut visit);
         }
         if let Some(continuation) = result.get("continuation").filter(|value| !value.is_null()) {
             if result["selector"]["kind"] == "search" && result["status"] == "ok" {

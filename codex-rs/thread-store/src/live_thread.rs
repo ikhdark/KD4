@@ -7,6 +7,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
 use codex_rollout::RolloutPersistenceTelemetry;
 use tokio::sync::Mutex;
@@ -38,6 +39,7 @@ use terminal_events::TerminalEventIndex;
 pub struct LiveThread {
     thread_id: ThreadId,
     thread_store: Arc<LocalThreadStore>,
+    creation_git_info: Option<Arc<GitInfo>>,
     metadata_sync: Arc<Mutex<ThreadMetadataSync>>,
     writer_retired: Arc<std::sync::atomic::AtomicBool>,
     // Shared by all clones. Only a fresh resume may reconcile an uncertain
@@ -103,6 +105,12 @@ impl Drop for LiveThreadInitGuard {
 }
 
 impl LiveThread {
+    /// Creation-time fallback for live projections before the thread is materialized.
+    /// Resumed threads use stored metadata, including any explicit clears.
+    pub fn creation_git_info(&self) -> Option<&GitInfo> {
+        self.creation_git_info.as_deref()
+    }
+
     pub async fn create(
         thread_store: Arc<LocalThreadStore>,
         params: CreateThreadParams,
@@ -130,6 +138,7 @@ impl LiveThread {
         Ok(Self {
             thread_id,
             thread_store,
+            creation_git_info: git_info.map(Arc::new),
             metadata_sync: Arc::new(Mutex::new(metadata_sync)),
             writer_retired: Default::default(),
             compaction_uncertain: Default::default(),
@@ -187,6 +196,7 @@ impl LiveThread {
         let live_thread = Self {
             thread_id,
             thread_store,
+            creation_git_info: None,
             metadata_sync: Arc::new(Mutex::new(metadata_sync)),
             writer_retired: Default::default(),
             compaction_uncertain: Default::default(),

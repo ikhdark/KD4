@@ -289,7 +289,10 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             let if_source_hash = args.if_source_hash;
             let expected_hash = if_source_hash.clone();
             let decoded_hash = decoded_source.as_ref().map(|source| source.sha256.clone());
-            let (canonical, total_lines, selected) = tokio::task::spawn_blocking(move || {
+            let observer = codex_turn_timing::structural_observer_for_source(
+                &resolved_path, &environment_id, &canonical_uri,
+            );
+            let (canonical, total_lines, selected) = tokio::task::spawn_blocking(move || observer.enter(|| {
                 let mut contents = contents;
                 let mut rendered_from = None;
                 // A self-declared evidence header binds the exact document bytes.
@@ -347,7 +350,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                         result, continuation, pages, selector_errors, selector_bindings, rendered_from,
                     )))
                 })
-            })
+            }))
             .await
             .map_err(|err| {
                 FunctionCallError::RespondToModel(format!("file selection worker failed: {err}"))
@@ -502,23 +505,12 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     }
                 }
             }
-            let refit_selectors = (!result.results.is_empty()).then(|| {
+            // A default preview's byte row is only its first page. Refitting
+            // it as an explicit selector would lose the suffix through EOF.
+            let refit_selectors = (explicit_selection && !result.results.is_empty()).then(|| {
                 result.results.iter().map(|result| result.selector.clone()).collect::<Vec<_>>()
             });
-            let mut evidence = result.delivered_evidence().map(|identity| {
-                let lineage =
-                    crate::tools::context::declared_file_lineage_evidence(&canonical.bytes);
-                json!({
-                "source": "read_file",
-                "producer": lineage,
-                "scope": {
-                    "path": resolved_path,
-                    "environment": environment_id,
-                    "canonical_uri": canonical_uri,
-                },
-                "identity": identity,
-                })
-            });
+            let mut delivered_identity = result.delivered_evidence();
             let mut output = serde_json::to_value(result)
                 .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
             output["artifact_id"] = json!(artifact_id);
@@ -541,8 +533,22 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             let original_utf8 = module_resolution.is_none() && git_source.is_none()
                 && decoded_source.is_none() && rendered_from.is_none()
                 && !environment_id.starts_with("host-");
-            if full_snapshot && original_utf8 {
+            if script_consumer && (full_snapshot || default_preview) && original_utf8 {
                 output["snapshot_original_utf8"] = json!(true);
+                // Review reads use the native published path, not the caller's
+                // relative spelling. Bind the navigation alias to this same
+                // snapshot under the selected working directory.
+                if fixture.is_none()
+                    && std::path::Path::new(&args.path).is_absolute()
+                    && let Some(primary) = invocation.step_context.environments.primary()
+                    && primary.environment_id == environment_id
+                    && let Ok(relative) = std::path::Path::new(&resolved_path)
+                        .strip_prefix(primary.native_cwd().as_path())
+                    && relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+                    && let Some(name) = relative.to_str().filter(|name| !name.is_empty())
+                {
+                    output["cwd_relative_path"] = json!(name.replace('\\', "/"));
+                }
             }
             // A complete original UTF-8 byte selection already computed this
             // digest. Expose the same readback contract as the encoded route
@@ -621,8 +627,17 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     projected["artifact_id"] = json!(artifact_id);
                     projected["retained_artifact_complete"] = json!(artifact_id.is_some());
                     projected["retained_bytes"] = json!(if artifact_id.is_some() { canonical.exact_bytes } else { 0 });
-                    projected["delivery_note"] = json!("The requested envelope exceeded delivery capacity. Exact selections were refitted; when no selector resolved, a source prefix is provided. This is not complete original-selector coverage. Recover the immutable continuation; retry a smaller original-selector batch for omitted diagnostics.");
-                    let mut ceiling = token_ceiling / 2;
+                    projected["delivery_note"] = if explicit_selection {
+                        json!("The requested envelope exceeded delivery capacity. Exact selections were refitted; when no selector resolved, a source prefix is provided. This is not complete original-selector coverage. Recover the immutable continuation; retry a smaller original-selector batch for omitted diagnostics.")
+                    } else if rendered_from.is_some() {
+                        // Refitting replaces the row carrying the HTML representation warning.
+                        output["results"][0]["message"].clone()
+                    } else if artifact_id.is_some() {
+                        json!("The preview was shortened to fit delivery. Recover the remaining bytes from this immutable snapshot.")
+                    } else {
+                        json!("The preview was shortened and snapshot recovery is unavailable. Use smaller selections on the current source.")
+                    };
+                    let mut ceiling = selection_ceiling / 2;
                     loop {
                         let snapshot = Arc::clone(&canonical);
                         let selectors = refit_selectors.clone();
@@ -651,9 +666,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                         if let Some(id) = &artifact_id && let Some(recipe) = file_recovery_recipe(&projected, id, READ_TOOL_OUTPUT_MAX_SELECTORS) {
                             projected["recovery"] = recipe;
                         }
-                        evidence = prefix.delivered_evidence().map(|identity| json!({
-                            "source":"read_file", "scope":{"path":resolved_path, "environment":environment_id, "canonical_uri":canonical_uri}, "identity":identity,
-                        }));
+                        delivered_identity = prefix.delivered_evidence();
                         if file_projection_fits(&projected, &invocation) || ceiling == 0 {
                             break;
                         }
@@ -732,9 +745,31 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             let terminal_read_eligible = ordinary_snapshot && !successful && artifact_id.is_some()
                 && matches!(&invocation.source, ToolCallSource::Direct)
                 && crate::session::turn::terminal_read_delivery::is_clipped_selection(&projected);
-            if evidence.is_some() || terminal_read_eligible {
-                let mut signal = evidence.map(crate::tools::context::semantic_evidence_sampling_signal)
-                    .unwrap_or_else(|| json!({}));
+            if delivered_identity.is_some() || terminal_read_eligible {
+                // The display projection may omit a reconstructible URI. Both
+                // delivery routes identify the same source; only ranges vary.
+                let scope = json!({
+                    "path": resolved_path, "environment": environment_id, "canonical_uri": canonical_uri,
+                });
+                let mut signal = delivered_identity.map(|identity| {
+                    crate::tools::context::semantic_evidence_sampling_signal(json!({
+                        "source": "read_file",
+                        "producer": crate::tools::context::declared_file_lineage_evidence(&canonical.bytes),
+                        "scope": scope,
+                        "identity": identity,
+                    }))
+                }).unwrap_or_else(|| json!({}));
+                if successful && args.path == crate::session::resume_inventory::LOCATOR
+                    && environment_id == "host-context"
+                    && let Some(view) = crate::session::resume_inventory::progress_view(
+                        &signal["semantic_evidence"]["identity"], args.resume_filter.as_ref(),
+                    )
+                {
+                    // Retain the immutable snapshot identity for artifact recovery.
+                    signal["resume_progress_sha256"] = json!(crate::tool_history::sha256(
+                        view.to_string().as_bytes(),
+                    ));
+                }
                 if terminal_read_eligible {
                     signal["provider_terminal_read_eligible"] = json!(true);
                 }
@@ -744,10 +779,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     signal["provider_exact_read_offer_eligible"] = json!(true);
                 }
                 let delivered = if script_consumer { output.value() } else { &projected };
-                if let Some(receipt) = native_read_measurement(delivered, &json!({
-                    "path":delivered["path"], "environment":delivered["environment_id"],
-                    "canonical_uri":delivered["canonical_uri"],
-                })) {
+                if let Some(receipt) = native_read_measurement(delivered, &scope) {
                     complete_obligation_read = ordinary_snapshot && successful
                         && invocation.step_context.environments.primary().is_some_and(|primary| primary.environment_id == environment_id)
                         // Search hydration is measurable, not an exact whole-file read obligation.

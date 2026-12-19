@@ -38,6 +38,8 @@ pub(super) async fn run_websocket_response_stream(
     let mut progress_deadline = tokio::time::Instant::now() + idle_timeout;
     let mut received_text = false;
     let mut response_accepted = false;
+    let mut lifecycle_started = false;
+    let request_write_id = ws_stream.last_write_id();
     let mut silence = telemetry.as_ref().map(|_| SilenceMonitor::new(idle_timeout));
     let report_silence = |evidence| {
         if let (Some(telemetry), Some(evidence)) = (telemetry.as_ref(), evidence) {
@@ -103,6 +105,16 @@ pub(super) async fn run_websocket_response_stream(
                 idle_timeout.as_millis()
             )));
         };
+        // The pump keeps reading between leases and while compressing the
+        // next request. Earlier ingress cannot settle or reject this write.
+        if let Ok(Some(Ok(staged))) = &response
+            && staged.write_id != request_write_id
+            && let Message::Text(text) = &staged.message
+            && !crate::responses_stream::is_connection_sideband(text, staged.write_id == 0)
+        {
+            debug!(target: super::TRACE_TARGET, "ignoring websocket frame staged before dispatch");
+            continue;
+        }
         let dequeued_at = Instant::now();
         let mut raw_ingress_residence = None;
         // Every successful message below replaces this value with its original receipt.
@@ -126,8 +138,7 @@ pub(super) async fn run_websocket_response_stream(
                 Err(WsReceiveFailure::Local(error)) => Some(Err(error)),
             })
         });
-        // Before the poll telemetry: a `tracing::enabled!` check there can make a filtered
-        // subscriber drop the next event on this thread.
+        // Settle the silence observation at frame receipt, before poll telemetry.
         if let Some(silence) = silence.as_mut() {
             match &response {
                 Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))) => {
@@ -190,6 +201,12 @@ pub(super) async fn run_websocket_response_stream(
                     },
                     observe,
                     |kind| {
+                        // These can precede the first consumer-visible event.
+                        // They fence replay, but do not extend the progress deadline.
+                        lifecycle_started |= matches!(
+                            kind,
+                            Some("response.created" | "response.queued" | "response.in_progress")
+                        );
                         if let Some(silence) = silence.as_mut() {
                             silence.retain_frame_type(kind);
                         }
@@ -216,13 +233,26 @@ pub(super) async fn run_websocket_response_stream(
                         ));
                     }
                     Err(ResponsesEventError::Api(ApiError::WebsocketRejected { reason, .. }))
-                        if response_accepted =>
+                        if response_accepted || lifecycle_started =>
                     {
                         // A late or inconsistent rejection cannot prove the
                         // generation was never accepted; don't grant a free replay.
                         return Err(ApiError::invalid_response(format!(
                             "websocket rejected an already accepted response: {reason:?}"
                         )));
+                    }
+                    Err(ResponsesEventError::Api(ApiError::Transport(
+                        codex_client::TransportError::Http {
+                            status: http::StatusCode::TOO_MANY_REQUESTS,
+                            ..
+                        },
+                    ))) if lifecycle_started && !response_accepted => {
+                        // The relay can only fence a 429 after Created or output.
+                        // Do not let a status after queued/in_progress look like
+                        // a refusal before acceptance when Created was omitted.
+                        return Err(ApiError::invalid_response(
+                            "websocket returned HTTP 429 after the response started",
+                        ));
                     }
                     Err(ResponsesEventError::Api(error)) => return Err(error),
                 };

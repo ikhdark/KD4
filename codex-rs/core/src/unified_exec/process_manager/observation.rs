@@ -95,8 +95,14 @@ impl UnifiedExecProcessManager {
                 // Observe closure before the drain under the producer's buffer
                 // lock. If it is closed, this drain includes every final byte.
                 let closed = output_closed.load(Ordering::Acquire);
-                let arrived = guard.has_uncollected_output();
-                let meaningful = guard.collect_pending_output();
+                // A cancelled observation can leave its unacknowledged report
+                // here after consuming the producer notification. Count that
+                // progress once, not on every loop before acknowledgement.
+                let resumed = quiet_period.is_some()
+                    && last_output_at.is_none()
+                    && guard.pending_output().is_some_and(|report| report.has_meaningful_output());
+                let arrived = resumed || guard.has_uncollected_output();
+                let meaningful = guard.collect_pending_output() || resumed;
                 (arrived, meaningful && quiet_period.is_some(), closed)
             };
             if output_arrived {

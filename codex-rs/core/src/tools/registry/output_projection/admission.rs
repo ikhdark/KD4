@@ -156,6 +156,21 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
     // native nested results. Keep the first `exec`/`wait` result byte-for-byte
     // provider-visible, but admit it to completed-tool history so later
     // generations can replace consumed output with an exact-artifact receipt.
+    // A clean cell can already carry all of its recovery receipts. Follow
+    // the admission owner's identity check: only a pending payload requires
+    // a merge carrier, not custody awaiting acknowledgment.
+    let force_inline_carrier = force_inline_carrier && {
+        let carried = result.deterministic_continuation_receipts().iter()
+            .filter_map(|receipt| receipt.runtime_identity())
+            .collect::<std::collections::HashSet<_>>();
+        carried.is_empty() || result.deterministic_continuation_owner_key().is_none_or(|key| {
+            invocation.session.services.code_mode_service
+                .owner_drained_continuation_snapshot(&key)
+                .iter()
+                .any(|pending| pending.receipt.runtime_identity()
+                    .is_none_or(|identity| !carried.contains(&identity)))
+        })
+    };
     let admit_code_mode_output =
         crate::tools::code_mode::is_orchestration_tool_name(&invocation.tool_name)
             && !force_inline_carrier
@@ -171,7 +186,7 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
         .to_response_item_with_projection_metadata(&result.call_id, &result.payload);
     let preserved_content = preserved_non_text_content(&original_response);
     let using_admission_fallback = producer_metadata.is_none();
-    let metadata = producer_metadata.or_else(|| {
+    let mut metadata = producer_metadata.or_else(|| {
         track_for_admission.then(|| {
             admission_fallback_metadata(&original_response, result.result.outcome_for_logging())
         })?
@@ -217,20 +232,20 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
         ToolOutputDiagnosticClass::HighSignal => OutputDiagnosticClass::HighSignal,
     };
     let requested_limit = metadata.requested_limit;
-    let hard_limit = invocation
-        .step_context
-        .model_output_token_limit(
-            &invocation.session,
-            if matches!(
-                invocation.tool_name.name.as_str(),
-                "exec_command" | "write_stdin" | "read_file"
-            ) {
-                10_000
-            } else {
-                8_000
-            },
-        )
-        .await;
+    // A cell's producer limit is a soft text request. Recovery controls
+    // also need the same configured/context ceiling as the exec or wait.
+    let cell_token_limit = if force_inline_carrier || admit_code_mode_output {
+        let maximum = codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
+        let configured = invocation.step_context.turn.config.tool_output_token_limit.unwrap_or(maximum);
+        Some(invocation.step_context.model_output_token_limit(&invocation.session, maximum.min(configured)).await)
+    } else {
+        None
+    };
+    let hard_limit = if admit_code_mode_output || force_inline_carrier {
+        invocation.step_context.model_output_token_limit(&invocation.session, 8_000).await
+    } else {
+        crate::tools::context::direct_projection_limit(invocation).await
+    };
     let limits =
         resolve_projected_output_limits(requested_limit, outcome, diagnostic_class, hard_limit);
     // This pass only decides whether canonical recovery is needed. The actual
@@ -297,6 +312,23 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
     } else {
         ProjectionMaterialization::AdmissionOnly
     };
+    // A diagnostic explicitly carried under its own essential key is
+    // already present even at the smallest budget. Don't print or charge
+    // it again at the expense of distinct diagnostics and output.
+    if materialization == ProjectionMaterialization::CanonicalArtifact
+        && metadata.fragments.iter().any(|fragment| {
+            fragment.kind != ToolOutputProjectionFragmentKind::ErrorOrDiagnostic
+        })
+    {
+        let essential = &metadata.essential_inline;
+        metadata.fragments.retain(|fragment| {
+            fragment.kind != ToolOutputProjectionFragmentKind::ErrorOrDiagnostic
+                || !fragment.id.as_deref().is_some_and(|id| {
+                    matches!(id, "repair_notice" | "output_decoding_notice")
+                        && essential.get(id).and_then(Value::as_str) == Some(fragment.text.as_ref())
+                })
+        });
+    }
     // An owner result is the last host boundary for deterministic nested
     // continuations. Give that coherent packet the full model-safe budget so
     // retained continuation evidence is merged before the model is sampled
@@ -443,7 +475,12 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
         origin_call_id: result.call_id.clone(),
         selection_facts,
         applied_token_limit,
-        projected_text: if materialization == ProjectionMaterialization::AdmissionOnly {
+        cell_token_limit,
+        direct_history_bytes: {
+            let policy: codex_protocol::protocol::TruncationPolicy = invocation.step_context.turn.model_info.truncation_policy.into();
+            policy.byte_budget()
+        },
+        projected_text: if materialization != ProjectionMaterialization::CanonicalArtifact {
             String::new()
         } else {
             typed_projected_text.unwrap_or_else(|| {

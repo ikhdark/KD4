@@ -76,7 +76,11 @@ impl SpareRuntime {
                 .target
                 .saturating_sub(usize::try_from(lapsed).unwrap_or(usize::MAX))
                 .max(1);
-            self.demand_observed = Some(Instant::now());
+            // Advance by whole periods only; a reserve is not a new miss.
+            self.demand_observed = self.demand_observed.and_then(|observed| {
+                let periods = u32::try_from(lapsed).ok()?;
+                observed.checked_add(SPARE_DEMAND_TTL.checked_mul(periods)?)
+            });
         }
         let surplus = self
             .senders

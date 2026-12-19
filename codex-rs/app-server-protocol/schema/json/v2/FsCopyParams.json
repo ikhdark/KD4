@@ -12,10 +12,24 @@
     "destinationPath": {
       "allOf": [
         {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            }
+          ],
+          "description": "Absolute destination path. Accepts a native path or a `file:` URI."
+        },
+        {
+          "anyOf": [
+            {
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            },
+            {
+              "pattern": "^[Ff][Ii][Ll][Ee]:"
+            }
+          ]
         }
-      ],
-      "description": "Absolute destination path. Accepts a native path or a `file:` URI."
+      ]
     },
     "recursive": {
       "description": "Required for directory copies; ignored for file copies.",
@@ -24,10 +38,24 @@
     "sourcePath": {
       "allOf": [
         {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            }
+          ],
+          "description": "Absolute source path. Accepts a native path or a `file:` URI."
+        },
+        {
+          "anyOf": [
+            {
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            },
+            {
+              "pattern": "^[Ff][Ii][Ll][Ee]:"
+            }
+          ]
         }
-      ],
-      "description": "Absolute source path. Accepts a native path or a `file:` URI."
+      ]
     }
   },
   "required": [

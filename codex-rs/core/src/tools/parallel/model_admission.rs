@@ -200,7 +200,10 @@ impl ToolCallRuntime {
                 return Ok(completion);
             }
 
-            if let Some(registration) = signal_registration.as_ref()
+            // A matching hook can change the wait or require its own effects.
+            // The owner snapshot alone cannot stand in for that dispatch.
+            if !pre_tool_use_hook_may_run
+                && let Some(registration) = signal_registration.as_ref()
                 && let Some(guard) = registration.blocked_wait_guard.as_ref()
                 && let Some(snapshot) = crate::tools::handlers::multi_agents_v2::wait::inspect_authoritative_wait_snapshot(
                         self.session.as_ref(),

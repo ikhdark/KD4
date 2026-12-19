@@ -497,7 +497,7 @@ impl ThreadRequestProcessor {
             session_configured.session_id.to_string(),
             &config_snapshot,
             session_configured.rollout_path.clone(),
-            thread.fallback_metadata_timestamps(),
+            &thread,
         );
         thread.project_id = project_id;
 

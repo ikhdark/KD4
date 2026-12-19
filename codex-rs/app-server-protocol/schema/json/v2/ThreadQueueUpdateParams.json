@@ -235,12 +235,34 @@
       ]
     },
     "input": {
-      "description": "Replacement input must contain usable content.",
-      "items": {
-        "$ref": "#/definitions/UserInput"
-      },
-      "minItems": 1,
-      "type": "array"
+      "allOf": [
+        {
+          "description": "Replacement input must contain usable content.",
+          "items": {
+            "$ref": "#/definitions/UserInput"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "items": {
+            "if": {
+              "properties": {
+                "type": {
+                  "const": "image"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "url": {
+                  "pattern": "^[Dd][Aa][Tt][Aa]:"
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "queuedSubmissionId": {
       "minLength": 1,

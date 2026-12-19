@@ -90,6 +90,26 @@ impl StateRuntime {
         }))
     }
 
+    /// Recover only missing keys. Never replace an intact admission receipt.
+    pub async fn fence_recovered_starts(
+        &self, thread_id: ThreadId, starts: &[(&str, &str)],
+    ) -> anyhow::Result<()> {
+        if starts.is_empty() { return Ok(()) }
+        let thread = thread_id.to_string();
+        let pool = self.input_receipts_pool().await?;
+        for rows in starts.chunks(128) {
+            let mut query = sqlx::QueryBuilder::new(
+                "INSERT INTO input_receipts (thread_id, kind, scope, client_id, fingerprint, turn_id, consumed) ",
+            );
+            query.push_values(rows, |mut row, &(client_id, turn_id)| {
+                row.push_bind(&thread).push("'start'").push("''").push_bind(client_id)
+                    .push("''").push_bind(turn_id).push("1");
+            });
+            query.push(" ON CONFLICT DO NOTHING").build().execute(&pool).await?;
+        }
+        Ok(())
+    }
+
     pub async fn reserve_input_receipt(
         &self, thread_id: ThreadId, receipt: &InputReceipt,
     ) -> anyhow::Result<bool> {

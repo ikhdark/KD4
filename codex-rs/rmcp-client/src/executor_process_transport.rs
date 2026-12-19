@@ -151,7 +151,7 @@ enum OutputRecovery {
 }
 
 struct FrameWriter {
-    turn: Semaphore,
+    turn: rmcp::transport::sink_stream::SendOrder,
     at_boundary: AtomicBool,
 }
 
@@ -202,7 +202,7 @@ impl ExecutorProcessTransport {
         Self {
             process: StdioServerProcessHandle::new(Arc::clone(&program_name), process),
             stdin_writer: Arc::new(FrameWriter {
-                turn: Semaphore::new(1),
+                turn: Default::default(),
                 at_boundary: AtomicBool::new(true),
             }),
             events,
@@ -238,6 +238,8 @@ impl Transport<RoleClient> for ExecutorProcessTransport {
     ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send + 'static {
         let process = Arc::clone(&self.process.inner.process);
         let writer = Arc::clone(&self.stdin_writer);
+        // Preserve send order even if the executor first polls a later frame.
+        let turn = writer.turn.enqueue();
         async move {
             let mut bytes = to_vec(&item).map_err(io::Error::other)?;
             bytes.push(b'\n');
@@ -245,7 +247,7 @@ impl Transport<RoleClient> for ExecutorProcessTransport {
             // The backend admits bounded writes, not JSON-RPC messages.
             // Serialize whole frames and never send another after ambiguous
             // admission or a cancelled partial write.
-            let _turn = writer.turn.acquire().await.map_err(io::Error::other)?;
+            turn.wait().await;
             if !writer.at_boundary.swap(false, Ordering::AcqRel) {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,

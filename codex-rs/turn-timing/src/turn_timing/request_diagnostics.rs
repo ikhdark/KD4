@@ -232,6 +232,9 @@ impl TurnTimingState {
         });
         if let Some(request_id) = request_id {
             state.refresh_completed_request_diagnostics(&request_id);
+        } else if state.model_request_history_truncated {
+            self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .acknowledge_evicted_attempt(attempt_id);
         }
     }
 

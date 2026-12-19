@@ -314,6 +314,22 @@ fn plan_snapshot(
     (selected, omitted)
 }
 
+/// Text charged at ingress. Application policy is indivisible; originals
+/// selected for recovery share one directory, not a clipped body per entry.
+pub fn additional_context_rendered_bytes(
+    values: &IndexMap<String, AdditionalContextEntry>,
+) -> Result<usize, String> {
+    AdditionalContextStore::validate_application_context(values)?;
+    let (selected, omitted) = plan_snapshot(values, false);
+    let (selected, reserve) = if omitted.is_empty() {
+        (selected, 0)
+    } else {
+        (plan_snapshot(values, true).0, CONTROL_BYTES)
+    };
+    Ok(selected.values().filter_map(input_text)
+        .fold(reserve, |bytes, text| bytes.saturating_add(text.len())))
+}
+
 fn render_entry(key: &str, entry: &AdditionalContextEntry) -> ResponseInputItem {
     control_item(key, &entry.value, entry.kind)
 }

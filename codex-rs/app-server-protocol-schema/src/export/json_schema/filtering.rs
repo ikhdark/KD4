@@ -47,8 +47,34 @@ fn filter_experimental_fields_in_root(
         }
         remove_property_from_schema(schema, field.field_name);
     }
+    constrain_stable_request(&title, schema);
     filter_experimental_login_variants(&title, schema);
     describe_stable_sandbox(&title, schema);
+}
+
+// Removing an experimental key does not exclude it from an open object.
+// Mirror the runtime presence predicate, including explicit clear on list.
+fn constrain_stable_request(name: &str, schema: &mut Value) {
+    use serde_json::json;
+    let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
+        return;
+    };
+    match name {
+        "ThreadStartParams" => {
+            properties.insert("dynamicTools".into(), json!({"type": "null"}));
+            properties.insert("projectId".into(), json!({"type": "null"}));
+        }
+        "ThreadMetadataUpdateParams" => {
+            properties.insert("projectId".into(), json!({"type": "null"}));
+        }
+        "ThreadListParams" => {
+            properties.insert("projectId".into(), Value::Bool(false));
+        }
+        "ThreadResumeParams" => {
+            properties.insert("dynamicToolExecutor".into(), json!({"const": false}));
+        }
+        _ => {}
+    }
 }
 
 fn filter_experimental_login_variants(name: &str, schema: &mut Value) {
@@ -106,6 +132,7 @@ fn filter_experimental_fields_in_definitions_map(
             }
             remove_property_from_schema(def_schema, field.field_name);
         }
+        constrain_stable_request(def_name, def_schema);
         filter_experimental_login_variants(def_name, def_schema);
         describe_stable_sandbox(def_name, def_schema);
     }

@@ -12,6 +12,7 @@ pub use crate::full_suite::FullSuiteBudget;
 pub use crate::full_suite::FullSuitePermit;
 pub use crate::managed_cargo_lane::CargoAdmissionError;
 pub use crate::managed_cargo_lane::CargoCompilationSources;
+pub use crate::managed_cargo_lane::cargo_operation;
 pub use crate::managed_cargo_lane::check_managed_cargo_admission;
 pub use crate::managed_cargo_lane::check_managed_cargo_lane;
 pub use crate::managed_cargo_lane::compilation_sources;

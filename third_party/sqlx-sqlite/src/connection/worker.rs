@@ -56,6 +56,11 @@ impl WorkerSharedState {
     }
 }
 
+type ExecuteItem = Either<SqliteQueryResult, SqliteRow>;
+// Only an explicit Ok(None) ends a successful stream. A disconnected worker may
+// have failed before executing the command or after sending just a prefix.
+type ExecuteSender = flume::Sender<Result<Option<ExecuteItem>, Error>>;
+
 enum Command {
     Prepare {
         query: SqlStr,
@@ -70,7 +75,7 @@ enum Command {
         query: SqlStr,
         arguments: Option<SqliteArguments>,
         persistent: bool,
-        tx: flume::Sender<Result<Either<SqliteQueryResult, SqliteRow>, Error>>,
+        tx: ExecuteSender,
         limit: Option<usize>,
     },
     #[cfg(feature = "deserialize")]
@@ -117,7 +122,7 @@ const ABANDONED_READ_CHECK_OPS: c_int = 1000;
 /// only a read-only statement in autocommit mode: a write always runs to completion, and no
 /// open transaction exists that the interrupt could roll back.
 struct AbandonedRead<'a> {
-    rows: &'a flume::Sender<Result<Either<SqliteQueryResult, SqliteRow>, Error>>,
+    rows: &'a ExecuteSender,
     db: *mut sqlite3,
     stepping_read_only: Cell<bool>,
 }
@@ -254,7 +259,7 @@ impl ConnectionWorker {
                             None => {
                                 for res in iter {
                                     let has_error = res.is_err();
-                                    if tx.send(res).is_err() || has_error {
+                                    if tx.send(res.map(Some)).is_err() || has_error {
                                         break;
                                     }
                                 }
@@ -268,14 +273,14 @@ impl ConnectionWorker {
                                         if ok.is_right() {
                                             rows_returned += 1;
                                             if rows_returned >= limit {
-                                                drop(iter);
-                                                let _ = tx.send(res);
+                                                let result = iter.finish_early().and(res);
+                                                let _ = tx.send(result.map(Some));
                                                 break;
                                             }
                                         }
                                     }
                                     let has_error = res.is_err();
-                                    if tx.send(res).is_err() || has_error {
+                                    if tx.send(res.map(Some)).is_err() || has_error {
                                         break;
                                     }
                                 }
@@ -283,6 +288,7 @@ impl ConnectionWorker {
                         }
 
                         update_cached_statements_size(&conn, &shared.cached_statements_size);
+                        let _ = tx.send(Ok(None));
                     }
                     Command::Begin { tx, statement } => {
                         let mut depth = shared.transaction_depth.load(Ordering::Acquire);
@@ -486,7 +492,8 @@ impl ConnectionWorker {
         chan_size: usize,
         persistent: bool,
         limit: Option<usize>,
-    ) -> Result<flume::Receiver<Result<Either<SqliteQueryResult, SqliteRow>, Error>>, Error> {
+    ) -> Result<impl futures_core::Stream<Item = Result<ExecuteItem, Error>> + Send + 'static, Error>
+    {
         let (tx, rx) = flume::bounded(chan_size);
 
         self.command_tx
@@ -503,7 +510,14 @@ impl ConnectionWorker {
             .await
             .map_err(|_| Error::WorkerCrashed)?;
 
-        Ok(rx)
+        Ok(futures_util::stream::unfold(Some(rx), |rx| async move {
+            let rx = rx?;
+            match rx.recv_async().await.unwrap_or(Err(Error::WorkerCrashed)) {
+                Ok(Some(item)) => Some((Ok(item), Some(rx))),
+                Ok(None) => None,
+                Err(error) => Some((Err(error), None)),
+            }
+        }))
     }
 
     pub(crate) async fn begin(&mut self, statement: Option<SqlStr>) -> Result<(), Error> {

@@ -61,7 +61,7 @@ impl ToolHistoryState {
         capture: bool,
     ) -> (Vec<String>, u64, serde_json::Value) {
         self.pressure_retirement_decision_excluding(
-            items, keep_generations, target_tokens, capture, None, usize::MAX,
+            items, keep_generations, target_tokens, capture, None, usize::MAX, false,
         )
     }
 
@@ -76,7 +76,7 @@ impl ToolHistoryState {
         let mut hashes = RetirementCaptureHashes::default();
         kept_generations.into_iter().map(|keep| {
             let (_, _, decision) = self.pressure_retirement_decision_with_hashes(
-                items, keep, u64::MAX, true, None, usize::MAX, Some(&mut hashes),
+                items, keep, u64::MAX, true, None, usize::MAX, false, Some(&mut hashes),
             );
             (keep.to_string(), decision)
         }).collect()
@@ -123,7 +123,8 @@ impl ToolHistoryState {
         }).collect()
     }
 
-    /// Evaluate one bounded later cut with the same eligibility checks.
+    /// Evaluate a bounded later cut with the same eligibility checks.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn pressure_retirement_decision_excluding(
         &self,
         items: &[ResponseItem],
@@ -132,9 +133,10 @@ impl ToolHistoryState {
         capture: bool,
         exclude: Option<&str>,
         max_calls: usize,
+        latest_suffix: bool,
     ) -> (Vec<String>, u64, serde_json::Value) {
         self.pressure_retirement_decision_with_hashes(
-            items, keep_generations, target_tokens, capture, exclude, max_calls, None,
+            items, keep_generations, target_tokens, capture, exclude, max_calls, latest_suffix, None,
         )
     }
 
@@ -147,6 +149,7 @@ impl ToolHistoryState {
         capture: bool,
         exclude: Option<&str>,
         max_calls: usize,
+        latest_suffix: bool,
         mut hashes: Option<&mut RetirementCaptureHashes>,
     ) -> (Vec<String>, u64, serde_json::Value) {
         let reused = crate::tool_occurrence::reused_call_ids(items);
@@ -214,7 +217,8 @@ impl ToolHistoryState {
                     else if let Some(replacement) = self.checkpoint_rewrite(candidate, pairs[index].map(|call| (call, &items[call]))) {
                         let reclaim = replacement.saved_tokens_estimate;
                         rewrite = Some(replacement);
-                        if selected.len() >= max_calls {
+                        // Collect every eligible pair before choosing a suffix.
+                        if latest_suffix || selected.len() >= max_calls {
                             "selection_limit"
                         } else if selected.len() == max_calls - 1 && reclaim < target_tokens - saved {
                             "insufficient_reclaim_for_last_slot"
@@ -232,10 +236,37 @@ impl ToolHistoryState {
             }
             observed += 1;
         }
+        // In a suffix trial the first feasible suffix from the right is
+        // the latest possible cut under the original batch-size ceiling.
+        if latest_suffix && max_calls > 0 && target_tokens > 0 {
+            let mut best = BTreeSet::new();
+            let mut total = 0u128;
+            for (index, row) in rows.iter().enumerate().rev() {
+                let Some(rewrite) = &row.4 else { continue };
+                let reclaim = u128::from(rewrite.saved_tokens_estimate);
+                best.insert((reclaim, index));
+                total += reclaim;
+                if best.len() > max_calls && let Some((removed, _)) = best.pop_first() {
+                    total -= removed;
+                }
+                if total >= u128::from(target_tokens) {
+                    break;
+                }
+            }
+            if total >= u128::from(target_tokens) {
+                saved = u64::try_from(total).unwrap_or(u64::MAX);
+                let mut indices = best.into_iter().map(|(_, index)| index).collect::<Vec<_>>();
+                indices.sort_unstable();
+                for index in indices {
+                    rows[index].6 = "selected";
+                    selected.push(rows[index].1.to_owned());
+                }
+            }
+        }
         // Keep the original oldest-first choice when it works. If a weak old
         // output made the bounded alternative infeasible, the largest savings
         // under the same limit determine whether any valid cut can meet it.
-        if bounded && saved < target_tokens && max_calls > 0 {
+        if !latest_suffix && bounded && saved < target_tokens && max_calls > 0 {
             let mut ranked = rows.iter().enumerate().filter_map(|(index, row)| {
                 row.4.as_ref().map(|rewrite| (std::cmp::Reverse(rewrite.saved_tokens_estimate), index))
             }).collect::<Vec<_>>();
@@ -315,7 +346,8 @@ impl ToolHistoryState {
             Vec::new()
         };
         (selected, saved, serde_json::json!({"schema_version":1,
-            "rule":"consumed_successful_or_resolved_exact_text_smaller_pair_oldest_first_v2",
+            "rule":if latest_suffix { "consumed_successful_or_resolved_exact_text_smaller_pair_latest_suffix_v1" }
+                else { "consumed_successful_or_resolved_exact_text_smaller_pair_oldest_first_v2" },
             "keep_generations":keep_generations, "kept_generations":kept,
             "target_tokens_estimate":target_tokens,
             "minimum_raw_tokens":MINIMUM_RAW_TOKENS,

@@ -10,6 +10,20 @@
       "type": "string"
     }
   },
+  "else": {
+    "properties": {
+      "captureComplete": {
+        "type": "boolean"
+      },
+      "dataBase64": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "dataBase64",
+      "captureComplete"
+    ]
+  },
   "if": {
     "properties": {
       "status": {
@@ -58,7 +72,13 @@
   ],
   "then": {
     "properties": {
+      "captureComplete": {
+        "type": "null"
+      },
       "dataBase64": {
+        "type": "null"
+      },
+      "nextCursor": {
         "type": "null"
       }
     }

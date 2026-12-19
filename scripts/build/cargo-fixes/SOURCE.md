@@ -10,6 +10,23 @@ partial import is not needed and is no longer kept in this checkout.
 - From the KD4 root, run `pwsh.exe -NoProfile -File scripts/build/build-vendored-cargo.ps1`. The entrypoint uses an already-installed matching Cargo and rustc for a locked, executable-only, all-static release build. It tries the numeric Rustup toolchain first and accepts installed stable only if the same identity checks pass; it does not install or update Rustup components. It supplies Cargo's documented `git-commit-info` sidecar in staging and uses the Rust release metadata expected by upstream. This is not a bit-for-bit reproduction of the Rustup binary.
 - The build prints the source directory, verified archive digest, executable identity, and executable SHA-256. Build artifacts, cache, and staging are under `.scratch/`. The build itself does not edit PATH or Rustup.
 
+The ordered list in [the overlay applicator](../apply-vendored-cargo-fixes.ps1)
+is authoritative, not a directory glob. Guards refer to the original archive
+bytes even when an exact edit depends on an earlier overlay. In particular,
+`invalidation.json` preserves the observation events in `freshness.json`
+while publishing the short fingerprint last. The additional production
+module `src/util/kd4_observation.rs` is created only at a vacant path.
+See the [Cargo observation contract](OBSERVATIONS.md) for the production
+boundaries, wire fields, matching rules and unavailable populations.
+
+The stock bootstrap is not the dispatcher. For isolated verification, use
+the built executable as `cargo-real.exe` beside a locally compiled
+`cargo_dispatch.rs` named `cargo.exe` and the single-line `rustup-path.txt`
+locator. Invoke that dispatcher from the actual workspace. Running the
+payload directly without the Rustup environment can select different
+compilers in dependency and workspace directories. The payload version
+alone does not identify which overlays are present.
+
 The machine installation uses `C:\Program Files\KD4 Cargo` on Windows.
 The KD4 local publisher uses the installed `cargo.exe` dispatcher by absolute
 path, even if the caller's PATH still resolves to stock Cargo. If the dispatcher
@@ -19,6 +36,12 @@ adjacent source-built `cargo-real.exe`. For recovery, invoke the original
 Rustup `cargo.exe` proxy by absolute path, or remove the KD4 Cargo directory
 from machine PATH. A shell that already had PATH in memory may need to be
 reopened.
+
+The publisher's local skip key binds the selected Cargo launcher bytes and,
+for the dispatcher, the adjacent payload and locator bytes. This is separate
+from the version probe. A different overlay build can report the same pin.
+Local input inventory also includes the staged bundled-skill tree; this does
+not make it a frozen dependency closure or authorize automatic publication.
 
 The runtime write policy independently checks the archive digest and the
 complete file contents before admitting a single create-only native patch

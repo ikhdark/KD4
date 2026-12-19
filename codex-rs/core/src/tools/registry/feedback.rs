@@ -146,6 +146,17 @@ impl ToolOutput for PostToolUseFeedbackOutput {
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
         let mut metadata = self.original.projection_metadata()?;
         if let Some(feedback) = self.model_visible.projection_metadata() {
+            // Typed projection uses fragments instead of spillable_text. Give
+            // hook feedback the same diagnostic priority there, without
+            // changing canonical tool bytes or the separate nested feedback.
+            if !metadata.fragments.is_empty() {
+                metadata.fragments.extend(feedback.spillable_text.iter().map(|text| {
+                    codex_tools::ToolOutputProjectionFragment::new(
+                        codex_tools::ToolOutputProjectionFragmentKind::ErrorOrDiagnostic,
+                        format!("PostToolUse feedback: {text}"),
+                    )
+                }));
+            }
             metadata.spillable_text.extend(feedback.spillable_text);
         }
         Some(metadata)
@@ -312,18 +323,21 @@ impl ToolOutput for UnavailableModelProjectionOutput {
 
 pub(super) fn with_operation_history_notice(
     mut response: ResponseInputItem,
-    notice: Option<&str>,
+    history: Option<&Value>,
 ) -> ResponseInputItem {
+    let Some(history) = history else {
+        return response;
+    };
+    let history = crate::tools::operation_history::retry_advice_for_delivery(history);
+    let current = history.as_ref();
     // Preserve an existing JSON object as one parseable object, not JSON
     // followed by prose. Scalar/programmatic result shapes remain unchanged.
-    if let (Some(notice), ResponseInputItem::FunctionCallOutput { output, .. }
-        | ResponseInputItem::CustomToolCallOutput { output, .. }) = (notice, &mut response)
+    if let ResponseInputItem::FunctionCallOutput { output, .. }
+        | ResponseInputItem::CustomToolCallOutput { output, .. } = &mut response
         && let FunctionCallOutputBody::Text(text) = &mut output.body
         && let Ok(mut value) = serde_json::from_str::<Value>(text)
         && let Some(fields) = value.as_object_mut()
-        && let Ok(history) = serde_json::from_str::<Value>(notice)
     {
-        let current = &history["operation_history"];
         match fields.entry("operation_history") {
             serde_json::map::Entry::Vacant(entry) => {
                 entry.insert(current.clone());
@@ -331,7 +345,8 @@ pub(super) fn with_operation_history_notice(
             serde_json::map::Entry::Occupied(entry) if entry.get() == current => {}
             serde_json::map::Entry::Occupied(_) => {
                 // Keep the producer's JSON intact and add the current host notice separately.
-                return with_model_delivery_notice(response, notice.into());
+                let notice = serde_json::json!({"operation_history": current}).to_string();
+                return with_model_delivery_notice(response, Some(&notice));
             }
         }
         *text = value.to_string();
@@ -339,19 +354,15 @@ pub(super) fn with_operation_history_notice(
     }
     // Appended notices are display. A first attempt without a fingerprint has
     // neither an earlier outcome nor a failure signature for this to carry.
-    if notice
-        .and_then(|notice| serde_json::from_str::<Value>(notice).ok())
-        .is_some_and(|notice| {
-            let history = &notice["operation_history"];
-            history["previous_attempt_count"] == 0
-                && history["last_unsuccessful_attempt"].is_null()
-                && history["recovery_required"] != true
-                && history["instance"]["fingerprint"].is_null()
-        })
+    if current["previous_attempt_count"] == 0
+        && current["last_unsuccessful_attempt"].is_null()
+        && current["recovery_required"] != true
+        && current["instance"]["fingerprint"].is_null()
     {
         return response;
     }
-    with_model_delivery_notice(response, notice)
+    let notice = serde_json::json!({"operation_history": current}).to_string();
+    with_model_delivery_notice(response, Some(&notice))
 }
 
 pub(super) fn with_model_delivery_notice(

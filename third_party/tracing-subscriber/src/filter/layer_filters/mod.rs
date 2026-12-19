@@ -138,6 +138,7 @@ impl FilterMap {
 #[derive(Debug)]
 pub(crate) struct FilterState {
     enabled: Cell<FilterMap>,
+    callsite: RefCell<Option<tracing_core::callsite::Identifier>>,
     // TODO(eliza): `Interest`s should _probably_ be `Copy`. The only reason
     // they're not is our Obsessive Commitment to Forwards-Compatibility. If
     // this changes in tracing-core`, we can make this a `Cell` rather than
@@ -155,6 +156,8 @@ struct DebugCounters {
     /// How many per-layer filters have participated in the current `enabled`
     /// call?
     in_filter_pass: Cell<usize>,
+    /// Per-layer event decisions, including when metadata was always enabled.
+    event_filters: Cell<usize>,
 
     /// How many per-layer filters have participated in the current `register_callsite`
     /// call?
@@ -166,6 +169,7 @@ impl DebugCounters {
     const fn new() -> Self {
         Self {
             in_filter_pass: Cell::new(0),
+            event_filters: Cell::new(0),
             in_interest_pass: Cell::new(0),
         }
     }
@@ -768,7 +772,10 @@ where
     fn enabled(&self, metadata: &Metadata<'_>, cx: Context<'_, S>) -> bool {
         let cx = cx.with_filter(self.id());
         let enabled = self.filter.enabled(metadata, &cx);
-        FILTERING.with(|filtering| filtering.set(self.id(), enabled));
+        FILTERING.with(|filtering| {
+            filtering.select_callsite(metadata);
+            filtering.set(self.id(), enabled);
+        });
 
         if enabled {
             // If the filter enabled this metadata, ask the wrapped layer if
@@ -822,8 +829,10 @@ where
 
     fn event_enabled(&self, event: &Event<'_>, cx: Context<'_, S>) -> bool {
         let cx = cx.with_filter(self.id());
-        let enabled = FILTERING
-            .with(|filtering| filtering.and(self.id(), || self.filter.event_enabled(event, &cx)));
+        let enabled = FILTERING.with(|filtering| {
+            filtering.select_callsite(event.metadata());
+            filtering.and(self.id(), || self.filter.event_enabled(event, &cx))
+        });
 
         if enabled {
             // If the filter enabled this event, ask the wrapped subscriber if
@@ -1100,10 +1109,27 @@ impl FilterState {
     const fn new() -> Self {
         Self {
             enabled: Cell::new(FilterMap::new()),
+            callsite: RefCell::new(None),
             interest: RefCell::new(None),
 
             #[cfg(debug_assertions)]
             counters: DebugCounters::new(),
+        }
+    }
+
+    // A successful enabled! probe has no on_event/on_new_span callback to
+    // consume its decisions. An always-interested callsite can then skip
+    // enabled entirely. Never apply the preceding callsite's disabled bits.
+    fn select_callsite(&self, metadata: &Metadata<'_>) {
+        let id = metadata.callsite();
+        let mut current = self.callsite.borrow_mut();
+        if current.as_ref() != Some(&id) {
+            self.enabled.set(FilterMap::new());
+            #[cfg(debug_assertions)]
+            self.counters.in_filter_pass.set(0);
+            #[cfg(debug_assertions)]
+            self.counters.event_filters.set(0);
+            *current = Some(id);
         }
     }
 
@@ -1156,6 +1182,12 @@ impl FilterState {
                 let enabled = this.enabled.get().any_enabled();
                 #[cfg(debug_assertions)]
                 {
+                    // The field pass also runs when Interest::always skips
+                    // metadata filtering. Count its consuming callbacks.
+                    let filters = this.counters.event_filters.replace(0);
+                    if filters != 0 {
+                        this.counters.in_filter_pass.set(filters);
+                    }
                     if this.counters.in_filter_pass.get() == 0 {
                         debug_assert_eq!(this.enabled.get(), FilterMap::new());
                     }
@@ -1209,6 +1241,8 @@ impl FilterState {
 
     /// Run a second filtering pass, e.g. for Layer::event_enabled.
     fn and(&self, filter: FilterId, f: impl FnOnce() -> bool) -> bool {
+        #[cfg(debug_assertions)]
+        self.counters.event_filters.set(self.counters.event_filters.get() + 1);
         let map = self.enabled.get();
         let enabled = map.is_enabled(filter) && f();
         self.enabled.set(map.set(filter, enabled));
@@ -1228,6 +1262,8 @@ impl FilterState {
 
             #[cfg(debug_assertions)]
             filtering.counters.in_filter_pass.set(0);
+            #[cfg(debug_assertions)]
+            filtering.counters.event_filters.set(0);
         });
     }
 
@@ -1246,7 +1282,8 @@ impl FilterState {
             .ok()?
     }
 
-    pub(crate) fn filter_map(&self) -> FilterMap {
+    pub(crate) fn filter_map(&self, metadata: &Metadata<'_>) -> FilterMap {
+        self.select_callsite(metadata);
         let map = self.enabled.get();
         #[cfg(debug_assertions)]
         if self.counters.in_filter_pass.get() == 0 {

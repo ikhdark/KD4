@@ -21,6 +21,7 @@ use tokio::time::Instant;
 
 mod activity;
 mod authority;
+mod receipt_batch;
 mod receivers;
 mod result;
 mod stalled;
@@ -296,16 +297,32 @@ impl Handler {
                     }
 
                 };
-                let completion = match resolved {
+                let mut batch = receipt_batch::ReceiptBatch::new();
+                let mut completion = match resolved {
                     Ok(children) => serde_json::to_value(session.services.agent_control.wait_for_child_completions(
                         &turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root),
                         &children, args.completion_mode.unwrap_or_default(), &cancellation_token, deadline,
+                        |receipt| batch.push(receipt),
                     ).await.map_err(|error| task_store_context_error("wait_agent", "selected completion wait failed", error))?)
                         .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
                     Err(reason) => return unopened_wait_result(&turn, &args, parsed_cursor, wait_started, reason),
                 };
+                let mut message = SELECTED_WAIT_MESSAGE.to_string();
+                if completion["reason"] == "completed"
+                    && let Some(Some(recovery)) = receivers::observe_wait_enrichment(
+                        deadline, &cancellation_token, batch.retain(&session, &call_id),
+                    ).await
+                    && let Some(first) = completion["outcomes"].as_array_mut().and_then(|outcomes| {
+                        outcomes.iter_mut().find(|outcome| {
+                            outcome["receipt_available"] == true && outcome.get("receipt").is_none()
+                        })
+                    })
+                {
+                    first["receipt_batch_recovery"] = recovery;
+                    message.push_str(" The first outcome with receipt_available but no inline receipt has receipt_batch_recovery for all omitted sealed receipts. Match by assignment_id and attempt_id; result_recovery remains the individual fallback.");
+                }
                 return Ok(WaitAgentResult {
-                    message: SELECTED_WAIT_MESSAGE.into(),
+                    message,
                     timed_out: completion["reason"] == "timed_out",
                     completion: Some(completion),
                     ..Default::default()
@@ -842,23 +859,24 @@ impl Handler {
                     if !partial_ids.is_empty() {
                         match before_delivery!(store.consumed_partial_result_wakes(&consuming_agent_path, &partial_ids), cursor) {
                             Ok(consumed) if !consumed.is_empty() => {
-                                wake_read.updated_agents.retain(|event| {
-                                    if !consumed.contains(&event.event_id) {
-                                        return true;
-                                    }
+                                // Observe the original event order before filtering consumed
+                                // partials. The coordinator deduplicates retained events.
+                                for event in &wake_read.updated_agents {
                                     if let Some(task) = hydrated_assignments.tasks.get(&event.assignment_id) {
                                         coordinator.record_first_meaningful_progress_once(
                                             event.attempt_id, event.reason, &task.assignment.created_at,
                                             &event.created_at, &turn.session_telemetry,
                                         );
-                                        if task.receipt.is_some() {
+                                        if consumed.contains(&event.event_id)
+                                            && task.receipt.as_ref().is_some_and(|r| r.attempt_id == event.attempt_id)
+                                        {
                                             coordinator.record_root_receipt_hydration_once(
                                                 event.attempt_id, &turn.session_telemetry,
                                             );
                                         }
                                     }
-                                    false
-                                });
+                                }
+                                wake_read.updated_agents.retain(|event| !consumed.contains(&event.event_id));
                                 wake_read.reason = wake_read.updated_agents.last().map(|event| event.reason);
                                 if wake_read.updated_agents.is_empty()
                                     && wake_read.lost_to_retention_count == 0
@@ -901,7 +919,7 @@ impl Handler {
                                 &event.created_at,
                                 &turn.session_telemetry,
                             );
-                            if task.receipt.is_some() {
+                            if task.receipt.as_ref().is_some_and(|r| r.attempt_id == event.attempt_id) {
                                 coordinator.record_root_receipt_hydration_once(
                                     event.attempt_id,
                                     &turn.session_telemetry,

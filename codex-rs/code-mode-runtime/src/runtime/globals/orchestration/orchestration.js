@@ -69,6 +69,7 @@
   installStructuredReads(common);
   installFileReads(common, restoreLineWindows);
   installSourceBatch(common, exactLineSpan);
+  installSourceView(common);
 
   // A checked final status attests completion of the checklist's own input.
   // Explicit resolutions and the native revision and evidence gates take precedence.

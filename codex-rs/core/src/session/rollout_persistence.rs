@@ -61,7 +61,7 @@ impl Session {
                 "format": "runtime-observations-jsonl",
                 "pid": identity.pid,
                 "clock_id": identity.clock_id,
-                "lookup_root": "runtime/observations",
+                "lookup_root": if identity.home_relative { "runtime/observations" } else { "external" },
                 "scope": self.thread_id,
             }));
         if observations.is_empty() && runtime_journal.is_none() {

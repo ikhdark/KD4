@@ -1,5 +1,6 @@
 use codex_app_server_protocol_types::SessionSource as ApiSessionSource;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
+use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use crate::request_processors::AbsolutePathBuf;
@@ -25,16 +26,20 @@ pub(super) fn set_thread_name_from_title(thread: &mut Thread, title: String) {
     thread.name = Some(title);
 }
 
+fn project_git_info(info: GitInfo) -> ApiGitInfo {
+    ApiGitInfo {
+        sha: info.commit_hash.map(|sha| sha.0),
+        branch: info.branch,
+        origin_url: info.repository_url,
+    }
+}
+
 pub(crate) fn thread_from_stored_thread(
     thread: StoredThread,
     fallback_cwd: &AbsolutePathBuf,
 ) -> (Thread, Option<codex_thread_store::StoredThreadHistory>) {
     let path = thread.rollout_path;
-    let git_info = thread.git_info.map(|info| ApiGitInfo {
-        sha: info.commit_hash.map(|sha| sha.0),
-        branch: info.branch,
-        origin_url: info.repository_url,
-    });
+    let git_info = thread.git_info.map(project_git_info);
     let cwd = AbsolutePathBuf::relative_to_current_dir(path_utils::normalize_for_native_workdir(
         thread.cwd,
     ))
@@ -133,9 +138,9 @@ pub(super) fn build_thread_from_snapshot(
     session_id: String,
     config_snapshot: &ThreadConfigSnapshot,
     path: Option<PathBuf>,
-    timestamps: (i64, i64),
+    loaded_thread: &CodexThread,
 ) -> Thread {
-    let (created_at, updated_at) = timestamps;
+    let (created_at, updated_at) = loaded_thread.fallback_metadata_timestamps();
     let is_subagent = config_snapshot.parent_thread_id.is_some()
         || matches!(
             config_snapshot.session_source,
@@ -165,7 +170,13 @@ pub(super) fn build_thread_from_snapshot(
         agent_role: config_snapshot.session_source.get_agent_role(),
         source: config_snapshot.session_source.clone().into(),
         thread_source: config_snapshot.thread_source.clone(),
-        git_info: None,
+        git_info: loaded_thread
+            .creation_git_info()
+            .filter(|info| {
+                info.commit_hash.is_some() || info.branch.is_some() || info.repository_url.is_some()
+            })
+            .cloned()
+            .map(project_git_info),
         name: None,
         turns: Vec::new(),
     }
@@ -181,6 +192,6 @@ pub(super) fn build_thread_from_loaded_snapshot(
         loaded_thread.session_configured().session_id.to_string(),
         config_snapshot,
         loaded_thread.rollout_path(),
-        loaded_thread.fallback_metadata_timestamps(),
+        loaded_thread,
     )
 }

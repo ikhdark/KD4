@@ -22,13 +22,33 @@ pub(super) struct ModelUsageReceipts {
     unpublished: BTreeMap<ModelUsageIdentity, TokenUsage>,
     /// Attempts already handed out as unreported, so each is named once.
     unreported: BTreeSet<ModelUsageIdentity>,
+    // Optional timing detail can roll over before terminal settlement. Keep
+    // only the identity, estimate and provider acknowledgement still owed.
+    evicted_unreported: BTreeMap<ModelUsageIdentity, (Option<u64>, bool)>,
 }
 
 impl ModelUsageReceipts {
+    pub(super) fn retain_evicted_attempt(&mut self, request: &ModelRequestTiming, attempt: &str) {
+        let Some(sampling) = &request.sampling_request_id else { return; };
+        let identity = (sampling.clone(), attempt.to_owned());
+        if !self.seen.contains(&identity) && !self.unreported.contains(&identity) {
+            self.evicted_unreported.insert(identity, request.unreported_details(attempt));
+        }
+    }
+
+    pub(super) fn acknowledge_evicted_attempt(&mut self, attempt: &str) {
+        if let Some((_, (_, created))) = self.evicted_unreported.iter_mut()
+            .find(|((_, id), _)| id == attempt)
+        {
+            *created = true;
+        }
+    }
+
     fn record(&mut self, identity: ModelUsageIdentity, usage: &TokenUsage) -> bool {
         if !self.seen.insert(identity.clone()) {
             return false;
         }
+        self.evicted_unreported.remove(&identity);
         self.unpublished.insert(identity.clone(), usage.clone());
         self.pending.insert(identity, usage.clone());
         true
@@ -36,6 +56,7 @@ impl ModelUsageReceipts {
 
     fn claim(&mut self, identity: ModelUsageIdentity, usage: &TokenUsage) -> bool {
         if self.seen.insert(identity.clone()) {
+            self.evicted_unreported.remove(&identity);
             self.unpublished.insert(identity, usage.clone());
             return true;
         }
@@ -80,6 +101,15 @@ pub(super) fn credit_delta_text(delta: f64) -> String {
         "0".to_string()
     } else {
         text.to_string()
+    }
+}
+
+impl ModelRequestTiming {
+    fn unreported_details(&self, attempt: &str) -> (Option<u64>, bool) {
+        let estimate = self.request_token_categories.as_ref().map(|tokens| tokens.local_input_estimate);
+        let created = self.response_id_by_attempt.contains_key(attempt)
+            || self.retry_source_response_created_ids.contains(attempt);
+        (estimate, created)
     }
 }
 
@@ -361,14 +391,17 @@ impl TurnTimingState {
         let state = self.state();
         let mut receipts = self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rows = Vec::new();
+        for ((sampling, attempt), (estimate, created)) in std::mem::take(&mut receipts.evicted_unreported) {
+            if receipts.unreported.insert((sampling.clone(), attempt.clone())) {
+                rows.push((sampling, attempt, estimate, created));
+            }
+        }
         for request in &state.model_requests {
             let Some(sampling) = request.sampling_request_id.as_ref() else { continue };
-            let estimate = request.request_token_categories.as_ref().map(|tokens| tokens.local_input_estimate);
             for attempt in &request.dispatched_attempt_ids {
                 let identity = (sampling.clone(), attempt.clone());
                 if !receipts.seen.contains(&identity) && receipts.unreported.insert(identity) {
-                    let created = request.response_id_by_attempt.contains_key(attempt)
-                        || request.retry_source_response_created_ids.contains(attempt);
+                    let (estimate, created) = request.unreported_details(attempt);
                     rows.push((sampling.clone(), attempt.clone(), estimate, created));
                 }
             }

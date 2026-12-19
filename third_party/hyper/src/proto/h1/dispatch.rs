@@ -24,6 +24,8 @@ pub(crate) struct Dispatcher<D, Bs: Body, I, T> {
     dispatch: D,
     body_tx: SenderDropGuard,
     body_rx: Pin<Box<Option<Bs>>>,
+    #[cfg(feature = "client")]
+    upload_timer: Option<crate::ext::UploadTimer>,
     is_closing: bool,
     pending_result: Option<crate::Result<Dispatched>>,
 }
@@ -99,6 +101,8 @@ where
             dispatch,
             body_tx: SenderDropGuard::none(),
             body_rx: Box::pin(None),
+            #[cfg(feature = "client")]
+            upload_timer: None,
             is_closing: false,
             pending_result: None,
         }
@@ -312,7 +316,12 @@ where
                                 let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
                                 match body.try_send_data(chunk) {
                                     Ok(()) => {
-                                        self.body_tx.set(body);
+                                        // A completed exchange can already be back
+                                        // in Init. Don't keep its receiver waiting
+                                        // for EOF while awaiting the next head.
+                                        if self.conn.can_read_body() {
+                                            self.body_tx.set(body);
+                                        }
                                     }
                                     Err(_canceled) => {
                                         if self.conn.can_read_body() {
@@ -325,9 +334,7 @@ where
                                 let trailers =
                                     frame.into_trailers().unwrap_or_else(|_| unreachable!());
                                 match body.try_send_trailers(trailers) {
-                                    Ok(()) => {
-                                        self.body_tx.set(body);
-                                    }
+                                    Ok(()) => {}
                                     Err(_canceled) => {
                                         if self.conn.can_read_body() {
                                             trace!("body receiver dropped before eof, closing");
@@ -366,6 +373,13 @@ where
         } else {
             trace!("dispatch no longer receiving messages");
             self.close();
+            // Do not flush a canceled client's queued upload. A peer
+            // that stopped reading could otherwise pin the dispatcher
+            // and body forever. Route through the normal channel close.
+            #[cfg(feature = "client")]
+            if T::is_client() {
+                return Poll::Ready(Err(crate::Error::new_canceled()));
+            }
             return Poll::Ready(Ok(()));
         }
 
@@ -395,6 +409,11 @@ where
             }
             Some(Err(err)) => {
                 debug!("read_head error: {}", err);
+                #[cfg(feature = "client")]
+                if T::is_client() {
+                    // The response failed; abort the upload as above.
+                    return Poll::Ready(Err(err));
+                }
                 self.dispatch.recv_msg(Err(err))?;
                 // if here, the dispatcher gave the user the error
                 // somewhere else. we still need to shutdown, but
@@ -421,6 +440,10 @@ where
         budget: &mut WriteBudget,
     ) -> Poll<crate::Result<()>> {
         loop {
+            #[cfg(feature = "client")]
+            if self.upload_timer.as_mut().is_some_and(|timer| timer.expired(cx)) {
+                return Poll::Ready(Err(crate::Error::new_body_write(crate::error::TimedOut)));
+            }
             if budget.exhausted() {
                 return Poll::Pending;
             }
@@ -432,6 +455,17 @@ where
             {
                 if let Some(msg) = ready!(Pin::new(&mut self.dispatch).poll_msg(cx)) {
                     let (head, body) = msg.map_err(crate::Error::new_user_service)?;
+                    #[cfg(feature = "client")]
+                    if T::is_client() {
+                        if let Some(deadline) = head.extensions.get::<crate::ext::UploadDeadline>() {
+                            if deadline.elapsed() {
+                                return Poll::Ready(Err(crate::Error::new_body_write(crate::error::TimedOut)));
+                            }
+                            self.upload_timer = Some(deadline.arm());
+                        } else {
+                            self.upload_timer = None;
+                        }
+                    }
 
                     let body_type = if body.is_end_stream() {
                         self.body_rx.set(None);
@@ -519,10 +553,16 @@ where
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
-        self.conn.poll_flush(cx).map_err(|err| {
+        ready!(self.conn.poll_flush(cx)).map_err(|err| {
             debug!("error writing: {}", err);
             crate::Error::new_body_write(err)
-        })
+        })?;
+        // Don't let the preceding request's deadline retire an idle socket.
+        #[cfg(feature = "client")]
+        if self.body_rx.is_none() {
+            self.upload_timer = None;
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn close(&mut self) {

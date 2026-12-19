@@ -259,6 +259,16 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
     }
     drop(preamble);
     drop(declaration);
+    // The freeform producer appends a grammar with blank lines between rules.
+    // Keep existing per-rule sections, but also expose the whole definition in
+    // order; prose splitting otherwise separates rules and even the imports.
+    if definition.kind == CodeModeToolKind::Freeform
+        && let Some((_, format)) = prose.rsplit_once("\n\nFreeform format: ")
+        && let Some((_, grammar)) = format.split_once('\n')
+        && !grammar.trim().is_empty()
+    {
+        schemas.push(("grammar", grammar.to_owned()));
+    }
     // Reuse the owner's byte-range paragraph without making callers fetch
     // unrelated snapshot, structural selection and HTML contracts.
     if definition.tool_name.namespace.is_none()
@@ -367,8 +377,10 @@ fn focused_root_notice(
     // Preserve the original root rather than inlining/transplanting targets.
     fn needs_reference_root(value: &JsonValue) -> bool {
         match value {
-            JsonValue::Object(fields) => fields.keys().any(|key| {
-                matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef" | "$anchor" | "$id" | "id")
+            // A property named id is not itself a resource identifier.
+            JsonValue::Object(fields) => fields.iter().any(|(key, value)| {
+                value.is_string()
+                    && matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef" | "$anchor" | "$id" | "id")
             }) || fields.values().any(needs_reference_root),
             JsonValue::Array(values) => values.iter().any(needs_reference_root),
             _ => false,
@@ -407,12 +419,37 @@ fn unique_output_variant(
     selected
 }
 
-fn add_focused_contracts(
-    definition: &ToolDefinition,
-    sections: &mut Vec<(&'static str, String)>,
+fn add_focused_contracts<'a>(
+    definition: &'a ToolDefinition,
+    sections: &mut Vec<(&'a str, String)>,
     needs_input_root: &mut bool,
     needs_output_root: &mut bool,
 ) {
+    // Native groups can be trimmed per session. Use their declared discriminators,
+    // not an independent list of operations or the order of the union branches.
+    if matches!(
+        definition.tool_name.name.as_str(),
+        "inspect_files" | "inspect_git" | "inspect_environment" | "inspect_artifacts"
+            | "manage_process" | "mcp_resources"
+    ) && let Some(schema) = &definition.input_schema
+        && let Some(operations) = schema
+            .pointer("/properties/operation/enum")
+            .and_then(JsonValue::as_array)
+        && operations.len() <= 64
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for operation in operations.iter().filter_map(JsonValue::as_str) {
+            // Section labels are part of the wire format, not free-form schema text.
+            if !operation.is_empty() && operation.len() <= 64
+                && operation.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                && seen.insert(operation)
+                && let Some(branch) = group_operation(schema, operation)
+            {
+                let suffix = focused_root_notice(branch, "input_schema", needs_input_root);
+                sections.push((operation, format!("{branch}{suffix}")));
+            }
+        }
+    }
     match definition.tool_name.name.as_str() {
         "read_file" | "read_tool_output" => {
             // Reuse only the requested selector branch, rather than the whole union.
@@ -445,12 +482,33 @@ fn add_focused_contracts(
                 )));
             }
         }
-        "inspect_files" => {
-            if let Some(schema) = &definition.input_schema {
-                for operation in ["list", "search", "read_history"] {
-                    if let Some(branch) = group_operation(schema, operation) {
-                        let suffix = focused_root_notice(branch, "input_schema", needs_input_root);
-                        sections.push((operation, format!("{branch}{suffix}")));
+        "update_plan" => {
+            let Some(actions) = definition.input_schema.as_ref()
+                .and_then(|schema| schema.get("oneOf"))
+                .and_then(JsonValue::as_array)
+            else {
+                return;
+            };
+            for action in actions {
+                let Some(properties) = action.get("properties") else { continue };
+                if properties.get("report_blocked").is_some() {
+                    let suffix = focused_root_notice(action, "input_schema", needs_input_root);
+                    sections.push(("report_blocked", format!("{action}{suffix}")));
+                    continue;
+                }
+                for (label, keys) in [
+                    ("inventory", &["inventory", "expected_revision"][..]),
+                    ("measurements", &["measurements"][..]),
+                    ("scope_change", &[
+                        "superseded", "scope_change_refs", "scope_change_instructions",
+                        "scope_change_reviewed_revision", "expected_revision",
+                    ][..]),
+                ] {
+                    if let Some(fields) = selected_properties(properties, keys) {
+                        let suffix = focused_root_notice(&fields, "input_schema", needs_input_root);
+                        sections.push((label, format!(
+                            "Checklist field schemas, not standalone arguments. Follow the action and revision rules in the core and arguments sections.\n{fields}{suffix}"
+                        )));
                     }
                 }
             }

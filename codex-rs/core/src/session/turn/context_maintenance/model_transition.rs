@@ -135,6 +135,7 @@ async fn maybe_run_model_transition_compact(
             /*prefetched_world_state*/ None,
             CompactionReason::CompHashChanged,
             CompactionPhase::PreTurn,
+            /*allow_remote*/ true,
             // Compaction here re-establishes compatibility with a changed
             // prompt, not window headroom; retiring outputs cannot do that.
             ConsumedOutputRetirement::Unavailable,
@@ -161,7 +162,7 @@ async fn maybe_run_model_transition_compact(
     let Some(new_context_window) = downshift_window else {
         return Ok(false);
     };
-    let active_context_tokens = sess.get_total_token_usage().await;
+    let active_context_tokens = sess.get_context_tokens_for_turn(turn_context).await;
     let downshift_limit_reached = match turn_context
         .config
         .model_auto_compact_token_limit_scope
@@ -197,6 +198,7 @@ async fn maybe_run_model_transition_compact(
             /*prefetched_world_state*/ None,
             CompactionReason::ModelDownshift,
             CompactionPhase::PreTurn,
+            /*allow_remote*/ true,
             // The smaller model needs a summary sized for its own window, which
             // retiring consumed results to pins does not establish.
             ConsumedOutputRetirement::Unavailable,

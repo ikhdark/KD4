@@ -19,8 +19,8 @@ use crate::tools::context::SharedTurnDiffTracker;
 
 /// Test files by common convention: a test directory or a test-named file.
 /// This only selects paths for the advisory below; it discovers no tests.
-fn conventional_test_path(path: &str) -> bool {
-    const TEST_DIRECTORIES: [&str; 5] = ["test", "tests", "__tests__", "spec", "specs"];
+fn conventional_test_path(path: &str, include_spec_dirs: bool) -> bool {
+    const TEST_DIRECTORIES: [&str; 3] = ["test", "tests", "__tests__"];
     const TEST_SUFFIXES: [&str; 6] = [
         "_test.py",
         "_tests.py",
@@ -36,7 +36,11 @@ fn conventional_test_path(path: &str) -> bool {
     };
     components
         .iter()
-        .any(|component| TEST_DIRECTORIES.contains(component) || component.ends_with(".tests"))
+        .any(|component| {
+            TEST_DIRECTORIES.contains(component)
+                || component.ends_with(".tests")
+                || (include_spec_dirs && matches!(*component, "spec" | "specs"))
+        })
         || name.starts_with("test_")
         || matches!(name, "tests.rs" | "conftest.py")
         || TEST_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
@@ -51,6 +55,7 @@ fn conventional_test_path(path: &str) -> bool {
 #[derive(Default)]
 struct ExistingTestChanges {
     changed: Vec<String>,
+    possible: Vec<String>,
     incomplete: Vec<(String, &'static str)>,
 }
 
@@ -70,7 +75,9 @@ fn changed_existing_tests(
     };
     let analyze_file = |path: &str, before: &str, after: Option<&str>| {
         check()?;
-        let conventional = conventional_test_path(path);
+        // A spec directory can contain production schemas. For supported
+        // languages use actual test scopes; keep the path fallback on errors.
+        let conventional = conventional_test_path(path, false);
         check()?;
         // The outline API observes the deadline inside the parser; check turn
         // cancellation again before using its result or starting the fallback.
@@ -78,16 +85,18 @@ fn changed_existing_tests(
             codex_tool_artifacts::source::code_sections::existing_tests_changed(path, before, after, conventional, deadline);
         check()?;
         match outline {
-            Ok(changed) => Ok((changed, None)),
+            Ok(changed) => Ok((changed, false, None)),
             Err(gap) => {
                 // A failed/unsupported outline is not evidence of unchanged
                 // tests. Keep the conventional-file fallback and expose its
                 // uncertainty separately, without blaming an unproven edit.
-                let changed = conventional && rewrites_original_lines(before, after, check)?;
+                let conventional = conventional || conventional_test_path(path, true);
+                let possible = conventional && rewrites_original_lines(before, after, check)?;
                 let incomplete =
-                    (conventional || path.ends_with(".rs") || path.ends_with(".py"))
+                    (conventional || path.rsplit_once('.').is_some_and(|(_, ext)|
+                        ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("py")))
                         .then(|| gap.label());
-                Ok((changed, incomplete))
+                Ok((false, possible, incomplete))
             }
         }
     };
@@ -96,9 +105,11 @@ fn changed_existing_tests(
     let mut files = files.into_iter();
     while let Some((path, before, after)) = files.next() {
         match analyze_file(&path, &before, after.as_deref()) {
-            Ok((changed, incomplete)) => {
+            Ok((changed, possible, incomplete)) => {
                 if changed {
                     result.changed.push(path.clone());
+                } else if possible {
+                    result.possible.push(path.clone());
                 }
                 if let Some(gap) = incomplete {
                     result.incomplete.push((path, gap));
@@ -214,11 +225,43 @@ pub(super) struct CompletionStopHookReport {
     pub(super) stop_reason: Option<String>,
 }
 
+/// Coalesce only repeated notifications for the same exact input pins.
+/// The assessment itself remains complete for replay, resume and handoff.
+#[derive(Default)]
+struct InputPinWarning(std::sync::Mutex<Option<String>>);
+
 fn completion_verification_warning(
+    sess: &Session,
+    execution: &TurnExecutionControl,
     assessment: &codex_protocol::protocol::TurnCompletionAssessment,
 ) -> Option<String> {
-    // Final prose is not an evidence owner: quoted historical failures and
-    // wording changes cannot create or discharge a mechanical verification gap.
+    // Final prose is not an evidence owner. Never classify quoted text,
+    // table formatting or a short user message as proof of fulfillment.
+    let plan = execution.unresolved_plan().filter(|plan| {
+        assessment.failed_checks.is_empty()
+            && assessment.validation_uncertainty.is_none()
+            && assessment.verification_gaps.len() == plan.obligations.unresolved.len()
+            && plan.obligations.unresolved.iter().all(|id| {
+                id.starts_with("pin-") && plan.original_input_sources.contains_key(id)
+            })
+    });
+    let previous = sess.services.session_extension_data.get_or_init(InputPinWarning::default);
+    let mut revision = previous.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(plan) = plan {
+        if revision.as_ref() == Some(&plan.revision) {
+            return None;
+        }
+        *revision = Some(plan.revision.clone());
+        let ids = &plan.obligations.unresolved;
+        let first = ids.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        let more = if ids.len() > 3 { ", …" } else { "" };
+        return Some(format!(
+            "Unresolved user inputs ({}): {first}{more}. Plan revision {}. This turn is not a verified completion of that scope.",
+            ids.len(), plan.revision,
+        ));
+    }
+    *revision = None;
+    drop(revision);
     assessment.verification_warning()
 }
 
@@ -260,14 +303,25 @@ pub(super) async fn assess_completion_state(
     })
     .await
     .unwrap_or_else(|_| ExistingTestChanges {
-        changed: Vec::new(),
         incomplete: unavailable,
+        ..Default::default()
     });
     changed_tests.incomplete.sort();
     changed_tests.incomplete.dedup();
-    let mut assessment = execution.completion_assessment(mutation_revision);
+    let hook_gap = hook_may_have_changed_state.then(|| {
+        // Matching proof inputs cannot establish the absence of other effects.
+        "A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.".to_string()
+    });
+    let mut assessment = execution.completion_assessment(mutation_revision, hook_gap);
     if let Some(advisory) = changed_tests_advisory(&changed_tests.changed) {
         assessment.advisories.push(advisory);
+    }
+    if !changed_tests.possible.is_empty() {
+        assessment.advisories.push(format!(
+            "Files matching test naming conventions were modified or deleted; review possible changes to expectations or execution policy. Test changes were not confirmed: {}.",
+            serde_json::to_string(&changed_tests.possible)
+                .unwrap_or_else(|error| panic!("path inventory is JSON serializable: {error:?}"))
+        ));
     }
     if let Some(advisory) = incomplete_test_evidence_advisory(&changed_tests.incomplete) {
         assessment.advisories.push(advisory);
@@ -275,11 +329,7 @@ pub(super) async fn assess_completion_state(
     if let Some(advisory) = uncertain_content_advisory(&uncertain_contents) {
         assessment.advisories.push(advisory);
     }
-    if hook_may_have_changed_state {
-        // Matching proof inputs cannot establish the absence of other effects.
-        assessment.verification_gaps.push("A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.".to_string());
-    }
-    if let Some(message) = completion_verification_warning(&assessment) {
+    if let Some(message) = completion_verification_warning(sess, execution, &assessment) {
         // A truthful limitation is allowed, but must not silently look like
         // verified task completion. Do not auto-loop on a genuine blocker.
         sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }))

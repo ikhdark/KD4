@@ -9,6 +9,7 @@ use crate::error::ApiError;
 use bytes::Bytes;
 use codex_client::TransportError;
 use codex_websocket_client::WebSocketConnection;
+use futures::FutureExt;
 use futures::Sink;
 use futures::Stream;
 use serde_json::Value;
@@ -68,7 +69,7 @@ pub(super) struct StagedWsMessage {
     pub(super) message: Message,
     payload_bytes: usize,
     pub(super) received_at: Instant,
-    write_id: usize,
+    pub(super) write_id: usize,
 }
 
 #[derive(Clone)]
@@ -373,6 +374,9 @@ impl WsStream {
                                 (message, dispatch_guard, receipt)
                             }
                             WsCommand::Ping(probe) => {
+                                if pump_retired.load(Ordering::Acquire) {
+                                    continue;
+                                }
                                 if pending_ping.is_none() && probe.is_active() {
                                     last_ping_id += 1;
                                     let message = probe.start_ping(last_ping_id, &inner);
@@ -461,6 +465,10 @@ impl WsStream {
                         {
                             let result = ready.and_then(|()| socket.as_mut().start_send(message));
                             if result.is_err() {
+                                // Keep reading the active response but never reuse a broken sink.
+                                if matches!(result, Err(WsError::Io(_) | WsError::AlreadyClosed | WsError::ConnectionClosed)) {
+                                    pump_retired.store(true, Ordering::Release);
+                                }
                                 if let Some(probe) = &active_probe {
                                     probe.ping_finished(ping.id, false);
                                 }
@@ -472,6 +480,9 @@ impl WsStream {
                                 || pending_ping.as_ref().is_some_and(|ping| ping.message.is_none()))
                             && let Poll::Ready(result) = socket.as_mut().poll_flush(cx)
                         {
+                            if result.is_err() {
+                                pump_retired.store(true, Ordering::Release);
+                            }
                             if let Some(ping) = pending_ping.take() {
                                 if ping.message.is_some() {
                                     // This flush serviced a Pong but did not queue our Ping.
@@ -550,7 +561,21 @@ impl WsStream {
                                     // No further write is possible. Before start_send the
                                     // request is known unsent; after it, wake recovery to drain
                                     // the already-ordered ingress.
-                                    pending_write.take();
+                                    let interrupted_write = pending_write.take().is_some();
+                                    pong_deadline = None;
+                                    if let Some(ping) = pending_ping.take()
+                                        && ping.deadline.is_some()
+                                        && let Some(probe) = &active_probe
+                                    {
+                                        probe.ping_finished(ping.id, false);
+                                    }
+                                    // Never flush residual request data after interruption.
+                                    // Otherwise drive the Close reply without delaying ingress
+                                    // or replacing the peer's Close with a local write error.
+                                    if !interrupted_write && read_grace_deadline.is_none() {
+                                        let _ = std::future::poll_fn(|cx| Pin::new(&mut inner).poll_close(cx))
+                                            .now_or_never();
+                                    }
                                 }
                                 pending_message = Some(StagedWsMessage {
                                     payload_bytes: message.len(),
@@ -618,6 +643,10 @@ impl WsStream {
         }
     }
 
+    pub(super) fn last_write_id(&self) -> usize {
+        self.last_write_id.load(Ordering::Acquire)
+    }
+
     pub(super) async fn send(
         &mut self,
         message: Message,
@@ -635,7 +664,7 @@ impl WsStream {
                 delay: None,
             })?
             .map_err(|_| websocket_closed_before_dispatch())?;
-        let prior_write_id = self.last_write_id.load(Ordering::Acquire);
+        let prior_write_id = self.last_write_id();
         let write_deadline = Instant::now() + write_timeout;
         let (tx_result, rx_result) = oneshot::channel();
         permit.send(WsCommand::Send {
@@ -746,7 +775,7 @@ impl Drop for WsStream {
 }
 
 fn classify_early_rejection(staged: StagedWsMessage, prior_write_id: usize) -> Option<ApiError> {
-    if staged.write_id == prior_write_id {
+    if staged.write_id != prior_write_id.wrapping_add(1) {
         return None;
     }
     let error = match staged.message {

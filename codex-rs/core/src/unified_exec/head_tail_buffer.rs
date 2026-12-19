@@ -251,6 +251,16 @@ impl HeadTailBuffer {
             || self.unreported_capture_incomplete
     }
 
+    pub(super) fn has_meaningful_output(&self) -> bool {
+        self.unreported_omitted_bytes > 0
+            || self.unreported_capture_incomplete
+            || self
+                .head
+                .iter()
+                .chain(self.tail.iter())
+                .any(|byte| !byte.is_ascii_whitespace())
+    }
+
     /// Keep the in-flight polling receipt with the producer until preparation
     /// completes. Cancelling a polling future leaves this evidence recoverable.
     pub(crate) fn begin_output_report(&mut self) {
@@ -383,6 +393,7 @@ impl HeadTailBuffer {
             _ => target.stream_ranges = None,
         }
         let target_start = target.retained_bytes().saturating_add(target.unreported_omitted_bytes);
+        let meaningful = self.has_meaningful_output();
         let omitted = self.take_unreported_omitted_bytes();
         let capture_incomplete = std::mem::take(&mut self.unreported_capture_incomplete);
         let consumed = (self.retained_bytes() as u64).checked_add(omitted as u64);
@@ -392,13 +403,6 @@ impl HeadTailBuffer {
         self.start_offset = self
             .start_offset
             .and_then(|start| start.checked_add(consumed?));
-        let meaningful = omitted > 0
-            || capture_incomplete
-            || self
-                .head
-                .iter()
-                .chain(self.tail.iter())
-                .any(|byte| !byte.is_ascii_whitespace());
         target.push_chunk(&self.head);
         if omitted > 0 {
             // A source gap must remain at the target's head/tail seam. Freeze
@@ -500,16 +504,14 @@ impl HeadTailBuffer {
             return;
         }
 
-        self.tail.extend(chunk);
-        self.trim_tail_to_budget();
-    }
-
-    fn trim_tail_to_budget(&mut self) {
-        let excess = self.tail.len().saturating_sub(self.tail_budget);
+        // Evict before extending so a full tail never grows for bytes it
+        // immediately discards. This branch has chunk.len() < tail_budget.
+        let excess = self.tail.len().saturating_sub(self.tail_budget - chunk.len());
         if excess > 0 {
             drop(self.tail.drain(..excess));
             self.record_omitted_bytes(excess);
         }
+        self.tail.extend(chunk);
     }
 
     fn record_omitted_bytes(&mut self, omitted: usize) {

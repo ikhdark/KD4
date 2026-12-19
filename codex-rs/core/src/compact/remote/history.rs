@@ -294,6 +294,7 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
     base_instructions: &BaseInstructions,
     prepared_items: Option<&[ResponseItem]>,
     request_overhead_tokens: i64,
+    calibrated_tokens: i64,
 ) -> (usize, i64) {
     let Some(context_window) = turn_context.model_context_window() else {
         return (0, 0);
@@ -302,9 +303,12 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
         i128::try_from(approx_token_count(&base_instructions.text)).unwrap_or(i128::MAX);
     estimated_tokens = estimated_tokens.saturating_add(i128::from(request_overhead_tokens));
     let measured_items = prepared_items.unwrap_or_else(|| history.raw_items());
-    for item_tokens in measured_items.iter().map(estimate_item_token_count) {
+    for item_tokens in measured_items.iter().map(|item| history.estimate_history_item_tokens(item)) {
         estimated_tokens = estimated_tokens.saturating_add(i128::from(item_tokens));
     }
+    // The caller admitted trimming on the calibrated prepared request.
+    // Carry its deficit through the local deltas, then reprice before send.
+    estimated_tokens = estimated_tokens.max(i128::from(calibrated_tokens));
     let estimated_tokens_before = estimated_tokens;
     let context_window = i128::from(remote_compaction_input_limit(context_window));
     if estimated_tokens < context_window {

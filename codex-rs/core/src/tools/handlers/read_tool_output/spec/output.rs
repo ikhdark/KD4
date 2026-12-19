@@ -112,6 +112,8 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                     "matches_returned": {"type": "integer", "minimum": 0},
                     "remaining_match_count": {"type": "integer", "minimum": 0},
                     "search_exhausted": {"type": "boolean", "description": "No matches remain after this page within retained source. Independent of requested-page complete and coverage_complete."},
+                    "page_shortened": {"const": true, "description": "The match page was shortened for delivery. Resume at the search continuation, not the original cursor."},
+                    "missing_context": {"type": "array", "items": {"$ref": "#/$defs/selector"}, "description": "Undelivered context for returned match coordinates. Recover these ranges on the same snapshot; a search continuation advances past those matches."},
                     "enclosing_complete": {"type": "boolean", "description": "When enclosing was requested, all enclosing sections for returned hits were resolved and hydrated. False never claims ordinary context is a complete item."},
                     "matches": {
                         "type": "array",
@@ -124,14 +126,14 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                                 "end_byte": {"type": "integer", "minimum": 0},
                                 "enclosing_item": {
                                     "type": "object",
-                                    "description": "With enclosing:true, the smallest Rust/Python/JavaScript item containing the hit; parser-derived, not type resolution. Absent for imports and hits outside any item.",
+                                    "description": "With enclosing:true, the smallest Rust/Python/JavaScript/TypeScript/TSX/PowerShell item containing the hit; parser-derived, not type resolution. Absent for imports and hits outside any item.",
                                     "properties": {
-                                        "qualified_name": {"type": "string"}, "kind": {"type": "string"},
+                                        "qualified_name": {"type": "string", "description": "Absent for enclosure-only items such as anonymous callbacks."}, "kind": {"type": "string"},
                                         "start_line": {"type": "integer", "minimum": 1},
                                         "end_line": {"type": "integer", "minimum": 1},
                                         "syntax_error": {"const": true, "description": "The item or an owner header contains a parse error; its qualified identity or range may be wrong. Exact source delivery can still be complete."}
                                     },
-                                    "required": ["qualified_name", "kind", "start_line", "end_line"],
+                                    "required": ["kind", "start_line", "end_line"],
                                     "additionalProperties": false
                                 }
                             },

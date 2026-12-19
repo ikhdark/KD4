@@ -1,0 +1,482 @@
+[
+  {
+    "path": "src/sources/config.rs",
+    "sha256": "da78d079946aa4b9618bcea64c363851acb03d46bd9c574e65fe282762299e4a",
+    "edits": [
+      {
+        "old": "        if let Some(git) = def.git {\n            let url = url(&git, &format!(\"source.{}.git\", name))?;",
+        "new": "        if let Some(git) = def.git {\n            let url = url(&git, &format!(\"source.{}.git\", name))?;\n            if [&def.branch, &def.tag, &def.rev].iter().filter(|v| v.is_some()).count() > 1 {\n                bail!(\n                    \"source definition `source.{name}` is ambiguous. \\\n                     Only one of `branch`, `tag` or `rev` is allowed.\"\n                );\n            }"
+      },
+      {
+        "old": "            if name != CRATES_IO_REGISTRY {",
+        "new": "            if name != CRATES_IO_REGISTRY || old_name != CRATES_IO_REGISTRY {"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/directory.rs",
+    "sha256": "e7ea2ce61395d5888b47b23a98a459efb8e4eed62e51fdbeb17dc6ad272661de",
+    "edits": [
+      {
+        "old": "            if !path.join(\"Cargo.toml\").exists() {\n                continue;\n            }",
+        "new": "            let manifest = path.join(\"Cargo.toml\");\n            match manifest.try_exists() {\n                Ok(true) => {}\n                Ok(false) => continue,\n                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => continue,\n                Err(e) => return Err(e).with_context(|| format!(\"failed to inspect `{}`\", manifest.display())),\n            }"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/overlay.rs",
+    "sha256": "54dc479a36a962f592f1e8b702ec43774d89273e74fb0780c6a2c5c679e8bb40",
+    "edits": [
+      {
+        "old": "    remote: Box<dyn Source + 'gctx>,",
+        "new": "    remote: Box<dyn Source + 'gctx>,\n    // A failed download of a selected local package is not a remote lookup.\n    local_candidates: std::cell::RefCell<HashSet<crate::workspace::PackageId>>,"
+      },
+      {
+        "old": "        Self { local, remote }",
+        "new": "        Self { local, remote, local_candidates: Default::default() }"
+      },
+      {
+        "old": "            let index = index.map_summary(|s| s.map_source(local_source, remote_source));\n            local_packages.insert(index.clone());",
+        "new": "            let index = index.map_summary(|s| s.map_source(local_source, remote_source));\n            if matches!(&index, IndexSummary::Candidate(_)) {\n                self.local_candidates.borrow_mut().insert(index.package_id());\n            }\n            local_packages.insert(index.clone());"
+      },
+      {
+        "old": "        if let Ok(pkg) = self\n            .local\n            .download(package.map_source(remote_source, local_source))\n            .await\n            .map(|maybe_pkg| match maybe_pkg {\n                MaybePackage::Ready(pkg) => {\n                    MaybePackage::Ready(pkg.map_source(local_source, remote_source))\n                }\n                x => x,\n            })\n        {\n            return Ok(pkg);\n        }\n        self.remote.download(package).await",
+        "new": "        match self\n            .local\n            .download(package.map_source(remote_source, local_source))\n            .await\n            .map(|maybe_pkg| match maybe_pkg {\n                MaybePackage::Ready(pkg) => {\n                    MaybePackage::Ready(pkg.map_source(local_source, remote_source))\n                }\n                x => x,\n            })\n        {\n            Ok(pkg) => Ok(pkg),\n            Err(err) if self.local_candidates.borrow().contains(&package) => Err(err),\n            Err(_) => self.remote.download(package).await,\n        }"
+      },
+      {
+        "old": "    fn fingerprint(&self, pkg: &crate::workspace::Package) -> crate::CargoResult<String> {\n        Ok(pkg.package_id().version().to_string())\n    }",
+        "new": "    fn fingerprint(&self, pkg: &crate::workspace::Package) -> crate::CargoResult<String> {\n        if self.local_candidates.borrow().contains(&pkg.package_id().with_source_id(self.remote.source_id())) {\n            return self.local.fingerprint(pkg);\n        }\n        self.remote.fingerprint(pkg)\n    }"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/git/known_hosts.rs",
+    "sha256": "413aacad8c4f74c6de811f2e1832b3ccca47ddcd499c2ca238774cbc41d951a0",
+    "edits": [
+      {
+        "old": "    let remote_key_type = cert_host_key.hostkey_type().unwrap();",
+        "new": "    let remote_key_type = cert_host_key\n        .hostkey_type()\n        .ok_or_else(|| anyhow::format_err!(\"remote host key type is not available\"))?;"
+      },
+      {
+        "old": "        if !path.exists() {",
+        "new": "        if !path.try_exists().map_err(anyhow::Error::from)? {"
+      },
+      {
+        "old": "    let openssh_loc = match &user {\n        Some(path) => path.to_str().expect(\"utf-8 home\"),\n        None => \"~/.ssh/known_hosts\",\n    };",
+        "new": "    let openssh_loc = user.as_deref()\n        .unwrap_or_else(|| Path::new(\"~/.ssh/known_hosts\"))\n        .display();"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/git/utils.rs",
+    "sha256": "716989dd9acadd962a612c7aece1d6f6f952e9732a0ed49da4db762476d72d5f",
+    "edits": [
+      {
+        "old": "        Err(e) => debug!(\"git-gc --auto failed to spawn: {}\", e),",
+        "new": "        Err(e) => {\n            // Missing Git (or an unavailable process slot) is not repository corruption.\n            debug!(\"git-gc --auto failed to spawn: {}\", e);\n            return Ok(());\n        }"
+      },
+      {
+        "old": "    let path = repo.path().join(\"objects/pack/pack_git2_*\");\n    let Some(pattern) = path.to_str() else {\n        tracing::warn!(\"cannot convert {path:?} to a string\");\n        return;\n    };\n    let Ok(paths) = glob::glob(pattern) else {\n        return;\n    };\n    for path in paths {\n        if let Ok(path) = path {\n            match paths::remove_file(&path) {\n                Ok(_) => tracing::debug!(\"removed stale temp git file {path:?}\"),\n                Err(e) => {\n                    tracing::warn!(\"failed to remove {path:?} while cleaning temp files: {e}\")\n                }\n            }\n        }\n    }",
+        "new": "    // The repository directory is a literal path, not a glob pattern.\n    let Ok(entries) = std::fs::read_dir(repo.path().join(\"objects/pack\")) else {\n        return;\n    };\n    for entry in entries.flatten() {\n        if !entry.file_name().as_encoded_bytes().starts_with(b\"pack_git2_\") {\n            continue;\n        }\n        let path = entry.path();\n        match paths::remove_file(&path) {\n            Ok(_) => tracing::debug!(\"removed stale temp git file {path:?}\"),\n            Err(e) => tracing::warn!(\"failed to remove {path:?} while cleaning temp files: {e}\"),\n        }\n    }"
+      },
+      {
+        "old": "        let checkout = match git2::Repository::open(dest)\n            .ok()\n            .map(|repo| GitCheckout::new(self, rev, repo))\n            .filter(|co| co.is_fresh())\n        {\n            Some(co) => co,\n            None => {",
+        "new": "        let existing = match git2::Repository::open(dest) {\n            Ok(repo) => Some(GitCheckout::new(self, rev, repo)),\n            Err(e) if e.class() == ErrorClass::Os && e.code() != git2::ErrorCode::NotFound => {\n                return Err(e).with_context(|| format!(\"failed to open {}\", dest.display()));\n            }\n            Err(_) => None,\n        };\n        let checkout = match existing {\n            Some(co) if co.is_fresh()? => co,\n            stale => {\n                drop(stale); // Release the repository before replacing its directory on Windows."
+      },
+      {
+        "old": "    fn is_fresh(&self) -> bool {\n        match self.repo.revparse_single(\"HEAD\") {\n            Ok(ref head) if head.id() == self.revision => {\n                // See comments in reset() for why we check this\n                self.path.join(CHECKOUT_READY_LOCK).exists()\n            }\n            _ => false,\n        }",
+        "new": "    fn is_fresh(&self) -> CargoResult<bool> {\n        match self.repo.revparse_single(\"HEAD\") {\n            Ok(ref head) if head.id() == self.revision => {\n                // See comments in reset() for why we check this\n                Ok(self.path.join(CHECKOUT_READY_LOCK).try_exists()?)\n            }\n            Err(e) if e.class() == ErrorClass::Os && e.code() != git2::ErrorCode::NotFound => Err(e.into()),\n            _ => Ok(false),\n        }"
+      },
+      {
+        "old": "        .env(\"GIT_DIR\", repo.path())\n        .current_dir(repo.path());",
+        "new": "        .env(\"GIT_DIR\", repo.path())\n        .env_remove(\"GIT_WORK_TREE\")\n        .env_remove(\"GIT_INDEX_FILE\")\n        .env_remove(\"GIT_OBJECT_DIRECTORY\")\n        .env_remove(\"GIT_ALTERNATE_OBJECT_DIRECTORIES\")\n        .current_dir(repo.path());"
+      },
+      {
+        "old": "    // Alright all else failed, let's start over.\n    reinitialize(repo)",
+        "new": "    // A failed optional gc (for example a contended lock) is not\n    // evidence of corruption. Leave recovery to the actual fetch.\n    *repo = git2::Repository::open(repo.path())?;\n    Ok(())"
+      },
+      {
+        "old": "    if response_code == StatusCode::NOT_MODIFIED {",
+        "new": "    if response_code == StatusCode::NOT_MODIFIED && local_object.is_some() {"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/download.rs",
+    "sha256": "5e6a5834bf7b7730de648c2dbc41c9a90ac32a1a861c45e61147df0aace38335",
+    "edits": [
+      {
+        "old": "    if let Ok(dst) = File::open(path) {",
+        "new": "    let cached = match File::open(path) {\n        Ok(file) => Some(file),\n        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,\n        Err(e) => return Err(e).with_context(|| format!(\"failed to open `{}`\", path.display())),\n    };\n    if let Some(dst) = cached {"
+      },
+      {
+        "old": "    // Retain it if it has the expected size; shorter legacy partial files must\n    // not win over the verified download.\n    match File::open(path) {\n        Ok(file) if file.metadata()?.len() == data.len() as u64 => return Ok(file),",
+        "new": "    // Only a matching archive may win over the already-verified response.\n    match File::open(path) {\n        Ok(mut file) if file.metadata()?.len() == data.len() as u64 => {\n            if Sha256::new().update_file(&file)?.finish_hex() == checksum {\n                file.rewind()?;\n                return Ok(file);\n            }\n        }"
+      },
+      {
+        "old": "pub(super) fn download(",
+        "new": "pub(super) async fn download("
+      },
+      {
+        "old": "    registry_config: RegistryConfig,",
+        "new": "    registry_config: impl std::future::Future<Output = CargoResult<RegistryConfig>>,"
+      },
+      {
+        "old": "    let url = crate_url(",
+        "new": "    // A cache hit needs neither network configuration nor a credential provider.\n    if let Some(flag) = gctx.offline_flag() {\n        anyhow::bail!(\"failed to download `{pkg}`: attempting to make an HTTP request, but {flag} was specified\");\n    }\n    let registry_config = registry_config.await?;\n    let url = crate_url("
+      },
+      {
+        "old": "    if let Ok(meta) = fs::metadata(path) {\n        return meta.len() > 0;\n    }",
+        "new": "    if let Ok(meta) = fs::metadata(path) {\n        return meta.is_file() && meta.len() > 0;\n    }"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/git_remote.rs",
+    "sha256": "b629918599d1696d185327b4238ddd3b5a446f9e528d8c2988a981f0a154a127",
+    "edits": [
+      {
+        "old": "    fn mark_updated(&self) {\n        self.gctx.updated_sources().insert(self.source_id);",
+        "new": "    fn mark_updated(&self) {\n        self.needs_update.set(false);\n        self.gctx.updated_sources().insert(self.source_id);"
+      },
+      {
+        "old": "        self.needs_update.set(false);\n\n        if self.is_updated() {\n            return Ok(());\n        }\n        self.mark_updated();\n\n        if !self.gctx.network_allowed() {\n            return Ok(());\n        }\n        if self.gctx.cli_unstable().no_index_update {\n            return Ok(());\n        }",
+        "new": "        if self.is_updated() {\n            self.needs_update.set(false);\n            return Ok(());\n        }\n        if !self.gctx.network_allowed() || self.gctx.cli_unstable().no_index_update {\n            self.mark_updated();\n            return Ok(());\n        }"
+      },
+      {
+        "old": "        .with_context(|| format!(\"failed to fetch `{}`\", url))?;\n\n        Ok(())",
+        "new": "        .with_context(|| format!(\"failed to fetch `{}`\", url))?;\n\n        self.mark_updated();\n        Ok(())"
+      },
+      {
+        "old": "        let registry_config = self.config().await?.unwrap();",
+        "new": "        let registry_config = self.config().await?.context(\"config.json not found\")?;"
+      },
+      {
+        "old": "        let registry_config = self.config().await?.context(\"config.json not found\")?;\n\n        download::download(\n            &self.cache_path,\n            &self.gctx,\n            self.name,\n            pkg,\n            checksum,\n            registry_config,\n        )",
+        "new": "        download::download(\n            &self.cache_path,\n            &self.gctx,\n            self.name,\n            pkg,\n            checksum,\n            async { self.config().await?.context(\"config.json not found\") },\n        ).await"
+      },
+      {
+        "old": "                Err(_) => {\n                    drop(paths::remove_dir_all(&path));",
+        "new": "                Err(e) if e.class() == git2::ErrorClass::Os && e.code() != git2::ErrorCode::NotFound => {\n                    return Err(e).with_context(|| format!(\"failed to open index at {}\", path.display()));\n                }\n                Err(_) => {\n                    if path.try_exists()? {\n                        paths::remove_dir_all(&path)?;\n                    }"
+      },
+      {
+        "old": "        if self.is_updated() {\n            self.needs_update.set(false);",
+        "new": "        if self.is_updated() {\n            // Another instance may have fetched while this one retained a tree.\n            self.head.set(None);\n            self.tree.borrow_mut().take();\n            self.current_sha.set(None);\n            self.needs_update.set(false);"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/http_remote.rs",
+    "sha256": "af215e754fb57d26b6c64b32c4ffc9b397933fb162eae51116d9bb373571162a",
+    "edits": [
+      {
+        "old": "                let config = Some(serde_json::from_slice(&raw_data)?);\n                if paths::create_dir_all(&config_json_path.parent().unwrap()).is_ok() {\n                    if let Err(e) = fs::write(&config_json_path, &raw_data) {",
+        "new": "                let config = Some(serde_json::from_slice(&raw_data)?);\n                self.inner().fresh.borrow_mut().insert(RegistryConfig::NAME.to_string());\n                if paths::create_dir_all(&config_json_path.parent().unwrap()).is_ok() {\n                    if let Err(e) = paths::write_atomic(&config_json_path, &raw_data) {"
+      },
+      {
+        "old": "        let Some(config) = self.config_opt().await? else {\n            return Ok(LoadResponse::NotFound);\n        };",
+        "new": "        let Some(config) = self.config_opt().await? else {\n            // A missing configuration is not a deletion of this cached crate.\n            if index_version.is_some() {\n                anyhow::bail!(\"config.json not found\");\n            }\n            return Ok(LoadResponse::NotFound);\n        };"
+      },
+      {
+        "old": "            .into_url()\n            .expect(\"a url with the sparse+ stripped should still be valid\");",
+        "new": "            .into_url()?;"
+      },
+      {
+        "old": "        if response.is_ok() && !self.fresh.borrow_mut().insert(path.to_string()) {",
+        "new": "        // Config freshness also requires a successful JSON parse.\n        if response.is_ok()\n            && path != RegistryConfig::NAME\n            && !self.fresh.borrow_mut().insert(path.to_string())\n        {"
+      },
+      {
+        "old": "            http::StatusCode::NOT_MODIFIED => {",
+        "new": "            http::StatusCode::NOT_MODIFIED if extra_header.is_some() => {"
+      },
+      {
+        "old": "            http::StatusCode::NOT_FOUND => {",
+        "new": "            http::StatusCode::GONE | http::StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS\n                if path != RegistryConfig::NAME =>\n            {\n                Ok(LoadResponse::NotFound)\n            }\n            http::StatusCode::NOT_FOUND => {"
+      },
+      {
+        "old": "        let registry_config = self.config().await?;\n        download::download(\n            &self.inner().crate_cache_path,\n            &self.inner().gctx,\n            self.name.clone(),\n            pkg,\n            checksum,\n            registry_config,\n        )",
+        "new": "        download::download(\n            &self.inner().crate_cache_path,\n            &self.inner().gctx,\n            self.name.clone(),\n            pkg,\n            checksum,\n            self.config(),\n        ).await"
+      },
+      {
+        "old": "        // Ensure the config is loaded.\n        let Some(config) = self.config_opt().await? else {",
+        "new": "        // A usable offline index record doesn't depend on config.json.\n        if self.inner().offline() && index_version.is_some() {\n            return Ok(LoadResponse::CacheValid);\n        }\n        // Ensure the config is loaded.\n        let Some(config) = self.config_opt().await? else {"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/local.rs",
+    "sha256": "b4952b3beb68b3920ab68e5c0c34081c1ffa0a942021b966cc41ac756b4fc6e6",
+    "edits": [
+      {
+        "old": "        // If we've already got an unpacked version of this crate, then skip the\n        // checksum below as it is in theory already verified.\n        let dst = path.file_stem().unwrap();\n        if self.src_path.join(dst).into_path_unlocked().exists() {",
+        "new": "        // A prior interrupted extraction can leave a directory without a valid marker.\n        let dst = path.file_stem().unwrap();\n        let marker = self.src_path.join(dst).join(super::PACKAGE_SOURCE_LOCK);\n        if std::fs::read_to_string(marker.as_path_unlocked())\n            .is_ok_and(|ok| super::LockMetadata::is_current(&ok))\n        {"
+      },
+      {
+        "old": "impl<'gctx> LocalRegistry<'gctx> {",
+        "new": "// Local registries (notably the packaging overlay) may replace a\n// name/version in place. Never repurpose a tree held by another build.\npub(super) fn cache_key(checksum: &str) -> CargoResult<&str> {\n    if checksum.len() != 64 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) {\n        anyhow::bail!(\"invalid local registry SHA-256 checksum\");\n    }\n    Ok(checksum)\n}\n\nimpl<'gctx> LocalRegistry<'gctx> {"
+      },
+      {
+        "old": "        let marker = self.src_path.join(dst).join(super::PACKAGE_SOURCE_LOCK);",
+        "new": "        let marker = self.src_path.join(cache_key(checksum)?).join(dst).join(super::PACKAGE_SOURCE_LOCK);"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/mod.rs",
+    "sha256": "ff264012b2721389e7f5b7af47f2ac381ecc014cf9fc52caa00408a7ea14979b",
+    "edits": [
+      {
+        "old": "struct LockMetadata {\n    /// The version of `.cargo-ok` file\n    v: u32,\n}",
+        "new": "struct LockMetadata {\n    /// The version of `.cargo-ok` file\n    v: u32,\n}\n\nimpl LockMetadata {\n    fn is_current(ok: &str) -> bool {\n        serde_json::from_str::<Self>(ok).is_ok_and(|meta| meta.v == 1)\n    }\n}"
+      },
+      {
+        "old": "            Ok(ok) => match serde_json::from_str::<LockMetadata>(&ok) {\n                Ok(lock_meta) if lock_meta.v == 1 => {",
+        "new": "            Ok(ok) => match LockMetadata::is_current(&ok) {\n                true => {"
+      },
+      {
+        "old": "                _ => {\n                    if ok == \"ok\" {",
+        "new": "                false => {\n                    if ok == \"ok\" {"
+      },
+      {
+        "old": "        result.with_context(|| format!(\"failed to unpack entry at `{}`\", entry_path.display()))?;",
+        "new": "        if !result.with_context(|| format!(\"failed to unpack entry at `{}`\", entry_path.display()))? {\n            anyhow::bail!(\"refused to unpack entry at `{}`\", entry_path.display());\n        }"
+      },
+      {
+        "old": "use futures::FutureExt as _;",
+        "new": "use std::io::Seek as _;"
+      },
+      {
+        "old": "    /// `checksum` is currently only used by local registries to verify the\n    /// file contents (because local registries never actually download\n    /// anything). Remote registries will validate the checksum in\n    /// `finish_download`. For already downloaded `.crate` files, it does not\n    /// validate the checksum, assuming the filesystem does not suffer from\n    /// corruption or manipulation.",
+        "new": "    /// Local registries verify the archive before extracting a new tree.\n    /// Remote registries validate the download in\n    /// `finish_download`. A cached remote archive is checked before extraction\n    /// when the extracted source isn't already complete."
+      },
+      {
+        "old": "    fn unpack_package(&self, pkg: PackageId, tarball: &File) -> CargoResult<PathBuf> {\n        let package_dir = format!(\"{}-{}\", pkg.name(), pkg.version());\n        let dst = self.src_path.join(&package_dir);",
+        "new": "    fn unpack_package(\n        &self, pkg: PackageId, tarball: &File, checksum: &str, verify_archive: bool,\n    ) -> CargoResult<PathBuf> {\n        let package_dir = format!(\"{}-{}\", pkg.name(), pkg.version());\n        let (dst, cache_entry): (_, InternedString) = if self.source_id.is_remote_registry() {\n            (self.src_path.join(&package_dir), package_dir.into())\n        } else {\n            let key = local::cache_key(checksum)?;\n            (self.src_path.join(key).join(&package_dir), key.into())\n        };"
+      },
+      {
+        "old": "                            package_dir: package_dir.into(),\n                            size: None,",
+        "new": "                            package_dir: cache_entry,\n                            size: None,"
+      },
+      {
+        "old": "                package_dir: package_dir.into(),\n                size: Some(bytes_written),",
+        "new": "                package_dir: cache_entry,\n                size: Some(bytes_written),"
+      },
+      {
+        "old": "                    // See comment of `unpack_package` about why removing all stuff.\n                    paths::remove_dir_all(dst.as_path_unlocked())?;",
+        "new": ""
+      },
+      {
+        "old": "            Err(e) if e.kind() == io::ErrorKind::NotFound => {}\n            Err(e) => anyhow::bail!(\"unable to read .cargo-ok file at {path:?}: {e}\"),\n        }\n        dst.create_dir()?;",
+        "new": "            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {}\n            Err(e) => anyhow::bail!(\"unable to read .cargo-ok file at {path:?}: {e}\"),\n        }\n        if verify_archive {\n            Self::verify_archive(tarball, pkg, checksum)?;\n        }\n        // An interruption before marker creation can leave files absent\n        // from the next archive. Never merge them into the next extraction.\n        if unpack_dir.try_exists()? {\n            paths::remove_dir_all(unpack_dir)?;\n        }\n        dst.create_dir()?;"
+      },
+      {
+        "old": "        include: &dyn Fn(&Path) -> bool,\n    ) -> CargoResult<PathBuf> {",
+        "new": "        include: &dyn Fn(&Path) -> bool,\n    ) -> CargoResult<PathBuf> {\n        self.unpack_package_in_checked(pkg, unpack_dir, include, None)\n    }\n\n    fn verify_archive(mut tarball: &File, pkg: PackageId, checksum: &str) -> CargoResult<()> {\n        if cargo_util::Sha256::new().update_file(tarball)?.finish_hex() != checksum {\n            anyhow::bail!(\"failed to verify the checksum of `{pkg}`\");\n        }\n        tarball.rewind()?;\n        Ok(())\n    }\n\n    pub(crate) fn unpack_package_in_checked(\n        &self,\n        pkg: &PackageId,\n        unpack_dir: &Path,\n        include: &dyn Fn(&Path) -> bool,\n        checksum: Option<&str>,\n    ) -> CargoResult<PathBuf> {"
+      },
+      {
+        "old": "            File::open(path).with_context(|| format!(\"failed to open {}\", path.display()))?;",
+        "new": "            File::open(path).with_context(|| format!(\"failed to open {}\", path.display()))?;\n        if let Some(checksum) = checksum {\n            Self::verify_archive(&tarball, *pkg, checksum)?;\n        }"
+      },
+      {
+        "old": "    async fn get_pkg(&self, package: PackageId, path: &File) -> CargoResult<Package> {\n        let path = self\n            .unpack_package(package, path)",
+        "new": "    async fn get_pkg(\n        &self, package: PackageId, path: &File, cksum: &str, verify_archive: bool,\n    ) -> CargoResult<Package> {\n        let path = self\n            .unpack_package(package, path, cksum, verify_archive)"
+      },
+      {
+        "old": "        let cksum = self\n            .index\n            .hash(package, &*self.ops)\n            .now_or_never()\n            .expect(\"a downloaded dep now pending!?\")\n            .expect(\"summary not found\");",
+        "new": "        // Use the checksum from this download, even if the index was invalidated meanwhile."
+      },
+      {
+        "old": "                MaybeLock::Ready(file) => match self.get_pkg(package, &file).await {",
+        "new": "                MaybeLock::Ready(file) => match self.get_pkg(\n                    package, &file, &hash, self.source_id.is_remote_registry(),\n                ).await {"
+      },
+      {
+        "old": "        self.get_pkg(package, &file).await",
+        "new": "        self.get_pkg(package, &file, &hash, false).await"
+      },
+      {
+        "old": "    fn fingerprint(&self, pkg: &Package) -> CargoResult<String> {\n        Ok(pkg.package_id().version().to_string())",
+        "new": "    fn fingerprint(&self, pkg: &Package) -> CargoResult<String> {\n        if !self.source_id.is_remote_registry() && let Some(checksum) = pkg.summary().checksum() {\n            return Ok(format!(\"{}:{checksum}\", pkg.package_id().version()));\n        }\n        Ok(pkg.package_id().version().to_string())"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/registry/index/mod.rs",
+    "sha256": "ddc1f4c78f10647f60ff3b173713805e313e688fb1d98e481cf766d398258073",
+    "edits": [
+      {
+        "old": "        let summaries = self.load_summaries_uncached(name, load).await;\n        let pending = self.summaries_inflight.borrow_mut().remove(&name).unwrap();",
+        "new": "        // A cancelled leader must release its waiters and allow a new request.\n        struct Pending<'a, 'gctx>(&'a RegistryIndex<'gctx>, InternedString);\n        impl Drop for Pending<'_, '_> {\n            fn drop(&mut self) {\n                self.0.summaries_inflight.borrow_mut().remove(&self.1);\n            }\n        }\n        let _pending = Pending(self, name);\n        let summaries = self.load_summaries_uncached(name, load).await;\n        let pending = std::mem::take(self.summaries_inflight.borrow_mut().get_mut(&name).unwrap());"
+      },
+      {
+        "old": "        Ok(summary\n            .next()",
+        "new": "        Ok(summary\n            .find(|entry| entry.package_id() == pkg)"
+      },
+      {
+        "old": "                            Ok(summary) => return Some(summary.clone()),",
+        "new": "                            Ok(summary) if summary.package_id().version() == v => return Some(summary.clone()),\n                            Ok(_) => info!(\"ignoring mismatched cached version for {}@{}\", self.name, v),"
+      },
+      {
+        "old": "        // If we've previously loaded what versions are present for `name`, just",
+        "new": "        // Use the same key for in-flight, memory and disk lookups.\n        let name: InternedString = name.to_lowercase().into();\n        // If we've previously loaded what versions are present for `name`, just"
+      },
+      {
+        "old": "                        Err(e) => {\n                            // This should only happen when there is an index",
+        "new": "                        Err(e) => {\n                            // A malformed HTTP body must not replace a valid cached\n                            // index. Unknown but well-formed future records still skip.\n                            if source_id.is_sparse() && !line.iter().all(u8::is_ascii_whitespace)\n                                && serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err()\n                            {\n                                load.invalidate_cache();\n                                anyhow::bail!(\"malformed sparse index record for {name}: {e}\");\n                            }\n                            // This should only happen when there is an index"
+      },
+      {
+        "old": "                if let Some(index_version) = index_version {",
+        "new": "                if source_id.is_sparse() && ret.versions.is_empty()\n                    && cached_summaries.as_ref().is_some_and(|s| !s.versions.is_empty())\n                {\n                    load.invalidate_cache();\n                    anyhow::bail!(\"empty sparse index response for previously cached crate `{name}`\");\n                }\n                if let Some(index_version) = index_version {"
+      }
+    ]
+  },
+  {
+    "path": "src/util/credential/adaptor.rs",
+    "sha256": "f1c59a4dc74b49a375a450b2acd82a3080574e692c6d6106a9e4470cf4847af5",
+    "edits": [
+      {
+        "old": "                if let Some(name) = registry.name {\n                    cmd.env(\"CARGO_REGISTRY_NAME_OPT\", name);\n                }",
+        "new": "                if let Some(name) = registry.name {\n                    cmd.env(\"CARGO_REGISTRY_NAME_OPT\", name);\n                } else {\n                    cmd.env_remove(\"CARGO_REGISTRY_NAME_OPT\");\n                }"
+      }
+    ]
+  },
+  {
+    "path": "src/util/credential/process.rs",
+    "sha256": "96cb7c3778f8666a357afa77b678c373f894ded2fae5b8b3646a7a5443c1e7ad",
+    "edits": [
+      {
+        "old": "        drop(input_to_child);\n        let status = child.wait().context(\"credential process never started\")?;",
+        "new": "        drop(input_to_child);\n        // No more responses are expected. Do not hold an unread pipe while waiting.\n        drop(output_from_child);\n        let status = child.wait().context(\"credential process never started\")?;"
+      }
+    ]
+  },
+  {
+    "path": "src/util/network/http_async.rs",
+    "sha256": "f5276736273c10a1229bb67a48a06ca84f27c91793d0b8e77a2e10b3be7e7e45",
+    "edits": [
+      {
+        "old": "                name: name.to_string(),\n                bytes: value.as_bytes().to_owned(),\n            })?;",
+        "new": "                name: name.to_string(),\n                bytes: if value.is_sensitive()\n                    || *name == http::header::AUTHORIZATION\n                    || *name == http::header::PROXY_AUTHORIZATION\n                {\n                    Vec::new()\n                } else {\n                    value.as_bytes().to_owned()\n                },\n            })?;"
+      },
+      {
+        "old": "    pub fn new(handle_config: HandleConfiguration) -> Client {",
+        "new": "    pub fn new(handle_config: HandleConfiguration) -> Client {\n        Self::try_new(handle_config).expect(\"failed to spawn HTTP worker\")\n    }\n\n    pub(crate) fn try_new(handle_config: HandleConfiguration) -> io::Result<Client> {"
+      },
+      {
+        "old": "        let handle = std::thread::spawn(move || WorkerServer::run(rx, multiplexing, listen));\n        Client {",
+        "new": "        let handle = std::thread::Builder::new()\n            .spawn(move || WorkerServer::run(rx, multiplexing, listen))?;\n        Ok(Client {"
+      },
+      {
+        "old": "            stats: Arc::new(Stats::default()),\n        }",
+        "new": "            stats: Arc::new(Stats::default()),\n        })"
+      },
+      {
+        "old": "                handle.set_token(self.token).ok();",
+        "new": "                if let Err(e) = handle.set_token(self.token) {\n                    drop(self.multi.remove2(handle));\n                    let _ = message.sender.send(Err(e.into()));\n                    return;\n                }"
+      }
+    ]
+  },
+  {
+    "path": "src/util/cache_lock.rs",
+    "sha256": "78ac4920b78a738cfd7d7ab68a60e19f696dec819a92607b4763b14f84524cb7",
+    "edits": [
+      {
+        "old": "            self.lock = match gctx\n                .home()\n                .open_ro_shared_create(self.filename, gctx, description)",
+        "new": "            self.lock = match gctx\n                .home()\n                .open_ro_shared_create(self.filename, gctx, description)\n                .or_else(|e| {\n                    if maybe_readonly(&e) {\n                        gctx.home().open_ro_shared(self.filename, gctx, description)\n                    } else {\n                        Err(e)\n                    }\n                })"
+      },
+      {
+        "old": "            self.lock = match gctx.home().try_open_ro_shared_create(self.filename) {",
+        "new": "            let lock = gctx.home().try_open_ro_shared_create(self.filename).or_else(|e| {\n                if maybe_readonly(&e) {\n                    gctx.home().try_open_ro_shared(self.filename)\n                } else {\n                    Err(e)\n                }\n            });\n            self.lock = match lock {"
+      },
+      {
+        "old": "        let mut state = self.state.lock().unwrap();\n        if state.lock(gctx, mode, NonBlocking)? == LockAcquired {",
+        "new": "        let mut state = match self.state.try_lock() {\n            Ok(state) => state,\n            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),\n            Err(std::sync::TryLockError::Poisoned(_)) => anyhow::bail!(\"package cache lock poisoned\"),\n        };\n        if state.lock(gctx, mode, NonBlocking)? == LockAcquired {"
+      }
+    ]
+  },
+  {
+    "path": "src/util/flock.rs",
+    "sha256": "d21295c277b89081a6081d9865f701b45cbfa5ec8f2c8331b8c3fd883a8d7c28",
+    "edits": [
+      {
+        "old": "    fn open(&self, path: &Path, opts: &OpenOptions, create: bool) -> CargoResult<(PathBuf, File)> {",
+        "new": "    /// Like `try_open_ro_shared_create`, but usable on an existing read-only cache lock.\n    pub(crate) fn try_open_ro_shared(&self, path: &str) -> CargoResult<Option<FileLock>> {\n        let (path, f) = self.open(Path::new(path), OpenOptions::new().read(true), false)?;\n        if try_acquire(&path, &|| imp::try_lock_shared(&f))? {\n            Ok(Some(FileLock { f: Some(f), path }))\n        } else {\n            Ok(None)\n        }\n    }\n\n    fn open(&self, path: &Path, opts: &OpenOptions, create: bool) -> CargoResult<(PathBuf, File)> {"
+      }
+    ]
+  },
+  {
+    "path": "src/context/mod.rs",
+    "sha256": "361b52ba0aedfdd748625a3588d60c3374cadb9ab0628df17cf4454b85580881",
+    "edits": [
+      {
+        "old": "        toml.insert(\"registry\".into(), map.into());",
+        "new": "        // As in load_credentials, a modern registry table takes precedence.\n        if !toml.contains_key(\"registry\") {\n            toml.insert(\"registry\".into(), map.into());\n        }"
+      },
+      {
+        "old": "        let (key, mut value) = match token {",
+        "new": "        let (key, mut value): (String, _) = match token {"
+      },
+      {
+        "old": "        if registry.is_some() {\n            if let Some(table) = toml.remove(\"registries\") {\n                let v = CV::from_toml(path_def, table)?;\n                value.merge(v, false)?;\n            }\n        }",
+        "new": "        // Keep sibling settings for the default registry as well as named registries.\n        if let Some(table) = toml.remove(key.as_str()) {\n            let v = CV::from_toml(path_def, table)?;\n            value.merge(v, false)?;\n        }"
+      },
+      {
+        "old": "            Ok(http_async::Client::new(handle_config))",
+        "new": "            Ok(http_async::Client::try_new(handle_config)?)"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/registry/mod.rs",
+    "sha256": "d96874157ad1b4c4647e742e3bc94f5a6639ce177c37eda686118f5f484804b8",
+    "edits": [
+      {
+        "old": "            .expect(\"remote registries must have config\")",
+        "new": "            .with_context(|| format!(\"config.json not found for {}\", source_ids.replacement))?"
+      }
+    ]
+  },
+  {
+    "path": "credential/cargo-credential-wincred/src/lib.rs",
+    "sha256": "dd4aaf3a296882abc799db3379c2728429286433273efa0c79e0db5e0c74a009",
+    "edits": [
+      {
+        "old": "                        std::slice::from_raw_parts(\n                            (*p_credential).CredentialBlob,\n                            (*p_credential).CredentialBlobSize as usize,\n                        )",
+        "new": "                        if (*p_credential).CredentialBlobSize == 0 {\n                            &[][..]\n                        } else {\n                            std::slice::from_raw_parts(\n                                (*p_credential).CredentialBlob,\n                                (*p_credential).CredentialBlobSize as usize,\n                            )\n                        }"
+      },
+      {
+        "old": "                        CredentialBlobSize: token.len() as u32,",
+        "new": "                        CredentialBlobSize: u32::try_from(token.len()).map_err(Box::new)?,"
+      }
+    ]
+  },
+  {
+    "path": "src/ops/cargo_vendor.rs",
+    "sha256": "e4d2cc6befd35ae9709954d86918c57a4e216e86619d2e5551b77c32a34d0995",
+    "edits": [
+      {
+        "old": "            let unpacked = registry.unpack_package_in(id, staging_dir.path(), &vendor_this)?;",
+        "new": "            let unpacked = registry.unpack_package_in_checked(\n                id, staging_dir.path(), &vendor_this, expected_checksum.or_else(|| pkg.summary().checksum()),\n            )?;"
+      }
+    ]
+  },
+  {
+    "path": "src/sources/git/source.rs",
+    "sha256": "8237eed8921471662f4fff2d232c5eb52da0510a89eb8ba44c8a0499cccbcca7",
+    "edits": [
+      {
+        "old": "        let db = self.remote.db_at(&db_path).ok();",
+        "new": "        let db = match self.remote.db_at(&db_path) {\n            Ok(db) => Some(db),\n            Err(e) if e.downcast_ref::<git2::Error>().is_some_and(|err|\n                err.class() == git2::ErrorClass::Os && err.code() != git2::ErrorCode::NotFound\n            ) => return Err(e).with_context(|| format!(\"failed to open {}\", db_path.display())),\n            Err(_) => None,\n        };"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/package.rs",
+    "sha256": "9f8b7ea052c337fe3db88d5df21477797300f460241a7c7e17a3dbc2e8708b05",
+    "edits": [
+      {
+        "old": "        let previous_largest = self.largest.get().map(|(v, _)| v).unwrap_or_default();\n        let len = response.body().len() as u64;\n        if len > previous_largest {\n            self.largest.set(Some((len, id.name())));\n        }\n\n        if response.status() != http::StatusCode::OK {\n            return Err(HttpNotSuccessful::new_from_response(response, &url))\n                .with_context(|| format!(\"failed to download from `{}`\", url))?;\n        }",
+        "new": "        if response.status() != http::StatusCode::OK {\n            return Err(HttpNotSuccessful::new_from_response(response, &url))\n                .with_context(|| format!(\"failed to download from `{}`\", url))?;\n        }\n\n        let previous_largest = self.largest.get().map(|(v, _)| v).unwrap_or_default();\n        let len = response.body().len() as u64;\n        if len > previous_largest {\n            self.largest.set(Some((len, id.name())));\n        }"
+      }
+    ]
+  }
+]

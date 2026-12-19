@@ -226,8 +226,10 @@ pub(super) fn spawn_exit_watcher(
         if let Some(validation_started_at) = validation_started_at {
             turn_ref
                 .turn_timing_state
-                .record_executed_validation_duration(
+                .record_validation_exit(
+                    Some(&call_id),
                     exit_observed_at.saturating_duration_since(validation_started_at),
+                    process.exit_code(),
                 );
         }
         // Policy finalization can wait after exit. Keep both the lifecycle
@@ -574,6 +576,16 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         tracker.as_ref(),
     )
     .with_call_source(&source);
+    if process_exited && let Some(trace) = process.take_cargo() {
+        session_ref.record_diagnostic("cargo_execution", serde_json::json!({
+            "turn_id": turn_ref.sub_id, "call_id": call_id, "process_id": process_id,
+            "parent_call_id": event_ctx.parent_call_id, "cell_id": event_ctx.parent_cell_id,
+            "runtime_tool_call_id": event_ctx.runtime_tool_call_id,
+            "exit_code": exit_code, "timed_out": timed_out, "output_drained": output_drained,
+            "process_us": process.observed_lifetime().map(|t| t.as_micros() as u64),
+            "trace": trace,
+        })).await;
+    }
     event_ctx.observed_exit_code = Some(exit_code);
     event_ctx.execution_id = execution_id;
     event_ctx.output_metadata = Some(&metadata);

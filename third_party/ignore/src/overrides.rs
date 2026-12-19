@@ -172,11 +172,7 @@ impl OverrideBuilder {
     /// might want to enable this when compatibility (e.g., with POSIX glob
     /// implementations) is more important than good error messages.
     ///
-    /// This default is different from the default for [`Gitignore`]. Namely,
-    /// [`Gitignore`] is intended to match git's behavior as-is. But this
-    /// abstraction for "override" globs does not necessarily conform to any
-    /// other known specification and instead prioritizes better error
-    /// messages.
+    /// This matches the default for [`Gitignore`].
     pub fn allow_unclosed_class(&mut self, yes: bool) -> &mut OverrideBuilder {
         self.builder.allow_unclosed_class(yes);
         self

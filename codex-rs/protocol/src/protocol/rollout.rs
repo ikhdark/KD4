@@ -544,6 +544,7 @@ pub struct RolloutLine {
 #[derive(Serialize, JsonSchema)]
 struct RolloutLineSchema<'a> {
     pub timestamp: &'a str,
+    #[schemars(range(min = "CURRENT_ROLLOUT_FORMAT_VERSION", max = "CURRENT_ROLLOUT_FORMAT_VERSION"))]
     pub format_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic_origin: Option<&'a DiagnosticOrigin>,
@@ -557,7 +558,32 @@ impl JsonSchema for RolloutLine {
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::schema::Schema {
-        RolloutLineSchema::json_schema(generator)
+        let mut schema = RolloutLineSchema::json_schema(generator);
+        // Only the recorder's completed-command encoding supports this
+        // alias. Keep it out of TurnItem's general-purpose representation.
+        let alias: schemars::schema::Schema = serde_json::from_value(serde_json::json!({
+            "if": {"properties": {"payload": {
+                "type": "object",
+                "required": ["type", "item"],
+                "properties": {
+                    "type": {"const": "item_completed"},
+                    "item": {"type": "object", "required": ["stdout_from_aggregated_output"]}
+                }
+            }}},
+            "then": {"properties": {"payload": {"properties": {"item": {
+                "required": ["type", "aggregated_output"],
+                "properties": {
+                    "type": {"const": "CommandExecution"},
+                    "stdout_from_aggregated_output": {"const": true},
+                    "aggregated_output": {"type": "string"}
+                },
+                "not": {"required": ["stdout"]}
+            }}}}}
+        })).expect("valid command stdout alias schema");
+        if let schemars::schema::Schema::Object(object) = &mut schema {
+            object.subschemas().all_of.get_or_insert_default().push(alias);
+        }
+        schema
     }
 }
 

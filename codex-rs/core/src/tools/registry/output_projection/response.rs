@@ -10,7 +10,7 @@ use super::recovery::drained_content_survived;
 use super::rendering::BoundedModelProjection;
 use super::rendering::project_borrowed_response_item;
 use super::rendering::projected_response_item;
-use super::rendering::serialize_projection_with_limit;
+use super::rendering::render_projection_with_exact_metrics;
 
 pub(crate) struct ModelToolProjection {
     pub(super) original_response: ResponseInputItem,
@@ -31,6 +31,7 @@ pub(crate) struct ModelToolProjection {
     pub(in crate::tools::registry) deterministic_continuation_content: Vec<Value>,
     pub(in crate::tools::registry) source_dependencies: std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
     pub(super) applied_token_limit: usize,
+    pub(super) cell_token_limit: Option<usize>,
     pub(super) response_non_text_tokens: usize,
     pub(super) response_non_text_bytes: usize,
 }
@@ -77,10 +78,7 @@ impl ModelToolProjection {
         let Some(mut envelope) = self.bounded.envelope().cloned() else {
             return Vec::new();
         };
-        let projected_text = envelope.result["selected_text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        let available = self.applied_token_limit.saturating_sub(self.response_non_text_tokens);
         let mut bounded = self.bounded.clone();
         let mut accepted = Vec::new();
         for continuation in continuations {
@@ -104,27 +102,25 @@ impl ModelToolProjection {
             candidate.result["preserved_content"] = Value::Array(preserved);
             // Equal bytes do not establish provenance: the cell may have
             // printed the same text independently of the structured read.
-            let selected_text = projected_text.as_str();
-            let accepted_candidate =
-                [selected_text, ""]
-                    .into_iter()
-                    .find_map(|selected_text| {
-                        let candidate_bounded = serialize_projection_with_limit(
-                            candidate.clone(),
-                            selected_text,
-                            self.applied_token_limit.saturating_sub(self.response_non_text_tokens),
-                        )?;
-                        let accepted_envelope = candidate_bounded.envelope().cloned()?;
-                        drained_content_survived(
-                            &accepted_envelope,
-                            preserved_start,
-                            &continuation.preserved_content,
-                        )
-                        .then_some((candidate_bounded, accepted_envelope))
-                    });
-            if let Some((candidate_bounded, accepted_envelope)) = accepted_candidate {
-                envelope = accepted_envelope;
-                bounded = candidate_bounded;
+            // Retrying with truncated or empty selected_text can silently
+            // evict a live cell handle, a failure or the user's computed
+            // result. Only acknowledge a drain that fits beside the intact
+            // packet and all previously accepted siblings.
+            if let Some(rendered) = render_projection_with_exact_metrics(&mut candidate)
+                && candidate.model_approximate_tokens <= available as u64
+                && self.cell_token_limit.is_none_or(|cap|
+                    codex_utils_output_truncation::model_token_count_capped(&rendered, cap) <= cap)
+                && drained_content_survived(
+                    &candidate,
+                    preserved_start,
+                    &continuation.preserved_content,
+                )
+            {
+                envelope = candidate;
+                bounded = BoundedModelProjection::Envelope {
+                    envelope: Box::new(envelope.clone()),
+                    rendered,
+                };
                 accepted.push(continuation.receipt);
             }
         }

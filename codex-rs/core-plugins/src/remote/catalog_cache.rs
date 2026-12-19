@@ -44,6 +44,13 @@ pub struct GlobalRemotePluginCatalogObservation {
 }
 
 impl GlobalRemotePluginCatalogObservation {
+    /// Ignore the cached snapshot for this request only. Retain partition
+    /// identity and the destination for a successful refreshed write.
+    pub fn require_refresh(&mut self) {
+        self.plugins = None;
+        self.cache_hit = false;
+    }
+
     pub fn is_cached_for(
         &self,
         codex_home: &Path,

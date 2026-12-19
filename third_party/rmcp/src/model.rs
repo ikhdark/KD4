@@ -9,6 +9,7 @@ use std::{
 mod annotated;
 mod capabilities;
 mod content;
+pub(crate) mod decimal;
 mod elicitation_schema;
 mod extension;
 mod meta;
@@ -395,8 +396,8 @@ impl<'de> Deserialize<'de> for NumberOrString {
                     } else {
                         Err(serde::de::Error::custom("Number too large for i64"))
                     }
-                } else if let Some(i) = n.as_f64().and_then(integral_f64_to_i64) {
-                    // `1.0` and `1e2` are integers written in float form
+                } else if let Some(i) = decimal::safe_integer(&n.to_string()) {
+                    // Decimal forms must be exactly integral before conversion.
                     Ok(NumberOrString::Number(i))
                 } else {
                     Err(serde::de::Error::custom("Expected an integer"))
@@ -406,14 +407,6 @@ impl<'de> Deserialize<'de> for NumberOrString {
             _ => Err(serde::de::Error::custom("Expect number or string")),
         }
     }
-}
-
-/// The integer a JSON number in float form stands for, when it is one that an
-/// `f64` represents exactly. 2^53 itself is excluded: 2^53 + 1 parses to the
-/// same `f64`, so that value cannot say which integer was sent.
-fn integral_f64_to_i64(f: f64) -> Option<i64> {
-    const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
-    (f.fract() == 0.0 && f.abs() < MAX_EXACT).then_some(f as i64)
 }
 
 #[cfg(feature = "schemars")]
@@ -1907,11 +1900,9 @@ fn cache_ttl_ms(number: serde_json::Number) -> u64 {
     if let Some(ms) = number.as_u64() {
         return ms;
     }
-    // u64::MAX rounds up to 2^64 as f64, so the upper bound is exclusive.
-    match number.as_f64() {
-        Some(ms) if (0.0..u64::MAX as f64).contains(&ms) => ms as u64,
-        _ => 0,
-    }
+    decimal::Decimal::parse(&number.to_string())
+        .and_then(|value| value.truncated_u64())
+        .unwrap_or(0)
 }
 
 fn deserialize_required_ttl_ms<'de, D>(deserializer: D) -> Result<u64, D::Error>
@@ -4267,13 +4258,14 @@ pub type ElicitRequest = Request<ElicitationCreateRequestMethod, ElicitRequestPa
 // TOOL EXECUTION RESULTS
 // =============================================================================
 
-/// Deserialize a field that is present on the wire as `Some`, even when its
-/// value is `null`. Combined with `#[serde(default)]`, an absent field stays `None`.
-fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+/// Only absence means `None`. Explicit null is valid for structured
+/// content (`Value`), not for typed fields such as the error flag.
+fn deserialize_present_value<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The result of a tool call operation.
@@ -4330,11 +4322,13 @@ impl<'de> Deserialize<'de> for CallToolResult {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Helper {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_present_value")]
             result_type: Option<ResultType>,
+            #[serde(default, deserialize_with = "deserialize_present_value")]
             content: Option<Vec<ContentBlock>>,
             #[serde(default, deserialize_with = "deserialize_present_value")]
             structured_content: Option<Value>,
+            #[serde(default, deserialize_with = "deserialize_present_value")]
             is_error: Option<bool>,
             #[serde(rename = "_meta")]
             meta: Option<MetaObject>,

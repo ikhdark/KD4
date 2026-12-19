@@ -29,7 +29,11 @@ pub fn create_view_image_tool(options: ViewImageToolOptions) -> ToolSpec {
                 ),
             ),
         );
-    let region_edge = || JsonSchema::integer(/*description*/ None);
+    let region_edge = |min: u32| JsonSchema {
+        minimum: Some(min.into()),
+        maximum: Some(u32::MAX.into()),
+        ..JsonSchema::integer(/*description*/ None)
+    };
     properties.insert(
         "region".to_string(),
         JsonSchema {
@@ -38,10 +42,10 @@ pub fn create_view_image_tool(options: ViewImageToolOptions) -> ToolSpec {
             ),
             ..JsonSchema::object(
                 BTreeMap::from([
-                    ("x".to_string(), region_edge()),
-                    ("y".to_string(), region_edge()),
-                    ("width".to_string(), region_edge()),
-                    ("height".to_string(), region_edge()),
+                    ("x".to_string(), region_edge(0)),
+                    ("y".to_string(), region_edge(0)),
+                    ("width".to_string(), region_edge(1)),
+                    ("height".to_string(), region_edge(1)),
                 ]),
                 Some(vec![
                     "x".to_string(),

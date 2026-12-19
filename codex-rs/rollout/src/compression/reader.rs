@@ -215,8 +215,8 @@ impl RolloutLineReader {
         self.source_revision = Some(Default::default());
         self.source_only = source_only;
     }
-    pub(crate) fn source_revision(&self) -> Option<serde_json::Value> {
-        self.source_revision.as_ref().map(crate::diagnostic_revision::Revision::value)
+    pub(crate) fn take_source_revision(&mut self) -> Option<crate::diagnostic_revision::Revision> {
+        self.source_revision.take()
     }
     pub(crate) fn capture_payload_versions(&mut self) {
         self.payload_versions = Some(Default::default());

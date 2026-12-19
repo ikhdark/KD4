@@ -14,7 +14,7 @@ use crate::chars;
 /// The additional carriage return check is required since even for strings consisting only
 /// of ASCII, the windows-style newline `\r\n` is treated as a single grapheme.
 #[inline]
-fn has_ascii_graphemes(string: &str) -> bool {
+pub(crate) fn has_ascii_graphemes(string: &str) -> bool {
     string.is_ascii() && memmem::find(string.as_bytes(), b"\r\n").is_none()
 }
 

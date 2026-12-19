@@ -40,11 +40,12 @@ function installGuardedLine({fail, capability}) {
       const hash = source.source_sha256;
       if (expected_source_sha256 !== undefined && expected_source_sha256 !== hash)
         fail("source differs from expected identity; no edit attempted", { path: source.path, source_sha256: hash });
-      const lines = old.split(/(\r\n|\n)/);
+      const signature = old.startsWith("\uFEFF") ? "\uFEFF" : "";
+      const lines = old.slice(signature.length).split(/(\r\n|\n)/);
       const indices = value => lines.flatMap((line, i) => i % 2 === 0 && line === value ? [i] : []);
       const hit = indices(before), present = indices(after);
       if (hit.length > 1 || (hit.length && present.length) || present.length > 1)
-        return { status: "AMBIGUOUS" };
+        return { status: "AMBIGUOUS", success: false };
       if (!hit.length && present.length === 1)
         return { status: "UNCHANGED", content: old, path: source.path, environment_id: source.environment_id,
           source_sha256: hash };
@@ -62,7 +63,7 @@ function installGuardedLine({fail, capability}) {
         fail("edit committed; readback unavailable; do not retry", { patch: p, cause: cause.evidence ?? cause.message });
       }
       const [result, content] = readback;
-      if (content !== lines.join("") || result.path !== source.path || result.environment_id !== source.environment_id)
+      if (content !== signature + lines.join("") || result.path !== source.path || result.environment_id !== source.environment_id)
         fail("edit committed; exact readback differs; do not retry", { patch: p, readback: result });
       return { status: "VERIFIED", content, path: result.path, environment_id: result.environment_id,
         before_sha256: hash, source_sha256: result.source_sha256 };

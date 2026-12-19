@@ -115,6 +115,10 @@ pub(super) fn phase_checkpoint_payload(item: &ResponseItem) -> Option<serde_json
         let body = text
             .strip_prefix("<completed_phase_checkpoint>\n")?
             .strip_suffix("\n</completed_phase_checkpoint>")?;
-        serde_json::from_str(body).ok()
+        let payload = serde_json::from_str::<serde_json::Value>(body).ok()?;
+        // Runtime retirement removes the entire message from sampling. Its
+        // producer emits a standalone item, never a section of developer policy.
+        (content.len() == 1 || payload["source"] != PRESSURE_RETIREMENT_SOURCE)
+            .then_some(payload)
     })
 }

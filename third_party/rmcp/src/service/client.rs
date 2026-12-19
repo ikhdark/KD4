@@ -415,12 +415,24 @@ impl ServiceRole for RoleClient {
         // Keep invalid compatibility sampling controls out of dispatch,
         // including when the untagged request decoded as CustomRequest.
         peer_request.validate_sampling_numbers()?;
-        let restricted = matches!(
-            peer_request,
+        use crate::model::{
+            ConstString, CreateMessageRequestMethod, ElicitationCreateRequestMethod,
+            ListRootsRequestMethod,
+        };
+        let restricted = match peer_request {
             ServerRequest::CreateMessageRequest(_)
-                | ServerRequest::ListRootsRequest(_)
-                | ServerRequest::ElicitRequest(_)
-        );
+            | ServerRequest::ListRootsRequest(_)
+            | ServerRequest::ElicitRequest(_) => true,
+            // The association rule follows the wire method even when a
+            // compatibility handler receives an untyped request.
+            ServerRequest::CustomRequest(request) => matches!(
+                request.method.as_str(),
+                CreateMessageRequestMethod::VALUE
+                    | ListRootsRequestMethod::VALUE
+                    | ElicitationCreateRequestMethod::VALUE
+            ),
+            _ => false,
+        };
         if !restricted {
             return Ok(());
         }

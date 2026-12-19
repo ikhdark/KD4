@@ -172,6 +172,10 @@ fn prune(raw: &RawValue, paths: &[&str]) -> Result<Value> {
     }
     Ok(out)
 }
+fn finite_number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok()).filter(|x| x.is_finite())
+}
+
 fn project(expr: &Expression, row: &Value) -> Result<Value> {
     let get = |p: &str| row.pointer(p).unwrap_or(&Value::Null);
     let Expression::Derived {
@@ -196,9 +200,10 @@ fn project(expr: &Expression, row: &Value) -> Result<Value> {
         Scalar::Sha256 => json!(s.map(|s| hex::encode(Sha256::digest(s)))),
         Scalar::Prefix => json!(s.map(|s| s.chars().take(n.unwrap_or(160)).collect::<String>())),
         Scalar::NumSub => json!(
-            v.as_f64()
-                .zip(b.and_then(Value::as_f64))
+            finite_number(v)
+                .zip(b.and_then(finite_number))
                 .map(|(a, b)| a - b)
+                .filter(|x| x.is_finite())
         ),
         Scalar::Coalesce => {
             if v.is_null() {
@@ -260,6 +265,13 @@ impl Source {
 }
 
 impl Query {
+    pub const DEFAULT_ROW_LIMIT: usize = 20;
+    pub const MAX_ROW_LIMIT: usize = 1000;
+
+    pub fn requested_row_limit(&self) -> Option<usize> {
+        self.limit
+    }
+
     pub fn execute(
         self,
         sources: Vec<(String, Source)>,
@@ -295,13 +307,13 @@ impl Query {
         let paths: Vec<_> = paths.iter().map(String::as_str).collect();
         let by = self.group_by.unwrap_or_default();
         let measures = self.measures.unwrap_or_default();
-        let limit = self.limit.unwrap_or(20);
+        let limit = self.limit.unwrap_or(Self::DEFAULT_ROW_LIMIT);
         if paths
             .iter()
             .any(|p| !crate::structured::valid_pointer(p) || p.matches('/').count() > 32)
             || self.select.len() > 32
             || paths.len() > 96
-            || limit > 1000
+            || limit > Self::MAX_ROW_LIMIT
             || self.top_k.as_ref().is_some_and(|t| t.k == 0 || t.k > 100)
             || by
                 .iter()
@@ -417,11 +429,17 @@ impl Query {
                 } else {
                     reader
                         .by_ref()
-                        .take((8 * MIB + 1 - buf.len()) as u64)
+                        .take((8 * MIB + 1 + usize::from(self.format == Format::Jsonl) - buf.len()) as u64)
                         .read_until(b'\n', &mut buf)
                         .map_err(err)?;
                 }
-                if buf.len() > 8 * MIB {
+                // JSONL charges the record, not LF/CRLF. Keep framing in
+                // buf for the original digest, offsets and tail handling.
+                let mut row_bytes = buf.len();
+                if self.format == Format::Jsonl && buf.ends_with(b"\n") {
+                    row_bytes -= if buf.ends_with(b"\r\n") { 2 } else { 1 };
+                }
+                if row_bytes > 8 * MIB {
                     return Err(format!("{name}:{record_line} row over 8 MiB"));
                 }
                 if self.format != Format::Json {
@@ -564,10 +582,7 @@ impl Query {
                 group.count += 1;
                 for alias in &measures {
                     let v = group.samples.entry(alias.clone()).or_default();
-                    if let Some(x) = fields[alias]
-                        .as_f64()
-                        .or_else(|| fields[alias].as_str()?.parse().ok())
-                        .filter(|x| x.is_finite())
+                    if let Some(x) = finite_number(&fields[alias])
                     {
                         samples += 1;
                         if samples > 1_000_000 {
@@ -606,7 +621,7 @@ impl Query {
                     rows.push(event.clone());
                 }
                 if let Some(t) = &self.top_k
-                    && let Some(x) = fields[&t.field].as_f64()
+                    && let Some(x) = finite_number(&fields[&t.field])
                 {
                     let i = top.partition_point(|(score, _)| *score >= x);
                     if i < t.k {

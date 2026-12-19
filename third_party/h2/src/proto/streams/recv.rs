@@ -165,6 +165,12 @@ impl Recv {
         counts: &mut Counts,
     ) -> Result<(), RecvHeaderBlockError> {
         tracing::trace!("opening stream; init_window={}", self.init_window_sz);
+        if frame.is_informational()
+            && (frame.is_end_stream()
+                || frame.pseudo().status == Some(http::StatusCode::SWITCHING_PROTOCOLS))
+        {
+            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+        }
         let is_initial = stream.state.recv_open(&frame)?;
 
         // A promised stream may already count against the local receive
@@ -274,6 +280,9 @@ impl Recv {
                 .pending_recv
                 .push_back(&mut self.buffer, Event::Headers(message));
             stream.notify_recv();
+            if stream.state.is_recv_end_stream() {
+                stream.notify_push();
+            }
 
             // Only servers can receive a headers frame that initiates the stream.
             // This is verified in `Streams` before calling this function.
@@ -463,6 +472,7 @@ impl Recv {
             .pending_recv
             .push_back(&mut self.buffer, Event::Trailers(trailers));
         stream.notify_recv();
+        stream.notify_push();
 
         Ok(())
     }
@@ -513,7 +523,7 @@ impl Recv {
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if stream.recv_flow.unclaimed_capacity().is_some() {
+        if stream.state.is_recv_streaming() && stream.recv_flow.unclaimed_capacity().is_some() {
             // Queue the stream for sending the WINDOW_UPDATE frame.
             self.pending_window_updates.push(stream);
 
@@ -691,8 +701,11 @@ impl Recv {
         let is_ignoring_frame = stream.state.is_local_error();
 
         if !is_ignoring_frame && !stream.state.is_recv_streaming() {
-            // TODO: There are cases where this can be a stream error of
-            // STREAM_CLOSED instead...
+            if stream.state.is_recv_end_stream() {
+                // The stream error path releases this connection credit.
+                self.consume_connection_window(sz)?;
+                return Err(Error::library_reset(stream.id, Reason::STREAM_CLOSED));
+            }
 
             // Receiving a DATA frame when not expecting one is a protocol
             // error.
@@ -755,6 +768,7 @@ impl Recv {
                 proto_err!(conn: "recv_data: failed to transition to closed state; stream={:?}", stream.id);
                 return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
             }
+            stream.notify_push();
         }
 
         // Update stream level flow control
@@ -763,18 +777,15 @@ impl Recv {
             .send_data(sz)
             .map_err(proto::Error::library_go_away)?;
 
-        // Received a frame, but no one cared about it. fix issue#648
+        stream.in_flight_recv_data += sz;
+
+        // The send half can still be active after the body is dropped.
+        // Refund both windows so the peer can finish its side.
         if !stream.is_recv {
-            tracing::trace!(
-                "recv_data; frame ignored on stream release {:?} for some time",
-                stream.id,
-            );
-            self.release_connection_capacity(sz, &mut None);
+            let released = self.release_capacity(sz, stream, &mut None);
+            debug_assert!(released.is_ok());
             return Ok(false);
         }
-
-        // Track the data as in-flight
-        stream.in_flight_recv_data += sz;
 
         // Auto-release padding overhead (pad_len field + padding bytes),
         // since the user only sees the data payload via `payload()`.
@@ -939,7 +950,12 @@ impl Recv {
         // So, we have a separate limit for these.
         //
         // See https://github.com/hyperium/hyper/issues/2877
-        stream.state.recv_reset(frame, stream.is_pending_send);
+        // A stream waiting for flow control may not be in pending_send
+        // despite having queued DATA or a partially written frame.
+        let queued = stream.is_pending_send
+            || !stream.pending_send.is_empty()
+            || stream.buffered_send_data != 0;
+        stream.state.recv_reset(frame, queued);
         if stream.is_pending_accept && stream.state.is_remote_reset() && !stream.is_remote_reset_counted {
             if counts.can_inc_num_remote_reset_streams() {
                 counts.inc_num_remote_reset_streams();
@@ -988,7 +1004,7 @@ impl Recv {
 
     pub(super) fn clear_recv_buffer(
         &mut self,
-        stream: &mut Stream,
+        stream: &mut store::Ptr,
         task: &mut Option<Waker>,
         counts: &mut Counts,
     ) {
@@ -1008,8 +1024,8 @@ impl Recv {
         // * User released without reading: buf>0, in_flight=0 -> release 0
         // * Normal drop without reading: buf=in_flight -> full release
         if to_release > 0 {
-            stream.in_flight_recv_data -= to_release;
-            self.release_connection_capacity(to_release, task);
+            let released = self.release_capacity(to_release, stream, task);
+            debug_assert!(released.is_ok());
         }
     }
 

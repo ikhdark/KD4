@@ -114,6 +114,7 @@ fn parse_limit_headers(
 
 #[derive(Debug, Deserialize)]
 struct RateLimitEventWindow {
+    #[serde(deserialize_with = "deserialize_used_percent")]
     used_percent: f64,
     window_minutes: Option<i64>,
     reset_at: Option<i64>,
@@ -220,6 +221,15 @@ fn parse_event_field<T: DeserializeOwned>(value: Option<Value>, malformed: &mut 
     }
 }
 
+fn deserialize_used_percent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let value = f64::deserialize(d)?;
+    if (0.0..=100.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("rate limit percentage must be between 0 and 100"))
+    }
+}
+
 fn map_event_window(window: Option<RateLimitEventWindow>) -> Option<RateLimitWindow> {
     let window = window?;
     Some(RateLimitWindow {
@@ -282,7 +292,7 @@ fn parse_header_f64(headers: &HeaderMap, name: &str) -> Option<f64> {
     parse_header_str(headers, name)?
         .parse::<f64>()
         .ok()
-        .filter(|v| v.is_finite())
+        .filter(|v| (0.0..=100.0).contains(v))
 }
 
 fn parse_header_i64(headers: &HeaderMap, name: &str) -> Option<i64> {

@@ -318,7 +318,50 @@ pub(super) async fn backup_runtime_db_files(db_path: &Path) -> std::io::Result<V
             db_path.display()
         ))
     })?;
-    backup_sqlite_paths(sqlite_home, sqlite_paths(db_path)).await
+    // A crash between moves must not let a fresh main database open
+    // against the previous WAL. Initialization and backup share the lock.
+    let marker = backup_marker(db_path);
+    let witness = tokio::fs::OpenOptions::new().write(true).create_new(true)
+        .open(&marker).await?;
+    let synced = witness.sync_all().await;
+    drop(witness);
+    if let Err(error) = synced {
+        tokio::fs::remove_file(&marker).await?;
+        return Err(error);
+    }
+    let result = backup_sqlite_paths(sqlite_home, sqlite_paths(db_path)).await;
+    match result {
+        Ok(backups) => match tokio::fs::remove_file(&marker).await {
+            Ok(()) => Ok(backups),
+            Err(error) => Err(partial_backup_error(error, backups)),
+        },
+        Err(error) => {
+            // A failed preflight with no moved files needs no manual repair.
+            if !error.get_ref().and_then(|inner| inner.downcast_ref::<PartialBackupError>())
+                .is_some_and(|partial| !partial.backups.is_empty())
+            {
+                tokio::fs::remove_file(&marker).await?;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn backup_marker(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".backup-pending");
+    PathBuf::from(name)
+}
+
+pub(super) async fn require_complete_backup(path: &Path) -> std::io::Result<()> {
+    let marker = backup_marker(path);
+    if tokio::fs::try_exists(&marker).await? {
+        return Err(std::io::Error::other(format!(
+            "incomplete database backup: {}; reconcile the database and sidecars with {BACKUP_DIR_NAME} before clearing the marker",
+            marker.display()
+        )));
+    }
+    Ok(())
 }
 
 async fn backup_sqlite_paths(

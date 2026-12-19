@@ -1,3 +1,14 @@
+# Maintenance metadata must not redirect writes out of the selected root.
+function Assert-CargoMaintenanceFile {
+    param([string]$Path)
+    try {
+        $attributes = [IO.File]::GetAttributes($Path)
+    } catch [IO.FileNotFoundException] { return }
+    if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing indirect or non-file Cargo maintenance path: $Path"
+    }
+}
+
 # Shared launch-generation protocol. The worker lock remains cleanup authority.
 function Invoke-CargoMaintenanceLaunchLease {
     param([string]$LanesRoot, [string]$ReleaseToken = "", [switch]$WaitForGuard)
@@ -7,6 +18,7 @@ function Invoke-CargoMaintenanceLaunchLease {
         # handoff. Launchers still make nonblocking claims and rollbacks.
         $wait = if ($WaitForGuard -and $ReleaseToken) { [Diagnostics.Stopwatch]::StartNew() }
         $guardPath = Join-Path $LanesRoot ".maintenance-launch.lock"
+        Assert-CargoMaintenanceFile $guardPath
         $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
         while ($null -eq $guard) {
             try {
@@ -24,11 +36,16 @@ function Invoke-CargoMaintenanceLaunchLease {
             }
         }
         $path = Join-Path $LanesRoot ".maintenance-launch.json"
+        Assert-CargoMaintenanceFile $path
         $current = $null
         if (Test-Path -LiteralPath $path) {
             try {
-                $current = [IO.File]::ReadAllText($path) | ConvertFrom-Json
-                if ($null -eq $current -or $current.PSObject.Properties.Name -notcontains "generation" -or $current.PSObject.Properties.Name -notcontains "expires_at") { throw "invalid startup lease" }
+                # ConvertFrom-Json can unwrap a singleton array; the shared
+                # launcher protocol requires an object with exact field names.
+                $json = [IO.File]::ReadAllText($path)
+                if (-not $json.TrimStart().StartsWith("{")) { throw "invalid startup lease" }
+                $current = $json | ConvertFrom-Json
+                if ($null -eq $current -or $current.PSObject.Properties.Name -cnotcontains "generation" -or $current.PSObject.Properties.Name -cnotcontains "expires_at") { throw "invalid startup lease" }
                 if ($current.generation -isnot [string] -or [string]::IsNullOrEmpty($current.generation) -or
                     ($current.expires_at -isnot [double] -and $current.expires_at -isnot [int] -and $current.expires_at -isnot [long] -and $current.expires_at -isnot [decimal]) -or
                     [double]::IsNaN([double]$current.expires_at) -or [double]::IsInfinity([double]$current.expires_at)) { throw "invalid startup lease fields" }
@@ -46,7 +63,9 @@ function Invoke-CargoMaintenanceLaunchLease {
         }
         $worker = $null
         try {
-            $worker = [IO.File]::Open((Join-Path $LanesRoot ".cargo-lane-trash-cleanup.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $workerPath = Join-Path $LanesRoot ".cargo-lane-trash-cleanup.lock"
+            Assert-CargoMaintenanceFile $workerPath
+            $worker = [IO.File]::Open($workerPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
         } catch { return $null } finally { if ($null -ne $worker) { $worker.Dispose() } }
         $now = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0)
         if ($null -ne $current -and [double]$current.expires_at -gt $now) { return $null }

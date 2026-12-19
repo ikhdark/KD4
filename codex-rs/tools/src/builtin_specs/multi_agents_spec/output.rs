@@ -185,28 +185,7 @@ pub(super) fn list_agents_output_schema() -> Value {
                 "description": "Exact immutable terminal statuses omitted by this call, including final messages, surfaced values, and any over-budget failure or stop details. Its canonical_sha256 identifies omitted content independently of the visible revision and can change on unchanged:true. Invoke tool through its advertised namespace with these arguments and follow any continuation; the artifact is caller-thread scoped and survives later report changes or agent deletion.",
                 "properties": {
                     "tool": { "type": "string", "enum": ["read_tool_output"] },
-                    "arguments": {
-                        "type": "object",
-                        "properties": {
-                            "artifact_id": { "type": "string" },
-                            "selectors": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "kind": { "const": "json_pointer" },
-                                        "pointer": { "const": "/agents" }
-                                    },
-                                    "required": ["kind", "pointer"],
-                                    "additionalProperties": false
-                                },
-                                "minItems": 1,
-                                "maxItems": 1
-                            }
-                        },
-                        "required": ["artifact_id", "selectors"],
-                        "additionalProperties": false
-                    },
+                    "arguments": report_recovery_arguments("/agents"),
                     "canonical_sha256": { "type": "string" },
                     "canonical_bytes": { "type": "integer" }
                 },
@@ -219,7 +198,30 @@ pub(super) fn list_agents_output_schema() -> Value {
     })
 }
 
-
+fn report_recovery_arguments(pointer: &str) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "artifact_id": { "type": "string" },
+            "selectors": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "const": "json_pointer" },
+                        "pointer": { "const": pointer }
+                    },
+                    "required": ["kind", "pointer"],
+                    "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 1
+            }
+        },
+        "required": ["artifact_id", "selectors"],
+        "additionalProperties": false
+    })
+}
 
 fn wait_readiness_deltas_schema(field: &str, readiness: Value) -> Value {
     json!({
@@ -343,6 +345,20 @@ pub(super) fn wait_output_schema_v2() -> Value {
                                     "type": "object",
                                     "description": "Complete sealed producer receipt for this exact attempt when it fits the shared byte budget. Not current acceptance or a substitute for verification.",
                                     "additionalProperties": true
+                                },
+                                "receipt_available": {"type": "boolean"},
+                                "receipt_batch_recovery": {
+                                    "type": "object",
+                                    "description": "Optional complete batch of omitted sealed receipts on the first eligible outcome. Read /receipts, check delivery and match both assignment_id and attempt_id. Not acceptance.",
+                                    "properties": {
+                                        "tool": {"const": "read_tool_output"},
+                                        "arguments": report_recovery_arguments("/receipts"),
+                                        "receipt_count": {"type": "integer", "minimum": 2},
+                                        "canonical_sha256": {"type": "string"},
+                                        "canonical_bytes": {"type": "integer"}
+                                    },
+                                    "required": ["tool", "arguments", "receipt_count", "canonical_sha256", "canonical_bytes"],
+                                    "additionalProperties": false
                                 },
                                 "result_recovery": {
                                     "type": "object",

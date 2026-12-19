@@ -2819,7 +2819,7 @@ pub(crate) fn flush_pending(stream: &mut DeflateStream) {
     unsafe { core::ptr::copy_nonoverlapping(pending.as_ptr(), stream.next_out, len) };
 
     stream.next_out = stream.next_out.wrapping_add(len);
-    stream.total_out += len as crate::c_api::z_size;
+    stream.total_out = stream.total_out.wrapping_add(len as crate::c_api::z_size);
     stream.avail_out -= len as crate::c_api::uInt;
 
     state.bit_writer.pending.advance(len);
@@ -2940,9 +2940,12 @@ pub fn compress_with_flush<'a>(
         }
     };
 
+    // C's total_out wraps at 4 GiB on Windows. Count the initialized
+    // bytes from the unoffered and unused portions of the Rust slice.
+    let written = output.len() - left - stream.avail_out as usize;
     // SAFETY: we have now initialized these bytes
     let output_slice = unsafe {
-        core::slice::from_raw_parts_mut(output.as_mut_ptr() as *mut u8, stream.total_out as usize)
+        core::slice::from_raw_parts_mut(output.as_mut_ptr() as *mut u8, written)
     };
 
     // may DataError if insufficient output space

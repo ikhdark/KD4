@@ -107,9 +107,11 @@ impl Default for LogSinkQueueConfig {
 impl LogSinkQueueConfig {
     fn normalized(self) -> Self {
         Self {
-            queue_capacity: self.queue_capacity.max(1),
+            queue_capacity: self.queue_capacity.clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
             batch_size: self.batch_size.max(1),
-            flush_interval: if self.flush_interval.is_zero() {
+            flush_interval: if self.flush_interval.is_zero()
+                || tokio::time::Instant::now().checked_add(self.flush_interval).is_none()
+            {
                 LOG_FLUSH_INTERVAL
             } else {
                 self.flush_interval
@@ -581,7 +583,7 @@ async fn run_inserter(
     config: LogSinkQueueConfig,
     has_write_failure: Arc<AtomicBool>,
 ) {
-    let mut buffer = Vec::with_capacity(config.batch_size);
+    let mut buffer = Vec::with_capacity(config.batch_size.min(LOG_BATCH_SIZE));
     let mut buffered_body_bytes = 0;
     let mut insert_error = None;
     let mut ticker = tokio::time::interval(config.flush_interval);

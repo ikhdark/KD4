@@ -96,6 +96,9 @@ pub struct WalkOutcome {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unexplored: Vec<WalkStop>,
+    /// Omitted cutoff records (not unvisited descendants). Absent on legacy peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexplored_omitted: Option<usize>,
     /// Echo only when filters were applied. Older remote backends omit this;
     /// their unfiltered response must not certify a filtered requested scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +122,7 @@ pub(crate) fn record_walk_stop(
 ) {
     outcome.truncated = true;
     if budget.frontier_collapsed {
+        outcome.unexplored_omitted = outcome.unexplored_omitted.map(|n| n.saturating_add(1));
         return;
     }
     let stop = WalkStop {
@@ -132,6 +136,7 @@ pub(crate) fn record_walk_stop(
         outcome.unexplored.push(stop);
     } else {
         outcome.unexplored.push(frontier_fallback(root));
+        outcome.unexplored_omitted = Some(1);
         budget.frontier_collapsed = true;
     }
 }

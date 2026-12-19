@@ -408,7 +408,7 @@ impl ModelClient {
         );
         let strip_configuration_updates = !model_info.supports_reasoning_effort_updates
             || self.state.session_source.is_non_root_agent()
-            || matches!(effort.as_ref(), Some(ReasoningEffortConfig::Custom(_)))
+            || matches!(effort.as_ref(), None | Some(ReasoningEffortConfig::Custom(_)))
             || !(keep_update_for_compaction
                 || matches!(
                     responses_metadata.request_kind,

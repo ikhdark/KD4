@@ -290,6 +290,15 @@ pub fn preview_remote_notification(message: &mut OutgoingMessage) {
     let OutgoingMessage::AppServerNotification(notification) = message else {
         return;
     };
+    // The optional diagnostic profile can dwarf the entire live conversation.
+    // Keep it intact on full reads and Desktop, never send a partial profile.
+    if let ServerNotification::TurnCompleted(notice) = notification
+        && let Some(timing) = notice.timing.as_ref()
+        && crate::transport::serialized_request_bytes_up_to(timing, NOTICE_TEXT_BYTES)
+            > NOTICE_TEXT_BYTES
+    {
+        notice.timing = None;
+    }
     if let ServerNotification::ThreadSettingsUpdated(notice) = notification {
         use codex_app_server_protocol_types::LegacyCollaborationMode;
         use codex_app_server_protocol_types::LegacyCollaborationSettings;

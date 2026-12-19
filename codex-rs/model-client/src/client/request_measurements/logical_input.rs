@@ -8,6 +8,7 @@ use codex_conversation::context::PromptContextBreakdown;
 use codex_conversation::context::PromptContextCategory;
 use codex_conversation::context::PromptProvenanceSidecar;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::ProviderItem;
 use codex_protocol::models::ResponseItem;
 use codex_utils_string::approx_tokens_from_byte_count;
 use tokio_util::sync::CancellationToken;
@@ -113,7 +114,7 @@ impl LogicalInputMeasurementTicket {
             envelope_has_image_marker || measurements.iter().any(|item| item.has_image_marker);
         let mut scratch = Vec::new();
         for item in input.iter().skip(measurements.len()) {
-            let encoded = serialize_cancellable(item, cancellation)?;
+            let encoded = serialize_cancellable(&ProviderItem(item), cancellation)?;
             let has_image_marker = serialized_contains_image_marker(&encoded, cancellation)?;
             needs_image_parts |= has_image_marker;
             measurements.push(LogicalItemMeasurement {
@@ -138,7 +139,7 @@ impl LogicalInputMeasurementTicket {
             for (item, summary) in input.iter().zip(&mut measurements) {
                 ensure_measurement_not_cancelled(cancellation)?;
                 if summary.image_part.is_none() {
-                    let encoded = serialize_cancellable(item, cancellation)?;
+                    let encoded = serialize_cancellable(&ProviderItem(item), cancellation)?;
                     summary.image_part = Some(measure_image_part(
                         &encoded,
                         PromptPartPosition::InputItem,
@@ -313,6 +314,27 @@ fn independent_encoded_prompt_estimate(
     Ok(codex_conversation::context::content_aware_serialized_tokens(&tuple.inner))
 }
 
+// A full WebSocket frame still includes transport-only fields (type, trace
+// and send metadata). Count the same logical envelope for full and delta
+// dispatches, reusing the measured input rather than serializing it again.
+fn logical_request_len(
+    request: &ResponsesApiRequest,
+    input_bytes: usize,
+    cancellation: Option<&CancellationToken>,
+    known_len: Option<u64>,
+) -> serde_json::Result<u64> {
+    if let Some(bytes) = known_len {
+        return Ok(bytes);
+    }
+    let envelope = ResponsesApiRequest {
+        input: codex_api::ResponsesInput::default(),
+        ..request.clone()
+    };
+    Ok(serialized_len_cancellable(&envelope, cancellation)?
+        .saturating_sub(2) // Remove the empty input array.
+        .saturating_add(u64::try_from(input_bytes).unwrap_or(u64::MAX)))
+}
+
 impl ModelRequestMeasurements {
     pub(super) fn for_responses_request_cancellable(
         request: &ResponsesApiRequest,
@@ -332,20 +354,8 @@ impl ModelRequestMeasurements {
             .fold(2usize.saturating_add(item_measurements.len().saturating_sub(1)), |bytes, item| {
                 bytes.saturating_add(item.bytes)
             });
-        let logical_request_bytes = match logical_request_bytes {
-            Some(bytes) => bytes,
-            None => {
-                // All non-input fields still use the request's real serializer,
-                // including omission and ordered metadata settings.
-                let envelope = ResponsesApiRequest {
-                    input: codex_api::ResponsesInput::default(),
-                    ..request.clone()
-                };
-                serialized_len_cancellable(&envelope, cancellation)?
-                    .saturating_sub(2)
-                    .saturating_add(u64::try_from(input_bytes).unwrap_or(u64::MAX))
-            }
-        };
+        let logical_request_bytes =
+            logical_request_len(request, input_bytes, cancellation, logical_request_bytes)?;
         ensure_measurement_not_cancelled(cancellation)?;
         let items = request.input.iter().collect::<Vec<_>>();
         let mut context = PromptContextBreakdown::from_response_items_with_checkpoint(
@@ -381,7 +391,7 @@ impl ModelRequestMeasurements {
         cancellation: Option<&CancellationToken>,
         fields: &EncodedRequestFields<'_>,
         input: &[&[u8]],
-        logical_request_bytes: u64,
+        logical_request_bytes: Option<u64>,
     ) -> serde_json::Result<Self> {
         fn field_bytes<'a>(fields: &EncodedRequestFields<'a>, field: &str) -> Option<&'a [u8]> {
             fields.get(field).copied()
@@ -430,7 +440,7 @@ impl ModelRequestMeasurements {
             .map(|item| serialized_digest(item, cancellation))
             .collect::<serde_json::Result<Vec<_>>>()?;
         Self::from_context(
-            logical_request_bytes,
+            logical_request_len(request, input_bytes.len(), cancellation, logical_request_bytes)?,
             full_prompt_estimated_tokens,
             context,
             tool_schema_breakdown,

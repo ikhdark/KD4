@@ -165,49 +165,91 @@ async fn read_skill_locator(
     let snapshot = &turn.turn_skills.snapshot;
     let incomplete = snapshot.outcome().errors.iter().any(|error| !error.is_warning)
         || snapshot.outcome().has_retryable_read_failures();
-    if args.path == "skill:catalog" {
-        // Complete JSONL records use the same immutable snapshot and selector
-        // machinery as files. Never expose host paths or silently drop entries.
-        let mut entries = snapshot
-            .outcome()
-            .skills_with_enabled()
+    let page = args.path.strip_prefix("skill:catalog:page:");
+    if args.path == "skill:catalog" || page.is_some_and(|p| p.split_once(':')
+        .is_some_and(|(hash, _)| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())))
+    {
+        use sha2::{Digest, Sha256};
+        // Sort references, not copies of every enabled description.
+        let mut entries = snapshot.outcome().skills_with_enabled()
             .filter(|(_, enabled)| *enabled)
-            .map(|(skill, _)| {
-                let locator = format!("skill:{}", codex_core_skills::skill_catalog_id(skill));
-                (
-                    skill.name.clone(),
-                    locator.clone(),
-                    json!({
-                        "name": skill.name,
-                        "description": skill.description,
-                        "locator": locator,
-                        "implicit_invocation": skill.allows_implicit_invocation(),
-                    }),
-                )
-            })
+            .map(|(skill, _)| (skill, format!("skill:{}", codex_core_skills::skill_catalog_id(skill))))
             .collect::<Vec<_>>();
-        entries.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        entries.sort_by(|a, b| (&a.0.name, &a.1).cmp(&(&b.0.name, &b.1)));
         let mut contents = String::new();
         if incomplete {
             contents.push_str("{\"discovery_incomplete\":true,\"guidance\":\"Use exact catalog locators; missing names are inconclusive.\"}\n");
         }
-        contents.extend(entries
-            .into_iter()
-            .map(|(_, _, entry)| format!("{entry}\n")));
-        if contents.len() > MAX_FILE_BYTES {
-            return Err(FunctionCallError::RespondToModel(
-                "enabled skill catalog exceeds the read_file snapshot limit".to_string(),
-            ));
+        if page.is_none() {
+            // Preserve normal catalog bytes exactly. On overflow restart
+            // with a compact locator directory, never a silent prefix.
+            let header = contents.len();
+            for (skill, locator) in &entries {
+                if skill.description.len() > MAX_FILE_BYTES - contents.len() {
+                    contents.truncate(header);
+                    break;
+                }
+                let row = json!({
+                    "name": skill.name, "description": skill.description,
+                    "locator": locator, "implicit_invocation": skill.allows_implicit_invocation(),
+                }).to_string();
+                if contents.len() + row.len() + 1 > MAX_FILE_BYTES {
+                    contents.truncate(header);
+                    break;
+                }
+                contents.push_str(&row);
+                contents.push('\n');
+            }
+            if contents.len() > header || entries.is_empty() {
+                return Ok((contents, args.path.clone()));
+            }
+        }
+        let mut hash = Sha256::new();
+        hash.update(contents.as_bytes());
+        for (skill, locator) in &entries {
+            hash.update(serde_json::to_vec(&(&skill.name, locator, skill.allows_implicit_invocation()))
+                .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?);
+        }
+        let digest = hex::encode(hash.finalize());
+        let start = if let Some(page) = page {
+            page.split_once(':').filter(|(id, _)| *id == digest)
+                .and_then(|(_, start)| start.parse::<usize>().ok())
+                .filter(|start| *start < entries.len())
+                .ok_or_else(|| FunctionCallError::RespondToModel(
+                    "skill catalog page changed or invalid; read skill:catalog again".into()))?
+        } else { 0 };
+        contents.push_str("{\"descriptions_omitted\":true,\"guidance\":\"Use exact locators for instructions; follow next_catalog when present.\"}\n");
+        let next = |index: usize| format!("{}\n", json!({"next_catalog":format!("skill:catalog:page:{digest}:{index}")}));
+        let reserve = next(entries.len()).len();
+        for (index, (skill, locator)) in entries.iter().enumerate().skip(start) {
+            let row = json!({"name":skill.name, "locator":locator,
+                "implicit_invocation":skill.allows_implicit_invocation()}).to_string();
+            if contents.len() + row.len() + 1 + reserve > MAX_FILE_BYTES {
+                if index == start {
+                    return Err(FunctionCallError::RespondToModel("skill catalog name exceeds page capacity".into()));
+                }
+                contents.push_str(&next(index));
+                break;
+            }
+            contents.push_str(&row);
+            contents.push('\n');
         }
         return Ok((contents, args.path.clone()));
     }
     let skill = match snapshot.resolve_catalog_locator(&args.path) {
         Some(skill) => skill,
         None if incomplete => {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "Host skill discovery is incomplete; cannot resolve `{}` by name. Use an exact locator from skill:catalog.",
-                args.path
-            )));
+            let candidates = snapshot.enabled_skills_named(&args.path);
+            let mut guidance = String::from("Host skill discovery is incomplete; use an exact locator from skill:catalog.");
+            for (index, skill) in candidates.iter().enumerate() {
+                let locator = format!(" skill:{}", codex_core_skills::skill_catalog_id(skill));
+                if guidance.len() + locator.len() > 4096 {
+                    guidance.push_str(&format!(" ({} additional known matches omitted)", candidates.len() - index));
+                    break;
+                }
+                guidance.push_str(&locator);
+            }
+            return Err(FunctionCallError::RespondToModel(guidance));
         }
         None => match snapshot.enabled_skills_named(&args.path).as_slice() {
             [skill] => *skill,

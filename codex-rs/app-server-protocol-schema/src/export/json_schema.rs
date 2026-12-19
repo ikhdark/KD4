@@ -267,7 +267,8 @@ where
 }
 
 pub(super) fn write_json_schema<T: JsonSchema>(out_dir: &Path, name: &str) -> Result<()> {
-    let schema = generate_json_schema::<T>(name)?;
+    let mut schema = generate_json_schema::<T>(name)?;
+    constrain_fixed_width_integers(&mut schema.value);
     if let Some(relative_path) = json_schema_relative_path(&schema) {
         let path = out_dir.join(relative_path);
         if let Some(parent) = path.parent() {

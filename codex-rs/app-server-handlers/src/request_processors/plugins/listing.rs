@@ -172,6 +172,7 @@ impl PluginRequestProcessor {
     ) -> Result<PluginListResponse, JSONRPCErrorError> {
         let plugins_manager = self.thread_manager.plugins_manager();
         let PluginListParams {
+            force_refetch,
             cwds,
             marketplace_kinds,
         } = params;
@@ -300,6 +301,11 @@ impl PluginRequestProcessor {
             } else {
                 None
             };
+            if force_refetch == Some(true)
+                && let Some(observed) = global_observation.as_mut()
+            {
+                observed.require_refresh();
+            }
             // Keep the explicit Vertical auth diagnostic without querying a second catalog.
             if include_vertical && auth.is_none() {
                 failures.push((

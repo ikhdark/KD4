@@ -351,7 +351,7 @@ pub struct ThreadInjectItemsParams {
 #[derive(JsonSchema, TS)]
 #[serde(untagged)]
 #[ts(export_to = "v2/")]
-enum InjectedResponseItem {
+pub(crate) enum InjectedResponseItem {
     ResponseItem(ResponseItem),
     AdditionalTools(InjectedAdditionalTools),
 }
@@ -360,7 +360,7 @@ enum InjectedResponseItem {
 #[derive(JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export_to = "v2/")]
-enum InjectedAdditionalTools {
+pub(crate) enum InjectedAdditionalTools {
     AdditionalTools {
         #[ts(optional = nullable)]
         id: Option<codex_protocol::ResponseItemId>,

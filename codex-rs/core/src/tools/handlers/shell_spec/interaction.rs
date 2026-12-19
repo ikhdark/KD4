@@ -16,6 +16,9 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
     let max_timeout_ms = max_timeout_ms.max(crate::unified_exec::MIN_EMPTY_YIELD_TIME_MS);
     let default_timeout_ms =
         crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS.min(max_timeout_ms);
+    let nested_timeout_ms = max_timeout_ms.min(
+        crate::tools::code_mode::NESTED_DEFAULT_POLL.as_millis() as u64,
+    );
     let properties = BTreeMap::from([
         ("quiet_on_success".to_string(), quiet_on_success_schema()),
         (
@@ -78,7 +81,7 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
             "yield_time_ms".to_string(),
             bounded_integer(
                 format!(
-                    "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms. Bounded empty polls default to {default_timeout_ms} ms and cap at {max_timeout_ms} ms; waits below 5000 ms are honored down to 250 ms only when new output is pending, otherwise a 5000 ms floor applies. Omitting this on an empty poll defaults to waiting for output or exit. A wait deadline does not terminate the process."
+                    "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms. Bounded empty polls default to {default_timeout_ms} ms directly or {nested_timeout_ms} ms in Code Mode and cap at {max_timeout_ms} ms, subject to any earlier nested deadline. Closing stdin is input, capped at 30000 ms; waits below 5000 ms are honored down to 250 ms only when new output is pending, otherwise a 5000 ms floor applies. Omitting this on an empty poll defaults to waiting for output or exit. A wait deadline does not terminate the process."
                 ),
                 crate::unified_exec::MIN_YIELD_TIME_MS,
                 // The request is an upper bound, not permission to exceed the

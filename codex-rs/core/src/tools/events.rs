@@ -37,6 +37,7 @@ const REJECTION_OUTPUT_MAX_TOKENS: usize = 900;
 #[derive(Clone, Copy)]
 pub(crate) struct ToolEventCtx<'a> {
     patch_environment: Option<&'a crate::session::turn_context::TurnEnvironment>,
+    pub(super) workspace_bridges: &'a [crate::tools::handlers::workspace::Bridge],
     pub session: &'a Session,
     pub turn: &'a TurnContext,
     pub call_id: &'a str,
@@ -63,6 +64,7 @@ impl<'a> ToolEventCtx<'a> {
             call_id,
             turn_diff_tracker,
             patch_environment: None,
+            workspace_bridges: &[],
             parent_call_id: None,
             parent_cell_id: None,
             runtime_tool_call_id: None,
@@ -736,6 +738,7 @@ async fn emit_patch_end(
                         delta,
                         Some(ctx.call_id),
                         Some(&ctx.session.thread_id().to_string()),
+                        ctx.workspace_bridges,
                     );
                     guard.take_unified_diff_if_changed()
                 }

@@ -27,8 +27,9 @@ const NO_PROGRESS_ASSESSMENT_REARM: u32 = 8;
 /// Source reads/searches since the last progress that also prompt an assessment
 /// once at least two continuations made no progress.
 const SOURCE_ACTIONS_WITHOUT_PROGRESS_BUDGET: u32 = 24;
-/// Consecutive single-observation continuations before batching advice.
-const SERIAL_SINGLE_ACTION_THRESHOLD: u32 = 4;
+/// Consecutive productive observations before advice. Only an actual
+/// batch re-arms it; an uninterrupted run never gets repeated reminders.
+const SERIAL_SINGLE_ACTION_THRESHOLD: u32 = 3;
 /// Consecutive wait-only continuations without new information before wait advice.
 const UNPRODUCTIVE_WAIT_THRESHOLD: u32 = 2;
 
@@ -57,8 +58,8 @@ struct ContinuationProgressObservation {
     calls: usize,
     source_actions: usize,
     wait_only: bool,
-    /// A wait that delivered new output from its running owner.
-    wait_output: bool,
+    /// Only confirmed quiet process polls qualify for process-specific advice.
+    quiet_process_wait: bool,
     /// A dependency wait or a result whose semantics the guard cannot classify.
     unclassified: bool,
     observation_only: bool,
@@ -139,10 +140,10 @@ impl TurnExecutionControl {
         baselines: &SamplingRequestBaselines,
         signals: &SamplingRequestSignalCollector,
         settled: &SamplingRequestSettledState,
-    ) -> Vec<TurnTimingProgressKind> {
+    ) -> (Vec<TurnTimingProgressKind>, bool) {
         // Both lock the collector state; read them before holding it below.
-        let process_progress = signals.observed_successful_process_monitor();
-        let wait_only = signals.is_wait_only();
+        let mut process_progress = signals.observed_successful_process_monitor();
+        let wait_calls_only = signals.is_wait_only();
         let state = signals
             .state
             .lock()
@@ -151,6 +152,12 @@ impl TurnExecutionControl {
         if settled.attributed_mutation_revision != baselines.attributed_mutation_revision {
             progress.push(TurnTimingProgressKind::WorkspaceMutation);
         }
+        let calls = state
+            .registered_count
+            .saturating_sub(state.direct_code_mode_exec_count)
+            .saturating_add(state.code_mode_nested_tool_count);
+        let tool_free_exec = calls == 0 && state.direct_code_mode_exec_count != 0;
+        let mut visible_projection = false;
         let wrappers = state.wrapper_ordinals();
         for outcome in &state.outcomes {
 
@@ -163,6 +170,28 @@ impl TurnExecutionControl {
             if outcome.kind == SamplingToolOutcomeKind::Yielded {
                 // A yielded observation is not a completed source result.
                 continue;
+            }
+            // An empty successful projection has status but no source. Do not
+            // fingerprint the script itself as progress or reset the assessment.
+            if tool_free_exec
+                && outcome.kind == SamplingToolOutcomeKind::Success
+                && let Some(items) = outcome.source_evidence.as_ref()
+                    .and_then(|evidence| evidence["content_items"].as_array())
+            {
+                if !items.iter().any(|item| {
+                    item["type"] != "input_text"
+                        || item["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+                }) {
+                    continue;
+                }
+                visible_projection = true;
+            }
+            // Reordering a group or changing its pending siblings isn't progress.
+            for identity in &outcome.settled_process_wait {
+                if self.budget_progress_evidence.insert(format!("process_wait:{identity}")) {
+                    process_progress = true;
+                    self.evidence_fingerprint.take();
+                }
             }
             if let Some(novel) = outcome.source_evidence.as_ref().and_then(|evidence| {
                 self.observe_delivered_coverage(
@@ -248,10 +277,6 @@ impl TurnExecutionControl {
 
         // Cross-continuation accounting reuses the classification above plus
         // existing revisions; it neither hashes content nor builds a task graph.
-        let calls = state
-            .registered_count
-            .saturating_sub(state.direct_code_mode_exec_count)
-            .saturating_add(state.code_mode_nested_tool_count);
         let source_actions = state
             .structured_actions
             .values()
@@ -273,9 +298,23 @@ impl TurnExecutionControl {
                 .iter()
                 .filter(|outcome| !wrappers.contains(&outcome.ordinal))
         };
-        let wait_output = unwrapped().any(|outcome| {
-            outcome.kind == SamplingToolOutcomeKind::Yielded && outcome.process_observation_progress
+        // Keep wait telemetry, but don't exempt settled observations or
+        // failures from the continuation budget.
+        let wait_only = wait_calls_only && unwrapped().all(|outcome| {
+            outcome.settled_process_wait.is_empty()
+                && !outcome.is_failure_evidence()
+                && (!state.dependency_wait_ordinals.contains(&outcome.ordinal)
+                    || (!outcome.owner_wait_terminal && matches!(
+                        outcome.kind, SamplingToolOutcomeKind::Success | SamplingToolOutcomeKind::Yielded
+                    )))
         });
+        let quiet_process_wait = wait_only
+            && !process_progress
+            && unwrapped().count() == calls
+            && unwrapped().all(|outcome| {
+                state.process_monitor_ordinals.contains(&outcome.ordinal)
+                    && outcome.kind == SamplingToolOutcomeKind::Yielded
+            });
         // As for the repeated-cycle owner, unknown semantics can neither prove
         // a repeat nor erase earlier observations, and a dependency wait is
         // not a no-progress attempt while its owner has not advanced. A wait
@@ -297,14 +336,25 @@ impl TurnExecutionControl {
                         && !state.process_monitor_ordinals.contains(&outcome.ordinal)
                 }
         });
-        // A local JS cell can inspect many retained windows without a nested
-        // call. It breaks a run of consecutive single calls, but its work
-        // cannot be classified as progress (or a stall) from counts alone.
-        let tool_free_exec = calls == 0 && state.direct_code_mode_exec_count != 0;
-        let observation_only = !state.saw_mutation && !state.saw_coordination;
+        // Local projections can deliver new observations without a nested
+        // action. Require a single successful cell with actual visible output;
+        // a cell invocation alone is not evidence of either progress or churn.
+        let local_observation = visible_projection
+            && state.direct_code_mode_exec_count == 1
+            && progress.contains(&TurnTimingProgressKind::NewSourceEvidence);
+        // A command can mutate without registering a structured edit.
+        // Settling a process wait is progress, not an independent observation to batch.
+        let observation_only = !wait_calls_only
+            && !state.saw_mutation
+            && !state.saw_coordination
+            && settled.attributed_mutation_revision == baselines.attributed_mutation_revision
+            && settled.command_mutation_intent_revision == baselines.command_mutation_intent_revision
+            && (calls != 0 || local_observation);
         drop(state);
         if tool_free_exec {
-            self.serial_single_action_streak = 0;
+            if !local_observation {
+                self.serial_single_action_streak = 0;
+            }
             self.tool_free_exec_streak = self.tool_free_exec_streak.saturating_add(1);
             if self.tool_free_exec_streak >= 3 {
                 tracing::info!(
@@ -329,51 +379,50 @@ impl TurnExecutionControl {
             calls,
             source_actions,
             wait_only,
-            wait_output,
+            quiet_process_wait,
             unclassified,
             observation_only,
             new_failure,
         });
-        progress
+        (progress, progressed)
     }
 
     /// Updates the cross-continuation streaks. Real progress re-arms the
     /// assessment; a tool-free continuation is a protocol signal, not a cycle.
     fn record_continuation_progress(&mut self, observation: ContinuationProgressObservation) {
-        if observation.calls == 0 {
+        if observation.calls == 0 && !observation.progressed {
             return;
         }
-        // The first tool continuation after a delivered notice shows whether
-        // the advice changed what the model did; measured, never enforced.
-        if let Some(kind) = self.guard_notice_pending.take() {
+        // A local projection is a batching opportunity but isn't a tool
+        // action for process-wait or no-progress telemetry.
+        if (observation.calls != 0
+            || (observation.observation_only
+                && self.guard_notice_pending == Some(ConvergenceGuardKind::BatchingAdvice)))
+            && let Some(kind) = self.guard_notice_pending.take()
+        {
             let changed = match kind {
                 ConvergenceGuardKind::ProgressAssessment => observation.progressed,
                 ConvergenceGuardKind::BatchingAdvice => observation.calls > 1,
-                ConvergenceGuardKind::WaitAdvice => {
-                    !observation.wait_only || observation.wait_output
-                }
+                ConvergenceGuardKind::WaitAdvice => !observation.quiet_process_wait,
             };
             self.guard_notice_outcome = Some((kind, changed));
         }
         if observation.progressed {
-            self.no_progress_streak = 0;
-            self.continuations_without_progress = 0;
-            self.source_actions_since_progress = 0;
-            self.next_assessment_at = NO_PROGRESS_ASSESSMENT_THRESHOLD;
+            self.reset_assessment(NO_PROGRESS_ASSESSMENT_THRESHOLD);
             self.unproductive_wait_streak = 0;
         } else if observation.wait_only {
-            self.unproductive_wait_streak = if observation.wait_output {
-                0
-            } else {
+            self.unproductive_wait_streak = if observation.quiet_process_wait {
                 self.unproductive_wait_streak.saturating_add(1)
+            } else {
+                0
             };
         } else {
+            self.unproductive_wait_streak = 0;
             // An unclassified result is neither a repeat nor progress: it does
             // not advance the streak, but its classified siblings' source
             // actions and the continuation itself still count, so a mixed loop
             // reaches the source budget or the longer bound below.
             if !observation.unclassified {
-                self.unproductive_wait_streak = 0;
                 self.no_progress_streak = self.no_progress_streak.saturating_add(1);
             }
             self.continuations_without_progress =
@@ -386,12 +435,16 @@ impl TurnExecutionControl {
         // or covered ones belong to the assessment above. A new failure decides
         // the next action, and mutations or coordination are not independent.
         if observation.progressed
-            && observation.calls == 1
             && observation.observation_only
             && !observation.wait_only
             && !observation.new_failure
         {
-            self.serial_single_action_streak = self.serial_single_action_streak.saturating_add(1);
+            if observation.calls > 1 {
+                self.serial_single_action_streak = 0;
+                self.batching_advice_issued = false;
+            } else {
+                self.serial_single_action_streak = self.serial_single_action_streak.saturating_add(1);
+            }
         } else {
             self.serial_single_action_streak = 0;
         }
@@ -408,13 +461,14 @@ impl TurnExecutionControl {
         self.guard_notice_outcome.take()
     }
 
-    /// The next assessment is due one re-arm interval after this one. Without
-    /// unclassified continuations both counters are equal, as before.
-    fn rearm_assessment(&mut self) {
-        self.next_assessment_at = self
-            .no_progress_streak
-            .max(self.continuations_without_progress)
-            .saturating_add(NO_PROGRESS_ASSESSMENT_REARM);
+    /// Count from the last assessment or real progress. Carrying an old
+    /// continuation count forward could re-trigger after one large batch,
+    /// or delay the classified threshold by every earlier unknown result.
+    fn reset_assessment(&mut self, threshold: u32) {
+        self.no_progress_streak = 0;
+        self.continuations_without_progress = 0;
+        self.source_actions_since_progress = 0;
+        self.next_assessment_at = threshold;
     }
 
     /// At most one internal notice per continuation, only when one is due.
@@ -439,13 +493,13 @@ impl TurnExecutionControl {
             || budget_reached
             || unclassified_bound_reached
         {
-            self.rearm_assessment();
-            let sources = std::mem::take(&mut self.source_actions_since_progress);
+            let since_assessment = self.continuations_without_progress;
+            let sources = self.source_actions_since_progress;
+            self.reset_assessment(NO_PROGRESS_ASSESSMENT_REARM);
             return Some((
                 ConvergenceGuardKind::ProgressAssessment,
                 format!(
-                    "Progress assessment: the last {} tool continuations added no new source evidence, workspace change, validation result, new failure, process output or plan change ({sources} source reads or searches since the last progress). Do not repeat equivalent observations or widen the search. From the evidence already retained, take the next decisive step: edit, validate or finish; batch every remaining read or check whose target is already known into one response; or name the exact unresolved dependency and the observation that would resolve it. This is an internal checkpoint, not a limit: genuinely new evidence or a changed strategy may continue.",
-                    self.continuations_without_progress
+                    "Progress assessment: no new source evidence, workspace change, validation result, failure, process output or plan change was confirmed across {since_assessment} counted tool continuations ({sources} source reads or searches). Unclassified results may still be useful. Do not repeat equivalent observations or widen the search. From the evidence already retained, take the next decisive step: edit, validate or finish; batch every remaining read or check whose target is already known into one response; or name the exact unresolved dependency and the observation that would resolve it. This is an internal checkpoint, not a limit: genuinely new evidence or a changed strategy may continue."
                 ),
             ));
         }
@@ -456,7 +510,7 @@ impl TurnExecutionControl {
             return Some((
                 ConvergenceGuardKind::BatchingAdvice,
                 format!(
-                    "Batching advice: the last {} continuations each issued one counted tool call. A call can already contain several operations. Where results fit the output budget and further reads, searches, Git observations or predetermined checks are independent with known targets, issue them together in one response (in Code Mode, one cell) and interpret the results once. Keep a separate step only when one result determines the next action, and serialize work that shares a build target.",
+                    "Batching advice: the last {} continuations each made at most one counted call, including local Code Mode projections. One cell may already cover several operations. Combine independent retained views (show_source on stored rows), reads, searches, Git observations or predetermined checks with known targets in one response (one cell) when results fit. Keep dependent steps separate and serialize work sharing a build target.",
                     self.serial_single_action_streak
                 ),
             ));
@@ -564,8 +618,7 @@ impl TurnExecutionControl {
         if decision.directive.is_some() {
             if decision.proven_loop_activated {
                 // The repeated-cycle notice is this epoch's assessment.
-                self.rearm_assessment();
-                self.source_actions_since_progress = 0;
+                self.reset_assessment(NO_PROGRESS_ASSESSMENT_REARM);
             }
             return decision;
         }

@@ -112,15 +112,6 @@ pub(super) async fn retire_consumed_tool_outputs_for_model_switch(
     observation.outcome = "retired";
 }
 
-/// Steady-state ceiling for proactive retirement, as a fraction of the
-/// automatic-compaction limit.
-///
-/// `retire_consumed_tool_outputs_for_context_pressure` already retires down to
-/// `limit * 2 / 3` once the limit is reached, so reusing that same fraction
-/// here changes only *when* retirement runs, never which outputs qualify.
-const PROACTIVE_RETIREMENT_TARGET_NUMERATOR: i64 = 2;
-const PROACTIVE_RETIREMENT_TARGET_DENOMINATOR: i64 = 3;
-
 /// Price of a cached input token as a fraction of an uncached one. OpenAI's
 /// published API pricing bills cached input for the GPT-5 family at a tenth of
 /// the uncached rate; the harness has no pricing for the model in use.
@@ -130,8 +121,8 @@ const PROACTIVE_RETIREMENT_TARGET_DENOMINATOR: i64 = 3;
 const CACHED_INPUT_COST_NUMERATOR: u128 = 1;
 const CACHED_INPUT_COST_DENOMINATOR: u128 = 10;
 
-/// The Pro Max weekly calibration for Astra weights cached input at
-/// 1 / 21.84 = 25 / 546. Do not extrapolate it to other plans or models.
+/// Astra Standard weights cached input at 1/20 on Pro and Pro Max.
+/// This is a rewrite-cost estimate, not a claim of observed account usage.
 /// The published Codex credit rate card (read 2026-12-10) bills cached input
 /// at a twentieth of the uncached rate for the GPT-6.1 and GPT-6.2 models and
 /// at a tenth for the other text models it lists. A cheaper cached token makes
@@ -139,14 +130,14 @@ const CACHED_INPUT_COST_DENOMINATOR: u128 = 10;
 /// retire later. Models the card does not name keep the tenth.
 fn cached_input_cost_ratio(turn_context: &TurnContext) -> (u128, u128) {
     let model_slug = turn_context.model_info.slug.as_str();
-    if model_slug == "gpt-6.3-astra"
-        && turn_context.auth_manager.as_ref()
-            .and_then(|manager| manager.auth_cached())
-            .and_then(|auth| auth.account_plan_type())
-            == Some(codex_protocol::account::PlanType::ProMax)
-    {
-        (25, 546)
-    } else if model_slug.starts_with("gpt-6.1") || model_slug.starts_with("gpt-6.2") {
+    let astra = model_slug == "gpt-6.3-astra"
+        && matches!(
+            turn_context.auth_manager.as_ref()
+                .and_then(|manager| manager.auth_cached())
+                .and_then(|auth| auth.account_plan_type()),
+            Some(codex_protocol::account::PlanType::Pro | codex_protocol::account::PlanType::ProMax)
+        );
+    if astra || model_slug.starts_with("gpt-6.1") || model_slug.starts_with("gpt-6.2") {
         (1, 20)
     } else {
         (CACHED_INPUT_COST_NUMERATOR, CACHED_INPUT_COST_DENOMINATOR)
@@ -203,8 +194,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         observation.outcome = "no_limit";
         return false;
     };
-    let target = limit.saturating_mul(PROACTIVE_RETIREMENT_TARGET_NUMERATOR)
-        / PROACTIVE_RETIREMENT_TARGET_DENOMINATOR;
+    let target = super::retirement_target(limit);
     let excess =
         u64::try_from(status.auto_compact_scope_tokens.saturating_sub(target)).unwrap_or(0);
     let (call_ids, saved, history) = {
@@ -237,7 +227,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         .tool_history_state_ref()
         .pressure_retirement_rent(&call_ids, history.raw_items(), delivered);
     let charged_this_request = charged.values().copied().fold(0_u64, u64::saturating_add);
-    let carried = {
+    let mut carried = {
         let mut state = sess.state.lock().await;
         let rent = &mut state.proactive_retirement_rent_by_call;
         let selected: HashSet<&str> = call_ids.iter().map(String::as_str).collect();
@@ -261,7 +251,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         observation.outcome = "estimate_unavailable";
         return false;
     };
-    let rewritten = u64::try_from(history_tokens)
+    let mut rewritten = u64::try_from(history_tokens)
         .unwrap_or(0)
         .saturating_sub(saved);
     let headroom =
@@ -297,10 +287,26 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     // Only try a later cut once the default batch is ready to publish.
     // Compare the pin projections: evicted arguments and reasoning retirement
     // can move the first divergent item earlier than the first replaced result.
-    let (ids, estimate, decisions) = history.pressure_retirement_later_cut(
-        CONTEXT_PRESSURE_KEPT_GENERATIONS, excess, &call_ids[0], call_ids.len(),
-    );
-    let call_ids = if !ids.is_empty() && estimate >= excess && ids.len() <= call_ids.len() {
+    let first_call = call_ids[0].clone();
+    let max_calls = call_ids.len();
+    let mut call_ids = call_ids;
+    let mut selected_estimate = saved;
+    for latest_suffix in [false, true] {
+        if cancellation_token.is_cancelled() {
+            return false;
+        }
+        let (ids, estimate, decisions) = if latest_suffix {
+            history.pressure_retirement_suffix(
+                CONTEXT_PRESSURE_KEPT_GENERATIONS, selected_estimate.max(excess), &first_call, max_calls,
+            )
+        } else {
+            history.pressure_retirement_later_cut(
+                CONTEXT_PRESSURE_KEPT_GENERATIONS, excess, &first_call, max_calls,
+            )
+        };
+        if ids.is_empty() || ids == call_ids || estimate < excess || ids.len() > max_calls {
+            continue;
+        }
         let project = |ids: &[String]| {
             let mut projected = history.clone();
             let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
@@ -334,7 +340,16 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         {
             observation.output_decisions = decisions;
             observation.selected_outputs = ids.len();
-            observation.supporting_state["selection_saved_tokens_estimate"] = saved.min(estimate).into();
+            // Pressure checkpoints are removed from the sampling projection;
+            // the winning suffix is priced from the actual retained pins.
+            observation.supporting_state["baseline_selection_saved_tokens_estimate"] = selected_estimate.into();
+            observation.supporting_state["baseline_carried_tokens"] = carried.into();
+            observation.supporting_state["baseline_rewritten_tokens"] = rewritten.into();
+            observation.supporting_state["selection_saved_tokens_estimate"] = estimate.into();
+            carried = later_carried;
+            rewritten = later_suffix;
+            observation.supporting_state["carried_tokens"] = carried.into();
+            observation.supporting_state["rewritten_tokens"] = rewritten.into();
             observation.supporting_state["later_cut"] = serde_json::json!({
                 "baseline_shared_prefix_items":baseline_prefix,
                 "shared_prefix_items":later_prefix,
@@ -343,13 +358,10 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
                 "carried_tokens":later_carried,
                 "rewritten_tokens_estimate":later_suffix,
             });
-            ids
-        } else {
-            call_ids
+            selected_estimate = estimate;
+            call_ids = ids;
         }
-    } else {
-        call_ids
-    };
+    }
     let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
         &call_ids,
         crate::tool_history::PressureRetirementTrigger::Proactive,
@@ -384,6 +396,11 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     observation.estimated_saved_tokens = saved_tokens;
     if saved_tokens <= 0 {
         observation.outcome = "insufficient_reclaim";
+        return false;
+    }
+    // A proactive cache rewrite must not itself force immediate compaction.
+    if super::rewritten_history_reclaim(turn_context, &status, after) > 0 {
+        observation.outcome = "rewrite_exceeds_limit";
         return false;
     }
     drop(projected);

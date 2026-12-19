@@ -1,3 +1,5 @@
+mod review;
+
 use super::*;
 use codex_analytics::TurnCodexErrorFact;
 use codex_protocol::protocol::ModelVerification;
@@ -145,8 +147,10 @@ impl Session {
                 _ => None,
             };
             if let Some((timing, outcome)) = timing {
+                let summary = review::snapshot(timing, outcome, &turn_context.sub_id);
                 let evidence = timing.measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion":1}));
                 if evidence.is_object() {
+                    evidence["turnReview"] = summary;
                     evidence["causalIdentity"] = serde_json::json!({"session":self.thread_id.to_string(), "turn":turn_context.sub_id});
                     if let Some(trace) = turn_context.turn_timing_state.close_native_app_server_trace(
                         &self.thread_id.to_string(), &turn_context.sub_id, outcome) {

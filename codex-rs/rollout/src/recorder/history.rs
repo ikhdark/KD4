@@ -477,15 +477,20 @@ impl RolloutRecorder {
             return Err(invalid_pair());
         }
         let thread_id = decoder.finish(path)?;
-        if let Some(revision) = reader.source_revision() {
+        if let Some(revision) = reader.take_source_revision() {
             let _ = codex_protocol::timing::observations::enqueue_runtime("reload_rollout_observed",
                 &thread_id.map(|id| id.to_string()).unwrap_or_default(), "", "source_reconstruction",
                 serde_json::json!({"store_id":crate::diagnostic_revision::store_id(path),
-                    "revision":revision, "parse_errors":decoder.parse_errors,
+                    "revision":revision.value(), "parse_errors":decoder.parse_errors,
+                    "replay_body_policy": if exclude_context_replay { "excluded" }
+                        else if enroll_dependencies { "reference_size_only" } else { "verified_on_hydration" },
                     "partial_tail":decoder.last_record_partial,
                     "unresolved_payloads":reader.unresolved_payloads(),
                     "atomic_snapshot":false,
                     "scope":"exact_index_record_stream_read; concurrent_append_may_extend_source"}));
+            if let Some(timing) = timing {
+                timing.source_revision = Some(revision);
+            }
         }
         Ok((
             thread_id,

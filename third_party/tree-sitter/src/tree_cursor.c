@@ -549,6 +549,7 @@ void ts_tree_cursor_current_status(
   if (has_later_named_siblings) *has_later_named_siblings = false;
   *can_have_later_siblings_with_this_field = false;
 
+  bool can_inherit_field = true;
   // Walk through invisible ancestors, because fields and siblings may be
   // exposed through invisible wrapper nodes.
   for (unsigned i = self->stack.size - 1; i > 0; i--) {
@@ -600,7 +601,8 @@ void ts_tree_cursor_current_status(
       }
     }
 
-    if (!ts_subtree_extra(*entry->subtree)) {
+    if (ts_subtree_extra(*entry->subtree)) can_inherit_field = false;
+    if (can_inherit_field) {
       const TSFieldMapEntry *field_map, *field_map_end;
       ts_language_field_map(
         self->tree->language,
@@ -668,28 +670,11 @@ uint32_t ts_tree_cursor_current_depth(const TSTreeCursor *_self) {
 }
 
 TSNode ts_tree_cursor_parent_node(const TSTreeCursor *_self) {
-  const TreeCursor *self = (const TreeCursor *)_self;
-  for (int i = (int)self->stack.size - 2; i >= 0; i--) {
-    TreeCursorEntry *entry = array_get(&self->stack, i);
-    bool is_visible = true;
-    TSSymbol alias_symbol = 0;
-    if (i > 0) {
-      TreeCursorEntry *parent_entry = array_get(&self->stack, i - 1);
-      alias_symbol = ts_language_alias_at(
-        self->tree->language,
-        parent_entry->subtree->ptr->production_id,
-        entry->structural_child_index
-      );
-      is_visible = (alias_symbol != 0) || ts_subtree_visible(*entry->subtree);
-    }
-    if (is_visible) {
-      return ts_node_new(
-        self->tree,
-        entry->subtree,
-        entry->position,
-        alias_symbol
-      );
-    }
+  // As with sibling lookup, shorten a private view without mutating the
+  // caller's stack. Use normal cursor visibility and alias handling.
+  TreeCursor view = *(const TreeCursor *)_self;
+  if (ts_tree_cursor_goto_parent((TSTreeCursor *)&view)) {
+    return ts_tree_cursor_current_node((const TSTreeCursor *)&view);
   }
   return ts_node_new(NULL, NULL, length_zero(), 0);
 }
@@ -748,6 +733,7 @@ TSTreeCursor ts_tree_cursor_copy(const TSTreeCursor *_cursor) {
 }
 
 void ts_tree_cursor_reset_to(TSTreeCursor *_dst, const TSTreeCursor *_src) {
+  if (_dst == _src) return;
   const TreeCursor *cursor = (const TreeCursor *)_src;
   TreeCursor *copy = (TreeCursor *)_dst;
   copy->tree = cursor->tree;

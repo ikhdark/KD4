@@ -326,7 +326,21 @@ impl Session {
         };
 
         let (previous_config, new_config, hook_warnings) = {
+            // Queue negotiation atomically with publication. A fresh request
+            // identity keeps an older in-flight refresh from clearing it.
+            let mut pending = if refreshed_features.contains(&Feature::AuthElicitation) {
+                Some(self.lock_pending_mcp_server_refresh_config().await)
+            } else {
+                None
+            };
             let mut state = self.state.lock().await;
+            if let Some(request) = pending.as_deref_mut()
+                && state.session_configuration.original_config_do_not_use.features
+                    .enabled(Feature::AuthElicitation) != config.features.enabled(Feature::AuthElicitation)
+            {
+                *request = Some(Arc::new(self.capability_refresh_config(request.as_deref())
+                    .map_err(std::io::Error::other)?));
+            }
             let previous_config = notify_config_contributors
                 .then(|| Self::build_effective_session_config(&state.session_configuration));
             // Cancellation during hook discovery leaves both accepted values intact.

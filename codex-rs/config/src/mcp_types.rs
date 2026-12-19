@@ -140,7 +140,7 @@ pub struct McpServerConfig {
     #[serde(skip)]
     pub disabled_reason: Option<McpServerDisabledReason>,
 
-    /// Startup timeout in seconds for initializing MCP server & initially listing tools.
+    /// Startup timeout in seconds for constructing and initializing the MCP server.
     #[serde(
         default,
         with = "option_duration_secs",
@@ -148,7 +148,7 @@ pub struct McpServerConfig {
     )]
     pub startup_timeout_sec: Option<Duration>,
 
-    /// Default timeout for MCP tool calls initiated via this server.
+    /// Timeout for initial tool discovery and MCP calls initiated via this server.
     #[serde(default, with = "option_duration_secs")]
     pub tool_timeout_sec: Option<Duration>,
 

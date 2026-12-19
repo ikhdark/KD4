@@ -1,6 +1,7 @@
 mod checklist;
 mod coverage;
 mod history;
+mod host_pins;
 mod inventory;
 mod lineage;
 mod scope;
@@ -229,6 +230,8 @@ struct PlanState {
     /// inventory and input pins only: checklist rows, step IDs and step
     /// revisions are exactly as the caller read them. Any other change clears it.
     delegation_predecessors: Vec<String>,
+    /// Host edits and replay do not return an update_plan receipt to the model.
+    host_pins: Option<Arc<host_pins::HostPins>>,
 }
 
 /// Retain the caller's pre-delegation revision and a bounded tail of recent revisions.
@@ -254,6 +257,7 @@ pub struct PlanSamplingRevision {
     state: std::sync::Arc<PlanDerived>,
     step: std::sync::Arc<()>,
     checklist: std::sync::Arc<()>,
+    host_pins: Option<Arc<host_pins::HostPins>>,
 }
 
 impl PlanSamplingRevision {
@@ -612,6 +616,7 @@ impl PlanStore {
             state: std::sync::Arc::clone(&current.derived),
             step: std::sync::Arc::new(()),
             checklist: std::sync::Arc::clone(&current.checklist_observation),
+            host_pins: current.host_pins.clone(),
         }
     }
 
@@ -749,6 +754,7 @@ impl PlanStore {
             lineage_digest,
             ..Default::default()
         };
+        current.refresh_host_pins();
 
         found
     }

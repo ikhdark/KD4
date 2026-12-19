@@ -115,8 +115,19 @@ impl ToolHistoryState {
                 continue;
             }
             let Some(pins) = self.checkpoint_pins(candidate) else { continue };
-            if output != pins.base.text.as_str()
-                && !pins.enriched.as_ref().is_some_and(|pin| output == pin.text.as_str())
+            // Freshness may have changed since dispatch. Match the exact
+            // delivered variant, not the one a new projection would choose.
+            if ![
+                Some(&pins.base),
+                pins.enriched.as_ref(),
+                pins.qualified.as_ref(),
+                Some(&pins.stale_base),
+                pins.stale_enriched.as_ref(),
+                pins.stale_qualified.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|pin| output == pin.text.as_str())
             {
                 continue;
             }

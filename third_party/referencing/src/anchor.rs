@@ -64,9 +64,24 @@ impl<'r> Anchor<'r> {
                     Some(uri) => resolver.at_uri(uri)?,
                     None => resolver,
                 };
+                // Embedded resources are indexed under the base established
+                // by their $id. Adopt a different canonical base only when
+                // it still denotes this resource, not its $id applied twice.
+                let resolver = if last.id().is_some() {
+                    let canonical = resolver.in_subresource(last)?;
+                    if canonical.lookup("").is_ok_and(|entry| {
+                        std::ptr::eq(entry.contents(), last.contents())
+                    }) {
+                        canonical
+                    } else {
+                        resolver
+                    }
+                } else {
+                    resolver
+                };
                 Ok(Resolved::new(
                     last.contents(),
-                    resolver.in_subresource(last)?,
+                    resolver,
                     last.draft(),
                 ))
             }

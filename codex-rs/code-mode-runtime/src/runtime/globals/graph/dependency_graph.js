@@ -38,7 +38,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         typeof outcome.incarnation === "string" && typeof outcome.status === "string");
     const commandReceiptReady = (receipt) =>
       receipt.success !== false && receipt.error == null && receipt.tool_failure == null &&
-      receipt.session_id == null && receipt.status_only !== true &&
+      receipt.session_id == null && receipt.status_only !== true && receipt.output_drained !== false &&
       receipt.session_capabilities?.shutdown !== "shutdown_confirmed" &&
       (receipt.execution_state == null || receipt.execution_state === "exited") &&
       (receipt.process_exited == null || receipt.process_exited === true) &&
@@ -62,10 +62,38 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
           (item.status === "rejected" || Array.isArray(item.blocked_by))));
     // Display helpers return the original owner receipt when they cannot
     // project it faithfully. Classify that receipt, not the display shell.
-    const resultReceipt = (result) =>
-      result?.kind === "unprojected" && Object.hasOwn(result, "receipt") &&
-      Object.keys(result).length === 2 ? result.receipt : result;
-    const resultItems = (value) => Array.isArray(value) ? value : [value];
+    const resultReceipt = (result) => {
+      if (result?.kind === "unprojected" && Object.hasOwn(result, "receipt") &&
+          Object.keys(result).length === 2) return result.receipt;
+      // A fulfilled collect_commands or run_recipe row reports settlement,
+      // including expected nonzero exits, cancellation and compilation reuse.
+      if (result?.status === "fulfilled" && Number.isSafeInteger(result.input_index) &&
+          result.input_index >= 0 && result.success !== false && result.tool_failure == null) {
+        const command = result.value?.command ?? result.value;
+        if (command?.compilation_evidence_reused === true ||
+            (isCommand(command?.terminal) && Array.isArray(command.observations))) return command;
+      }
+      return result;
+    };
+    const resultItems = (value) => {
+      if (Array.isArray(value)) return value;
+      // Composite helpers retain the owner packets. Include them alongside
+      // the wrapper without recursively scanning arbitrary result payloads.
+      if (value && typeof value === "object") {
+        if (Object.hasOwn(value, "coherent_snapshot_verified") &&
+            Object.hasOwn(value, "unstaged") && Object.hasOwn(value, "staged"))
+          return [value, value.unstaged, value.staged];
+        if (Object.hasOwn(value, "eof") && Object.hasOwn(value, "sent") &&
+            isCommand(value.collection?.terminal) && Array.isArray(value.collection.observations))
+          return [value, value.collection];
+        const rows = Object.getOwnPropertyDescriptor(value, "rows")?.value;
+        if (Array.isArray(rows) && rows.length <= 32) {
+          const failed = rows.find(isFailedBatchRow);
+          if (failed) return [value, failed];
+        }
+      }
+      return [value];
+    };
     // read_file can deliver a successful discovery observation without
     // acquiring the source. The filename does not make it an optional input.
     const isReadSourceAbsent = (item) =>

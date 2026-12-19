@@ -43,6 +43,9 @@ pub(crate) struct AllowStd<S> {
     // (and handshaking), the write_waker slots for the Sink impl.
     write_waker_proxy: Arc<WakerProxy>,
     read_waker_proxy: Arc<WakerProxy>,
+    // Both halves can drive output. A pending write stays blocked until a full
+    // flush; a hard write error must not let a later message retry those bytes.
+    write_ready: Result<bool, std::io::ErrorKind>,
 }
 
 // Internal trait used only in the Handshake module for registering
@@ -66,6 +69,7 @@ impl<S> AllowStd<S> {
             inner,
             write_waker_proxy: Default::default(),
             read_waker_proxy: Default::default(),
+            write_ready: Ok(true),
         };
 
         // Register the handshake waker as read waker for both proxies,
@@ -94,6 +98,18 @@ impl<S> AllowStd<S> {
                 self.write_waker_proxy.write_waker.register(waker);
                 self.read_waker_proxy.write_waker.register(waker);
             }
+        }
+    }
+
+    pub(crate) fn write_ready(&self) -> std::io::Result<bool> {
+        self.write_ready.map_err(Into::into)
+    }
+
+    // A protocol transition can unblock the other half without an I/O wake.
+    pub(crate) fn wake(&self, kind: ContextWaker) {
+        match kind {
+            ContextWaker::Read => self.read_waker_proxy.read_waker.wake(),
+            ContextWaker::Write => self.write_waker_proxy.write_waker.wake(),
         }
     }
 
@@ -137,6 +153,27 @@ where
         f(&mut context, Pin::new(&mut self.inner))
     }
 
+    fn with_write_context<F, R>(&mut self, f: F) -> std::io::Result<R>
+    where
+        F: FnOnce(&mut Context<'_>, Pin<&mut S>) -> Poll<std::io::Result<R>>,
+    {
+        use std::io::ErrorKind;
+
+        self.write_ready()?;
+        let result = match self.with_context(ContextWaker::Write, f) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(ErrorKind::WouldBlock.into()),
+        };
+        if let Err(err) = &result {
+            match err.kind() {
+                ErrorKind::WouldBlock => self.write_ready = Ok(false),
+                ErrorKind::Interrupted => {}
+                kind => self.write_ready = Err(kind),
+            }
+        }
+        result
+    }
+
     pub(crate) fn get_mut(&mut self) -> &mut S {
         &mut self.inner
     }
@@ -170,24 +207,25 @@ where
 {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         trace!("{}:{} Write.write", file!(), line!());
-        match self.with_context(ContextWaker::Write, |ctx, stream| {
+        let written = self.with_write_context(|ctx, stream| {
             trace!("{}:{} Write.with_context write -> poll_write", file!(), line!());
             stream.poll_write(ctx, buf)
-        }) {
-            Poll::Ready(r) => r,
-            Poll::Pending => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        })?;
+        if written == 0 && !buf.is_empty() {
+            // The frame codec reports this as a connection reset.
+            self.write_ready = Err(std::io::ErrorKind::ConnectionReset);
         }
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         trace!("{}:{} Write.flush", file!(), line!());
-        match self.with_context(ContextWaker::Write, |ctx, stream| {
+        self.with_write_context(|ctx, stream| {
             trace!("{}:{} Write.with_context flush -> poll_flush", file!(), line!());
             stream.poll_flush(ctx)
-        }) {
-            Poll::Ready(r) => r,
-            Poll::Pending => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
-        }
+        })?;
+        self.write_ready = Ok(true);
+        Ok(())
     }
 }
 

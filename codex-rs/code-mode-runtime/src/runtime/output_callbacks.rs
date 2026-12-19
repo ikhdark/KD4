@@ -106,6 +106,10 @@ pub(super) fn console_log_callback(
     let mut attribution = OutputAttribution::default();
     for index in 0..args.length() {
         if index != 0 {
+            if output.len() >= super::value::MAX_PAYLOAD_BYTES {
+                throw_type_error(scope, &format!("payload exceeds its limit of {} bytes", super::value::MAX_PAYLOAD_BYTES));
+                return;
+            }
             output.push(' ');
         }
         let offset = output.len();

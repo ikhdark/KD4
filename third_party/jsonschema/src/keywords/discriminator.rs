@@ -184,7 +184,7 @@ impl<'a, 'work> Pins<'a, 'work> {
         resolver: &Resolver<'a>,
         reference: &str,
     ) -> Option<(&'a Value, Resolver<'a>)> {
-        let (contents, resolver, draft) = resolver.lookup(reference).ok()?.into_inner();
+        let (contents, resolver, draft) = resolver.lookup_static(reference).ok()?.into_inner();
         if draft != self.draft || draft.detect(contents) != draft {
             return None;
         }

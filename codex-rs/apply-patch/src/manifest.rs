@@ -114,7 +114,7 @@ impl PatchManifest {
         let mut hunk_offsets = vec![0];
         for (index, hunk) in hunks.iter().enumerate() {
             let source = hunk.resolve_path(cwd).map_or_else(
-                |_| hunk.path().display().to_string(),
+                |_| hunk.source_path().display().to_string(),
                 |path| path.to_string(),
             );
             let (operation, destination) = match hunk {

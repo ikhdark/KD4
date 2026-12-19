@@ -13,12 +13,13 @@ use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const UNKNOWN_PONG_REPLAY_TTL: Duration = Duration::from_secs(30);
-/// Most unacknowledged data envelopes one stream may have in flight. With one,
-/// every message waited a relay round trip for the previous ACK and a busy
-/// session outran its phone. The window starts at one and widens by one per
-/// acknowledged envelope, so a stream that never acknowledges still holds a
-/// single shared replay slot.
+/// One stream starts with one slot and grows only on ACKs. Keep the ordinary
+/// window for bulk traffic. A busy phone also gets a bounded small-message
+/// burst so interleaved updates don't hold RPC replies behind an RTT per eight
+/// messages. Even at full speed one stream uses at most a quarter of the lane.
 const REMOTE_CONTROL_STREAM_REPLAY_WINDOW: usize = 8;
+const SMALL_MESSAGE_WINDOW: usize = super::super::CHANNEL_CAPACITY / 4;
+const SMALL_MESSAGE_REPLAY_COST: u32 = 64 * 1024;
 
 #[derive(Clone)]
 pub(super) struct OutboundLane {
@@ -41,12 +42,38 @@ impl OutboundLane {
     ) -> Option<Arc<super::super::ReplayCredit>> {
         let bytes = Arc::clone(&self.bytes).acquire_many_owned(cost).await.ok()?;
         let global = Arc::clone(&self.slots).acquire_owned().await.ok()?;
-        Some(Arc::new(super::super::ReplayCredit {
+        Some(Self::replay_credit(stream, global, bytes))
+    }
+
+    fn try_burst_credit(
+        &self,
+        stream: tokio::sync::OwnedSemaphorePermit,
+        cost: u32,
+    ) -> Option<Arc<super::super::ReplayCredit>> {
+        if cost > SMALL_MESSAGE_REPLAY_COST {
+            return None;
+        }
+        // Borrow only idle capacity. Reserve-and-split atomically checks the
+        // headroom across streams; never queue behind a regular credit waiter.
+        let bytes = Arc::clone(&self.bytes).try_acquire_many_owned(cost).ok()?;
+        let headroom = self.sender.max_capacity() / 2;
+        let mut spare = Arc::clone(&self.slots)
+            .try_acquire_many_owned(u32::try_from(headroom + 1).ok()?)
+            .ok()?;
+        Some(Self::replay_credit(stream, spare.split(1)?, bytes))
+    }
+
+    fn replay_credit(
+        stream: tokio::sync::OwnedSemaphorePermit,
+        global: tokio::sync::OwnedSemaphorePermit,
+        bytes: tokio::sync::OwnedSemaphorePermit,
+    ) -> Arc<super::super::ReplayCredit> {
+        Arc::new(super::super::ReplayCredit {
             _stream: Some(stream),
             _global: global,
             _bytes: bytes,
             attempted_frames: std::sync::atomic::AtomicUsize::new(0),
-        }))
+        })
     }
 }
 
@@ -69,12 +96,7 @@ impl ClientTracker {
             stream_id,
             write_complete_tx: None,
             delivery_failure: Some(expired.clone()),
-            replay_credit: Arc::new(super::super::ReplayCredit {
-                _stream: Some(unknown),
-                _global: slot,
-                _bytes: bytes,
-                attempted_frames: std::sync::atomic::AtomicUsize::new(0),
-            }),
+            replay_credit: OutboundLane::replay_credit(unknown, slot, bytes),
         }).is_ok() {
             let retired = self.replay_retired_tx.clone();
             self.unknown_expiry = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
@@ -98,14 +120,26 @@ impl ClientTracker {
         // waiting for global capacity must not prevent polling the status slot.
         let data = async {
             let stream_slot = Arc::new(tokio::sync::Semaphore::new(1));
+            let burst_slot = Arc::new(tokio::sync::Semaphore::new(0));
             let mut window = 1;
             loop {
                 // While the stream lives only an ACK returns a permit, so having
                 // had to wait for one is the evidence that widens the window.
-                let awaited_ack = stream_slot.available_permits() == 0;
-                let Ok(permit) = Arc::clone(&stream_slot).acquire_owned().await else { break };
-                if awaited_ack && window < REMOTE_CONTROL_STREAM_REPLAY_WINDOW {
-                    stream_slot.add_permits(1);
+                let awaited_ack = stream_slot.available_permits() == 0
+                    && burst_slot.available_permits() == 0;
+                let (permit, burst) = tokio::select! {
+                    biased;
+                    permit = Arc::clone(&stream_slot).acquire_owned() => (permit, false),
+                    permit = Arc::clone(&burst_slot).acquire_owned(),
+                        if window > REMOTE_CONTROL_STREAM_REPLAY_WINDOW => (permit, true),
+                };
+                let Ok(permit) = permit else { break };
+                if awaited_ack && window < SMALL_MESSAGE_WINDOW {
+                    if window < REMOTE_CONTROL_STREAM_REPLAY_WINDOW {
+                        stream_slot.add_permits(1);
+                    } else {
+                        burst_slot.add_permits(1);
+                    }
                     window += 1;
                 }
                 let Some(mut queued_message) = writer_rx.recv().await else { break };
@@ -135,7 +169,20 @@ impl ClientTracker {
                     disconnect_token.cancel();
                     break;
                 };
-                let Some(replay_credit) = data_lane.acquire_credit(permit, cost).await else { break };
+                // Never skip the head of the FIFO. A large message or a busy
+                // shared lane falls back to the ordinary ACK-gated window.
+                let credit = if burst {
+                    match data_lane.try_burst_credit(permit, cost) {
+                        Some(credit) => Some(credit),
+                        None => {
+                            let Ok(regular) = Arc::clone(&stream_slot).acquire_owned().await else { break };
+                            data_lane.acquire_credit(regular, cost).await
+                        }
+                    }
+                } else {
+                    data_lane.acquire_credit(permit, cost).await
+                };
+                let Some(replay_credit) = credit else { break };
                 if data_lane.sender.send(QueuedServerEnvelope {
                     event: ServerEvent::ServerMessage { message: Box::new(queued_message.message) },
                     prepared: Some(prepared),

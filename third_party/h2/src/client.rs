@@ -174,7 +174,8 @@ use tracing::Instrument;
 /// [`Error`]: ../struct.Error.html
 pub struct SendRequest<B: Buf> {
     inner: proto::Streams<B, Peer>,
-    pending: Option<proto::OpaqueStreamRef>,
+    // Readiness must not keep an abandoned request alive.
+    pending: Option<StreamId>,
 }
 
 /// Returns a `SendRequest` instance once it is ready to send at least one
@@ -522,12 +523,8 @@ where
         self.inner
             .send_request(request, end_of_stream, self.pending.as_ref())
             .map_err(Into::into)
-            .map(|(stream, is_full)| {
-                if stream.is_pending_open() && is_full {
-                    // Only prevent sending another request when the request queue
-                    // is not full.
-                    self.pending = Some(stream.clone_to_opaque());
-                }
+            .map(|(stream, pending)| {
+                self.pending = pending;
 
                 let response = ResponseFuture {
                     inner: stream.clone_to_opaque(),

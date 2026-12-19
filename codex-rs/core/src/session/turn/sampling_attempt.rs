@@ -82,8 +82,10 @@ use super::terminal_read_delivery;
 pub(super) struct SamplingAttemptProgress {
     pub(super) accepted_output: bool,
     pub(super) response_id: Option<String>,
+    pub(super) response_started: bool,
     pub(super) provider_action_possible: bool,
     pub(super) continued_after_interruption: bool,
+    pub(super) response_completed: bool,
     pub(super) retry_source: Option<codex_model_client::client_common::ResponseAttemptIdentity>,
 }
 
@@ -470,6 +472,15 @@ pub(super) fn try_run_sampling_request<'a>(
                         && err.is_response_connection_interrupted()
                         && client_session.client_executed_tools_only();
                     stream_failure_source = stream_retry_source.take();
+                    // A failed provider terminal is not an unknown transport outcome.
+                    // Retain the non-replayable envelope even if its underlying error
+                    // would be retryable before dispatch. Retire the socket as before.
+                    if let CodexErr::TerminalResponse { source, .. } = &err
+                        && source.is_retryable()
+                    {
+                        client_session.replace_websocket_for_recovery();
+                        break Err(err);
+                    }
                     break Err(err.into_response_error());
                 }
                 None => {
@@ -479,6 +490,11 @@ pub(super) fn try_run_sampling_request<'a>(
                     ));
                 }
             };
+
+            // Match the relay's acceptance evidence, including creation without
+            // an ID and progress before the first finalized item.
+            attempt_progress.response_started |= event.advances_model_response()
+                || matches!(&event, ResponseEvent::Created { .. });
 
             // Open processing before closing the wait, for the same reason.
             model_stream_processing_handoff = turn_context
@@ -552,7 +568,6 @@ pub(super) fn try_run_sampling_request<'a>(
                     attempt_progress.response_id = response_id;
                 }
                 ResponseEvent::OutputItemDone(mut item) => {
-                    attempt_progress.accepted_output = true;
                     // A call ID alone is not replay evidence: a new provider
                     // response can reuse it, and the recorder remaps collisions.
                     let provider_item_id = item.id().filter(|id| !id.is_empty());
@@ -601,6 +616,9 @@ pub(super) fn try_run_sampling_request<'a>(
                         Ok(output_result) => output_result,
                         Err(err) => break Err(err),
                     };
+                    // An ignored replay or a terminal-only refusal did not append
+                    // history. Only handled output invalidates the request snapshot.
+                    attempt_progress.accepted_output = true;
                     if let Some(tool_future) = output_result.tool_future {
                         interruption_tool_identities_known &= accepted_tool_candidate.is_some();
                         if let Some((id, item)) = accepted_tool_candidate {
@@ -716,6 +734,7 @@ pub(super) fn try_run_sampling_request<'a>(
                     end_turn,
                     ..
                 } => {
+                    attempt_progress.response_completed = true;
                     if let Some(identity) = attempt_identity.as_ref() {
                         turn_context.extension_data.insert(identity.clone());
                         turn_context

@@ -74,14 +74,14 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     };
     // Aim well below the soft limit, but also select enough to put the same
     // live or projected total strictly below the physical window.
-    let target = limit.saturating_mul(2) / 3;
+    let target = super::retirement_target(limit);
     let soft_reclaim = u64::try_from(status.auto_compact_scope_tokens.saturating_sub(target))
         .unwrap_or(0);
     let hard_reclaim = status
         .full_context_window_limit
         .filter(|full| pressure_tokens >= *full)
         .map_or(0, |full| pressure_tokens.abs_diff(full).saturating_add(1));
-    let excess = soft_reclaim.max(hard_reclaim);
+    let mut excess = soft_reclaim.max(hard_reclaim);
     if excess == 0 {
         observation.outcome = "below_target";
         return false;
@@ -96,29 +96,32 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     } else {
         0
     };
-    let candidate = sess.clone_history().await;
-    let (mut call_ids, selection_saved, decisions) =
-        candidate.pressure_retirement_decision(kept_generations, excess);
-    observation.output_decisions = decisions;
-    observation.selected_outputs = call_ids.len();
-    if call_ids.is_empty() {
-        observation.outcome = "no_eligible_outputs";
+    let scope_has_baseline = match turn_context.config.model_auto_compact_token_limit_scope {
+        AutoCompactTokenLimitScope::Total => true,
+        AutoCompactTokenLimitScope::BodyAfterPrefix => {
+            status.auto_compact_window_prefill_tokens.is_some()
+        }
+    };
+    // Without a prefill, the pending body is measured relative to the
+    // current history. Shrinking that history shrinks its baseline equally.
+    if !scope_has_baseline && status.auto_compact_scope_tokens >= limit {
+        observation.outcome = "insufficient_reclaim";
         return false;
     }
-    observation.supporting_state = serde_json::json!({"target_tokens":target, "excess_tokens":excess});
+    let candidate = sess.clone_history().await;
+    let modalities = &turn_context.model_info.input_modalities;
+    let instructions = turn_context.base_instructions.as_ref();
+    let Some(before) = candidate.estimate_token_count(modalities, instructions) else {
+        observation.outcome = "estimate_unavailable";
+        return false;
+    };
+    let rewrite_reclaim = |tokens| super::rewritten_history_reclaim(turn_context, &status, tokens);
     let checkpoint_for = |ids: &[String], obs: &RetirementAttemptObservation<'_>| {
         crate::tool_history::pressure_retirement_checkpoint(
             ids,
             crate::tool_history::PressureRetirementTrigger::ContextLimit,
             candidate.reasoning_retirement_evidence(obs.checkpoint_evidence()),
         )
-    };
-    let mut checkpoint = checkpoint_for(&call_ids, &observation);
-    let modalities = &turn_context.model_info.input_modalities;
-    let instructions = turn_context.base_instructions.as_ref();
-    let Some(before) = candidate.estimate_token_count(modalities, instructions) else {
-        observation.outcome = "estimate_unavailable";
-        return false;
     };
     let prepare = |checkpoint: &ResponseItem| {
         let mut rewritten = candidate.clone();
@@ -129,9 +132,34 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         let tokens = rewritten.estimate_token_count(modalities, instructions)?;
         Some((rewritten, tokens))
     };
-    let Some((baseline_rewrite, after)) = prepare(&checkpoint) else {
-        observation.outcome = "estimate_unavailable";
-        return false;
+    // Keep a fitting initial cut: the checkpoint may also retire reasoning,
+    // which the pair estimates cannot price. If the local rewrite still
+    // overflows, allow one larger selection against its actual shortfall.
+    let mut expanded = false;
+    let (mut call_ids, selection_saved, mut checkpoint, baseline_rewrite, after) = loop {
+        let (call_ids, selection_saved, decisions) =
+            candidate.pressure_retirement_decision(kept_generations, excess);
+        observation.output_decisions = decisions;
+        observation.selected_outputs = call_ids.len();
+        if call_ids.is_empty() {
+            observation.outcome = "no_eligible_outputs";
+            return false;
+        }
+        observation.supporting_state = serde_json::json!({"target_tokens":target, "excess_tokens":excess});
+        let checkpoint = checkpoint_for(&call_ids, &observation);
+        let Some((baseline_rewrite, after)) = prepare(&checkpoint) else {
+            observation.outcome = "estimate_unavailable";
+            return false;
+        };
+        let shortfall = rewrite_reclaim(after);
+        if expanded || shortfall == 0 || selection_saved < excess {
+            break (call_ids, selection_saved, checkpoint, baseline_rewrite, after);
+        }
+        if cancellation_token.is_cancelled() {
+            return false;
+        }
+        excess = selection_saved.saturating_add(shortfall);
+        expanded = true;
     };
     // Score the actual pin-and-checkpoint projection with the existing
     // calibrated estimator and both of the triggering pressure limits.
@@ -140,13 +168,14 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         .saturating_sub(sess.calibrated_prompt_tokens(turn_context, after).await);
     observation.estimate_available = true;
     observation.estimated_saved_tokens = saved;
-    let fits = |saved: i64| {
+    let fits = |saved: i64, rewritten: i64| {
         saved > 0 && saved >= minimum_reclaim
+            && rewrite_reclaim(rewritten) == 0
             && status.auto_compact_scope_tokens.saturating_sub(saved) < limit
             && status.full_context_window_limit
                 .is_none_or(|full| pressure_tokens.saturating_sub(saved) < full)
     };
-    if !fits(saved) {
+    if !fits(saved, after) {
         // Published checkpoints keep their existing evidence; only a refused
         // attempt records the floor it was measured against.
         if minimum_reclaim > 0 {
@@ -159,23 +188,34 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     // its full reclaim, including overshoot, before comparing the prefix.
     // Pending inputs are replanned after relief; never relax their admission.
     let hard_limit = hard_reclaim > 0;
-    let trial_target = if hard_limit { excess.max(selection_saved) } else { excess };
+    let mut trial_target = if hard_limit { excess.max(selection_saved) } else { excess };
     let required_saving = if hard_limit { saved } else { saved.min(soft_reclaim as i64) };
-    let scope_has_baseline = match turn_context.config.model_auto_compact_token_limit_scope {
-        AutoCompactTokenLimitScope::Total => true,
-        AutoCompactTokenLimitScope::BodyAfterPrefix => {
-            status.auto_compact_window_prefill_tokens.is_some()
-        }
-    };
     if (projected_pressure.is_none() || hard_limit)
         && kept_generations == CONTEXT_PRESSURE_KEPT_GENERATIONS
         && scope_has_baseline
         && !cancellation_token.is_cancelled()
     {
-        let (ids, estimate, decisions) = candidate.pressure_retirement_later_cut(
-            kept_generations, trial_target, &call_ids[0], call_ids.len(),
-        );
-        if !ids.is_empty() && ids.len() <= call_ids.len() && estimate >= trial_target {
+        let mut best_cost = candidate.retirement_sampling_rewrite(&baseline_rewrite, modalities);
+        let first_call = call_ids[0].clone();
+        let max_calls = call_ids.len();
+        for latest_suffix in [false, true] {
+            if cancellation_token.is_cancelled() {
+                return false;
+            }
+            let (ids, estimate, decisions) = if latest_suffix {
+                candidate.pressure_retirement_suffix(
+                    kept_generations, trial_target, &first_call, max_calls,
+                )
+            } else {
+                candidate.pressure_retirement_later_cut(
+                    kept_generations, trial_target, &first_call, max_calls,
+                )
+            };
+            if ids.is_empty() || ids == call_ids || ids.len() > max_calls || estimate < trial_target {
+                continue;
+            }
+            let previous_cut = observation.supporting_state.as_object_mut()
+                .and_then(|state| state.remove("later_cut"));
             let baseline_decisions = std::mem::replace(&mut observation.output_decisions, decisions);
             observation.selected_outputs = ids.len();
             let trial = checkpoint_for(&ids, &observation);
@@ -187,9 +227,8 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
                 // A later item boundary alone says nothing about the cost of
                 // the remaining suffix. Keep the target headroom (or the
                 // baseline's reclaim if already below target) as well.
-                if fits(trial_saved) && trial_saved >= required_saving {
-                    let (baseline_prefix, _, baseline_suffix) =
-                        candidate.retirement_sampling_rewrite(&baseline_rewrite, modalities);
+                if fits(trial_saved, after_trial) && trial_saved >= required_saving {
+                    let (baseline_prefix, _, baseline_suffix) = best_cost;
                     let (trial_prefix, _, trial_suffix) =
                         candidate.retirement_sampling_rewrite(&rewritten, modalities);
                     if trial_prefix > baseline_prefix && trial_suffix < baseline_suffix {
@@ -202,11 +241,19 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
                         // The persisted evidence adds to the prompt too. Qualify
                         // the exact checkpoint or leave the already-fitting baseline.
                         let final_checkpoint = checkpoint_for(&ids, &observation);
-                        if let Some((_, final_after)) = prepare(&final_checkpoint) {
+                        if let Some((final_rewrite, final_after)) = prepare(&final_checkpoint) {
                             let final_saved = calibrated_before.saturating_sub(
                                 sess.calibrated_prompt_tokens(turn_context, final_after).await,
                             );
-                            if fits(final_saved) && final_saved >= required_saving {
+                            let final_cost = candidate.retirement_sampling_rewrite(&final_rewrite, modalities);
+                            if fits(final_saved, final_after) && final_saved >= required_saving
+                                && (!hard_limit || final_saved >= saved)
+                                && final_cost.0 > baseline_prefix && final_cost.2 < baseline_suffix
+                            {
+                                best_cost = final_cost;
+                                if hard_limit {
+                                    trial_target = trial_target.max(estimate);
+                                }
                                 call_ids = ids;
                                 saved = final_saved;
                                 observation.estimated_saved_tokens = saved;
@@ -223,6 +270,9 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
                 }
             }
             if !preferred {
+                if let Some(cut) = previous_cut {
+                    observation.supporting_state["later_cut"] = cut;
+                }
                 observation.output_decisions = baseline_decisions;
                 observation.selected_outputs = call_ids.len();
             }
@@ -260,10 +310,8 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         .calibrated_prompt_tokens(turn_context, before)
         .await
         .saturating_sub(sess.calibrated_prompt_tokens(turn_context, committed).await);
-    if status
-        .auto_compact_scope_tokens
-        .saturating_sub(committed_saved)
-        >= limit
+    if rewrite_reclaim(committed) > 0
+        || status.auto_compact_scope_tokens.saturating_sub(committed_saved) >= limit
         || status
             .full_context_window_limit
             .is_some_and(|full| pressure_tokens.saturating_sub(committed_saved) >= full)

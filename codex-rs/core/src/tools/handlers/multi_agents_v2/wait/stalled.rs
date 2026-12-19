@@ -37,8 +37,12 @@ pub(super) async fn nudge_stalled_assignments(
     else {
         return false;
     };
-    let no_progress_before = chrono::Utc::now()
-        - chrono::Duration::seconds(codex_agent_task_store::DEFAULT_WORKSPACE_LEASE_SECONDS);
+    let now = chrono::Utc::now();
+    let lease = chrono::Duration::seconds(codex_agent_task_store::DEFAULT_WORKSPACE_LEASE_SECONDS);
+    let no_progress_before = now - lease;
+    // Leave the second half of the lease for a response. At expiry
+    // recovery already owns the attempt, so a nudge then is too late.
+    let nudge_before = now - lease / 2;
     let mut fresh_nudge = false;
     for binding in bindings {
         if session
@@ -146,7 +150,7 @@ pub(super) async fn nudge_stalled_assignments(
         // The tracker, not the passive wait, owns a reservation from the first
         // SQLite write through mailbox acknowledgement or exact cleanup.
         match session.terminal_tasks.spawn(async move {
-            deliver_stalled_nudge(owner_session, owner_store, binding, thread_id, owner_author, no_progress_before).await
+            deliver_stalled_nudge(owner_session, owner_store, binding, thread_id, owner_author, nudge_before).await
         }).await {
             Ok(true) => {
                 fresh_nudge = true;

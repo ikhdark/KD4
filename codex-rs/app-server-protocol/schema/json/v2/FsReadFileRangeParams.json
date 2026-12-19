@@ -26,10 +26,24 @@
     "path": {
       "allOf": [
         {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            }
+          ],
+          "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+        },
+        {
+          "anyOf": [
+            {
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            },
+            {
+              "pattern": "^[Ff][Ii][Ll][Ee]:"
+            }
+          ]
         }
-      ],
-      "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+      ]
     },
     "start": {
       "description": "Zero-based byte offset. At EOF the result is empty. Offsets beyond EOF and ranges where `start + len` would overflow u64 are rejected.",

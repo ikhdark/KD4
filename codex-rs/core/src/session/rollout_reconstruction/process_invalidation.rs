@@ -137,7 +137,7 @@ pub(in crate::session) fn append_unified_exec_resume_invalidation_with_rollout(
     let mut handles = ResumeHandles::new();
     // Inventory is an observation of the previous owner, never live authority
     // in this owner. Preserve its identities in the existing invalidation notice.
-    for (position, item) in history.iter().enumerate() {
+    let record_inventory = |handles: &mut ResumeHandles, item: &ResponseItem, observed_at| {
         if let Some(inventory) = crate::unified_exec::process_inventory::recorded_inventory(item) {
             for entry in inventory["entries"].as_array().into_iter().flatten() {
                 if let Some(id) = entry["session_id"]
@@ -148,14 +148,30 @@ pub(in crate::session) fn append_unified_exec_resume_invalidation_with_rollout(
                         .as_str()
                         .filter(|id| id.len() <= 160)
                         .map(str::to_string);
-                    record_resume_handle(&mut handles, id, artifact, (false, position));
+                    record_resume_handle(
+                        handles, id, entry["incarnation"].as_str(), artifact, observed_at,
+                    );
                 }
             }
         }
+    };
+    for (position, item) in history.iter().enumerate() {
+        record_inventory(&mut handles, item, (false, position));
     }
     // Canonical lifecycle items are host-produced and persisted independently
     // of script text. Never infer nested handles/artifacts from printed JSON.
     for (position, item) in rollout.iter().enumerate() {
+        // A later checkpoint can replace a prior inventory with the resume
+        // notice. The durable wait owner still sees those original entries.
+        match item {
+            RolloutItem::ResponseItem(item) => record_inventory(&mut handles, item, (true, position)),
+            RolloutItem::Compacted(checkpoint) => {
+                for item in &checkpoint.replacement_history {
+                    record_inventory(&mut handles, item, (true, position));
+                }
+            }
+            _ => {}
+        }
         let Some((id, command)) = recorded_native_command_process(item)
         else {
             continue;
@@ -164,7 +180,8 @@ pub(in crate::session) fn append_unified_exec_resume_invalidation_with_rollout(
             .output_metadata
             .as_ref()
             .and_then(|metadata| metadata.raw_output_artifact_id.clone());
-        record_resume_handle(&mut handles, id, artifact, (true, position));
+        let incarnation = command.output_metadata.as_ref().and_then(|metadata| metadata.incarnation.as_deref());
+        record_resume_handle(&mut handles, id, incarnation, artifact, (true, position));
     }
     let has_old_sessions = history
         .iter()
@@ -204,11 +221,15 @@ pub(in crate::session) fn append_unified_exec_resume_invalidation_with_rollout(
     // recently observed handles and list them chronologically.
     let omitted = handles.len().saturating_sub(32);
     let mut recorded_handles = handles.into_iter().collect::<Vec<_>>();
-    recorded_handles.sort_by_key(|(_, (_, observed_at))| std::cmp::Reverse(*observed_at));
+    recorded_handles.sort_by_key(|(_, handle)| std::cmp::Reverse(handle.observed_at));
     recorded_handles.truncate(32);
     recorded_handles.reverse();
-    let recorded_handles = recorded_handles.into_iter().map(|(session_id, (artifact_id, _))| {
-        serde_json::json!({"session_id": session_id, "raw_output_artifact_id": artifact_id})
+    let recorded_handles = recorded_handles.into_iter().map(|(session_id, handle)| {
+        serde_json::json!({
+            "session_id": session_id,
+            "incarnation": handle.incarnation,
+            "raw_output_artifact_id": handle.artifact,
+        })
     }).collect::<Vec<_>>();
     let evidence = serde_json::json!({"recorded_process_handles": recorded_handles,
         "omitted_handle_count": omitted});
@@ -218,7 +239,8 @@ Process session IDs recorded before this thread was resumed or forked are not li
 Do not poll those old sessions. \
 Newly returned session IDs are valid and do not reuse recorded process IDs. \
 This includes sessions in nested code-mode command receipts. Live cell execution from before \
-that boundary cannot be resumed. Only durably retained terminal receipts may be recoverable through wait; \
+that boundary cannot be resumed. Only durably retained terminal receipts may be recoverable through \
+manage_process/wait with the recorded session_id and incarnation (not a Code Mode cell wait); \
 do not restart work to recreate evidence. Invalidation does not establish \
 whether a command completed or was terminated; retain its recorded output and recovery references, \
 and re-establish uncertain effects before repeating it. \
@@ -239,18 +261,44 @@ Recorded process handles and saved output references (historical evidence, not a
 /// Saved-output reference and latest observation of each recorded process
 /// handle. Prefer the order of canonical lifecycle records
 /// `(true, rollout position)` to receipt history `(false, history position)`.
-type ResumeHandles = std::collections::BTreeMap<u32, (Option<String>, (bool, usize))>;
+type ResumeHandles = std::collections::BTreeMap<u32, ResumeHandle>;
+
+struct ResumeHandle {
+    incarnation: Option<uuid::Uuid>,
+    artifact: Option<String>,
+    observed_at: (bool, usize),
+}
 
 fn record_resume_handle(
     handles: &mut ResumeHandles,
     id: u32,
+    incarnation: Option<&str>,
     artifact: Option<String>,
     observed_at: (bool, usize),
 ) {
-    let retained = handles.entry(id).or_insert((None, observed_at));
-    retained.1 = retained.1.max(observed_at);
-    if artifact.is_some() {
-        retained.0 = artifact;
+    let incarnation = incarnation.and_then(|value| uuid::Uuid::parse_str(value).ok());
+    let retained = handles.entry(id).or_insert(ResumeHandle {
+        incarnation,
+        artifact: None,
+        observed_at,
+    });
+    // Never pair a saved output with another lifetime of the same numeric ID.
+    // Receipt history is scanned last but cannot supersede a lifecycle record.
+    let newer = observed_at >= retained.observed_at;
+    if newer {
+        retained.observed_at = observed_at;
+    }
+    // A start event has neither field. It must not erase a terminal
+    // observation, nor may a legacy artifact borrow an unrelated UUID.
+    if incarnation == retained.incarnation {
+        if artifact.is_some() && (newer || retained.artifact.is_none()) {
+            retained.artifact = artifact;
+        }
+    } else if (newer && incarnation.is_some())
+        || (retained.incarnation.is_none() && retained.artifact.is_none())
+    {
+        retained.incarnation = incarnation;
+        retained.artifact = artifact;
     }
 }
 
@@ -285,6 +333,8 @@ fn collect_command_receipt_handle(
         .as_str()
         .filter(|id| id.len() <= 160)
         .map(str::to_string);
-    record_resume_handle(handles, id, artifact, observed_at);
+    record_resume_handle(
+        handles, id, value["session_capabilities"]["incarnation"].as_str(), artifact, observed_at,
+    );
     true
 }

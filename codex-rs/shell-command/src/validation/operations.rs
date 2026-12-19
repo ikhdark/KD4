@@ -87,7 +87,7 @@ pub(super) fn execution_mode(
             return Mode::Listing;
         }
     }
-    if binary == "cargo"
+    if matches!(binary, "cargo" | "cargo-real")
         && let Ok(Some(index)) = cargo_subcommand_index(args)
         && matches!(args[index].as_str(), "test" | "t" | "bench" | "nextest")
     {
@@ -200,7 +200,7 @@ pub(super) fn execution_mode(
     if has(&["--no-run"]) {
         return Mode::CompilationOnly;
     }
-    if binary == "cargo"
+    if matches!(binary, "cargo" | "cargo-real")
         && let Ok(Some(index)) = cargo_subcommand_index(args)
     {
         match args[index].as_str() {
@@ -236,7 +236,7 @@ pub(super) fn execution_mode(
 
 pub(super) fn recognize_operations(binary: &str, args: &[String]) -> (Vec<ValidationOperation>, bool) {
     match binary {
-        "cargo" => cargo_operations(args),
+        "cargo" | "cargo-real" => cargo_operations(args),
         "pytest" => (
             (!pytest_info_only(&pytest_options(args)))
                 .then_some(ValidationOperation::Test)

@@ -211,6 +211,7 @@ impl Session {
                 }
                 let mcp_config = &mcp_projection.config;
                 if scope_matches(&current)
+                    && current.config().client_elicitation_capability == mcp_config.client_elicitation_capability
                     && current
                         .config()
                         .mcp_server_catalog
@@ -452,6 +453,7 @@ impl Session {
         };
         let local_context =
             self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
+        let capability = mcp_projection.config.client_elicitation_capability.clone();
         let runtime = self
             .refresh_mcp_servers_inner(
                 &McpRequestBinding::from_turn(turn_context),
@@ -463,7 +465,9 @@ impl Session {
             .await;
         // A lost compare-and-publish race returns the winning runtime. Only
         // acknowledge if that authoritative runtime satisfies this request.
-        if codex_mcp::configured_mcp_servers(runtime.config()) == mcp_servers {
+        if runtime.config().client_elicitation_capability == capability
+            && codex_mcp::configured_mcp_servers(runtime.config()) == mcp_servers
+        {
             if plugin_refresh_trace_enabled() {
                 tracing::info!(target: "codex_plugin_refresh", phase = "applied", thread_id = %self.thread_id, pending_id = Arc::as_ptr(&requested) as usize as u64, runtime_generation = runtime.generation(), server_count = mcp_servers.len(), elapsed_us = refresh_started.elapsed().as_micros() as u64);
             }
@@ -483,6 +487,24 @@ impl Session {
         }
     }
 
+    pub(super) fn capability_refresh_config(
+        &self,
+        pending: Option<&McpServerRefreshConfig>,
+    ) -> serde_json::Result<McpServerRefreshConfig> {
+        let refresh_config = if let Some(current) = pending {
+            current.clone()
+        } else {
+            // Use the latest published catalog, not the original session config.
+            let runtime = self.services.latest_mcp_runtime();
+            let config = runtime.config();
+            McpServerRefreshConfig {
+                refresh_id: None,
+                mcp_servers: serde_json::to_value(codex_mcp::configured_mcp_servers(config))?,
+            }
+        };
+        Ok(refresh_config)
+    }
+
     pub(crate) async fn set_openai_form_elicitation_support(
         &self,
         supported: bool,
@@ -494,17 +516,7 @@ impl Session {
         {
             return Ok(());
         }
-        let refresh_config = if let Some(current) = pending.as_deref() {
-            current.clone()
-        } else {
-            // Use the latest published catalog, not the original session config.
-            let runtime = self.services.latest_mcp_runtime();
-            let config = runtime.config();
-            McpServerRefreshConfig {
-                refresh_id: None,
-                mcp_servers: serde_json::to_value(codex_mcp::configured_mcp_servers(config))?,
-            }
-        };
+        let refresh_config = self.capability_refresh_config(pending.as_deref())?;
         self.services.supports_openai_form_elicitation.store(
             supported, std::sync::atomic::Ordering::Relaxed,
         );

@@ -50,9 +50,10 @@ impl ActiveSet {
     /// Model time the provider can be serving. Validation still counts
     /// pre-dispatch request setup as explicit machine activity.
     fn provider_model_active(self) -> bool {
-        !self.provider_terminal_observed && (self.provider_request_wait()
-            || self.model_stream_wait > 0
-            || self.model_stream_processing > 0)
+        self.provider_request_dispatched
+            && (self.provider_request_wait()
+                || self.model_stream_wait > 0
+                || self.model_stream_processing > 0)
     }
 
     fn is_supported(self) -> bool {

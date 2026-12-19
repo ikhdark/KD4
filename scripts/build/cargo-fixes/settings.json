@@ -1,0 +1,344 @@
+[
+  {
+    "path": "src/context/config_value.rs",
+    "sha256": "6dd349319ac55719fdb08095d1d682b1ca3650e2ed43f64f770865d6a2756589",
+    "edits": [
+      {
+        "old": "    \"host.runner\",\n",
+        "new": "    \"host.runner\",\n    \"host.*.runner\",\n"
+      },
+      {
+        "old": "    \"target.*.runner\",\n",
+        "new": "    \"target.*.runner\",\n    \"target.thumbv8m.*.runner\",\n"
+      },
+      {
+        "old": "    fn merge_helper(\n",
+        "new": "    pub(super) fn merge_helper(\n"
+      },
+      {
+        "old": "        let is_higher_priority = from.definition().is_higher_priority(self.definition());\n",
+        "new": "        let replace = from.definition().is_higher_priority(self.definition())\n            || (force && from.definition() == self.definition());\n"
+      },
+      {
+        "old": "                    if force || is_higher_priority {\n",
+        "new": "                    if replace {\n"
+      },
+      {
+        "old": "                if force || is_higher_priority {\n",
+        "new": "                if replace {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/mod.rs",
+    "sha256": "361b52ba0aedfdd748625a3588d60c3374cadb9ab0628df17cf4454b85580881",
+    "edits": [
+      {
+        "old": "            let cv = self.get_cv(key)?;\n            let env = self.get_config_env::<$ty>(key)?;\n            match (cv, env) {\n                (Some(CV::$variant(val, definition)), Some(env)) => {\n                    if definition.is_higher_priority(&env.definition) {\n                        Ok(Some(Value { val, definition }))\n                    } else {\n                        Ok(Some(env))\n                    }\n                }\n                (Some(CV::$variant(val, definition)), None) => Ok(Some(Value { val, definition })),\n                (Some(cv), _) => Err(ConfigError::expected(key, $expected, &cv)),\n                (None, Some(env)) => Ok(Some(env)),\n                (None, None) => Ok(None),\n",
+        "new": "            match self.get_cv(key)? {\n                Some(CV::$variant(val, definition)) => {\n                    // A shadowed environment value need not be parseable.\n                    if !matches!(definition, Definition::Cli(_))\n                        && let Some(env) = self.get_config_env::<$ty>(key)?\n                        && env.definition.is_higher_priority(&definition)\n                    {\n                        return Ok(Some(env));\n                    }\n                    Ok(Some(Value { val, definition }))\n                }\n                Some(cv) => Err(ConfigError::expected(key, $expected, &cv)),\n                None => self.get_config_env::<$ty>(key),\n"
+      },
+      {
+        "old": "        let values = self.load_values_from(path.as_ref())?;\n",
+        "new": "        // Match the install source path before walking ancestors: a skipped\n        // component in `--path sibling/../pkg` is not a config ancestor.\n        #[cfg(windows)]\n        let path = paths::normalize_path(path.as_ref());\n        let values = self.load_values_from(path.as_ref())?;\n"
+      },
+      {
+        "old": "            // Lists are always merged.\n            (Some(CV::List(..)), Some(_)) => true,\n",
+        "new": "            // Only mergeable lists can combine environment and CLI values.\n            (Some(CV::List(..)), Some(_)) if !is_nonmergeable_list(key) => true,\n"
+      },
+      {
+        "old": "            // Keep existing config if higher priority than env (e.g., --config CLI),\n            // otherwise clear for env\n            if output\n                .first()\n                .map(|o| o.definition() > &env_def)\n                .unwrap_or_default()\n            {\n                return Ok(());\n            } else {\n                output.clear();\n            }\n",
+        "new": "            // Empty lists and whitespace-only strings have no element to\n            // carry their definition. An explicit empty CLI program must\n            // still fail validation instead of running the environment one.\n            let higher_priority = match output.first() {\n                Some(first) => first.definition() > &env_def,\n                None => self.get_cv(key)?.is_some_and(|cv| cv.definition() > &env_def),\n            };\n            if higher_priority {\n                return Ok(());\n            }\n            output.clear();\n"
+      },
+      {
+        "old": "            self.cli_config = Some(cli_config.iter().map(|s| s.to_string()).collect());\n            self.merge_cli_args()?;\n",
+        "new": "            self.cli_config = Some(cli_config.iter().map(|s| s.to_string()).collect());\n            self.merge_cli_args()?;\n            // A preceding -C reload can already have cached net.offline.\n            self.invalidate_root_config();\n"
+      },
+      {
+        "old": "                // --config path_to_file\n                self._load_file(&arg_as_path, &mut active, true, WhyLoad::Cli)\n",
+        "new": "                // --config path_to_file\n                // Discard traversal components before deriving relative bases.\n                #[cfg(windows)]\n                let arg_as_path = paths::normalize_path(&arg_as_path);\n                self._load_file(&arg_as_path, &mut active, true, WhyLoad::Cli)\n"
+      },
+      {
+        "old": "        if let Ok(possible_handle) = same_file::Handle::from_path(&possible) {\n",
+        "new": "        let possible_handle = match same_file::Handle::from_path(&possible) {\n            Ok(handle) => Some(handle),\n            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,\n            Err(e) => {\n                return Err(e).with_context(|| format!(\"failed to inspect `{}`\", possible.display()));\n            }\n        };\n        if let Some(possible_handle) = possible_handle {\n"
+      },
+      {
+        "old": "        } else if possible_with_extension.exists() {\n",
+        "new": "        } else if possible_with_extension.try_exists().with_context(|| {\n            format!(\"failed to inspect `{}`\", possible_with_extension.display())\n        })? {\n"
+      },
+      {
+        "old": "                        entry.merge(v, true)?;\n",
+        "new": "                        // Keep the top-level key for non-mergeable provider lists.\n                        entry.merge_helper(v, true, &mut ConfigKey::from_parts([&k]))?;\n"
+      },
+      {
+        "old": "        match self.get_env_os(&var).as_ref().and_then(|s| s.to_str()) {\n            Some(tool_path) => {\n                let maybe_relative = tool_path.contains('/') || tool_path.contains('\\\\');\n",
+        "new": "        match self.get_env_os(&var) {\n            Some(tool_path) => {\n                let bytes = tool_path.as_encoded_bytes();\n                let maybe_relative = bytes.contains(&b'/') || bytes.contains(&b'\\\\');\n"
+      },
+      {
+        "old": "                let tool_meta = tool_resolved.metadata().ok()?;\n                let rustup_meta = rustup_resolved.metadata().ok()?;\n                // This works on the assumption that rustup and its proxies\n                // use hard links to a single binary. If rustup ever changes\n                // that setup, then I think the worst consequence is that this\n                // optimization will not work, and it will take the slow path.\n                if tool_meta.len() != rustup_meta.len() {\n",
+        "new": "                // Bypass a proxy only if the two paths actually identify\n                // the same file. A distinct wrapper may have the same size.\n                if !same_file::is_same_file(&tool_resolved, &rustup_resolved).ok()? {\n"
+      },
+      {
+        "old": "                    if env_config.contains_key(*disallowed) {\n",
+        "new": "                    if env_config.keys().any(|key| {\n                        cargo_util::ProcessBuilder::env_key_eq(key, disallowed)\n                    }) {\n"
+      },
+      {
+        "old": "                env_config\n                    .into_iter()\n                    .filter_map(|(k, v)| {\n                        if v.is_force() || self.get_env_os(&k).is_none() {\n                            Some((k, v.resolve(self.cwd()).to_os_string()))\n                        } else {\n                            None\n                        }\n                    })\n                    .collect()\n",
+        "new": "                let effective = env_config\n                    .into_iter()\n                    .filter(|(key, val)| val.is_force() || self.get_env_os(key).is_none());\n                // ProcessBuilder applies entries in lexical order. Keep the\n                // same winner for Windows aliases in the fingerprint input.\n                #[cfg(windows)]\n                let effective = effective.sorted_by(|a, b| a.0.cmp(&b.0));\n                let mut resolved = HashMap::<String, OsString>::default();\n                for (key, val) in effective {\n                    #[cfg(windows)]\n                    resolved.retain(|other, _| {\n                        !cargo_util::ProcessBuilder::env_key_eq(other, &key)\n                    });\n                    resolved.insert(key, val.resolve(self.cwd()).to_os_string());\n                }\n                resolved\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/schema.rs",
+    "sha256": "da258ca9f00574ea1370142275b0ff9aef2264056f701449fa6e156876c23b5b",
+    "edits": [
+      {
+        "old": "    Many(Vec<String>),\n",
+        "new": "    Many(Vec<Value<String>>),\n"
+      },
+      {
+        "old": "        let map = |s: &String| {\n            if s.ends_with(\".json\") {\n                // Path to a target specification file (in JSON).\n                // <https://doc.rust-lang.org/rustc/targets/custom.html>\n                self.inner\n                    .definition\n                    .root(cwd)\n                    .join(s)\n                    .to_str()\n                    .expect(\"must be utf-8 in toml\")\n                    .to_string()\n            } else {\n                // A string. Probably a target tuple.\n                s.to_string()\n            }\n        };\n        let values = match &self.inner.val {\n            BuildTargetConfigInner::One(s) => vec![map(s)],\n            BuildTargetConfigInner::Many(v) => v.iter().map(map).collect(),\n        };\n        Ok(values)\n",
+        "new": "        let resolve = |s: &str, definition: &super::Definition| -> CargoResult<String> {\n            if s.ends_with(\".json\") {\n                // Each merged target path is relative to its own config source.\n                let path = definition.root(cwd).join(s);\n                path.into_os_string().into_string().map_err(|path| {\n                    anyhow::anyhow!(\"target path `{}` is not valid unicode\", path.to_string_lossy())\n                })\n            } else {\n                Ok(s.to_owned())\n            }\n        };\n        match &self.inner.val {\n            BuildTargetConfigInner::One(s) => Ok(vec![resolve(s, &self.inner.definition)?]),\n            BuildTargetConfigInner::Many(v) if v.is_empty() => {\n                anyhow::bail!(\"`build.target` must specify at least one target\")\n            }\n            BuildTargetConfigInner::Many(v) => v\n                .iter()\n                .map(|s| resolve(&s.val, &s.definition))\n                .collect(),\n        }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/target.rs",
+    "sha256": "f7cd2495bd62ab0c0a9bd39481c01bb4648c7c71021927889d75e7c8af26b17f",
+    "edits": [
+      {
+        "old": "        if let Ok(target_applies_to_host) = gctx.get::<bool>([\"target-applies-to-host\"]) {\n            Ok(target_applies_to_host)\n        } else {\n            Ok(!gctx.cli_unstable().host_config)\n        }\n",
+        "new": "        Ok(gctx\n            .get::<Option<bool>>([\"target-applies-to-host\"])?\n            .unwrap_or(!gctx.cli_unstable().host_config))\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/value.rs",
+    "sha256": "0227973bdb8c31687e776b48a97d2fce95ea5599cde01e80f29d5cc9e57f1220",
+    "edits": [
+      {
+        "old": "            Definition::Path(p) | Definition::Cli(Some(p)) => p.parent().unwrap().parent().unwrap(),\n",
+        "new": "            Definition::Path(p) | Definition::Cli(Some(p)) => {\n                // A config at the volume root cannot ascend a second level.\n                let dir = p.parent().unwrap_or(cwd);\n                dir.parent().unwrap_or(dir)\n            }\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/mod.rs",
+    "sha256": "361b52ba0aedfdd748625a3588d60c3374cadb9ab0628df17cf4454b85580881",
+    "edits": [
+      {
+        "old": "        let values = self.load_values_from(path.as_ref())?;\n",
+        "new": "        self.reload_config(Some(path.as_ref()))\n    }\n\n    /// Reload only Cargo home and explicit overrides for non-path installs.\n    pub fn reload_home(&mut self) -> CargoResult<()> {\n        self.reload_config(None)\n    }\n\n    fn reload_config(&mut self, root: Option<&Path>) -> CargoResult<()> {\n        let values = self.load_values_from(root)?;\n"
+      },
+      {
+        "old": "        self.load_values_from(&self.cwd)\n",
+        "new": "        self.load_values_from(Some(&self.cwd))\n"
+      },
+      {
+        "old": "        self.walk_tree(&self.cwd, &home, |path| {\n",
+        "new": "        self.walk_tree(Some(&self.cwd), &home, |path| {\n"
+      },
+      {
+        "old": "    fn load_values_from(&self, path: &Path) -> CargoResult<HashMap<String, ConfigValue>> {\n",
+        "new": "    fn load_values_from(&self, path: Option<&Path>) -> CargoResult<HashMap<String, ConfigValue>> {\n"
+      },
+      {
+        "old": "    fn walk_tree<F>(&self, pwd: &Path, home: &Path, mut walk: F) -> CargoResult<()>\n",
+        "new": "    fn walk_tree<F>(&self, pwd: Option<&Path>, home: &Path, mut walk: F) -> CargoResult<()>\n"
+      },
+      {
+        "old": "        for current in paths::ancestors(pwd, self.search_stop_path.as_deref()) {\n",
+        "new": "        for current in pwd\n            .into_iter()\n            .flat_map(|root| paths::ancestors(root, self.search_stop_path.as_deref()))\n        {\n"
+      },
+      {
+        "old": "        self.offline = self.offline_cli\n            || self\n                .net_config()\n                .ok()\n                .and_then(|n| n.offline)\n                .unwrap_or(false);\n",
+        "new": "        self.offline = self.offline_cli\n            || match self.net_config() {\n                Ok(net) => net.offline,\n                // Do not let an invalid sibling (e.g. net.retry) silently\n                // disable a valid offline policy. Keep lazy validation.\n                Err(_) => self.get::<Option<bool>>([\"net\", \"offline\"]).ok().flatten(),\n            }\n            .unwrap_or(false);\n"
+      },
+      {
+        "old": "        fn $name(&self, key: &ConfigKey) -> Result<OptValue<$ty>, ConfigError> {\n            match self.get_cv(key)? {\n                Some(CV::$variant(val, definition)) => {\n                    // A shadowed environment value need not be parseable.\n                    if !matches!(definition, Definition::Cli(_))\n                        && let Some(env) = self.get_config_env::<$ty>(key)?\n                        && env.definition.is_higher_priority(&definition)\n                    {\n                        return Ok(Some(env));\n                    }\n                    Ok(Some(Value { val, definition }))\n                }\n                Some(cv) => Err(ConfigError::expected(key, $expected, &cv)),\n                None => self.get_config_env::<$ty>(key),\n",
+        "new": "        fn $name(&self, key: &ConfigKey) -> Result<OptValue<$ty>, ConfigError> {\n            let cv = self.get_cv(key)?;\n            // Resolve primitive precedence before validating either source.\n            // A shadowed value need not be parseable as the requested type.\n            if let Some(file @ (CV::Integer(..) | CV::Boolean(..) | CV::String(..))) = &cv\n                && !matches!(file.definition(), Definition::Cli(_))\n                && let Some(env) = self.get_config_env::<$ty>(key)?\n                && env.definition.is_higher_priority(file.definition())\n            {\n                return Ok(Some(env));\n            }\n            match cv {\n                Some(CV::$variant(val, definition)) => Ok(Some(Value { val, definition })),\n                Some(cv) => Err(ConfigError::expected(key, $expected, &cv)),\n                None => self.get_config_env::<$ty>(key),\n"
+      },
+      {
+        "old": "        let env = env.unwrap();\n        if env == \"true\" {\n",
+        "new": "        let env = env.unwrap();\n        if let Some(CV::List(mut list, def)) = cv {\n            // A numeric or boolean-looking environment argument is still\n            // a string element when merged into an existing list.\n            self.get_env_list(key, &mut list)?;\n            let def = if is_nonmergeable_list(key) { env_def } else { def };\n            Ok(Some(CV::List(list, def)))\n        } else if env == \"true\" {\n"
+      },
+      {
+        "old": "                Some(CV::List(mut cv_list, cv_def)) => {\n                    // Merge with config file.\n                    self.get_env_list(key, &mut cv_list)?;\n                    Ok(Some(CV::List(cv_list, cv_def)))\n                }\n                Some(cv) => {\n",
+        "new": "                Some(cv) => {\n"
+      },
+      {
+        "old": "            // Try to merge if possible.\n            match cv {\n                Some(CV::List(mut cv_list, cv_def)) => {\n                    // Merge with config file.\n                    self.get_env_list(key, &mut cv_list)?;\n                    Ok(Some(CV::List(cv_list, cv_def)))\n                }\n                _ => {\n                    // Note: CV::Table merging is not implemented, as env\n                    // vars do not support table values. In the future, we\n                    // could check for `{}`, and interpret it as TOML if\n                    // that seems useful.\n                    Ok(Some(CV::String(env.to_string(), env_def)))\n                }\n            }\n",
+        "new": "            // Environment variables do not support table values.\n            Ok(Some(CV::String(env.to_string(), env_def)))\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/environment.rs",
+    "sha256": "cafcab9f2823b6a0db782beebdaf5cfc2896166f4a02cf6ae0fb47afc1da0b05",
+    "edits": [
+      {
+        "old": ") -> (HashMap<String, String>, HashMap<String, String>) {\n    let case_insensitive_env: HashMap<_, _> = env\n        .keys()\n        .filter_map(|k| k.to_str())\n        .map(|k| (k.to_uppercase(), k.to_owned()))\n        .collect();\n",
+        "new": ") -> (HashMap<String, String>, HashMap<String, String>, Vec<String>) {\n    let mut case_insensitive_env = HashMap::default();\n    let mut non_ascii_keys = Vec::new();\n    for key in env.keys().filter_map(|k| k.to_str()) {\n        if key.is_ascii() {\n            case_insensitive_env.insert(key.to_ascii_uppercase(), key.to_owned());\n        } else {\n            non_ascii_keys.push(key.to_owned());\n        }\n    }\n"
+      },
+      {
+        "old": "    (case_insensitive_env, normalized_env)\n",
+        "new": "    (case_insensitive_env, normalized_env, non_ascii_keys)\n"
+      },
+      {
+        "old": "    /// Maps from uppercased env keys to the actual key in the environment.\n    /// For example, this might hold a pair `(\"PATH\", \"Path\")`.\n    /// Currently only supports UTF-8 keys and values.\n    case_insensitive_env: HashMap<String, String>,\n",
+        "new": "    /// ASCII keys can be indexed by uppercase spelling.\n    case_insensitive_env: HashMap<String, String>,\n    /// Other keys require the same Windows comparison as the child process.\n    non_ascii_keys: Vec<String>,\n"
+      },
+      {
+        "old": "        let env: HashMap<_, _> = std::env::vars_os().collect();\n        let (case_insensitive_env, normalized_env) = make_case_insensitive_and_normalized_env(&env);\n        Self {\n            env,\n            case_insensitive_env,\n            normalized_env,\n",
+        "new": "        let env: HashMap<_, _> = std::env::vars_os().collect();\n        let (case_insensitive_env, normalized_env, non_ascii_keys) =\n            make_case_insensitive_and_normalized_env(&env);\n        Self {\n            env,\n            case_insensitive_env,\n            normalized_env,\n            non_ascii_keys,\n"
+      },
+      {
+        "old": "        let env = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();\n        let (case_insensitive_env, normalized_env) = make_case_insensitive_and_normalized_env(&env);\n        Self {\n            env,\n            case_insensitive_env,\n            normalized_env,\n",
+        "new": "        let env = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();\n        let (case_insensitive_env, normalized_env, non_ascii_keys) =\n            make_case_insensitive_and_normalized_env(&env);\n        Self {\n            env,\n            case_insensitive_env,\n            normalized_env,\n            non_ascii_keys,\n"
+      },
+      {
+        "old": "    /// Returns all environment variable keys, filtering out keys that are not valid UTF-8.\n    pub fn keys_str(&self) -> impl Iterator<Item = &str> {\n        self.env.keys().filter_map(|k| k.to_str())\n",
+        "new": "    /// Ignore unusable values when discovering typed configuration fields.\n    pub fn keys_str(&self) -> impl Iterator<Item = &str> {\n        self.env.iter().filter_map(|(name, value)| {\n            let key = name.to_str()?;\n            if key.starts_with(\"CARGO_\") && value.to_str().is_none() {\n                return None;\n            }\n            Some(key)\n        })\n"
+      },
+      {
+        "old": "    /// Note that this only works on keys that are valid UTF-8 and it uses Unicode uppercase,\n    /// which may differ from the OS's notion of uppercase.\n    fn get_env_case_insensitive(&self, key: impl AsRef<OsStr>) -> Option<&OsStr> {\n        let upper_case_key = key.as_ref().to_str()?.to_uppercase();\n        let env_key: &OsStr = self.case_insensitive_env.get(&upper_case_key)?.as_ref();\n        self.env.get(env_key).map(|v| v.as_ref())\n",
+        "new": "    /// Unicode uppercase expansion can conflate distinct environment names.\n    fn get_env_case_insensitive(&self, key: impl AsRef<OsStr>) -> Option<&OsStr> {\n        let key = key.as_ref().to_str()?;\n        let matches = |name: &str| cargo_util::ProcessBuilder::env_key_eq(name, key);\n        let name = if key.is_ascii() {\n            self.case_insensitive_env\n                .get(&key.to_ascii_uppercase())\n                .or_else(|| self.non_ascii_keys.iter().find(|name| matches(name)))?\n                .as_str()\n        } else {\n            self.env.keys().filter_map(|k| k.to_str()).find(|name| matches(name))?\n        };\n        self.env.get(OsStr::new(name)).map(OsString::as_os_str)\n"
+      },
+      {
+        "old": "        self.env.contains_key(key.as_ref())\n",
+        "new": "        // ValueSource must not attach an unreadable env value's origin\n        // to a file value selected by get_str.\n        self.get_str(key).is_some()\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/target.rs",
+    "sha256": "f7cd2495bd62ab0c0a9bd39481c01bb4648c7c71021927889d75e7c8af26b17f",
+    "edits": [
+      {
+        "old": "                    for (name, val) in value.table(key)?.0 {\n",
+        "new": "                    // Apply Windows aliases in the same deterministic order\n                    // as [env], independent of table insertion and hash order.\n                    let mut vars: Vec<_> = value.table(key)?.0.iter().collect();\n                    vars.sort_by_key(|p| p.0);\n                    for (name, val) in vars {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/build_context/target_info.rs",
+    "sha256": "99206ddceaf357005c302704406716c13750a34b00a5a9b91ee2b1414bea3762",
+    "edits": [
+      {
+        "old": "    if let Some(rustflags) = rustflags_from_env(gctx, flags) {\n",
+        "new": "    if let Some(rustflags) = rustflags_from_env(gctx, flags)? {\n"
+      },
+      {
+        "old": "fn rustflags_from_env(gctx: &GlobalContext, flags: Flags) -> Option<Vec<String>> {\n    // First try CARGO_ENCODED_RUSTFLAGS from the environment.\n    // Prefer this over RUSTFLAGS since it's less prone to encoding errors.\n    if let Ok(a) = gctx.get_env(format!(\"CARGO_ENCODED_{}\", flags.as_env())) {\n        if a.is_empty() {\n            return Some(Vec::new());\n        }\n        return Some(a.split('\\x1f').map(str::to_string).collect());\n    }\n\n    // Then try RUSTFLAGS from the environment\n    if let Ok(a) = gctx.get_env(flags.as_env()) {\n        let args = a\n            .split(' ')\n            .map(str::trim)\n            .filter(|s| !s.is_empty())\n            .map(str::to_string);\n        return Some(args.collect());\n    }\n\n    // No rustflags to be collected from the environment\n    None\n}\n",
+        "new": "fn rustflags_from_env(gctx: &GlobalContext, flags: Flags) -> CargoResult<Option<Vec<String>>> {\n    let read = |name: &str| {\n        gctx.get_env_os(name)\n            .map(|value| value.to_str().with_context(|| format!(\"`{name}` is not valid Unicode\")))\n            .transpose()\n    };\n    // First try CARGO_ENCODED_RUSTFLAGS from the environment.\n    // Prefer this over RUSTFLAGS since it's less prone to encoding errors.\n    if let Some(a) = read(&format!(\"CARGO_ENCODED_{}\", flags.as_env()))? {\n        if a.is_empty() {\n            return Ok(Some(Vec::new()));\n        }\n        return Ok(Some(a.split('\\x1f').map(str::to_string).collect()));\n    }\n\n    // Then try RUSTFLAGS from the environment\n    if let Some(a) = read(flags.as_env())? {\n        let args = a\n            .split(' ')\n            .map(str::trim)\n            .filter(|s| !s.is_empty())\n            .map(str::to_string);\n        return Ok(Some(args.collect()));\n    }\n\n    // No rustflags to be collected from the environment\n    Ok(None)\n}\n"
+      },
+      {
+        "old": "    let mut rustflags = Vec::new();\n",
+        "new": "    // An explicit empty match suppresses build.*flags just as an empty\n    // RUSTFLAGS or RUSTDOCFLAGS does.\n    let mut rustflags: Option<Vec<String>> = None;\n"
+      },
+      {
+        "old": "    if let Some(args) = gctx.get::<Option<StringList>>([\"target\", target, flag.as_key()])? {\n        rustflags.extend(args.as_slice().iter().cloned());\n",
+        "new": "    if let Some(args) = gctx.get::<Option<StringList>>([\"target\", target, flag.as_key()])? {\n        rustflags.get_or_insert_with(Vec::new).extend(args.as_slice().iter().cloned());\n"
+      },
+      {
+        "old": "            if let Some(args) = gctx.get::<Option<StringList>>(key)? {\n                rustflags.extend(args.as_slice().iter().cloned());\n",
+        "new": "            if let Some(args) = gctx.get::<Option<StringList>>(key)? {\n                rustflags.get_or_insert_with(Vec::new).extend(args.as_slice().iter().cloned());\n"
+      },
+      {
+        "old": "            .for_each(|(_key, cfg_rustflags)| {\n                rustflags.extend(cfg_rustflags.as_slice().iter().cloned());\n",
+        "new": "            .for_each(|(_key, cfg_rustflags)| {\n                rustflags.get_or_insert_with(Vec::new).extend(cfg_rustflags.as_slice().iter().cloned());\n"
+      },
+      {
+        "old": "    if rustflags.is_empty() {\n        Ok(None)\n    } else {\n        Ok(Some(rustflags))\n    }\n",
+        "new": "    Ok(rustflags)\n"
+      }
+    ]
+  },
+  {
+    "path": "src/workspace/profiles.rs",
+    "sha256": "19736414938161add80130206d7e3f6c8c785d3297e37ce0729417d3f837d078",
+    "edits": [
+      {
+        "old": "    incremental: Option<bool>,\n",
+        "new": "    incremental: Option<bool>,\n    profile_hint_mostly_unused: bool,\n"
+      },
+      {
+        "old": "        let mut profile_makers = Profiles {\n            incremental,\n",
+        "new": "        let mut profile_makers = Profiles {\n            incremental,\n            profile_hint_mostly_unused: gctx.cli_unstable().profile_hint_mostly_unused,\n"
+      },
+      {
+        "old": "        profile.name = self.requested_profile;\n        profile\n",
+        "new": "        if !self.profile_hint_mostly_unused {\n            profile.hint_mostly_unused = None;\n        }\n        profile.name = self.requested_profile;\n        profile\n"
+      },
+      {
+        "old": "        self.comparable().hash(state);\n",
+        "new": "        self.comparable().hash(state);\n        // Preserve hashes for profiles with no effective override.\n        if let Some(hint) = self.hint_mostly_unused {\n            \"hint-mostly-unused\".hash(state);\n            hint.hash(state);\n        }\n"
+      },
+      {
+        "old": "        self.comparable() == other.comparable()\n",
+        "new": "        self.hint_mostly_unused == other.hint_mostly_unused && self.comparable() == other.comparable()\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/mod.rs",
+    "sha256": "6cb4eeb6519ae51e2ba895496a8715ce49c3dfe661da2152858ff7e67776f253",
+    "edits": [
+      {
+        "old": "/// Adds essential rustc flags and environment variables to the command to execute.\n",
+        "new": "// Both the compiler command and freshness must honor profile overrides\n// (including explicit false) before falling back to a package hint.\nfn hint_mostly_unused(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {\n    build_runner.bcx.gctx.cli_unstable().profile_hint_mostly_unused\n        && unit.profile.hint_mostly_unused.unwrap_or_else(|| {\n            matches!(\n                unit.pkg.hints().and_then(|h| h.mostly_unused.as_ref()),\n                Some(toml::Value::Boolean(true))\n            )\n        })\n}\n\n/// Adds essential rustc flags and environment variables to the command to execute.\n"
+      },
+      {
+        "old": "        hint_mostly_unused: profile_hint_mostly_unused,\n",
+        "new": ""
+      },
+      {
+        "old": "    let hints = unit.pkg.hints().cloned().unwrap_or_default();\n",
+        "new": ""
+      },
+      {
+        "old": "    let pkg_hint_mostly_unused = match hints.mostly_unused {\n        Some(toml::Value::Boolean(b)) => Some(b),\n        // Unsupported values and ignored hints are reported before the build, see\n        // `crate::diagnostics::rules::PARSE_PASS_RULES`.\n        _ => None,\n    };\n    if profile_hint_mostly_unused\n        .or(pkg_hint_mostly_unused)\n        .unwrap_or(false)\n        && bcx.gctx.cli_unstable().profile_hint_mostly_unused\n    {\n",
+        "new": "    if hint_mostly_unused(build_runner, unit) {\n"
+      }
+    ]
+  },
+  {
+    "path": "src/compiler/fingerprint/mod.rs",
+    "sha256": "b39e599363799615bccd9581e7c5c8f7257f104b5346873b3186f101347fb298",
+    "edits": [
+      {
+        "old": "    let mut config = StableHasher::new();\n    if unit.target.is_custom_build()\n",
+        "new": "    let mut config = StableHasher::new();\n    if !is_any_doc_gen && super::hint_mostly_unused(build_runner, unit) {\n        \"-Zhint-mostly-unused\".hash(&mut config);\n    }\n    if unit.target.is_custom_build()\n"
+      }
+    ]
+  },
+  {
+    "path": "src/bin/cargo/commands/install.rs",
+    "sha256": "e07c7b2a601c6bc0158280e567ab67aaeda4c50bd163848ba6e520da847d7add",
+    "edits": [
+      {
+        "old": "        // TODO: Consider calling set_search_stop_path(home).\n        gctx.reload_rooted_at(gctx.home().clone().into_path_unlocked())?;\n",
+        "new": "        gctx.reload_home()?;\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/de.rs",
+    "sha256": "2b33e3f40d842dcd77fd9a6a6f0fb53626ec416625fd9c323f23299d3420911a",
+    "edits": [
+      {
+        "old": "        match self.definition() {\n            Definition::BuiltIn => seed.deserialize(0.into_deserializer()),\n",
+        "new": "        // A lossy path would silently rebase relative config values onto\n        // a different directory. Preserve unpaired Windows surrogates.\n        #[cfg(windows)]\n        if let Definition::Path(path) | Definition::Cli(Some(path)) = self.definition()\n            && path.to_str().is_none()\n        {\n            use std::os::windows::ffi::OsStrExt as _;\n            let tag = if matches!(self.definition(), Definition::Path(_)) { 4i32 } else { 5i32 };\n            let wide: Vec<_> = path.as_os_str().encode_wide().collect();\n            let payload = serde_json::to_string(&wide).map_err(<ConfigError as de::Error>::custom)?;\n            return seed.deserialize(Tuple2Deserializer(tag, payload));\n        }\n        match self.definition() {\n            Definition::BuiltIn => seed.deserialize(Tuple2Deserializer(0i32, \"\")),\n"
+      }
+    ]
+  },
+  {
+    "path": "src/context/value.rs",
+    "sha256": "0227973bdb8c31687e776b48a97d2fce95ea5599cde01e80f29d5cc9e57f1220",
+    "edits": [
+      {
+        "old": "            _ => panic!(\"unexpected discriminant {discr} value {value}\"),\n",
+        "new": "            #[cfg(windows)]\n            4 | 5 => {\n                use std::os::windows::ffi::OsStringExt as _;\n                let wide: Vec<u16> = serde_json::from_str(&value).map_err(<D::Error as de::Error>::custom)?;\n                let path = PathBuf::from(std::ffi::OsString::from_wide(&wide));\n                Ok(if discr == 4 { Definition::Path(path) } else { Definition::Cli(Some(path)) })\n            }\n            _ => Err(de::Error::custom(format!(\"unexpected config definition tag {discr}\"))),\n"
+      }
+    ]
+  }
+]

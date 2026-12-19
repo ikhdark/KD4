@@ -14,6 +14,10 @@ pub(super) fn project_read(
     object: &serde_json::Map<String, Value>,
     projected: &mut serde_json::Map<String, Value>,
 ) {
+    if tool.name == "read_file" && raw["snapshot_original_utf8"] == true {
+        // Navigation metadata is retained on the native row.
+        projected.shift_remove("cwd_relative_path");
+    }
     if object.get("source_sha256").is_some_and(Value::is_string)
         && object.get("canonical_sha256") == object.get("source_sha256")
     {
@@ -128,6 +132,13 @@ pub(super) fn compact_printed_read(
     }
     // Print exact aliases once, without changing native/direct receipts.
     // Only omit an alias when its matching primary field remains visible.
+    if tool.name == "read_file"
+        && raw["read_mode"] == "not_found"
+        && let Some(note) = object.get("delivery_note").and_then(Value::as_str)
+        && object.get("results").and_then(|rows| rows[0]["text"].as_str()) == Some(note)
+    {
+        object.shift_remove("delivery_note");
+    }
     if raw["retained_artifact_complete"] == true
         && object.get("canonical_bytes").is_some_and(Value::is_u64)
         && object.get("retained_bytes") == object.get("canonical_bytes")

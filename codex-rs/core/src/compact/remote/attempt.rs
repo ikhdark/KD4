@@ -14,9 +14,9 @@ use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::ResponsesRecoveryWait;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::session::turn::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use crate::session::turn::build_projected_prompt;
 use crate::session::turn::built_tools;
-use crate::session::turn::prepare_sampling_prompt_for_client;
 use crate::session::turn::prompt_token_estimates;
 use crate::session::turn::validation_mode_base_instructions;
 use codex_analytics::SkillInvocation;
@@ -90,8 +90,10 @@ pub(super) async fn run_remote_compact_v2_attempt(
         prompt
     };
     let (mut prompt, estimated_deleted_tokens) = {
-        let project = |history| {
-            let prepared = prepare_sampling_prompt_for_client(history, turn_context);
+        // A private compaction attempt, including a refusal or cancellation,
+        // must not advance the live sampling continuation anchor.
+        let project = |history: crate::context_manager::ContextManager| {
+            let prepared = history.preview_sampling_prompt(&turn_context.model_info.input_modalities);
             build_prompt(&prepared)
         };
         let mut prompt = project(history.clone());
@@ -112,9 +114,10 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 &base_instructions,
                 Some(&measured_input),
                 tool_tokens,
+                estimates.calibrated_tokens,
             )
         };
-        let final_estimates = if rewritten_outputs > 0 {
+        let mut final_estimates = if rewritten_outputs > 0 {
             info!(
                 target: "codex_core::compact_remote_v2::attempt",
                 turn_id = %turn_context.sub_id,
@@ -126,6 +129,47 @@ pub(super) async fn run_remote_compact_v2_attempt(
         } else {
             estimates
         };
+        // Search receipts alone cannot shrink ordinary function or Code Mode
+        // results. Try exact consumed-output pins on a private projection only;
+        // retention and installation still use the original source identities.
+        let mut selected_for_pinning = 0;
+        if let Some(limit) = effective_window
+            .filter(|limit| final_estimates.calibrated_tokens >= *limit)
+        {
+            let deficit = final_estimates.local_tokens.max(final_estimates.calibrated_tokens)
+                .abs_diff(limit).saturating_add(1);
+            // Pair estimates can differ from the formatted fallback views.
+            // If the targeted batch misses, allow one all-eligible projection.
+            for target in [deficit, u64::MAX] {
+                if cancellation_token.is_cancelled() {
+                    return Err(codex_protocol::error::CodexErr::TurnAborted);
+                }
+                let (ids, saved) = history.pressure_retirement_selection(
+                    CONTEXT_PRESSURE_KEPT_GENERATIONS, target,
+                );
+                if ids.is_empty() || ids.len() == selected_for_pinning {
+                    break;
+                }
+                let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
+                    &ids,
+                    crate::tool_history::PressureRetirementTrigger::ContextLimit,
+                    serde_json::Value::Null,
+                );
+                let mut candidate = history.clone();
+                candidate.record_items(
+                    std::iter::once(&checkpoint),
+                    turn_context.model_info.truncation_policy.into(),
+                );
+                let trial = project(candidate);
+                let trial_estimates = prompt_token_estimates(sess, turn_context, &trial).await;
+                selected_for_pinning = ids.len();
+                prompt = trial;
+                final_estimates = trial_estimates;
+                if final_estimates.calibrated_tokens < limit || saved < target {
+                    break;
+                }
+            }
+        }
         // Trimming is best effort, not a fit receipt. The final projected
         // request must fit below the same reserved limit as the pretrim check.
         let refused =
@@ -146,12 +190,22 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 final_calibrated_tokens = final_estimates.calibrated_tokens,
                 trim_considered,
                 rewritten_outputs,
+                selected_for_pinning,
                 estimated_deleted_tokens,
                 decision = if refused { "refused" } else if effective_window.is_some() { "fit" } else { "unchecked" },
             },
             "remote compaction request fit evaluated"
         );
         if refused {
+            sess.record_diagnostic("remote_compaction_fit_refused", serde_json::json!({
+                "turn_id": turn_context.sub_id,
+                "effective_window": effective_window,
+                "initial_calibrated_tokens": estimates.calibrated_tokens,
+                "final_calibrated_tokens": final_estimates.calibrated_tokens,
+                "final_local_tokens": final_estimates.local_tokens,
+                "rewritten_outputs": rewritten_outputs,
+                "selected_for_pinning": selected_for_pinning,
+            })).await;
             return Err(codex_protocol::error::CodexErr::ContextWindowExceeded);
         }
         (prompt, estimated_deleted_tokens)
@@ -238,7 +292,7 @@ fn largest_compaction_request_input(prompt: &Prompt) -> Arc<[ResponseItem]> {
             .unwrap_or_else(|| {
                 input
                     .iter()
-                    .map(crate::context_manager::estimate_item_token_count)
+                    .map(|item| prompt.estimate_history_item_tokens(item))
                     .fold(0_i64, i64::saturating_add)
             });
         measured.push((input, tokens));

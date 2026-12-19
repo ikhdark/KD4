@@ -217,12 +217,7 @@ impl ModelRequestMeasurements {
         if logical_total == 0 {
             return 0;
         }
-        u32::try_from(
-            numerator
-                .saturating_mul(10_000)
-                .checked_div(logical_total)
-                .unwrap_or_default(),
-        )
+        u32::try_from(u128::from(numerator) * 10_000 / u128::from(logical_total))
         .unwrap_or(10_000)
         .min(10_000)
     }
@@ -545,9 +540,8 @@ impl ModelRequestMeasurements {
         let reusable = self.reusable_prompt_estimated_tokens?;
         let input = u64::try_from(input_tokens?).ok()?;
         i64::try_from(
-            input
-                .saturating_mul(reusable)
-                .checked_div(self.full_prompt_estimated_tokens)?,
+            (u128::from(input) * u128::from(reusable))
+                .checked_div(u128::from(self.full_prompt_estimated_tokens))?,
         )
         .ok()
     }
@@ -575,10 +569,9 @@ pub(super) fn cache_coverage_below_matched_task_baseline(
     if input_tokens == 0 {
         return None;
     }
-    let coverage_bps = cached_input_tokens
-        .min(input_tokens)
-        .saturating_mul(10_000)
-        .checked_div(input_tokens)?;
+    let coverage_bps = u64::try_from(
+        u128::from(cached_input_tokens.min(input_tokens)) * 10_000 / u128::from(input_tokens)
+    ).ok()?;
     (coverage_bps < MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS).then_some(coverage_bps)
 }
 

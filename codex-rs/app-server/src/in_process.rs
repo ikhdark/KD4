@@ -223,6 +223,7 @@ pub struct InProcessStartArgs {
     pub initialize: InitializeParams,
     /// Capacity used for runtime queues and dispatched requests awaiting replies
     /// (clamped to at least 1). Excess requests receive a retryable overload error.
+    /// Zero selects one. Startup rejects capacities above Tokio's MAX_PERMITS minus the eight control slots.
     pub channel_capacity: usize,
 }
 

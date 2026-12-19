@@ -310,8 +310,8 @@ where
         &mut self,
         mut request: Request<()>,
         end_of_stream: bool,
-        pending: Option<&OpaqueStreamRef>,
-    ) -> Result<(StreamRef<B>, bool), SendError> {
+        pending: Option<&StreamId>,
+    ) -> Result<(StreamRef<B>, Option<StreamId>), SendError> {
         use super::stream::ContentLength;
         use http::Method;
 
@@ -334,14 +334,10 @@ where
         me.actions.ensure_no_conn_error()?;
         me.actions.send.ensure_next_stream_id()?;
 
-        // The `pending` argument is provided by the `Client`, and holds
-        // a store `Key` of a `Stream` that may have been not been opened
-        // yet.
-        //
-        // If that stream is still pending, the Client isn't allowed to
-        // queue up another pending stream. They should use `poll_ready`.
-        if let Some(stream) = pending {
-            if me.store.resolve(stream.key).is_pending_open {
+        // Stream IDs are never reused. An absent or already-opened
+        // stream no longer blocks the sender, even if it was canceled.
+        if let Some(stream) = pending.and_then(|id| me.store.find_mut(id)) {
+            if stream.is_pending_open {
                 return Err(UserError::Rejected.into());
             }
         }
@@ -394,13 +390,15 @@ where
         // the lock, so it can't.
         me.refs += 1;
 
-        let is_full = me.counts.next_send_stream_will_reach_capacity();
+        let is_full = me
+            .counts
+            .send_at_capacity(me.actions.send.pending_open_count());
         Ok((
             StreamRef {
                 opaque: OpaqueStreamRef::new(self.inner.clone(), &mut stream),
                 send_buffer: self.send_buffer.clone(),
             },
-            is_full,
+            is_full.then_some(stream_id),
         ))
     }
 
@@ -425,10 +423,6 @@ where
 }
 
 impl<B> DynStreams<'_, B> {
-    pub fn is_buffer_empty(&self) -> bool {
-        self.send_buffer.is_empty()
-    }
-
     pub fn is_server(&self) -> bool {
         self.peer.is_server()
     }
@@ -454,8 +448,8 @@ impl<B> DynStreams<'_, B> {
         me.recv_reset(&mut deferred, frame)
     }
 
-    /// Notify all streams that a connection-level error happened.
-    pub fn handle_error(&mut self, err: proto::Error) -> StreamId {
+    /// Notify all streams and report whether the connection was idle before cleanup.
+    pub fn handle_error(&mut self, err: proto::Error) -> bool {
         let mut deferred = self.send_buffer.defer_drops();
         let mut me = self.inner.lock().unwrap();
         me.handle_error(&mut deferred, err)
@@ -580,7 +574,7 @@ impl Inner {
 
         let stream = self.store.resolve(key);
 
-        if stream.is_pending_open {
+        if stream.is_pending_open || stream.is_pending_push {
             proto_err!(conn: "recv_headers: received frame on idle stream {:?}", id);
             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
         }
@@ -638,6 +632,8 @@ impl Inner {
                     },
                     Err(RecvHeaderBlockError::State(err)) => Err(err),
                 }
+            } else if stream.state.is_recv_end_stream() {
+                Err(Error::library_reset(stream.id, Reason::STREAM_CLOSED))
             } else {
                 if !frame.is_end_stream() {
                     // Receiving trailers that don't set EOS is a "malformed"
@@ -770,7 +766,9 @@ impl Inner {
             }
         };
 
-        if stream.is_pending_open {
+        // An already-promised stream can be reset before its response
+        // HEADERS claim a concurrency slot.
+        if stream.is_pending_push || (stream.is_pending_open && !self.counts.peer().is_server()) {
             proto_err!(conn: "recv_reset: received frame on idle stream {:?}", id);
             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
         }
@@ -807,7 +805,9 @@ impl Inner {
             // The remote may send window updates for streams that the local now
             // considers closed. It's ok...
             if let Some(mut stream) = self.store.find_mut(&id) {
-                if stream.is_pending_open {
+                if stream.is_pending_push
+                    || (stream.is_pending_open && !self.counts.peer().is_server())
+                {
                     proto_err!(conn: "recv_window_update: received frame on idle stream {:?}", id);
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
@@ -840,13 +840,13 @@ impl Inner {
         Ok(())
     }
 
-    fn handle_error<B>(&mut self, send_buffer: &mut DeferredDrops<'_, B>, err: proto::Error) -> StreamId {
+    fn handle_error<B>(&mut self, send_buffer: &mut DeferredDrops<'_, B>, err: proto::Error) -> bool {
         let actions = &mut self.actions;
         let counts = &mut self.counts;
         let mut send_buffer = send_buffer.lock();
         let send_buffer = &mut *send_buffer;
 
-        let last_processed_id = actions.recv.last_processed_id();
+        let was_idle = !counts.has_streams() && send_buffer.is_empty();
 
         self.store.for_each(|stream| {
             counts.transition(stream, |counts, stream| {
@@ -857,7 +857,7 @@ impl Inner {
 
         actions.conn_error = Some(err);
 
-        last_processed_id
+        was_idle
     }
 
     fn recv_go_away<B>(
@@ -878,7 +878,10 @@ impl Inner {
 
         let peer = counts.peer();
         self.store.for_each(|stream| {
-            if stream.id > last_stream_id && peer.is_local_init(stream.id) {
+            // GOAWAY also forbids starting new streams when the peer
+            // initially advertises the maximum possible last stream ID.
+            let unsent = stream.is_pending_push || (!peer.is_server() && stream.is_pending_open);
+            if peer.is_local_init(stream.id) && (unsent || stream.id > last_stream_id) {
                 counts.transition(stream, |counts, stream| {
                     actions.recv.handle_error(&err, &mut *stream);
                     actions.send.handle_error(send_buffer, stream, counts);
@@ -1149,7 +1152,7 @@ where
     pub fn poll_pending_open(
         &mut self,
         cx: &Context,
-        pending: Option<&OpaqueStreamRef>,
+        pending: Option<&StreamId>,
     ) -> Poll<Result<(), crate::Error>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
@@ -1157,11 +1160,10 @@ where
         me.actions.ensure_no_conn_error()?;
         me.actions.send.ensure_next_stream_id()?;
 
-        if let Some(pending) = pending {
-            let mut stream = me.store.resolve(pending.key);
+        if let Some(mut stream) = pending.and_then(|id| me.store.find_mut(id)) {
             tracing::trace!("poll_pending_open; stream = {:?}", stream.is_pending_open);
             if stream.is_pending_open {
-                stream.wait_send(cx);
+                stream.open_task = Some(cx.waker().clone());
                 return Poll::Pending;
             }
         }
@@ -1304,11 +1306,30 @@ impl<B> StreamRef<B> {
     }
 
     pub fn send_reset(&mut self, reason: Reason) {
+        self.reset(reason, false);
+    }
+
+    pub fn drop_send(&mut self) {
+        self.reset(Reason::CANCEL, true);
+    }
+
+    fn reset(&mut self, reason: Reason, unfinished_only: bool) {
         let mut deferred = self.send_buffer.defer_drops();
-        let mut me = self.opaque.inner.lock().unwrap();
+        let mut me = match self.opaque.inner.lock() {
+            Err(_) if unfinished_only && std::thread::panicking() => return,
+            result => result.unwrap(),
+        };
         let me = &mut *me;
 
         let stream = me.store.resolve(self.opaque.key);
+        // A rejected CONNECT can still carry a response body after the
+        // client abandons the tunnel's write half.
+        if unfinished_only
+            && (!stream.state.is_send_streaming()
+                || (stream.is_connect && stream.state.is_recv_streaming()))
+        {
+            return;
+        }
         let mut send_buffer = deferred.lock();
         let send_buffer = &mut *send_buffer;
 
@@ -1399,6 +1420,9 @@ impl<B> StreamRef<B> {
 
         let actions = &mut me.actions;
         let parent = &mut me.store.resolve(self.opaque.key);
+        if actions.conn_error.is_some() {
+            return Err(UserError::InactiveStreamId);
+        }
         if me.counts.peer().is_local_init(parent.id) || !parent.state.can_send_push() {
             return Err(UserError::UnexpectedFrameType);
         }
@@ -1442,12 +1466,6 @@ impl<B> StreamRef<B> {
         me.actions.recv.take_request(&mut stream)
     }
 
-    /// Called by a client to see if the current stream is pending open
-    pub fn is_pending_open(&self) -> bool {
-        let mut me = self.opaque.inner.lock().unwrap();
-        me.store.resolve(self.opaque.key).is_pending_open
-    }
-
     /// Request capacity to send data
     pub fn reserve_capacity(&mut self, capacity: WindowSize) {
         let mut me = self.opaque.inner.lock().unwrap();
@@ -1455,9 +1473,12 @@ impl<B> StreamRef<B> {
 
         let mut stream = me.store.resolve(self.opaque.key);
 
-        me.actions
-            .send
-            .reserve_capacity(capacity, &mut stream, &mut me.counts)
+        me.actions.send.reserve_capacity(
+            capacity,
+            &mut stream,
+            &mut me.counts,
+            &mut me.actions.task,
+        )
     }
 
     /// Returns the stream's current send capacity.
@@ -1766,10 +1787,13 @@ fn maybe_cancel(stream: &mut store::Ptr, actions: &mut Actions, counts: &mut Cou
             Reason::CANCEL
         };
 
+        let unsent_request = stream.is_pending_open && !counts.peer().is_server();
         actions
             .send
             .schedule_implicit_reset(stream, reason, counts, &mut actions.task);
-        actions.recv.enqueue_reset_expiration(stream, counts);
+        if !unsent_request {
+            actions.recv.enqueue_reset_expiration(stream, counts);
+        }
     }
 }
 
@@ -1783,11 +1807,6 @@ impl<B> SendBuffer<B> {
 
     fn defer_drops(&self) -> DeferredDrops<'_, B> {
         DeferredDrops { buffer: self, retired: Retired::new() }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        let buf = self.inner.lock().unwrap();
-        buf.is_empty()
     }
 }
 
@@ -1818,6 +1837,7 @@ impl Actions {
                 }
             }
 
+            let unsent_request = stream.is_pending_open && !counts.peer().is_server();
             self.send.send_reset(
                 reason,
                 initiator,
@@ -1826,7 +1846,9 @@ impl Actions {
                 counts,
                 &mut self.task,
             );
-            self.recv.enqueue_reset_expiration(stream, counts);
+            if !unsent_request {
+                self.recv.enqueue_reset_expiration(stream, counts);
+            }
             // if a RecvStream is parked, ensure it's notified
             stream.notify_recv();
 

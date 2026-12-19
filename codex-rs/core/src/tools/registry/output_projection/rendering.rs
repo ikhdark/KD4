@@ -12,6 +12,7 @@ use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 
 use super::fragments::select_typed_projection_fragments;
+use super::recovery::mark_delivered_recovery_sections;
 
 #[derive(Clone, Debug)]
 pub(super) enum BoundedModelProjection {
@@ -175,26 +176,19 @@ fn projected_function_output_body(
     )
 }
 
-pub(super) fn serialize_projection_with_limit(
-    envelope: ToolProjectionV1,
-    output: &str,
-    token_limit: usize,
-) -> Option<BoundedModelProjection> {
-    serialize_projection_fragments(envelope, output, &[], token_limit)
-}
-
-
 pub(super) fn serialize_projection_fragments(
     mut envelope: ToolProjectionV1,
     output: &str,
     fragments: &[ToolOutputProjectionFragment],
     token_limit: usize,
+    delivered_recovery: &[Value],
 ) -> Option<BoundedModelProjection> {
     // Spillable text remains subject to the requested limit. Structured control
     // state is not spillable, so the smallest typed carrier containing
     // `essential` defines a safe floor when that carrier alone exceeds the
     // request.
     let effective_limit = token_limit.max(1);
+    mark_delivered_recovery_sections(&mut envelope, delivered_recovery);
     // The caller supplied the full selection and its actual inclusion state.
     // A pessimistic recovery directory cannot displace a fitting full result.
     if !codex_utils_string::approx_token_count_exceeds(output, effective_limit) {
@@ -213,6 +207,7 @@ pub(super) fn serialize_projection_fragments(
         .iter()
         .map(|section| section.id.clone())
         .collect();
+    mark_delivered_recovery_sections(&mut header, delivered_recovery);
     let header_tokens = approx_token_count(&render_projection_with_exact_metrics(&mut header)?);
     let mut output_limit = effective_limit.saturating_sub(header_tokens.saturating_add(1));
     loop {
@@ -246,12 +241,6 @@ pub(super) fn serialize_projection_fragments(
                     section.inclusion = ToolProjectionInclusion::Omitted;
                 }
             }
-            envelope.omitted_sections = envelope
-                .sections
-                .iter()
-                .filter(|section| section.inclusion == ToolProjectionInclusion::Omitted)
-                .map(|section| section.id.clone())
-                .collect();
             if fragments.is_empty()
                 && let Some(selection) = envelope.result.get_mut("selection")
             {
@@ -276,6 +265,9 @@ pub(super) fn serialize_projection_fragments(
             .filter(|section| section.inclusion == ToolProjectionInclusion::Omitted)
             .map(|section| section.id.clone())
             .collect();
+        // Fitting changes spillable selection, not the authenticated
+        // recovery rows in preserved_content. Keep both inclusion sources.
+        mark_delivered_recovery_sections(&mut envelope, delivered_recovery);
         envelope.result["selected_text"] = Value::String(retained);
         let rendered = render_projection_with_exact_metrics(&mut envelope)?;
         let rendered_tokens = approx_token_count(&rendered);
@@ -369,7 +361,10 @@ pub(super) fn render_projection_with_exact_metrics(envelope: &mut ToolProjection
                 .and_then(Value::as_i64)
                 .is_some_and(|code| code != 0));
     if !outcome_visible {
-        fields.insert("outcome".into(), envelope.outcome.clone().into());
+        // A producer outcome can describe effects, not execution success:
+        // a failed multi-file patch can still have a committed prefix.
+        let key = if fields.contains_key("outcome") { "tool_outcome" } else { "outcome" };
+        fields.insert(key.into(), envelope.outcome.clone().into());
     }
     if !envelope.canonical_complete {
         fields.insert("canonical_complete".into(), false.into());

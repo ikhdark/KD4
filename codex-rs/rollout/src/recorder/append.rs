@@ -44,6 +44,7 @@ impl LockedRolloutFile {
             file: tokio::fs::File::from_std(self.file),
             settled_end: None,
             synced_end: None,
+            index_checkpoint: None,
             _payload_sync_owner: self.payload_sync_owner,
             _append_lock: Arc::new(self.append_lock),
             _payload_retention: Arc::new(self.payload_retention),
@@ -77,7 +78,7 @@ pub(super) fn open_log_file_with_options(
     let mut file = options.open(&path)?;
 
     if repair_tail {
-        ensure_rollout_is_newline_terminated(&mut file)?;
+        let _ = ensure_rollout_is_newline_terminated(&mut file)?;
     }
     let locked_file = LockedRolloutFile {
         path: path.clone(),
@@ -164,6 +165,9 @@ where
             serde_json::json!({
                 "outcome": if result.is_ok() { "ok" } else { "error" },
                 "total_ns": total_ns,
+                "parse_errors": integrity.map(|(_, errors, ..)| errors),
+                "partial_tail": integrity.map(|(_, _, partial, _)| partial),
+                "unresolved_payloads": integrity.map(|(_, _, _, unresolved)| unresolved),
                 "lock_ns": timing.lock.as_nanos(),
                 "preflight_ns": timing.preflight.as_nanos(),
                 "payload_candidates": timing.payload.candidates,
@@ -272,15 +276,20 @@ where
         return Err(IoError::new(ErrorKind::InvalidData, "rollout recipient mismatch"));
     }
     let materialize_started = timing.as_ref().map(|_| Instant::now());
+    let revision = timing.as_mut().and_then(|timing| timing.source_revision.take());
     let materialized = tokio::task::spawn_blocking(move || {
         let path = compression::materialize_rollout_for_append_locked(&path)?;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
             .open(&path)?;
-        if checkpoint_recipient.is_none() {
-            ensure_rollout_is_newline_terminated(&mut file)?;
-        }
+        // The existing preflight read and materialization share the byte lock.
+        // A repaired final line no longer has the observed framing.
+        let index_checkpoint = if checkpoint_recipient.is_none() {
+            ensure_rollout_is_newline_terminated(&mut file)?.zip(revision)
+        } else {
+            None
+        };
         let file = LockedRolloutFile {
             path: path.clone(),
             file,
@@ -289,7 +298,9 @@ where
             payload_retention,
         };
         let write_lock = checkpoint_recipient.is_some().then_some(snapshot);
-        Ok::<_, IoError>((path, file.into_jsonl_writer(), write_lock))
+        let mut writer = file.into_jsonl_writer();
+        writer.index_checkpoint = index_checkpoint;
+        Ok::<_, IoError>((path, writer, write_lock))
     })
     .await
     .map_err(IoError::other);
@@ -300,9 +311,11 @@ where
     Ok((path, writer, integrity, write_lock))
 }
 
-pub(super) fn ensure_rollout_is_newline_terminated(file: &mut File) -> std::io::Result<()> {
-    if file.metadata()?.len() == 0 {
-        return Ok(());
+/// Return the unmodified physical end only if the original framing survived.
+pub(super) fn ensure_rollout_is_newline_terminated(file: &mut File) -> std::io::Result<Option<u64>> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(Some(0));
     }
 
     file.seek(SeekFrom::End(-1))?;
@@ -311,8 +324,9 @@ pub(super) fn ensure_rollout_is_newline_terminated(file: &mut File) -> std::io::
     if final_byte[0] != b'\n' {
         file.write_all(b"\n")?;
         file.flush()?;
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some(len))
 }
 
 // A file sync alone does not persist its name or freshly created date directories.
@@ -389,8 +403,19 @@ impl JsonlWriter {
         if rollout_items.is_empty() {
             return Ok(append_start);
         }
-        let bytes = self.encode_rollout_items(rollout_items).await?;
-        self.write_transaction(&bytes, append_start).await
+        let revision = if !codex_protocol::timing::observations::runtime_async_enabled() {
+            None
+        } else if append_start == 0 {
+            Some(Default::default())
+        } else {
+            self.index_checkpoint.take()
+                .filter(|(end, _)| *end == append_start)
+                .map(|(_, revision)| revision)
+        };
+        let (bytes, revision) = self.encode_with_revision(rollout_items, revision).await?;
+        let end = self.write_transaction(&bytes, append_start).await?;
+        self.index_checkpoint = revision.map(|revision| (end, revision));
+        Ok(end)
     }
 
     pub(super) async fn write_transaction(&mut self, bytes: &[u8], append_start: u64) -> std::io::Result<u64> {
@@ -398,6 +423,7 @@ impl JsonlWriter {
         // fails, is cancelled, or is only established by recovery.
         self.settled_end = None;
         self.synced_end = None;
+        self.index_checkpoint = None;
         let committed_end = append_start.checked_add(bytes.len() as u64)
             .ok_or_else(|| IoError::other("rollout append offset overflow"))?;
         let write_result = self.write_line_bytes(bytes).await;
@@ -423,11 +449,12 @@ impl JsonlWriter {
     /// owner's append changes the length, and no rollback reaches below a
     /// settled end, so equal length means the synced bytes are the whole file.
     /// A new handle starts without a frontier.
-    pub(super) async fn sync_data_unless_covered(&mut self) -> std::io::Result<()> {
+    /// Returns the observed pre-sync length and whether a prior sync covered it.
+    pub(super) async fn sync_data_unless_covered(&mut self) -> std::io::Result<(Option<u64>, bool)> {
         // An unreadable length proves nothing; sync as before.
         let len = self.file.metadata().await.ok().map(|metadata| metadata.len());
         if len.is_some() && self.synced_end == len {
-            return Ok(());
+            return Ok((len, true));
         }
         // A failed or cancelled sync must leave no frontier behind.
         self.synced_end = None;
@@ -439,7 +466,7 @@ impl JsonlWriter {
         self.synced_end = self
             .settled_end
             .filter(|settled_end| len == Some(*settled_end));
-        Ok(())
+        Ok((len, false))
     }
 
     async fn write_line_bytes(&mut self, line: &[u8]) -> std::io::Result<()> {

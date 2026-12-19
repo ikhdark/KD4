@@ -97,18 +97,27 @@ struct AtomSyntax<'a> {
     append_dollar: bool,
 }
 
-fn unescape_spaces(needle: &str) -> Cow<'_, str> {
-    if needle.contains("\\ ") {
-        Cow::Owned(needle.replace("\\ ", " "))
-    } else {
+fn unescape_whitespace(needle: &str) -> Cow<'_, str> {
+    let mut decoded = String::new();
+    let mut start = 0;
+    for (index, _) in needle.match_indices('\\') {
+        if needle[index + 1..].starts_with(char::is_whitespace) {
+            decoded.push_str(&needle[start..index]);
+            start = index + 1;
+        }
+    }
+    if start == 0 {
         Cow::Borrowed(needle)
+    } else {
+        decoded.push_str(&needle[start..]);
+        Cow::Owned(decoded)
     }
 }
 
 impl Atom {
     /// Creates a single [`Atom`] from a string by performing unicode
-    /// normalization and case folding (if necessary). Optionally `\ ` can
-    /// be escaped to ` `.
+    /// normalization and case folding (if necessary). Optionally unescape
+    /// backslash-escaped whitespace as in a multi-atom pattern.
     pub fn new(
         needle: &str,
         case: CaseMatching,
@@ -137,12 +146,16 @@ impl Atom {
         {
             normalize = false;
         }
-        let needle = if escape_whitespace {
-            unescape_spaces(needle)
+        let mut needle = if escape_whitespace {
+            unescape_whitespace(needle)
         } else {
             Cow::Borrowed(needle)
         };
-        let needle = if needle.is_ascii() {
+        // Decode the entire literal before segmenting, just like the haystack.
+        if append_dollar {
+            needle.to_mut().push('$');
+        }
+        let needle = if crate::utf32_str::has_ascii_graphemes(&needle) {
             let mut needle = needle.into_owned();
 
             match case {
@@ -156,9 +169,6 @@ impl Atom {
                     ignore_case = !needle.bytes().any(|b| b.is_ascii_uppercase())
                 }
                 CaseMatching::Respect => ignore_case = false,
-            }
-            if append_dollar {
-                needle.push('$');
             }
             Utf32String::Ascii(needle.into_boxed_str())
         } else {
@@ -190,9 +200,6 @@ impl Atom {
                     && needle_
                         .iter()
                         .all(|&c| chars::normalize_for_match(c, ignore_case) == c);
-            }
-            if append_dollar {
-                needle_.push('$');
             }
             // Grapheme projection and folding can leave an entirely ASCII
             // needle. The ASCII haystack fast paths reject Unicode needles.
@@ -476,7 +483,7 @@ impl Pattern {
             if literal.is_some() || atom.negative || atom.kind != AtomKind::Fuzzy {
                 return None;
             }
-            let mut text = unescape_spaces(atom.needle).into_owned();
+            let mut text = unescape_whitespace(atom.needle).into_owned();
             if atom.append_dollar {
                 text.push('$');
             }

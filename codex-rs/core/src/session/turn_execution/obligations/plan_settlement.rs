@@ -85,7 +85,10 @@ impl TurnExecutionControl {
     pub(crate) fn refresh_plan(&mut self, plan: Option<crate::plan_store::PlanExecutionSnapshot>) {
         if self.plan != plan {
             self.plan_revision = self.plan_revision.saturating_add(1);
-            if self.plan.as_ref().map(|plan| &plan.revision) != plan.as_ref().map(|plan| &plan.revision) {
+            // Explanation-only edits do not make an inherited checklist current.
+            if self.plan.as_ref().map(|plan| &plan.progress_revision)
+                != plan.as_ref().map(|plan| &plan.progress_revision)
+            {
                 self.plan_updated_since_input = plan.is_some();
             }
         }
@@ -117,6 +120,9 @@ impl TurnExecutionControl {
                         && previous.validation_receipts.contains(receipt)
                 }) {
                     current.reopen_stale_validation(receipt);
+                    if previous.changed_validation_dependencies.contains(&receipt.obligation_id) {
+                        current.changed_validation_dependencies.insert(receipt.obligation_id.clone());
+                    }
                     if let Some(reason) = previous.stale_validation_reasons.get(&receipt.obligation_id) {
                         current.stale_validation_reasons.insert(receipt.obligation_id.clone(), reason);
                     }
@@ -129,7 +135,11 @@ impl TurnExecutionControl {
     /// Retain known check failures and declared scope debt at the terminal boundary.
     /// A completed checklist is not task-acceptance proof, but an unresolved
     /// owner requirement must not disappear from warnings, resume or child handoffs.
-    pub(crate) fn completion_assessment(&self, mutation_revision: u64) -> codex_protocol::protocol::TurnCompletionAssessment {
+    pub(crate) fn completion_assessment(
+        &self,
+        mutation_revision: u64,
+        additional_gap: Option<String>,
+    ) -> codex_protocol::protocol::TurnCompletionAssessment {
         let unmet = self.plan.as_ref().map(|plan| plan.obligations.unresolved.clone()).unwrap_or_default();
         let mut evidence_refs = self.failed_validation_checks.iter()
             .map(|check| format!("native:validation:{check}")).collect::<Vec<_>>();
@@ -150,21 +160,37 @@ impl TurnExecutionControl {
                     // The launch identity describes which validation lacks a terminal
                     // observation. A process ID would be stale across recovery.
                     pending_checks: self.pending_validation_processes.values().take(4)
-                        .map(|pending| format!("Validation check {} had no terminal result at settlement.", pending.check))
+                        .map(|pending| format!(
+                            "One of {} pending: validation check {} had no terminal result at settlement.",
+                            self.pending_validation_processes.len(), pending.check,
+                        ))
                         .collect(),
                     capture_incomplete: self.validation_log_capture_incomplete,
                 }
             });
-        let gaps = !unmet.is_empty() || validation_uncertainty.is_some();
+        let (request_state, terminal_action) = if !unmet.is_empty()
+            || validation_uncertainty.is_some()
+            || additional_gap.is_some()
+        {
+            ("incomplete", "handoff_with_gaps")
+        } else if self.plan_completed()
+            && self.plan.as_ref().is_some_and(|plan| plan.obligations.completed > 0)
+        {
+            // Only the current input's checklist is accounted for. Neither an
+            // inherited checklist nor an empty set of failures proves acceptance.
+            ("checklist_settled", "handoff_checklist_only")
+        } else {
+            ("acceptance_unproven", "handoff_unverified")
+        };
         codex_protocol::protocol::TurnCompletionAssessment {
             task_disposition: Some(codex_protocol::protocol::TurnTaskDisposition {
                 schema_version: 1,
                 plan_revision: self.plan.as_ref().map(|plan| plan.revision.clone()),
                 input_revision: Some(self.input_revision.to_string()),
                 mutation_revision,
-                request_state: if gaps { "incomplete" } else { "acceptance_unproven" }.into(),
+                request_state: request_state.into(),
                 artifact_state: "semantic_acceptance_unverified".into(),
-                terminal_action: if gaps { "handoff_with_gaps" } else { "handoff_unverified" }.into(),
+                terminal_action: terminal_action.into(),
                 unmet_obligations: unmet, evidence_refs,
                 authority: "host_declared_plan_and_native_validation; not independent task acceptance".into(),
             }),
@@ -184,7 +210,7 @@ impl TurnExecutionControl {
                         plan.revision, &text[..end],
                     )
                 })
-            }).collect(),
+            }).chain(additional_gap).collect(),
             ..Default::default()
         }
     }
@@ -237,13 +263,17 @@ impl TurnExecutionControl {
         mutation_revision: u64,
         blocked: Option<&RequiredToolTerminal>,
     ) -> codex_protocol::protocol::TurnCompletionAssessment {
-        let mut assessment = self.completion_assessment(mutation_revision);
+        let mut assessment = self.completion_assessment(
+            mutation_revision,
+            blocked.map(|terminal| terminal.message.clone()),
+        );
         if let Some(disposition) = assessment.task_disposition.as_mut() {
+            // A failed stop hook can withhold the answer even without a plan.
+            disposition.request_state = "incomplete".into();
             // Keep all unresolved IDs, including siblings of a blocked operation.
             // This receipt never claims every obligation was attempted or blocked.
             disposition.terminal_action = if let Some(blocked) = blocked {
                 disposition.evidence_refs.push(format!("native:required_tool:{}", blocked.call_id));
-                assessment.verification_gaps.push(blocked.message.clone());
                 "blocked_required_operation"
             } else {
                 "stopped_with_unresolved_obligations"

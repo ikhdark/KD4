@@ -47,6 +47,28 @@ pub(crate) fn config_error_from_ignored_config_layer_toml_value_fields(
     ignored_fields_in_config_layer(ConfigDiagnosticSource::Path(path.as_ref()), contents, value)
 }
 
+/// Check the layer before merging. Return its non-MCP settings for policy
+/// enforcement; the complete transport is validated after inheritance.
+pub fn validate_user_config_fragment(
+    mut value: TomlValue,
+    path: &Path,
+    strict: bool,
+) -> Result<ConfigToml, String> {
+    if strict {
+        let contents = toml::to_string(&value).map_err(|err| err.to_string())?;
+        if let Some(error) = config_error_from_ignored_config_layer_toml_value_fields(
+            path, &contents, value.clone(),
+        ) {
+            return Err(error.message);
+        }
+    }
+    if let Some(servers) = value.as_table_mut().and_then(|table| table.remove("mcp_servers")) {
+        servers.try_into::<BTreeMap<String, LayerMcpServer>>().map_err(|err| err.to_string())?;
+    }
+    // Keep plain decoding: RPC writes require absolute paths.
+    value.try_into::<ConfigToml>().map_err(|err| err.to_string())
+}
+
 /// A fragment can inherit its MCP command from another layer. Validate the
 /// raw input here; effective ConfigToml validation still requires a command.
 fn ignored_fields_in_config_layer(

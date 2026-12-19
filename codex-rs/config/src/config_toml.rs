@@ -151,6 +151,7 @@ pub struct ConfigToml {
     /// Version of the persisted configuration shape. An absent value is the
     /// current version; any other value is rejected.
     #[serde(default)]
+    #[schemars(schema_with = "crate::schema::config_version_schema")]
     pub config_version: ConfigVersion,
 
     /// Optional override of model selection.
@@ -235,7 +236,7 @@ pub struct ConfigToml {
     pub validation_mode: Option<ValidationMode>,
 
     /// Maximum poll window for background terminal output (`manage_process/interact`), in milliseconds.
-    /// Default: `300000` (5 minutes).
+    /// Default: `300000` (5 minutes). Values below `5000` are raised to `5000` at runtime.
     pub background_terminal_max_timeout: Option<u64>,
 
     /// Compatibility settings for legacy command history. KD4 session rollouts are recorded separately.
@@ -254,11 +255,11 @@ pub struct ConfigToml {
     /// Debugging and reproducibility settings.
     pub debug: Option<DebugToml>,
 
-    /// Optional URI-based file opener. If set, local Markdown links in model
+    /// Legacy client compatibility; does not configure Codex-Fork. Optional URI-based file opener. If set, local Markdown links in model
     /// output will be hyperlinked using the specified URI scheme.
     pub file_opener: Option<UriBasedFileOpener>,
 
-    /// Collection of settings that are specific to the TUI.
+    /// TUI compatibility settings. Codex-Fork does not use them for desktop preferences.
     pub tui: Option<Tui>,
 
     /// When set to `true`, `AgentReasoning` events will be hidden from the
@@ -335,7 +336,7 @@ pub struct ConfigToml {
     #[serde(default)]
     pub project_root_markers: Option<Vec<String>>,
 
-    /// When true, disables burst-paste detection for typed input entirely.
+    /// Legacy TUI compatibility; not a desktop input setting. When true, disables burst-paste detection for typed input entirely.
     /// All characters are inserted as they are received, and no buffering
     /// or placeholder replacement will occur for fast keypress bursts.
     pub disable_paste_burst: Option<bool>,

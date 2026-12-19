@@ -4,7 +4,7 @@ use tokio_util::sync::CancellationToken;
 use super::reconstruction::missing_search_context;
 use super::{
     ContinuationStep, ContinuationStopReason, DrainedRecoveryTransaction, RecoveryContinuationState,
-    RecoveryResultCost, recovery_envelope, recovery_envelope_fits,
+    RecoveryResultCost, merge_adjacent_recovery_pages, recovery_envelope,
 };
 use crate::{
     ReadToolOutputError, ReadToolOutputResult, ToolOutputSelector, ToolOutputSelectorResult,
@@ -21,7 +21,7 @@ pub async fn drain_recovery_snapshot_with_byte_limit(
     max_pages: u32,
 ) -> Result<DrainedRecoveryTransaction, ReadToolOutputError> {
     loop {
-        let result = drain_recovery_snapshot_with_source_budget(
+        let (result, envelope_bytes) = drain_recovery_snapshot_with_source_budget(
             snapshot,
             selectors.clone(),
             token_ceiling,
@@ -30,10 +30,6 @@ pub async fn drain_recovery_snapshot_with_byte_limit(
             max_pages,
         )
         .await?;
-        let envelope_bytes = recovery_envelope(&result.output, result.continuation_stop.as_ref())
-            .and_then(|value| serde_json::to_vec(&value))
-            .map_err(|error| ReadToolOutputError::Io(error.to_string()))?
-            .len();
         if envelope_bytes <= serialized_bytes {
             return Ok(result);
         }
@@ -156,6 +152,17 @@ fn bound_recovery_source_bytes(output: &mut ReadToolOutputResult, max_bytes: usi
     }
 }
 
+// Measure the final wire envelope once for both delivery ceilings.
+fn envelope_bytes(
+    output: &ReadToolOutputResult,
+    stop: Option<&super::RecoveryContinuationStopV1>,
+) -> Result<usize, ReadToolOutputError> {
+    recovery_envelope(output, stop)
+        .and_then(|value| serde_json::to_vec(&value))
+        .map(|bytes| bytes.len())
+        .map_err(|error| ReadToolOutputError::Io(error.to_string()))
+}
+
 async fn drain_recovery_snapshot_with_source_budget(
     snapshot: &std::sync::Arc<ToolOutputSnapshot>,
     selectors: Vec<ToolOutputSelector>,
@@ -163,7 +170,7 @@ async fn drain_recovery_snapshot_with_source_budget(
     max_bytes: usize,
     cancellation_token: &CancellationToken,
     max_pages: u32,
-) -> Result<DrainedRecoveryTransaction, ReadToolOutputError> {
+) -> Result<(DrainedRecoveryTransaction, usize), ReadToolOutputError> {
     crate::check_selection_cancelled(Some(cancellation_token))?;
     let token_ceiling = token_ceiling.saturating_add(
         crate::RECOVERY_RETRY_AVOIDANCE_TOKEN_MARGIN,
@@ -174,9 +181,20 @@ async fn drain_recovery_snapshot_with_source_budget(
         )
         .await?;
     bound_recovery_source_bytes(&mut complete_output, max_bytes);
+    // A complete selection has no pending fragments. Preserve the same
+    // adjacent-byte normalization without building per-page rollback costs.
+    if complete_output.complete && !cancellation_token.is_cancelled() {
+        merge_adjacent_recovery_pages(&mut complete_output.results);
+    }
+    let selected_bytes = envelope_bytes(&complete_output, None)?;
     if complete_output.complete && !cancellation_token.is_cancelled()
-        && recovery_envelope_fits(&complete_output, None, token_ceiling) {
-        return Ok(RecoveryContinuationState::new(complete_output, token_ceiling).finish());
+        && selected_bytes <= codex_utils_string::approx_bytes_for_tokens(token_ceiling)
+    {
+        return Ok((DrainedRecoveryTransaction {
+            output: complete_output,
+            drained_continuation_pages: 0,
+            continuation_stop: None,
+        }, selected_bytes));
     }
     // Reserve stop metadata, including caller-supplied selectors. Byte continuations
     // fit within the fixed allowance; arbitrary error text is checked at finalization.
@@ -186,9 +204,9 @@ async fn drain_recovery_snapshot_with_source_budget(
         .map(|text| codex_utils_string::approx_token_count(&text))
         .sum::<usize>()
         .saturating_add(256);
-    let output = if cancellation_token.is_cancelled() || recovery_envelope_fits(
-        &complete_output, None, token_ceiling.saturating_sub(reserve),
-    ) {
+    let output = if cancellation_token.is_cancelled()
+        || selected_bytes <= codex_utils_string::approx_bytes_for_tokens(token_ceiling.saturating_sub(reserve))
+    {
         // An incomplete source-byte-limited or failed selection can already
         // leave the full stop-metadata reserve. Reuse those exact selections
         // instead of repeating search, hydration and payload construction.
@@ -334,27 +352,16 @@ async fn drain_recovery_snapshot_with_source_budget(
         stop.page_selectors =
             snapshot.page_selectors(*start, *end, token_ceiling.saturating_sub(1_000));
     }
-    while !recovery_envelope_fits(
-        &result.output,
-        result.continuation_stop.as_ref(),
-        token_ceiling,
-    ) {
-        let Some(stop) = result.continuation_stop.as_mut() else {
-            break;
-        };
-        if stop.page_selectors.pop().is_none() {
-            break;
+    loop {
+        let bytes = envelope_bytes(&result.output, result.continuation_stop.as_ref())?;
+        if bytes <= codex_utils_string::approx_bytes_for_tokens(token_ceiling) {
+            return Ok((result, bytes));
+        }
+        if result.continuation_stop.as_mut().and_then(|stop| stop.page_selectors.pop()).is_none() {
+            return Err(ReadToolOutputError::InvalidRange(
+                "Recovery metadata exceeds the output budget; request fewer or smaller selectors."
+                    .to_string(),
+            ));
         }
     }
-    if !recovery_envelope_fits(
-        &result.output,
-        result.continuation_stop.as_ref(),
-        token_ceiling,
-    ) {
-        return Err(ReadToolOutputError::InvalidRange(
-            "Recovery metadata exceeds the output budget; request fewer or smaller selectors."
-                .to_string(),
-        ));
-    }
-    Ok(result)
 }

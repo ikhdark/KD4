@@ -83,7 +83,7 @@ fn nested_tool_timeout_override(
     terminal_poll_ms: u64,
 ) -> Option<u64> {
     tool_timeouts.get(tool).copied().or_else(|| {
-        if tool == &ToolName::plain("exec_command") {
+        if tool == &ToolName::plain("exec_command") || tool == &ToolName::plain("cargo_workspace") {
             Some(extended_nested_tool_timeout_ms(
                 crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
             ))
@@ -246,6 +246,9 @@ impl CodeModeExecuteHandler {
                 )
             })
             .collect::<HashMap<_, _>>();
+        let resource_timeout = step_context.mcp.config().mcp_server_catalog.enabled_configs()
+            .map(|server| server.tool_timeout_sec.unwrap_or(codex_mcp::DEFAULT_TOOL_TIMEOUT))
+            .max().unwrap_or(codex_mcp::DEFAULT_TOOL_TIMEOUT);
         // Build the immutable overlay without holding the cache mutex. Active
         // cells retain their old snapshot; a changed timeout cannot mutate it.
         let tools = self
@@ -264,6 +267,23 @@ impl CodeModeExecuteHandler {
                 let mut tool = tool.clone();
                 tool.default_timeout_ms = if owner_manages_deadline {
                     Some(0)
+                } else if let Some(&timeout) = tool_timeouts.get(&tool.tool_name) {
+                    Some(timeout)
+                } else if tool.tool_name == ToolName::plain("inspect_git") {
+                    // A native status watch adds its requested notification
+                    // period to the producer's fixed setup/capture allowance.
+                    Some(extended_nested_tool_timeout_ms(
+                        codex_git_utils::WATCH_CAPTURE_ALLOWANCE.as_millis() as u64,
+                    ))
+                } else if tool.tool_name == ToolName::plain("inspect_files") {
+                    Some(extended_nested_tool_timeout_ms(
+                        crate::tools::handlers::FILE_SEARCH_TIMEOUT.as_millis() as u64,
+                    ))
+                } else if tool.tool_name == ToolName::plain("mcp_resources") {
+                    Some(extended_nested_tool_timeout_ms(u64::try_from(resource_timeout.as_millis()).unwrap_or(u64::MAX)))
+                } else if tool.tool_name == ToolName::namespaced("web", "run") {
+                    // Web operation plus terminal event settlement.
+                    Some(extended_nested_tool_timeout_ms(60_000 + 10_000))
                 } else {
                     nested_tool_timeout_override(&tool.tool_name, &tool_timeouts, terminal_poll_ms)
                 };
@@ -414,7 +434,7 @@ impl CodeModeExecuteHandler {
         code_mode_service
             .dispatch_broker
             .bind_cell_parent_timing(&cell_id, &exec.turn.turn_timing_state);
-        if !cancellation_token.is_cancelled() {
+        if !args.deliver && !cancellation_token.is_cancelled() {
             code_mode_service.mark_cell_ready_for_dispatch(&cell_id);
         }
         // Early returns before observing the cell release both the dispatch
@@ -430,11 +450,15 @@ impl CodeModeExecuteHandler {
             .input_queue
             .subscribe_code_mode_activity(turn_state.as_deref(), false)
             .await;
-        if args.deliver && pending_activity.is_none() {
-            exec.session
-                .services
-                .code_mode_service
-                .record_delivery_intent(&cell_id, &exec.turn, activity_rx.clone());
+        if args.deliver {
+            // A first nested checked_status_v1 must see the delivery intent
+            // before it checks plan closure, even if subscription had to wait.
+            if pending_activity.is_none() {
+                code_mode_service.record_delivery_intent(&cell_id, &exec.turn, activity_rx.clone());
+            }
+            if !cancellation_token.is_cancelled() {
+                code_mode_service.mark_cell_ready_for_dispatch(&cell_id);
+            }
         }
         // Consume the immediate initial observation before making the held
         // wait steerable. This clears the runtime's initial observer, so
@@ -443,15 +467,15 @@ impl CodeModeExecuteHandler {
             biased;
             _ = cancellation_token.cancelled() => {
                 terminate_interrupted_cell(&exec, &cell_id).await
-                    .map(Into::into)
             }
             response = started_cell.initial_response() => {
-                response
+                response.map(codex_code_mode::WaitOutcome::LiveCell)
             }
         };
-        let (mut initial_response, initial_observation_failed) = match initial {
-            Ok(response) => (response, false),
-            Err(error) => (super::runtime_response::observation_error_response(&cell_id, error), true),
+        let (mut initial_response, initially_live, initial_observation_failed) = match initial {
+            Ok(codex_code_mode::WaitOutcome::LiveCell(response)) => (response, true, false),
+            Ok(codex_code_mode::WaitOutcome::MissingCell(response)) => (response, false, true),
+            Err(error) => (super::runtime_response::observation_error_response(&cell_id, error), true, true),
         };
         let initial_is_automatic_yield = matches!(
             &initial_response,
@@ -509,7 +533,7 @@ impl CodeModeExecuteHandler {
                 )) => (response, true, false, drained_observations),
                 OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::MissingCell(
                     response,
-                )) => (response, false, false, drained_observations),
+                )) => (response, false, true, drained_observations),
                 OwnerHeldCodeModeExit::ObservationFailure(error) => (
                     super::runtime_response::observation_error_response(&cell_id, error),
                     true,
@@ -524,7 +548,7 @@ impl CodeModeExecuteHandler {
                 ),
             }
         } else {
-            (initial_response, true, initial_observation_failed, 0)
+            (initial_response, initially_live, initial_observation_failed, 0)
         };
         if !initial_output.is_empty() {
             let tail = match &mut response {
@@ -578,7 +602,10 @@ impl CodeModeExecuteHandler {
         let retention_elapsed = retention_started.elapsed();
         let packaging_started = std::time::Instant::now();
         let (mut output, delivered_call_ids, delivery) =
-            handle_runtime_response(&exec, response, observation_failed, max_output_tokens, context_token_limit, started_at)
+            handle_runtime_response(
+                &exec, response, observation_failed, max_output_tokens, context_token_limit,
+                started_at, ("exec", args.max_output_tokens),
+            )
                 .await
                 .map_err(FunctionCallError::RespondToModel)?;
         if !retention_settled {

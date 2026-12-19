@@ -60,6 +60,12 @@ fn bind(
 }
 
 impl ExecuteIter<'_> {
+    /// End a limited fetch before handing the last row to the caller. In particular,
+    /// resetting a write with RETURNING can report a deferred commit failure.
+    pub(crate) fn finish_early(self) -> Result<(), Error> {
+        self.statement.reset()
+    }
+
     pub fn finish(self) -> Result<(), Error> {
         for res in self {
             let _ = res?;
@@ -81,7 +87,8 @@ impl Iterator for ExecuteIter<'_> {
     type Item = Result<Either<SqliteQueryResult, SqliteRow>, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let statement = if self.goto_next {
+        let first_step = self.goto_next;
+        let mut statement = if first_step {
             let statement = match self.statement.prepare_next(self.handle) {
                 Ok(Some(statement)) => statement,
                 Ok(None) => return None,
@@ -113,6 +120,9 @@ impl Iterator for ExecuteIter<'_> {
         let stepped = statement.handle.step();
         if let Some(flag) = self.read_only_step {
             flag.set(false);
+        }
+        if first_step && stepped.is_ok() {
+            statement.refresh_if_reprepared();
         }
 
         match stepped {

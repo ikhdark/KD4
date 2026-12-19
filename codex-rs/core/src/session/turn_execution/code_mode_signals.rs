@@ -94,9 +94,7 @@ impl SamplingRequestSignalCollector {
         let semantics = self.runtime_semantics(tool_name);
         let mutation = semantics.mutation;
         let evidence_identity = outcome
-            .source_evidence
-            .as_ref()
-            .and_then(value_evidence_identity)
+            .observation_identity()
             .or_else(|| value_evidence_identity(result));
         // As on the direct path, only the registered agent wait owner delivers
         // child progress; a same-named tool without that semantics does not.
@@ -117,19 +115,7 @@ impl SamplingRequestSignalCollector {
         if let Some(call_id) = call_id {
             state.register_call_ordinal(call_id, ordinal);
         }
-        if is_wait_tool(tool_name)
-            || (tool_name_matches(tool_name, "write_stdin")
-                && canonical
-                    .value
-                    .get("chars")
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty))
-        {
-            state.wait_call_count = state.wait_call_count.saturating_add(1);
-        }
-        if tool_name_matches(tool_name, "write_stdin") {
-            state.process_monitor_ordinals.insert(ordinal);
-        }
+        state.register_wait_action(ordinal, tool_name, &canonical.value);
         if semantics.coordination && tool_name_matches(tool_name, "wait_agent") {
             state.dependency_wait_ordinals.insert(ordinal);
         }

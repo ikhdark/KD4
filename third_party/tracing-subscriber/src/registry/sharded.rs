@@ -374,7 +374,8 @@ impl Subscriber for Registry {
                     id,
                     store: Arc::downgrade(&self.spans),
                 });
-                data.filter_map = crate::filter::FILTERING.with(|filtering| filtering.filter_map());
+                data.filter_map = crate::filter::FILTERING
+                    .with(|filtering| filtering.filter_map(attrs.metadata()));
                 #[cfg(debug_assertions)]
                 {
                     if data.filter_map != FilterMap::new() {

@@ -475,14 +475,19 @@ impl ModelInfo {
         })
     }
 
-    pub fn auto_compact_token_limit(&self) -> Option<i64> {
-        let context_limit = self
+    /// Model-derived ceiling before applying the optional per-model override.
+    pub fn default_auto_compact_token_limit(&self) -> Option<i64> {
+        self
             .resolved_context_window()
             .zip(self.effective_context_window())
             .map(|(context_window, effective_window)| {
                 let default_limit = ((i128::from(context_window) * 9) / 10) as i64;
                 default_limit.min(effective_window)
-            });
+            })
+    }
+
+    pub fn auto_compact_token_limit(&self) -> Option<i64> {
+        let context_limit = self.default_auto_compact_token_limit();
         let config_limit = self.auto_compact_token_limit;
         if let Some(context_limit) = context_limit {
             return Some(

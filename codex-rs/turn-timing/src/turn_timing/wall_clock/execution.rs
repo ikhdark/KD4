@@ -19,11 +19,12 @@ const MAX_DELEGATION_ROWS: usize = 64;
 const MAX_CLASS_NAME_BYTES: usize = 96;
 
 fn class_name(name: &str) -> String {
-    let mut end = name.len().min(MAX_CLASS_NAME_BYTES);
-    while !name.is_char_boundary(end) {
-        end -= 1;
+    use sha2::{Digest, Sha256};
+    if name.len() <= MAX_CLASS_NAME_BYTES {
+        return format!("tool:{name}");
     }
-    format!("tool:{}", &name[..end])
+    // A different namespace prevents collisions with unabridged labels.
+    format!("tool-sha256:{}", hex::encode(Sha256::digest(name.as_bytes())))
 }
 
 pub(super) fn execution_latency(ops: &Operations<'_>, duration: u64, exclusive: bool) -> Value {
@@ -53,7 +54,7 @@ pub(super) fn execution_latency(ops: &Operations<'_>, duration: u64, exclusive: 
         } else {
             end - start
         };
-        observe(class_name(&operation.call.tool_name), value);
+        observe(format!("tool:{}", operation.call.tool_name), value);
     }
     let mut rows = classes.into_iter().collect::<Vec<_>>();
     rows.sort_by(|a, b| b.1.total.cmp(&a.1.total).then(a.0.cmp(&b.0)));
@@ -66,7 +67,14 @@ pub(super) fn execution_latency(ops: &Operations<'_>, duration: u64, exclusive: 
     });
     let mut rows = rows
         .into_iter()
-        .map(|(name, class)| json!({"class": name, "count": class.count, "totalNs": class.total, "maxNs": class.max}))
+        .map(|(name, class)| {
+            let label = name.strip_prefix("tool:").map(class_name).unwrap_or(name);
+            let mut row = json!({"class": label, "count": class.count, "totalNs": class.total, "maxNs": class.max});
+            if label.starts_with("tool-sha256:") {
+                row["classTruncated"] = json!(true);
+            }
+            row
+        })
         .collect::<Vec<_>>();
     if !omitted.is_empty() {
         rows.push(json!({"class": "other", "classes": omitted.len(), "count": other.count,

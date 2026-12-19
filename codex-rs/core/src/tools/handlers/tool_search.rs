@@ -375,6 +375,13 @@ impl ToolSearchHandler {
 
 
 
+    fn is_identity_list(&self, query: &str) -> bool {
+        query.split_whitespace().all(|term| {
+            self.exact_name_index.contains_key(term)
+                || (term.contains('_') && !term.starts_with('+'))
+        })
+    }
+
     fn search_resolved(
         &self,
         key: ToolSearchQueryKey,
@@ -414,9 +421,10 @@ impl ToolSearchHandler {
                 ids.iter().any(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
             })
         };
-        let named_batch = key.source.is_some()
-            && query.source_qualifiers.is_empty()
-            && key.query.split_whitespace().all(|name| self.exact_name_index.contains_key(name));
+        // Check scope for each explicit name, even when another member of
+        // the same batch is missing globally. Keep capability queries ranked.
+        let identity_list = query.source_qualifiers.is_empty() && self.is_identity_list(&key.query);
+        let named_batch = key.source.is_some() && identity_list;
         let missing_names = if named_batch {
             key.query.split_whitespace().filter(|name| !in_scope(name)).map(str::to_owned).collect()
         } else if self.exact_name_index.contains_key(&key.query) {
@@ -440,7 +448,7 @@ impl ToolSearchHandler {
         let partial_name_lookup = !missing_names.is_empty()
             && query.source_qualifiers.is_empty()
             && key.query.split_whitespace().count() > 1
-            && (named_batch || query_terms.iter().all(|term| term.contains('_')))
+            && (identity_list || query_terms.iter().all(|term| term.contains('_')))
             && key.query.split_whitespace().any(in_scope);
         // Wholly missing name lookups remain strict. Mixed capability queries
         // may contain project/account/file identifiers.
@@ -622,10 +630,7 @@ impl ToolSearchHandler {
         let mut ambiguous = std::collections::BTreeSet::new();
         let terms = if self.exact_name_index.contains_key(&key.query) {
             vec![key.query.as_str()]
-        } else if query.source_qualifiers.is_empty() && key.query.split_whitespace().all(|term| {
-            self.exact_name_index.contains_key(term)
-                || (term.contains('_') && !term.starts_with('+'))
-        }) {
+        } else if query.source_qualifiers.is_empty() && self.is_identity_list(&key.query) {
             key.query.split_whitespace().collect()
         } else { Vec::new() };
         for term in terms {

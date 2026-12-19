@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::frame::{util, Error, Frame, FrameSize, Head, Kind, StreamId};
+use crate::frame::{util, Error, Frame, FrameSize, Head, Kind, Reason, StreamId};
 use bytes::{BufMut, BytesMut};
 
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -152,13 +152,18 @@ impl Settings {
         self.initial_window_bounds
     }
 
+    #[cfg(any(test, feature = "unstable"))]
     pub fn load(head: Head, payload: &[u8]) -> Result<Settings, Error> {
+        Self::load_for_decode(head, payload).map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn load_for_decode(head: Head, payload: &[u8]) -> Result<Self, (Error, Reason)> {
         use self::Setting::*;
 
         debug_assert_eq!(head.kind(), crate::frame::Kind::Settings);
 
         if !head.stream_id().is_zero() {
-            return Err(Error::InvalidStreamId);
+            return Err((Error::InvalidStreamId, Reason::PROTOCOL_ERROR));
         }
 
         // Load the flag
@@ -167,7 +172,7 @@ impl Settings {
         if flag.is_ack() {
             // Ensure that the payload is empty
             if !payload.is_empty() {
-                return Err(Error::InvalidPayloadLength);
+                return Err((Error::InvalidPayloadLength, Reason::FRAME_SIZE_ERROR));
             }
 
             // Return the ACK frame
@@ -177,7 +182,7 @@ impl Settings {
         // Ensure the payload length is correct, each setting is 6 bytes long.
         if payload.len() % 6 != 0 {
             tracing::debug!("invalid settings payload length; len={:?}", payload.len());
-            return Err(Error::InvalidPayloadAckSettings);
+            return Err((Error::InvalidPayloadAckSettings, Reason::FRAME_SIZE_ERROR));
         }
 
         let mut settings = Settings::default();
@@ -197,7 +202,7 @@ impl Settings {
                         settings.enable_push = Some(val);
                     }
                     _ => {
-                        return Err(Error::InvalidSettingValue);
+                        return Err((Error::InvalidSettingValue, Reason::PROTOCOL_ERROR));
                     }
                 },
                 Some(MaxConcurrentStreams(val)) => {
@@ -205,7 +210,7 @@ impl Settings {
                 }
                 Some(InitialWindowSize(val)) => {
                     if val as usize > MAX_INITIAL_WINDOW_SIZE {
-                        return Err(Error::InvalidSettingValue);
+                        return Err((Error::InvalidSettingValue, Reason::FLOW_CONTROL_ERROR));
                     } else {
                         if let Some(previous) = settings.initial_window_size {
                             let (min, max) = settings
@@ -223,7 +228,7 @@ impl Settings {
                     if DEFAULT_MAX_FRAME_SIZE <= val && val <= MAX_MAX_FRAME_SIZE {
                         settings.max_frame_size = Some(val);
                     } else {
-                        return Err(Error::InvalidSettingValue);
+                        return Err((Error::InvalidSettingValue, Reason::PROTOCOL_ERROR));
                     }
                 }
                 Some(MaxHeaderListSize(val)) => {
@@ -234,7 +239,7 @@ impl Settings {
                         settings.enable_connect_protocol = Some(val);
                     }
                     _ => {
-                        return Err(Error::InvalidSettingValue);
+                        return Err((Error::InvalidSettingValue, Reason::PROTOCOL_ERROR));
                     }
                 },
                 None => {}

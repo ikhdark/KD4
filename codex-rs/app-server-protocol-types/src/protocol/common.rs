@@ -85,6 +85,11 @@ fn decode_jsonrpc_params<T: serde::de::DeserializeOwned>(
     // their parameterless wire form while required parameter structs still
     // reject it through their normal type validation.
     match params {
+        // Derived struct visitors also accept positional sequences. These
+        // methods only define named arguments, never positional bindings.
+        Some(serde_json::Value::Array(_)) => Err(serde::de::Error::custom(
+            "expected named parameters, not a positional array",
+        )),
         // Clients such as Codex Desktop also send `{}` to parameterless methods,
         // which serde's derived tagged-enum decoding accepts as unit. Keep that
         // form working; parameter structs still decode `{}` or keep its error.

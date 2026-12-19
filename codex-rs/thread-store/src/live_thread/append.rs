@@ -131,6 +131,10 @@ impl LiveThread {
             (persisted_rollout_items(raw_items), None)
         };
         if items.is_empty() {
+            if let Some(measurement) = measurement.as_ref() {
+                let _order = self.metadata_sync.lock().await;
+                self.persistence_telemetry.record_batch(raw_items, measurement);
+            }
             return Ok(());
         }
         let git_origin = if matches!(&origins, Some(DiagnosticOriginSource::Copied(_))) {

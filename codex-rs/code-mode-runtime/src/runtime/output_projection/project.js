@@ -372,6 +372,22 @@ function project(value, original, projected, sourceFragments) {
       }
       const entry = item !== null && typeof item === 'object' ? get(item) : undefined;
       if (!entry) {
+        // A read_files rejection repeats the settled miss in its message.
+        // Fold only a visible, unchanged native receipt, never a script error.
+        if (roots && item !== null && typeof item === 'object' && !isArray(item) &&
+            descriptor(item, 'message')?.enumerable && typeof item.message === 'string') {
+          const evidence = descriptor(item, 'evidence');
+          const initial = evidence?.enumerable && evidence.value != null &&
+            !isArray(evidence.value) && !get(evidence.value)
+            ? descriptor(evidence.value, 'initial') : undefined;
+          const receipt = initial?.enumerable && initial.value != null ? get(initial.value) : undefined;
+          if (receipt?.projected?.read_mode === 'not_found' &&
+              receipt.projected.results?.[0]?.text === item.message &&
+              same(initial.value, receipt.original)) {
+            const {message, ...shown} = item;
+            return shown;
+          }
+        }
         // read_files repeats its receipt's hash beside that receipt for scripts.
         // Print it once, in the receipt. Only inert batches: no getter can run.
         const hash = roots && item !== null && typeof item === 'object'

@@ -505,6 +505,7 @@ impl From<RateLimitReachedType> for CoreRateLimitReachedType {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct RateLimitWindow {
+    #[schemars(range(min = 0, max = 100))]
     pub used_percent: i32,
     #[schemars(range(min = 0))]
     #[ts(type = "number | null")]
@@ -517,7 +518,12 @@ pub struct RateLimitWindow {
 impl From<CoreRateLimitWindow> for RateLimitWindow {
     fn from(value: CoreRateLimitWindow) -> Self {
         Self {
-            used_percent: value.used_percent.round() as i32,
+            // Keep the integer wire contract, but reserve 100 for exhaustion.
+            used_percent: if value.used_percent < 100.0 {
+                (value.used_percent.round() as i32).clamp(0, 99)
+            } else {
+                100
+            },
             window_duration_mins: value.window_minutes.filter(|minutes| *minutes >= 0),
             resets_at: value.resets_at,
         }

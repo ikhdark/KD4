@@ -84,7 +84,10 @@ impl LocalAgentTaskStore {
             &mut transaction, &assignment, &attempt, &draft.criterion_results,
             &draft.validation_call_ids, false,
         ).await?;
-        source_inspection::require_passed(&assessments, &draft.criterion_results, draft.status)?;
+        source_inspection::require_passed(
+            &assessments, &draft.criterion_results, draft.status,
+            &effective_criteria(&assignment, attempt.amendment.as_ref()),
+        )?;
         let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
             validate_declared_changes_tx(&mut transaction, &assignment, &attempt, &mut draft).await?
         } else { None };
@@ -114,16 +117,7 @@ impl LocalAgentTaskStore {
         };
         let mut state = receipt.status.attempt_state();
         if state == AttemptState::Completed
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM gate_verdicts
-                 WHERE attempt_id = ? AND kind IN (?, ?) AND status IN (?, ?))"
-            )
-            .bind(attempt_id.to_string())
-            .bind(encode(&GateKind::Review)?)
-            .bind(encode(&GateKind::Verification)?)
-            .bind(encode(&GateStatus::Failed)?)
-            .bind(encode(&GateStatus::ChangesRequested)?)
-            .fetch_one(&mut *transaction).await?
+            && gates::has_negative_verdict_tx(&mut transaction, attempt_id).await?
         {
             state = AttemptState::NeedsMain;
         }
@@ -147,7 +141,8 @@ impl LocalAgentTaskStore {
         if updated.rows_affected() != 1 {
             return Err(StoreError::AttemptSealed(attempt_id));
         }
-        if !receipt.status.is_success()
+        // A pre-seal negative verdict ends the actor just like a later rejection.
+        if state != AttemptState::Completed
             || pending_gate_count(&mut transaction, attempt.assignment_id).await? == 0
         {
             finish_task_actor(&mut transaction, attempt.assignment_id).await?;
@@ -233,12 +228,7 @@ pub(super) async fn load_receipt_tx(
                     "gate verdict does not match its relational seal".into(),
                 ));
             }
-            state_matches |= gate.status.is_sealed()
-                && (matches!((gate.kind, gate.status),
-                    (GateKind::Review, GateStatus::Failed)
-                    | (GateKind::Verification, GateStatus::Failed | GateStatus::ChangesRequested))
-                    || gate.kind == GateKind::Review
-                        && gate.status == GateStatus::ChangesRequested);
+            state_matches |= gate.status.is_sealed() && gates::requires_main(&gate);
         }
     }
     if row.get::<String, _>("attempt_id") != attempt.attempt_id.to_string()

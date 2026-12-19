@@ -542,7 +542,16 @@ pub(super) async fn admit_prepared_prompt(
                 .any(|input| offers.applies_to(input))
             }));
         turn.extension_data.insert(AdmissionRefusedProjection {
-            pressure: admission.local,
+            // Keep the crossing that refused dispatch, including an upward
+            // calibration. A rewrite can also invalidate a downward calibration,
+            // so relief must clear the local projection as well.
+            pressure: ProjectedPromptPressure {
+                total_tokens: admission.calibrated.total_tokens.max(admission.local.total_tokens),
+                auto_compact_scope_tokens: admission
+                    .calibrated
+                    .auto_compact_scope_tokens
+                    .max(admission.local.auto_compact_scope_tokens),
+            },
             requires_compaction,
         });
         return Err(CodexErr::ContextWindowExceeded);

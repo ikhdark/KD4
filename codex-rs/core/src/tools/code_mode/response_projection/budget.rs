@@ -120,7 +120,6 @@ pub(super) fn truncate_code_mode_result_at_lines(
                 whole_packet_limit,
                 offset,
                 total,
-                source_lines.map(|_| "{cell_output_artifact_id}"),
                 attribution(0),
             );
         let omitted = truncated != diagnostic_text;
@@ -155,13 +154,12 @@ fn truncate_code_mode_text(
     whole_packet_limit: usize,
     offset: usize,
     total: usize,
-    artifact_id: Option<&str>,
     attribution: Option<&NativeOutputAttribution>,
 ) -> (String, Option<(usize, usize)>) {
     use codex_utils_output_truncation::{OutputAttribution, SearchRecord, SourceFrame};
     let Some(attribution) = attribution.filter(|a| a.source_frames.len() <= 256 && a.search_records.len() <= 256) else {
         return codex_utils_output_truncation::truncate_model_text_at_lines_with_limits(
-            text, limit, whole_packet_limit, offset, total, artifact_id,
+            text, limit, whole_packet_limit, offset, total, None,
         );
     };
     let source_frames = attribution.source_frames.iter().map(|frame| SourceFrame {
@@ -176,7 +174,7 @@ fn truncate_code_mode_text(
         hits: record.hits,
     }).collect::<Vec<_>>();
     codex_utils_output_truncation::truncate_model_text_with_attribution(
-        text, limit, whole_packet_limit, offset, total, artifact_id,
+        text, limit, whole_packet_limit, offset, total, None,
         OutputAttribution { source_frames: &source_frames, search_records: &search_records },
     )
 }
@@ -201,7 +199,10 @@ fn truncate_code_mode_text_items<'a>(
     let mut order = costs.clone();
     order.sort_by_key(|(index, cost)| (*cost, *index));
     let mut budgets = vec![0; items.len()];
-    let mut remaining = token_limit.saturating_sub(costs.len().saturating_sub(1));
+    // Each visible nonempty text needs at least one token plus a join.
+    // Do not charge joins for placeholders that will not be displayed.
+    let visible = costs.iter().filter(|(_, cost)| *cost != 0).count().min(token_limit.div_ceil(2));
+    let mut remaining = token_limit.saturating_sub(visible.saturating_sub(1));
     for (position, (index, cost)) in order.into_iter().enumerate() {
         budgets[index] = cost.min(remaining / (costs.len() - position));
         remaining -= budgets[index];
@@ -210,18 +211,18 @@ fn truncate_code_mode_text_items<'a>(
     let mut seen_text = false;
     let mut omitted = false;
     let mut omitted_lines: Vec<(usize, usize)> = Vec::new();
-    let projected = items.into_iter().enumerate().map(|(index, item)| {
-        let FunctionCallOutputContentItem::InputText { text } = item else { return item };
+    let projected = items.into_iter().enumerate().filter_map(|(index, item)| {
+        let FunctionCallOutputContentItem::InputText { text } = item else { return Some(item) };
         offset += usize::from(seen_text);
         let (projected, gap) = truncate_code_mode_text(
             &text, budgets[index], budgets[index], offset, total,
-            source_lines.map(|_| "{cell_output_artifact_id}"), attribution(index),
+            attribution(index),
         );
         omitted |= projected != text;
         omitted_lines.extend(gap);
         offset += text.bytes().filter(|byte| *byte == b'\n').count();
         seen_text = true;
-        FunctionCallOutputContentItem::InputText { text: projected }
+        (!projected.is_empty()).then_some(FunctionCallOutputContentItem::InputText { text: projected })
     }).collect();
     (projected, omitted, omitted_lines)
 }
@@ -259,7 +260,8 @@ fn truncate_code_mode_failure<'a>(
         offset
     };
     let reserved_error_tokens = error_tokens.min(token_limit);
-    let other_policy = TruncationPolicy::Tokens(token_limit.saturating_sub(reserved_error_tokens));
+    let other_policy = TruncationPolicy::Tokens(token_limit.saturating_sub(reserved_error_tokens)
+        .saturating_sub(usize::from(reserved_error_tokens > 0)));
     let (mut projected, mut omitted, other_gaps) = truncate_code_mode_text_items(
         items,
         other_policy.token_budget(),
@@ -276,7 +278,7 @@ fn truncate_code_mode_failure<'a>(
             reserved_error_tokens,
             error_offset,
             total,
-            source_lines.map(|_| "{cell_output_artifact_id}"),
+            None,
         );
         omitted_lines.extend(gap);
         text

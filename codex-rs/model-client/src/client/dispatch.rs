@@ -234,6 +234,10 @@ impl ModelClientSession {
                     &request.model,
                     request.service_tier.as_deref(),
                 ),
+                steer_request: cache_comparison.as_ref().and_then(|current| {
+                    let route = self.steer_redial.as_ref()?.route.as_ref()?;
+                    (route.scope == current.scope).then_some((model_info, &request))
+                }),
                 transport_session_id: client_setup
                     .transport_session_id(&request.model, responses_metadata),
                 api_provider: client_setup.api_provider.clone(),
@@ -529,7 +533,8 @@ impl ModelClientSession {
             let measurement_dispatch = Arc::new(StdMutex::new(None));
             let measurement_dispatch_for_callback = Arc::clone(&measurement_dispatch);
             let measurement_owner = Arc::clone(&self.prompt_context_measurements);
-            let dispatched_identity = attempt_identity.clone();
+            let prepared = Arc::new(StdMutex::new(None::<(bytes::Bytes, Option<String>)>));
+            let prepared_for_callback = Arc::clone(&prepared);
             let transport_identity = attempt_identity.clone();
             let transport_clock = attempt_clock.clone();
             let transport_timing = self.turn_timing.as_ref().map(Arc::downgrade);
@@ -571,6 +576,7 @@ impl ModelClientSession {
             );
             delivery.awaiting_stream = true;
             self.request_entered_transport = true;
+            self.dispatched_cache_scope = None;
             let stream_result = websocket_connection
                 .stream_request_with_payload_observer(
                     &ws_request,
@@ -584,28 +590,9 @@ impl ModelClientSession {
                     },
                     !warmup && turn_timing.is_some(),
                     move |request_bytes, digest| {
-                        if let Some(identity) = dispatched_identity.as_ref() {
-                            let dispatch = measurement_owner
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .begin(identity.physical_attempt_id.clone());
-                            *measurement_dispatch_for_callback
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatch);
-                        }
-                        if !warmup
-                            && let Some(timing) = turn_timing.as_ref()
-                            && let Some(identity) = dispatched_identity.as_ref()
-                            && let Some(digest) = digest
-                        {
-                            timing.record_model_request_payload_digest(
-                                &identity.sampling_request_id,
-                                &identity.physical_attempt_id,
-                                digest,
-                                request_bytes.len(),
-                            );
-                        }
-                        let _ = dispatched_request_for_callback.set(request_bytes);
+                        // Encoding can precede a closed consumer or denied dispatch.
+                        *prepared_for_callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some((request_bytes, digest));
                         drop(serialization_timing_guard);
                         drop(transport_readiness_guard);
                     },
@@ -616,6 +603,31 @@ impl ModelClientSession {
                     },
                     Some(Arc::new(move || {
                             send_started_for_callback.store(true, Ordering::Release);
+                            let payload = prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                            if let Some((request_bytes, digest)) = payload {
+                                if let Some(identity) = transport_identity.as_ref() {
+                                    let dispatch = measurement_owner
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .begin(identity.physical_attempt_id.clone());
+                                    *measurement_dispatch_for_callback
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatch);
+                                }
+                                if !warmup
+                                    && let Some(timing) = transport_timing.as_ref().and_then(std::sync::Weak::upgrade)
+                                    && let Some(identity) = transport_identity.as_ref()
+                                    && let Some(digest) = digest
+                                {
+                                    timing.record_model_request_payload_digest(
+                                        &identity.sampling_request_id,
+                                        &identity.physical_attempt_id,
+                                        digest,
+                                        request_bytes.len(),
+                                    );
+                                }
+                                let _ = dispatched_request_for_callback.set(request_bytes);
+                            }
                             if let Some(clock) = &transport_clock {
                                 clock.mark_dispatch_ready();
                             }
@@ -733,6 +745,7 @@ impl ModelClientSession {
                 }
                 self.tool_history_fail_open_pending = selected_representation.tool_history_fallback;
                 self.websocket_session.last_request = Some(request);
+                self.dispatched_cache_scope = cache_comparison.as_ref().map(|current| current.scope);
                 self.websocket_session.last_response_from_untraced_warmup = warmup;
                 self.websocket_session.last_response = None;
             }
