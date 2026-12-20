@@ -403,6 +403,7 @@ impl ToolCallRuntime {
                     // ordinary results while closing the abort path's attribution.
                     let projection_started = Instant::now();
 
+                    let delivery_limited = response.cell_output_starved();
                     let failure_detail = response.result.model_delivery_unavailable().then(|| {
                         crate::tools::registry::model_delivery_unavailable_receipt(&error_call.call_id)
                     });
@@ -424,6 +425,9 @@ impl ToolCallRuntime {
                                     signal[crate::tools::code_mode::INTERRUPTION_CHECKPOINT_SIGNAL] == true
                                 }),
                         );
+                    // A recovery locator does not invalidate the command owner's
+                    // independent settlement proof on an interrupt.
+                    let failure_detail = failure_detail.or_else(|| response.take_cell_recovery_receipt());
                     response.reconcile_settled_history_candidate(&self.session).await;
                     let producer_response = (signal_collector.is_some()
                         && signal_ordinal.is_some()
@@ -498,6 +502,9 @@ impl ToolCallRuntime {
                             .record_workspace_evidence_after(evidence_capture_started.elapsed());
                     }
                     if let (Some(collector), Some(ordinal)) = (&signal_collector, signal_ordinal) {
+                        if delivery_limited {
+                            collector.note_starved_cell_output();
+                        }
                         collector.record_direct_wait_owner_result(
                             authoritative_direct_wait,
                             &semantic_tool_name,

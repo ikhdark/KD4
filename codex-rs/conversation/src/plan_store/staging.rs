@@ -346,10 +346,24 @@ impl PlanStore {
                 }
                 let pinned = !id.starts_with(APPROVED_PLAN_ID_PREFIX)
                     && lineage.requirements.get(&id).is_some_and(|r| r.source.is_some());
-                if !lineage.requirements.contains_key(&id)
-                    || !descendants_completed.get(id.as_str()).copied().unwrap_or(pinned)
-                {
-                    return Err(format!("resolve requires a known pinned requirement or original requirement with descendants, and all descendant steps completed: {id}; no changes were made"));
+                if !lineage.requirements.contains_key(&id) {
+                    return Err(format!("unknown requirement {id:?}; use the current plan's unresolved requirement IDs, not checklist indices; no changes were made"));
+                }
+                match descendants_completed.get(id.as_str()) {
+                    Some(false) => {
+                        let open = next.plan.iter()
+                            .filter(|step| step.status != StepStatus::Completed)
+                            .map(|step| lineage.step_id(&step.step))
+                            .filter(|step| lineage.step_requirements.get(step)
+                                .is_some_and(|ids| ids.iter().any(|candidate| candidate == &id)))
+                            .take(8)
+                            .collect::<Vec<_>>();
+                        return Err(format!("requirement {id:?} still has unfinished descendant steps (first eight) {open:?} after the proposed update; leave it unresolved until their work is complete; no changes were made"));
+                    }
+                    None if !pinned => {
+                        return Err(format!("requirement {id:?} is not pinned and has no mapped checklist steps; restore its coverage before resolving it; no changes were made"));
+                    }
+                    _ => {}
                 }
                 lineage.resolved_requirements.insert(id.clone());
                 if let Some(requirement) = lineage.requirements.get_mut(&id) {

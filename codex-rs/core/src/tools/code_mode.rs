@@ -18,6 +18,8 @@ mod packet_observation;
 mod patch_review;
 mod response_adapter;
 mod response_projection;
+
+pub(crate) const CELL_RECOVERY_NOTICE_RESERVE_TOKENS: usize = 192;
 mod runtime_response;
 mod search_slices;
 mod service;

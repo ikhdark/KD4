@@ -32,11 +32,21 @@ pub(crate) struct ModelToolProjection {
     pub(in crate::tools::registry) source_dependencies: std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
     pub(super) applied_token_limit: usize,
     pub(super) cell_token_limit: Option<usize>,
+    /// A clipped cell whose hard text budget could not carry its locator.
+    pub(in crate::tools::registry) deferred_cell_recovery: Option<codex_protocol::models::ResponseItem>,
     pub(super) response_non_text_tokens: usize,
     pub(super) response_non_text_bytes: usize,
 }
 
 impl ModelToolProjection {
+    /// Only the final cell projection knows whether a recovery notice
+    /// could have fit. A tiny caller request is not a physical constraint.
+    pub(in crate::tools::registry) fn cell_output_starved(&self) -> bool {
+        self.projection_truncated && self.cell_token_limit.is_some_and(|limit| {
+            limit < crate::tools::code_mode::CELL_RECOVERY_NOTICE_RESERVE_TOKENS
+        })
+    }
+
     pub(in crate::tools::registry) fn response(&self) -> ResponseInputItem {
         if self.passthrough_response {
             return self.original_response.clone();

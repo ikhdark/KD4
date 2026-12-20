@@ -22,8 +22,15 @@ function installSourceView({fail, integer}) {
         if (!selected.has(index)) {
           const item = rows[index];
           const row = typeof item === "string" ? load(item) : item;
-          if (!row?.file_complete || typeof item === "string" && row.path !== item)
-            fail("show_source: missing, incomplete or mismatched row at " + index, row);
+          if (!row?.file_complete || typeof item === "string" && row.path !== item) {
+            const path = typeof item === "string" ? item : row?.path;
+            const cause = row?.missing || row?.value?.read_mode === "not_found" ? "file not found"
+              : row?.status === "rejected" ? "read rejected"
+              : !row ? "missing stored row"
+              : !row.file_complete ? "incomplete read; use the retained selection or complete the read"
+              : "stored path mismatch";
+            fail("show_source: " + cause + " at row " + index + (path ? " (" + path + ")" : ""), row);
+          }
           selected.set(index, row);
         }
         const row = selected.get(index);

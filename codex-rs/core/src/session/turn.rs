@@ -1255,6 +1255,7 @@ pub(crate) fn run_turn<'a>(
                             turn_context.as_ref(),
                             client_session.effective_history().map(Arc::as_ref),
                             cache_forecast == "cold",
+                            request_signals.cell_output_starved(),
                             &cancellation_token,
                         )
                         .await

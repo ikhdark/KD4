@@ -173,6 +173,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     turn_context: &TurnContext,
     delivered: Option<&[ResponseItem]>,
     cold_boundary: bool,
+    cell_output_starved: bool,
     cancellation_token: &CancellationToken,
 ) -> bool {
     if cancellation_token.is_cancelled() {
@@ -254,14 +255,28 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     let mut rewritten = u64::try_from(history_tokens)
         .unwrap_or(0)
         .saturating_sub(saved);
-    let headroom =
+    let scope_headroom =
         u64::try_from(limit.saturating_sub(status.auto_compact_scope_tokens)).unwrap_or(0);
+    let physical_headroom = status.full_context_window_limit
+        .filter(|window| *window > 0)
+        .map(|window| u64::try_from(window.saturating_sub(status.active_context_tokens)).unwrap_or(0));
+    let headroom = physical_headroom.map_or(scope_headroom, |room| room.min(scope_headroom));
+    // A truncated continuation with less room than a recovery notice
+    // cannot pay down rent by repeatedly asking for its omitted output.
+    // Only bypass the economic deferral for observed physical pressure,
+    // not for an explicitly tiny configured cap or ordinary short replies.
+    let notice = crate::tools::code_mode::CELL_RECOVERY_NOTICE_RESERVE_TOKENS;
+    let recovery_pressure = cell_output_starved
+        && physical_headroom.is_some_and(|room| room / 2 < notice as u64)
+        && turn_context.config.tool_output_token_limit.is_none_or(|limit| limit >= notice);
     let (cached_cost_numerator, cached_cost_denominator) =
         cached_input_cost_ratio(turn_context);
     observation.supporting_state = serde_json::json!({
         "target_tokens":target, "excess_tokens":excess,
         "cold_boundary":cold_boundary,
         "headroom_tokens":headroom,
+        "scope_headroom_tokens":scope_headroom, "physical_headroom_tokens":physical_headroom,
+        "recovery_pressure":recovery_pressure,
         "carried_tokens":carried, "rewritten_tokens":rewritten,
         "charged_this_request_tokens":charged_this_request,
         "selection_saved_tokens_estimate":saved,
@@ -271,7 +286,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     let rent_covers_rewrite = |rent: u64, suffix: u64| {
         // A long-idle continuation already requires rotation and likely
         // replay. Coalesce that boundary, not ordinary uncertain reconnects.
-        cold_boundary || u128::from(rent) * cached_cost_numerator
+        recovery_pressure || cold_boundary || u128::from(rent) * cached_cost_numerator
             >= u128::from(suffix) * (cached_cost_denominator - cached_cost_numerator)
     };
     if !rent_covers_rewrite(carried, rewritten) {

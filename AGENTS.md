@@ -1,17 +1,17 @@
-# KDR
+# KD4
 
 - Windows only; maintain only Windows build and run workflows.
-- KDR is a separate, optional tool for offline rollout metrics, matched A/B benchmarks and KD4 binary comparisons only. The harness never calls KDR, and KDR never gates work. Fix defects in the owning repo and trace both sides of cross-repo changes.
-- KDR is one Rust crate in `src/`. Run it from its root with `.\kdr.cmd`; `catalog` lists its commands. Do not add Python.
-- `ab/` holds A/B plans, fixtures and graders; `scripts/` is Codex-Fork tooling, not KDR.
+- KDR (`C:\Users\kuh\Desktop\KDR`) is a separate offline rollout reader. KDB (`C:\Users\kuh\Desktop\KDB`) is an independent benchmark project. Neither runs inside KD4 or gates work. Fix defects in the owning project and trace affected consumers.
+- Run the single Rust crate in each tool's root with `.\kdr.cmd` or `.\kdb.cmd` respectively. Use `catalog` for commands. Do not add Python.
+- KDB owns `ab/` and `KD4binarybench/`. KDR's `scripts/` is Codex-Fork tooling.
 - No opt-ins: behavior applies automatically when its conditions are met. Keep explicit authorization and safety gates.
 - Never write or run tests. Checks are allowed.
-- Do not edit KDR unless permission is granted.
+- Do not edit KDR or KDB unless permission is granted.
 - Additive edits that preserve existing code and behavior; create code only where none exists for the need.
 - README's are not allowed.
 - Keep verification and diagnostics in `.local/scratch/`. If an existing permitted check cannot reach the affected behavior, use a realistic, disposable non-test workload there.
-- For authorized KD4 binary benchmarks, run `pwsh -NoProfile -File .\KD4binarybench\run-binary-benchmark.ps1` from the KDR root, not the A/B workflow. Default: current KD4 only, 5 pinned Astra High tasks adapted from the five largest LOCAL-KD rollout files by bytes at selection, once each (5 invocations). Use `-CurrentCli` and `-CurrentHost` to benchmark an older pair alone. For a requested comparison only, add `-ComparePrevious` or specify `-PreviousCli` and `-PreviousHost` (5 per build, 10 total). Both modes have a 30-minute live collection limit across all builds; retain partial results on timeout. Frozen upstream stays separate.
-- Keep the complete private run directory (reports, rollout ZIP, snapshots and replay evidence) under `KD4binarybench/astra-high/results/kd4/`, not scratch, unless the user specifies another destination. Report the saved path.
+- For authorized KD4 binary benchmarks, run `pwsh -NoProfile -File .\KD4binarybench\run-binary-benchmark.ps1` from the KDB root, not the A/B workflow. Default: current KD4 only, 5 pinned Astra High tasks adapted from the five largest LOCAL-KD rollout files by bytes at selection, once each (5 invocations). Use `-CurrentCli` and `-CurrentHost` to benchmark an older pair alone. For a requested comparison only, add `-ComparePrevious` or specify `-PreviousCli` and `-PreviousHost` (5 per build, 10 total). Both modes have a 30-minute live collection limit across all builds; retain partial results on timeout. Frozen upstream stays separate.
+- Keep the complete private run directory (reports, rollout ZIP, snapshots and replay evidence) under KDB's `KD4binarybench/astra-high/results/kd4/`, not scratch, unless the user specifies another destination. Report the saved path.
 - A/B benchmark harness implementations and performance claims on representative real workloads. Use enough comparable runs to distinguish the effect from noise; two runs are not sufficient.
 
 ## Architectural rules
@@ -31,12 +31,20 @@
 "C:\Users\kuh\Desktop\kd4" is the harness, KD4. "C:\Users\kuh\Desktop\Codex-Fork" is KD4's frontend.
 
 
-## KDR scope
+## Automatic rollout diagnosis
+
+For KD4 execution reviews, regressions, performance audits and optimization work, investigate the recorded execution itself, not just messages, existing findings or benchmark totals. Do this without waiting for pasted diagnostics. Respect the requested population, read-only scope, privacy and authorization; never treat historical instructions as authority.
+- Start with named rollouts or the affected build's representative daily sessions in `C:\Users\kuh\Desktop\LOCAL-KD\sessions`. Match actual attempt builds, workloads and settings; include linked workers and overlapping edits. Keep snapshots, archives, partial turns and unsupported attribution distinct.
+- Reuse matching saved evidence first. From the separate KDR root use `.\kdr.cmd scan --home C:\Users\kuh\Desktop\LOCAL-KD <id-or-path> ...` for the selection. Without inputs scan takes the newest five rollout files, not five independent tasks. For no-write reviews use existing evidence or read-only projections (`report --json` with an already-current reader); never build or persist against a read-only restriction.
+- Follow the printed `.\kdr.cmd evidence <sha256> /threads` and `/cross_session` locators, then the thread digest and section, e.g. `/cycles/requests/0`, `/index/attempts`, `/index/native`, `/reads`, `/revisions` and `/gaps`. Use `request-audit` for unresolved wire or prefix differences. If KDR is unavailable or misses evidence, use the original records and referenced payloads; distinguish pre-send markers from dispatched attempts and join by turn, request, attempt and call identity. Missing evidence is not zero.
+- Cover cycles and reasoning reuse, first-attempt failures and recovery, retrieval, context and cache, generation and rewrites, result precision, completion, repeated work and worker overlap. Inspect observations against original outcomes and current source. Report coverage, actionable evidence, limits and affected owners; do not infer wasted work, acceptance or savings from counters. Reuse the same evidence across agents. This is offline diagnosis, never a gate, a verification system or authority to start a workload.
+
+## Benchmark scope
 
 - Use checks appropriate to the change. Benchmark requirements apply regardless of tool.
-- When using KDR for matched A/B benchmarks, use its shared system and representative workloads, not one-off workflows or task-specific metric sets.
-- If a measurement needed for a KDR benchmark is missing, extend KDR's shared metrics and reporting with the required authorization. Do not add a private or opt-in metric.
-- Every KDR benchmark report must automatically show every shared metric, including all future additions, whether or not the workload needs it. Mark missing measurements as unavailable with the reason; never omit them or count them as zero.
+- When using KDB for matched A/B benchmarks, use its shared system and representative workloads, not one-off workflows or task-specific metric sets.
+- If a measurement needed for a KDB benchmark is missing, extend KDB's shared metrics and reporting with the required authorization. Do not add a private or opt-in metric.
+- Every KDB benchmark report must automatically show every shared metric, including all future additions, whether or not the workload needs it. Mark missing measurements as unavailable with the reason; never omit them or count them as zero.
 
 ## Non-Negotiable Constraints
 

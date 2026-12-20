@@ -282,6 +282,14 @@ impl AnyToolResult {
         )
     }
 
+    pub(crate) fn cell_output_starved(&self) -> bool {
+        self.model_projection.as_ref().is_some_and(ModelToolProjection::cell_output_starved)
+    }
+
+    pub(crate) fn take_cell_recovery_receipt(&mut self) -> Option<codex_protocol::models::ResponseItem> {
+        self.model_projection.as_mut()?.deferred_cell_recovery.take()
+    }
+
     pub(crate) fn response_before_operation_history(&self) -> ResponseInputItem {
         if let Some(projection) = self.model_projection.as_ref() {
             with_model_delivery_notice(

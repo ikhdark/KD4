@@ -340,6 +340,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 .saturating_add(retained_non_text_tokens) as u64;
             let model_bytes = rendered.len().saturating_add(retained_non_text_bytes) as u64;
             return Some(ModelToolProjection {
+                deferred_cell_recovery: None,
                 original_response,
                 bounded,
                 passthrough_response: false,
@@ -405,6 +406,8 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             rendered: text.clone(),
         };
         ModelToolProjection {
+            deferred_cell_recovery: (visible_output_truncated && text == original_output_text)
+                .then(|| super::feedback::model_delivery_unavailable_receipt(&origin_call_id)),
             original_response: response,
             bounded,
             passthrough_response: true,
@@ -448,6 +451,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         // Code mode bounds its own packet before admission. When that packet
         // dropped output, name the durable canonical artifact so the omitted
         // range is recoverable without rerunning the producer.
+        let mut deferred_cell_recovery = None;
         let (original_response, original_output_text) = if visible_output_truncated {
             let qualified = &original_output_text;
             let selector = missing_selector.cloned().map(|mut selector| {
@@ -475,7 +479,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 }}
             });
             let fits = fits_cell_packet;
-            let compact_text = || {
+            let mut compact_text = || {
                 let full = format!("{qualified}\n{compact}");
                 if fits(&full) {
                     return full;
@@ -483,10 +487,18 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 let minimal = serde_json::json!({"output_truncated": true, "artifact_id": artifact_id}).to_string();
                 let Some(joined) = append_control(&minimal) else {
                     let id = serde_json::json!({"artifact_id":artifact_id}).to_string();
-                    return append_control(&id)
+                    if let Some(text) = append_control(&id)
                         .or_else(|| append_control(&format!("artifact_id:{artifact_id}")))
-                        .or_else(|| append_control("[output truncated]"))
-                        .unwrap_or_else(|| qualified.clone());
+                    {
+                        return text;
+                    }
+                    // The existing ordered delivery receipt travels separately
+                    // from the bounded text. Never widen the packet or suggest
+                    // replaying a cell whose effects may already be committed.
+                    deferred_cell_recovery = Some(super::feedback::cell_recovery_receipt(
+                        &origin_call_id, &artifact_id,
+                    ));
+                    return append_control("[output truncated]").unwrap_or_else(|| qualified.clone());
                 };
                 if live_code_mode_output || !fits(&joined) {
                     return joined;
@@ -553,6 +565,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             rendered: original_output_text.clone(),
         };
         return Some(ModelToolProjection {
+            deferred_cell_recovery,
             original_response,
             bounded,
             passthrough_response: true,
@@ -751,6 +764,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         Vec::new()
     };
     Some(ModelToolProjection {
+        deferred_cell_recovery: None,
         original_response,
         bounded,
         passthrough_response: false,

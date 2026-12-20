@@ -22,7 +22,7 @@ use super::nested_results::compact_escaped_command_display;
 use super::nested_results::compact_exact_failed_command_streams;
 use super::nested_results::is_complete_structured_read;
 use super::nested_results::is_complete_text_read;
-use super::nested_results::retain_bulk_failed_cell_result;
+use super::nested_results::retain_bulk_settled_result;
 use super::response_projection::format_runtime_response;
 use super::response_projection::merge_code_mode_signal;
 
@@ -364,13 +364,22 @@ pub(super) async fn handle_runtime_response(
                     let has_emitted_prefix = ["stdout", "stderr", "output"]
                         .iter()
                         .any(|key| result[*key].get("emitted_prefix").is_some());
-                    if script_failed && (!has_emitted_prefix || original.is_some()) {
+                    // A yield can interrupt a batch after large commands have
+                    // settled. Keep their bounded previews and exact recovery
+                    // instead of clipping a second copy of the command streams.
+                    // Never spill a live handle or an unsettled transition.
+                    let settled_command = entry["failed"] == false
+                        && matches!(entry["tool_name"].as_str(), Some("exec_command" | "cargo_workspace" | "write_stdin"))
+                        && entry["call_id"].as_str().is_some_and(|id| {
+                            !packet.unsettled_nested_calls.iter().any(|call| call["call_id"] == id)
+                        });
+                    if (script_failed || settled_command) && (!has_emitted_prefix || original.is_some()) {
                         // Never persist a reference into a potentially clipped
                         // display as the standalone native result.
                         let projected = original.map(|raw| {
                             std::mem::replace(&mut entry["outcome"]["result"], raw)
                         });
-                        retain_bulk_failed_cell_result(exec, &mut entry).await;
+                        retain_bulk_settled_result(exec, &mut entry).await;
                         if let Some(projected) = projected
                             && let Some(result) = entry.pointer_mut("/outcome/result")
                         {

@@ -185,8 +185,8 @@ pub(super) fn directory_covers_command(
     overflow.is_none() && rendered == preview.output
 }
 
-/// Move a bulky settled result out of an error packet, not out of custody.
-pub(super) async fn retain_bulk_failed_cell_result(exec: &ExecContext, entry: &mut JsonValue) {
+/// Move a bulky settled result out of a retained packet, not out of custody.
+pub(super) async fn retain_bulk_settled_result(exec: &ExecContext, entry: &mut JsonValue) {
     use crate::tools::command_output_artifact::ToolOutputArtifactId;
     use crate::tools::command_output_artifact::create_canonical_output_artifact_with_id;
 

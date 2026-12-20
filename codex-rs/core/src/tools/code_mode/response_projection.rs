@@ -452,7 +452,7 @@ pub(super) fn format_runtime_response(
                 limit, initial_controls, truncate, missing_controls)
         }
     };
-    const CELL_RECOVERY_NOTICE_RESERVE_TOKENS: usize = 192;
+    use super::CELL_RECOVERY_NOTICE_RESERVE_TOKENS;
     let mut reserve = 0;
     let mut fit_with_recovery = |items| {
         let limit = packet_token_limit.saturating_sub(CELL_RECOVERY_NOTICE_RESERVE_TOKENS);

@@ -402,6 +402,7 @@ struct SamplingRequestSignalState {
     process_monitor_ordinals: BTreeSet<u64>,
     dependency_wait_ordinals: BTreeSet<u64>,
     saw_artifact_read: bool,
+    cell_output_starved: bool,
     saw_canonical_artifact_requirement: bool,
     saw_validation: bool,
     saw_mutation: bool,
@@ -602,6 +603,16 @@ impl SamplingRequestAnalysis<'_> {
 }
 
 impl SamplingRequestSignalCollector {
+    pub(crate) fn note_starved_cell_output(&self) {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cell_output_starved = true;
+    }
+
+    pub(crate) fn cell_output_starved(&self) -> bool {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cell_output_starved
+    }
+
     pub(crate) fn analyze_settled_request(&self) -> SamplingRequestAnalysis<'_> {
         SamplingRequestAnalysis {
             collector: self,
