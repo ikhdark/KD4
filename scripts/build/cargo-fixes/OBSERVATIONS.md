@@ -1,7 +1,6 @@
 # Cargo observations, wire version 1
 
-This is a diagnostic channel, never a validation or trust channel. Neither
-Cargo nor KD4 imports, calls or requires the offline reader.
+This is a diagnostic channel, never a validation or trust channel.
 
 ## Ownership and boundaries
 
@@ -42,14 +41,6 @@ Cargo nor KD4 imports, calls or requires the offline reader.
   content-addressed large bodies and the same payload sync, retention and
   compression owners as other diagnostics. Archive/export must include the
   referenced objects. Standalone index bytes are insufficient.
-* KDR `src/rollout/reader.rs` verifies and hydrates before `session.rs` folds
-  the thread. `src/build_activity.rs` retains original numeric evidence under
-  `session.cargo`, derives `metrics.cargo.details` (join by instance) and
-  `metrics.cargo_associations`. Durations in comparison rows are ms; *_us
-  fields retain microseconds. `compare::rows_from_metrics` supplies optional
-  rows to the shared registry; `report`, `ab report`, and the binary report
-  formatter consume that registry. Units and observed partial results remain
-  drillable when comparisons are unavailable. No cross-session cost inference.
 
 ## Payload dictionary
 
@@ -68,22 +59,17 @@ counts are direct event counts, not rates. Missing spans stay unknown.
 | Executors / [process events](process-events.json) | 400/401 rustc executor, 402/403 rustdoc, 404/405 build script; finish = success, exit-code presence and bits. 406 metadata, 407 native section boundary when supplied, 408 linker selection | Executor spans include wrappers, IPC and capture; not process-internal phase or linker durations. Compiler union merges overlapping half-open 400/401 intervals within an invocation. Per-unit work and script work sum paired durations. |
 | Outputs / same | 410–412 publication batch, result, output index/flavor/action; 414–416 dep-info translation/timestamps; 417–418 runner dep-info; 420–425 build output origin, parsing, rerun/link metadata, reuse; 430–431 runner boundaries | Publications count successful batch returns, not unique files, writes, bytes or native reuse. Configured incremental state isn't confirmed reuse. |
 
-### Other joins and coverage
+### Correlation boundaries
 
-Command associations use the observed Cargo argv executable, not console text.
-The top-level call or Code Mode parent maps to its normalized sampled call.
-The native diagnostic origin has to agree with thread, turn and logical ID
-before exposing the physical attempt. A current request owner is distinct from
-an adjacent generation. Request work is per-turn dispatch-to-receipt interval
-union excluding tool spans (including user waits); sums across turns are
-work, not tree elapsed. Repeats mean identical displayed argv and cwd in the
-same turn, not matching input revisions. The first strictly later dispatch
-after a nonzero exit is temporal only. These cohorts can overlap.
+Use the observed Cargo executable and arguments, not console text. Match
+the thread, turn, logical ID and call before attributing a dispatch to a
+physical attempt. Identical arguments and working directories do not
+establish matching inputs. A later dispatch alone does not establish a repair.
 
-The startup journal link resolves the thread-scoped v1 runtime-async lane.
-KDR checks the PID/clock, segment linkage, lane sequence, row clocks and span
-owner. Start and finish join on event ID. Work ns is finish occurrence minus
-operation start; admission/queue delay, flush, payload, index and namespace
-sync are distinct facts, not disjoint fractions. Writer lifetime includes idle.
-A live writer need not have ended yet. Linked journal loss invalidates covered
-work comparisons without erasing observed counts. Other lanes are not inferred.
+For the thread-scoped v1 runtime-async startup journal, match the PID, clock,
+segment linkage, lane sequence, row clocks and span owner. Join start and
+finish by event ID. Work ns is finish occurrence minus operation start;
+admission/queue delay, flush, payload, index and namespace sync are distinct
+facts, not disjoint fractions. Writer lifetime includes idle. A live writer
+need not have ended yet. Missing journal data limits comparisons without
+erasing observed counts. Do not infer coverage of other lanes.

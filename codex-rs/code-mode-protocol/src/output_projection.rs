@@ -338,7 +338,6 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
     if tool.namespace.is_none() && tool.name == "apply_patch" {
         patches::reference_printed_patch_conflict_duplicates(raw, &mut projected);
         patches::compact_refused_patch(raw, &mut projected);
-        patches::compact_committed_patch_digests(raw, &mut projected);
         if committed_patch
             && let Some(printed) = projected.as_object_mut()
         {

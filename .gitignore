@@ -198,7 +198,6 @@ personal/
 .codex/locks/
 /.codex/diagnostics/
 /.codex/audits/
-/.codex/fix-evidence/
 /.codex/gitdiff/
 /.codex/benchmark-runs/
 /.codex/tmp/

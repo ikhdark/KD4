@@ -5,7 +5,6 @@ use super::commands::command_recovery_selectors;
 use super::commands::compact_command_artifact_aliases;
 use super::commands::routine_launch_receipt;
 use super::is_listing_tool;
-use super::patches::compact_unreported_patch_review;
 
 /// A settled result whose print can drop what only matters when something went wrong: every
 /// call repeats these fields, and later requests carry each print. A plain nonzero exit with
@@ -170,21 +169,7 @@ impl RoutineSuccess {
             }
             Self::Patch => {
                 remove(printed, &["operation_id", "multi_file_atomic", "manifest"]);
-                let mut no_diagnostics = false;
-                if let Some(diagnostics) = printed
-                    .get_mut("diagnostics")
-                    .and_then(Value::as_array_mut)
-                {
-                    diagnostics.retain_mut(|note| {
-                        if note["kind"] == "historical_reversal_check_skipped" {
-                            return false;
-                        }
-                        compact_unreported_patch_review(note);
-                        true
-                    });
-                    no_diagnostics = diagnostics.is_empty();
-                }
-                if no_diagnostics {
+                if printed.get("diagnostics").and_then(Value::as_array).is_some_and(Vec::is_empty) {
                     printed.shift_remove("diagnostics");
                 }
                 if let Some(changes) = printed.get_mut("changes").and_then(Value::as_array_mut) {

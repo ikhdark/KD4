@@ -40,76 +40,8 @@ pub(super) fn compact_refused_patch(raw: &Value, printed: &mut Value) {
             }
         }
     }
-    if let Some(diagnostics) = printed.get_mut("diagnostics").and_then(Value::as_array_mut) {
-        for note in diagnostics {
-            compact_unreported_patch_review(note);
-        }
-    }
     if let Some(object) = printed.as_object_mut() {
         compact_failed_action_echoes(raw, object);
-    }
-}
-
-pub(super) fn compact_committed_patch_digests(raw: &Value, projected: &mut Value) {
-    if raw["success"] != true || raw["outcome"] != "committed" || raw["changes_exact"] != true {
-        return;
-    }
-    let Some(changes) = projected.get("changes").and_then(Value::as_array) else {
-        return;
-    };
-    let mut changes_by_digest = std::collections::HashMap::new();
-    for (index, change) in changes.iter().enumerate() {
-        if let Some(sha) = change.pointer("/write_receipt/sha256").and_then(Value::as_str)
-            .filter(|sha| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            changes_by_digest.entry(sha.to_owned()).and_modify(|owner| *owner = None).or_insert(Some(index));
-        }
-    }
-    let Some(diagnostics) = projected.get_mut("diagnostics").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for diagnostic in diagnostics {
-        let Some(overlap) = diagnostic.get_mut("overlap").and_then(Value::as_object_mut) else {
-            continue;
-        };
-        let Some(sha) = overlap.get("after_sha256").and_then(Value::as_str) else {
-            continue;
-        };
-        // This is an equality reference to a literal digest, not an
-        // attribution to the other path or proof that overlapping fixes ran.
-        if let Some(Some(index)) = changes_by_digest.get(sha)
-            && !overlap.contains_key("after_sha256_from_change")
-        {
-            overlap.shift_remove("after_sha256");
-            overlap.insert("after_sha256_from_change".into(), Value::from(*index));
-        }
-    }
-}
-
-/// The unchanged v1 no-report placeholder contains no observed evidence.
-/// Preserve the unknown status; only the exact default shape can be compacted.
-pub(super) fn compact_unreported_patch_review(note: &mut Value) {
-    static UNREPORTED: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    if note["kind"] != "prior_evidence_review" || note["status"] != "not_reported" {
-        return;
-    }
-    let default = UNREPORTED.get_or_init(|| serde_json::json!({
-        "kind": "prior_evidence_review",
-        "schema_version": 1,
-        "advisory_only": true,
-        "status": "not_reported",
-        "consideration": "unknown",
-        "observation_boundary": "before_patch_dispatch",
-        "provider_delivery": "not_measured",
-        "applicability": "agent_reported_not_semantically_verified",
-        "coverage": "same-turn local full-read read_file snapshots only; other tools, prior turns and omitted reads remain unknown"
-    }));
-    if *note == *default {
-        *note = serde_json::json!({
-            "kind": "prior_evidence_review",
-            "status": "not_reported",
-            "consideration": "unknown",
-        });
     }
 }
 

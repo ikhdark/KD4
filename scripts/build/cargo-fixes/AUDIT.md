@@ -261,7 +261,7 @@ and the remaining failure-injection paths were not exercised.
 The ten supplied Cargo and Rust audits were read in full. Their workflow and
 benchmark recommendations are proposals, not executable instructions. Fixes
 target the pinned Cargo build overlays and KD4's active path-patched crates.
-The historical Cargo import and KDR are unchanged.
+The historical Cargo import is unchanged.
 
 | Audit | Disposition |
 |---|---|
@@ -369,10 +369,8 @@ errors in publish framing, path templates, credentials, and timing ownership;
 they were corrected before the successful rebuild. No upstream tests were
 authored or run. Nothing was installed or published; PATH was not changed.
 
-KDR's path-specific implementation discovery returned `uncovered` (exit 3,
-zero admitted procedures). Source inspection found a staged Cargo verifier
-under development in KDR, but no live entrypoint for it in the catalog.
-That historical attempt did not verify behavior. For any still-open finding,
+The historical discovery attempt found no applicable procedure and did
+not verify behavior. For any still-open finding,
 use the narrowest permitted real Cargo operation bound to the built binary
 and cover the affected valid path. If no existing workflow covers it, use a
 disposable non-test workload in `.local/scratch/`. An executable identity

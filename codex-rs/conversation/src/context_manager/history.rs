@@ -25,7 +25,6 @@ use crate::stable_context::StableContextTarget;
 use crate::tool_history::ModelGenerationId;
 use crate::tool_history::ToolHistoryState;
 use crate::tool_history::ToolHistorySubstitution;
-use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ReasoningGenerationItem;
 use codex_protocol::protocol::TokenUsageInfo;
@@ -602,12 +601,6 @@ fn weak_ptr_eq_arc<T>(weak: &Weak<T>, strong: &Arc<T>) -> bool {
 /// calls).
 fn is_api_message(message: &ResponseItem) -> bool {
     match message {
-        // Rollouts keep their original bytes; do not re-inject retired advice
-        // when reconstructing model context from an older rollout.
-        ResponseItem::Message { role, content, .. }
-            if role == "developer"
-                && matches!(content.as_slice(), [ContentItem::InputText { text }]
-                    if text.starts_with("<evidence_memory_advisory id=\"")) => false,
         ResponseItem::Message { role, .. } => {
             role.as_str() != "system"
                 || crate::stable_context::is_trusted_selected_skill_item(message)
