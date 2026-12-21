@@ -36,6 +36,7 @@ impl ExecCommandToolOutput {
     pub(crate) fn withhold_unacknowledged_output(&mut self) {
         self.raw_output.clear();
         self.output_ranges = None;
+        self.collector_complete = None;
         self.stream_ranges = None;
         self.stream_chunks = None;
         self.original_token_count = Some(0);

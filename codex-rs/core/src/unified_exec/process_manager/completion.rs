@@ -181,6 +181,7 @@ impl UnifiedExecProcessManager {
             stream_ranges: None,
             environment_receipt: process.environment_receipt(),
             output_ranges: None,
+            collector_complete: None,
             process_output,
             error: Some(message.clone()),
             sandbox_denied: false,
@@ -234,6 +235,7 @@ impl UnifiedExecProcessManager {
             raw_output.extend_from_slice(&output.raw_output);
             output.raw_output = raw_output;
             output.output_ranges = output_ranges;
+            output.collector_complete = buffer.pending_output().map(|report| report.output_is_exact());
             output.stream_ranges = buffer.pending_stream_ranges();
             buffer.acknowledge_pending_output();
             if output.process_exited
@@ -325,6 +327,7 @@ impl UnifiedExecProcessManager {
             {
                 buffer.collect_pending_output();
                 (response.raw_output, response.output_ranges) = buffer.projected_pending_output(true);
+                response.collector_complete = buffer.pending_output().map(|report| report.output_is_exact());
                 response.stream_ranges = buffer.pending_stream_ranges();
                 response.original_token_count =
                     Some(approx_token_count(&String::from_utf8_lossy(&response.raw_output)));
@@ -426,6 +429,7 @@ impl UnifiedExecProcessManager {
             chunk_id: generate_chunk_id(), wall_time,
             original_token_count: Some(approx_token_count(&String::from_utf8_lossy(&raw_output))),
             raw_output, output_ranges, stream_ranges, truncation_policy, max_output_tokens,
+            collector_complete: buffer.pending_output().map(|report| report.output_is_exact()),
             quiet_on_success: false,
             process_id: None, session_capabilities: process.shutdown_status().map(|_| process.session_capabilities(entry.tty)), exit_code, process_exited: true,
             search_no_match: entry.search_exit_one_is_no_match && exit_code == Some(1),

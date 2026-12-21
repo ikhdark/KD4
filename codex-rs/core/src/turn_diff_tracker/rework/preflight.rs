@@ -1,0 +1,88 @@
+//! Examine prepared endpoints against the committed turn history, before
+//! publication. No filesystem reads, model decisions or retry limits here.
+use codex_apply_patch::ApplyPatchAction;
+use codex_apply_patch::ApplyPatchFileChange;
+use serde_json::Value;
+use serde_json::json;
+
+use super::TrackedPath;
+use super::TurnDiffTracker;
+
+impl TurnDiffTracker {
+    /// Inspect every repeat, including a second edit whose span evidence is
+    /// incomplete. The committed audit alone attributes actual overlap: a
+    /// prepared change can still be cancelled, rebased or partially published.
+    pub(crate) fn review_reedit(&self, environment: &str, action: &ApplyPatchAction) -> Option<Value> {
+        if !self.valid || self.native_patch_paths.is_empty() {
+            return None;
+        }
+        let mut results = Vec::new();
+        let mut sources = None;
+        let mut review = |spelling: std::path::PathBuf, source: Option<&str>, proposed: Option<&str>| {
+            let spelling = TrackedPath::new(environment, &spelling);
+            let path = self.endpoint_by_spelling.get(&spelling).unwrap_or(&spelling);
+            if !self.native_patch_paths.contains_key(path) {
+                return;
+            }
+            let edits = self.edit_audit.files.get(path);
+            let tracked = self.current_by_path.get(path).map(|item| item.content.as_str());
+            let baseline = self.baseline_by_path.get(path).map(|item| item.content.as_str());
+            // A delete, move or revised instruction can end the overlap streak
+            // without erasing a known endpoint (including known absence).
+            let state = if self.unavailable_paths.contains(path) {
+                "unavailable"
+            } else if source != tracked {
+                "preimage_changed"
+            } else if proposed == tracked {
+                "unchanged"
+            } else if proposed == baseline {
+                "restores_baseline"
+            } else if edits.is_some_and(|prior| {
+                self.prior_patch_input(prior.last, path) == Some(proposed)
+            }) {
+                "reverses_last_write"
+            } else if tracked == baseline {
+                "prior_net_zero"
+            } else {
+                "revises_prior_change"
+            };
+            results.push((
+                self.display_path(path),
+                edits.map(|prior| (prior.first, prior.last, prior.writes)),
+                state,
+            ));
+        };
+        for (uri, change) in action.changes() {
+            let path = uri.to_path_buf();
+            match change {
+                ApplyPatchFileChange::Add { content } => {
+                    review(path, action.destination_preimage(uri), Some(content));
+                }
+                ApplyPatchFileChange::Delete { content } => review(path, Some(content), None),
+                ApplyPatchFileChange::Update { new_content, move_path, .. } => {
+                    let source = sources.get_or_insert_with(|| action.preview_preimages()).get(uri).copied();
+                    if let Some(dest) = move_path {
+                        review(path, source, None);
+                        review(dest.to_path_buf(), action.destination_preimage(dest), Some(new_content));
+                    } else {
+                        review(path, source, Some(new_content));
+                    }
+                }
+            }
+        }
+        if results.is_empty() {
+            return None;
+        }
+        results.sort_unstable();
+        let total = results.len();
+        let files = results.into_iter().take(8).map(|(path, streak, state)| {
+            json!({
+                "path": path, "proposed_endpoint": state,
+                "continuous_edits": streak.map(|(first, last, writes)| json!({
+                    "first_operation": first, "last_operation": last, "prior_writes": writes,
+                })),
+            })
+        }).collect::<Vec<_>>();
+        Some(json!({"kind": "reedit_preflight", "files": files, "total": total}))
+    }
+}

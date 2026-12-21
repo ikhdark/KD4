@@ -79,6 +79,11 @@ fn fold_nested_required_terminal(
     )
 }
 
+pub(super) fn helper_failure_receipt(error: &str) -> Option<JsonValue> {
+    serde_json::from_str::<JsonValue>(error).ok()
+        .filter(|receipt| receipt["kind"] == "code_mode_helper_failure" && receipt["version"] == 1)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Rendering consumes output budgets, timing, feedback, and terminal evidence together"
@@ -153,9 +158,7 @@ pub(super) fn format_runtime_response(
     // item. Keep its full evidence under the existing canonical artifact owner,
     // independently of the bounded model diagnostic. Never infer this custody
     // from script-printed marker text or from a partial/admission-lost item.
-    let mut helper_failure = script_error.as_deref()
-        .and_then(|error| serde_json::from_str::<JsonValue>(error).ok())
-        .filter(|receipt| receipt["kind"] == "code_mode_helper_failure" && receipt["version"] == 1);
+    let mut helper_failure = script_error.as_deref().and_then(helper_failure_receipt);
     let helper_evidence = helper_failure.as_mut().and_then(|receipt| {
         let prefix = receipt["evidence_prefix"].as_str()?;
         let bytes = receipt["evidence_bytes"].as_u64()?;

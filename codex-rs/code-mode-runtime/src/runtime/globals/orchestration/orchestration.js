@@ -112,8 +112,15 @@
       const rows = checks && typeof checks === "object" && !Array.isArray(checks)
         ? Object.entries(checks) : [];
       if (!rows.length) throw new TypeError("expected named verification checks");
-      const failed = rows.filter(([, value]) => value !== true).map(([name]) => name);
-      if (failed.length) throw new Error("Verification not established: " + JSON.stringify(failed));
+      const failed = rows.filter(([, value]) => value !== true);
+      if (failed.length) {
+        // Report evaluated outcomes, not an edit draft or the values behind the checks.
+        fail("Verification not established: " + nativeStringify(failed.map(([name]) => name)), {
+          kind: "verification_checks",
+          passed: rows.length - failed.length,
+          failed: failed.map(([name, value]) => ({name, outcome: value === false ? "false" : "non_boolean"})),
+        });
+      }
       checked = true;
     },
   });

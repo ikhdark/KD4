@@ -5,6 +5,7 @@ mod operations;
 mod policy;
 mod runner;
 mod shell;
+mod static_checks;
 
 use arguments::NodeExecChild;
 pub use arguments::cargo_option;

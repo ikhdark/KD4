@@ -68,6 +68,7 @@ impl UnifiedExecProcessManager {
             stream_chunks: None,
             stream_ranges: None,
             output_ranges: None,
+            collector_complete: None,
             process_output: None,
             environment_receipt: handles.process.environment_receipt(),
             error,

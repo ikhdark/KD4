@@ -135,6 +135,20 @@ impl ApplyPatchAction {
             && self.destination_preimages.get(path) == Some(&None)
     }
 
+    /// The first source for each prepared update, before any chained sections.
+    /// Build once on demand for a repeat-write audit, not on cold publications.
+    pub fn preview_preimages(&self) -> HashMap<PathUri, &str> {
+        let mut sources = HashMap::new();
+        for (hunk, prepared) in self.prepared_hunks.iter().zip(&self.prepared) {
+            if let (Hunk::UpdateFile { .. }, Some(update)) = (hunk, prepared)
+                && let Ok(path) = hunk.resolve_path(&self.cwd)
+            {
+                sources.entry(path).or_insert(update.original_contents.as_ref());
+            }
+        }
+        sources
+    }
+
     /// Source bytes observed for the single verified Update of this path.
     /// Repeated updates are intermediate states, not an operation preimage.
     pub fn update_preimage(&self, path: &PathUri) -> Option<&str> {

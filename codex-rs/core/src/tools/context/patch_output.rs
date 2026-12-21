@@ -352,7 +352,8 @@ impl ApplyPatchToolOutput {
             match diagnostic["kind"].as_str() {
                 Some(
                     kind @ ("trailing_whitespace" | "space_before_tab" | "conflict_marker"
-                    | "syntax_regression" | "syntax_check_skipped" | "javascript_fragment_syntax"),
+                    | "syntax_regression" | "syntax_check_skipped" | "javascript_fragment_syntax"
+                    | "reedit_preflight"),
                 ) => {
                     *counts.entry(kind).or_default() += 1;
                     if sample.len() < 8 && sample_bytes < 2048 {

@@ -1,6 +1,7 @@
 mod export;
 mod render;
 mod patch;
+mod rework;
 
 use export::OwnedPatchOperation;
 
@@ -81,6 +82,7 @@ pub struct TurnDiffTracker {
     /// The latest reported invalidation warning, held for the next model request:
     /// the warning addresses the model, not only the UI event stream.
     pending_model_warning: Option<String>,
+    edit_audit: rework::EditAudit,
     first_invalidation_cause: Option<serde_json::Value>,
     invalidation_causes: Vec<serde_json::Value>,
     owned_operations: VecDeque<OwnedPatchOperation>,
@@ -125,6 +127,7 @@ impl Default for TurnDiffTracker {
             valid: true,
             invalidation_reported: false,
             pending_model_warning: None,
+            edit_audit: rework::EditAudit::default(),
             first_invalidation_cause: None,
             invalidation_causes: Vec::new(),
             owned_operations: VecDeque::new(),
@@ -420,9 +423,12 @@ impl TurnDiffTracker {
         }
     }
 
-    /// The reported warning not yet delivered to the model, taken once.
+    /// Deliver both notices once; an advisory must never hide an invalidation.
     pub(crate) fn take_pending_model_warning(&mut self) -> Option<String> {
-        self.pending_model_warning.take()
+        match (self.pending_model_warning.take(), self.take_edit_advice()) {
+            (Some(warning), Some(advice)) => Some(format!("{warning}\n{advice}")),
+            (warning, advice) => warning.or(advice),
+        }
     }
 
     fn record_mutation(&mut self) {

@@ -422,6 +422,7 @@ impl ProcessStore {
             wall_time: response.wall_time,
             raw_output: Vec::new(),
             output_ranges: None,
+            collector_complete: None,
             stream_ranges: None,
             stream_chunks: None,
             truncation_policy: response.truncation_policy,

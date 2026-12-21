@@ -299,7 +299,8 @@ impl TurnExecutionControl {
         &mut self,
         collector: &SamplingRequestSignalCollector,
         background_completions: &[(u32, crate::tools::context::ExecCommandToolOutput)],
-    ) {
+    ) -> bool {
+        let mut fresh_failure = false;
         // Do not turn automatic collection into a sampled call, wait result,
         // or a validation launch. Its owner signal is eligible only for an
         // already tracked process, after ordered history accepted the receipt.
@@ -331,6 +332,20 @@ impl TurnExecutionControl {
                 }
                 let pending = outcome.observed_process_id
                     .and_then(|id| self.pending_validation_processes.get(&id).cloned());
+                // A search miss, rejected patch or repeated diagnosis is not
+                // external evidence that a previous edit needs correction.
+                let fresh = !outcome.failure_diagnosis_reused
+                    && !outcome.failure_repeats_unchanged_attempt
+                    && !outcome.compilation_evidence_reused;
+                if fresh && outcome.kind == SamplingToolOutcomeKind::Failure
+                    && outcome.collected_command_passed == Some(false)
+                    && !state.structured_actions.get(&outcome.ordinal).is_some_and(|action| {
+                        matches!(action.class, super::StructuredActionClass::BroadSource
+                            | super::StructuredActionClass::PreciseSource)
+                    })
+                {
+                    fresh_failure = true;
+                }
                 let check = pending.as_ref().map(|pending| pending.check.clone())
                     .or_else(|| state.validation_check_identities.get(&outcome.ordinal).cloned());
                 if let Some(check) = check.filter(|_| pending.is_some()
@@ -399,6 +414,7 @@ impl TurnExecutionControl {
                                 self.successful_compilation_scopes.iter().any(|(successful, previous)|
                                     successful.covers(scope) && *previous >= order));
                             if !covered {
+                                fresh_failure |= fresh;
                                 self.failed_validation_checks.insert(check.clone());
                             }
                             if let Some(excerpt) = &outcome.validation_failure_excerpt {
@@ -415,6 +431,6 @@ impl TurnExecutionControl {
                 }
             }
         }
-
+        fresh_failure
     }
 }

@@ -118,6 +118,10 @@ impl SamplingRequestBaselines {
         self.attributed_mutation_revision = revision;
     }
 
+    pub(crate) fn has_patch_effect(&self, settled: &SamplingRequestSettledState) -> bool {
+        self.attributed_mutation_revision != settled.attributed_mutation_revision
+    }
+
     pub(crate) fn set_command_mutation_intent_revision(&mut self, revision: u64) {
         self.command_mutation_intent_revision = revision;
     }
@@ -419,6 +423,7 @@ struct SamplingRequestSignalState {
     authoritative_wait_observations: Vec<AuthoritativeWaitObservation>,
     /// Wake-event identities of child progress the agent wait owner delivered.
     agent_deliveries: Vec<String>,
+    accepted_decisions: BTreeSet<String>,
     call_ordinals: BTreeMap<String, u64>,
     calls_by_ordinal: BTreeMap<u64, BTreeSet<String>>,
 }

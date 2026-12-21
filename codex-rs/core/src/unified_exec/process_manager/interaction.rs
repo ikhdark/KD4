@@ -542,6 +542,7 @@ impl UnifiedExecProcessManager {
         let deadline = collected.finalization_deadline;
         *observation_deadline = Some(deadline);
         let output_ranges = collected.ranges;
+        let collector_complete = collected.collector_complete;
         let stream_ranges = collected.stream_ranges;
         let observed = collected.observed;
         let collected = collected.bytes;
@@ -615,6 +616,7 @@ impl UnifiedExecProcessManager {
             wall_time,
             raw_output: collected,
             output_ranges,
+            collector_complete,
             stream_ranges,
             truncation_policy: request.truncation_policy,
             max_output_tokens: request.max_output_tokens,

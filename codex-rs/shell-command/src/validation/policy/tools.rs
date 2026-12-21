@@ -45,7 +45,11 @@ pub(super) fn policy_language_tool(binary: &str, args: &[String]) -> Option<Vali
         | "shellcheck" | "pylint" | "mypy" | "pyright" | "prettier" | "ruff" | "ctest" | "mocha" | "ava" | "tap");
     if named && has(&["--help", "-h", "--version"]) { return Some(Policy::ReadOnly); }
     if binary == "node" {
-        return Some(policy_node(args));
+        return Some(match super::super::static_checks::operation(binary, args) {
+            Some(ValidationOperation::Check) => Policy::TargetedCompilation,
+            Some(ValidationOperation::Lint) => Policy::Checks,
+            _ => policy_node(args),
+        });
     }
     if matches!(binary, "tsc" | "vue-tsc" | "javac")
         || binary == "deno" && args.first().is_some_and(|arg| arg == "check")

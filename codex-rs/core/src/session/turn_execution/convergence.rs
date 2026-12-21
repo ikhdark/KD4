@@ -27,8 +27,8 @@ const NO_PROGRESS_ASSESSMENT_REARM: u32 = 8;
 /// Source reads/searches since the last progress that also prompt an assessment
 /// once at least two continuations made no progress.
 const SOURCE_ACTIONS_WITHOUT_PROGRESS_BUDGET: u32 = 24;
-/// Consecutive productive observations before advice. Only an actual
-/// batch re-arms it; an uninterrupted run never gets repeated reminders.
+/// Consecutive single reads of already delivered evidence before advice.
+/// A productive batch re-arms it; new input is handled by accepted_context_input.
 const SERIAL_SINGLE_ACTION_THRESHOLD: u32 = 3;
 /// Consecutive wait-only continuations without new information before wait advice.
 const UNPRODUCTIVE_WAIT_THRESHOLD: u32 = 2;
@@ -64,6 +64,13 @@ struct ContinuationProgressObservation {
     unclassified: bool,
     observation_only: bool,
     new_failure: bool,
+    covered_source_read: bool,
+}
+
+enum SourceDelivery {
+    Novel,
+    Covered,
+    Empty,
 }
 
 #[derive(Clone, Default, Eq, PartialEq, Serialize)]
@@ -140,6 +147,7 @@ impl TurnExecutionControl {
         baselines: &SamplingRequestBaselines,
         signals: &SamplingRequestSignalCollector,
         settled: &SamplingRequestSettledState,
+        rework_only: bool,
     ) -> (Vec<TurnTimingProgressKind>, bool) {
         // Both lock the collector state; read them before holding it below.
         let mut process_progress = signals.observed_successful_process_monitor();
@@ -149,7 +157,7 @@ impl TurnExecutionControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut progress = Vec::new();
-        if settled.attributed_mutation_revision != baselines.attributed_mutation_revision {
+        if baselines.has_patch_effect(settled) {
             progress.push(TurnTimingProgressKind::WorkspaceMutation);
         }
         let calls = state
@@ -158,6 +166,7 @@ impl TurnExecutionControl {
             .saturating_add(state.code_mode_nested_tool_count);
         let tool_free_exec = calls == 0 && state.direct_code_mode_exec_count != 0;
         let mut visible_projection = false;
+        let mut covered_source_read = false;
         let wrappers = state.wrapper_ordinals();
         for outcome in &state.outcomes {
 
@@ -193,15 +202,19 @@ impl TurnExecutionControl {
                     self.evidence_fingerprint.take();
                 }
             }
-            if let Some(novel) = outcome.source_evidence.as_ref().and_then(|evidence| {
+            if let Some(delivery) = outcome.source_evidence.as_ref().and_then(|evidence| {
                 self.observe_delivered_coverage(
                     evidence,
                     outcome.source_artifact_id.as_deref(),
                     outcome.validation_mutation_revision.unwrap_or(baselines.mutation_revision),
                 )
             }) {
-                if novel {
-                    progress.push(TurnTimingProgressKind::NewSourceEvidence);
+                match delivery {
+                    SourceDelivery::Novel => progress.push(TurnTimingProgressKind::NewSourceEvidence),
+                    SourceDelivery::Covered => {
+                        covered_source_read |= outcome.kind == SamplingToolOutcomeKind::Success;
+                    }
+                    SourceDelivery::Empty => {}
                 }
                 if !outcome.is_failure_evidence() {
                     continue;
@@ -271,7 +284,13 @@ impl TurnExecutionControl {
         for event in &state.agent_deliveries {
             agent_delivery_progress |= self.delivered_agent_events.insert(event.clone());
         }
-        if agent_delivery_progress {
+        // A new persisted decision changes the available evidence, not the
+        // plan, failure ledger or user-message revision. Never count a call ID.
+        let mut decision_progress = false;
+        for id in &state.accepted_decisions {
+            decision_progress |= self.budget_progress_evidence.insert(format!("decision:{id}"));
+        }
+        if agent_delivery_progress || decision_progress {
             self.evidence_fingerprint.take();
         }
 
@@ -366,16 +385,23 @@ impl TurnExecutionControl {
         } else {
             self.tool_free_exec_streak = 0;
         }
-        let progressed = !progress.is_empty()
-            || agent_delivery_progress
+        let independent_progress = agent_delivery_progress
+            || decision_progress
             || process_progress
             || self.plan.as_ref().map(|plan| plan.progress_revision.as_str())
                 != baselines.plan_progress_revision.as_deref()
             || self.input_revision != baselines.input_revision
-            || settled.tool_exposure_revision != baselines.tool_exposure_revision
-            || settled.attributed_mutation_revision != baselines.attributed_mutation_revision;
+            || settled.tool_exposure_revision != baselines.tool_exposure_revision;
+        let progressed = independent_progress || !progress.is_empty();
+        // Keep actual mutation telemetry and repeat-cycle authority intact.
+        // Only the soft assessment discounts an uncorroborated repeat.
+        let repeat_without_evidence = rework_only
+            && !independent_progress
+            && !new_failure
+            && progress.as_slice() == [TurnTimingProgressKind::WorkspaceMutation]
+            && settled.command_mutation_intent_revision == baselines.command_mutation_intent_revision;
         self.record_continuation_progress(ContinuationProgressObservation {
-            progressed,
+            progressed: progressed && !repeat_without_evidence,
             calls,
             source_actions,
             wait_only,
@@ -383,6 +409,7 @@ impl TurnExecutionControl {
             unclassified,
             observation_only,
             new_failure,
+            covered_source_read,
         });
         (progress, progressed)
     }
@@ -393,8 +420,8 @@ impl TurnExecutionControl {
         if observation.calls == 0 && !observation.progressed {
             return;
         }
-        // A local projection is a batching opportunity but isn't a tool
-        // action for process-wait or no-progress telemetry.
+        // A local projection can answer a pending notice, but its call count
+        // alone cannot show that the model repeated a read.
         if (observation.calls != 0
             || (observation.observation_only
                 && self.guard_notice_pending == Some(ConvergenceGuardKind::BatchingAdvice)))
@@ -431,20 +458,21 @@ impl TurnExecutionControl {
                 u32::try_from(observation.source_actions).unwrap_or(u32::MAX),
             );
         }
-        // Only productive single observations could have been batched; repeated
-        // or covered ones belong to the assessment above. A new failure decides
-        // the next action, and mutations or coordination are not independent.
-        if observation.progressed
-            && observation.observation_only
+        // Novel reads can depend on one another. Only count a proven reread,
+        // without changing progress accounting or the assessment above.
+        let eligible = observation.observation_only
             && !observation.wait_only
-            && !observation.new_failure
+            && !observation.new_failure;
+        if eligible && observation.progressed && observation.calls > 1 {
+            self.serial_single_action_streak = 0;
+            self.batching_advice_issued = false;
+        } else if eligible
+            && !observation.progressed
+            && observation.calls == 1
+            && observation.source_actions == 1
+            && observation.covered_source_read
         {
-            if observation.calls > 1 {
-                self.serial_single_action_streak = 0;
-                self.batching_advice_issued = false;
-            } else {
-                self.serial_single_action_streak = self.serial_single_action_streak.saturating_add(1);
-            }
+            self.serial_single_action_streak = self.serial_single_action_streak.saturating_add(1);
         } else {
             self.serial_single_action_streak = 0;
         }
@@ -499,7 +527,7 @@ impl TurnExecutionControl {
             return Some((
                 ConvergenceGuardKind::ProgressAssessment,
                 format!(
-                    "Progress assessment: no new source evidence, workspace change, validation result, failure, process output or plan change was confirmed across {since_assessment} counted tool continuations ({sources} source reads or searches). Unclassified results may still be useful. Do not repeat equivalent observations or widen the search. From the evidence already retained, take the next decisive step: edit, validate or finish; batch every remaining read or check whose target is already known into one response; or name the exact unresolved dependency and the observation that would resolve it. This is an internal checkpoint, not a limit: genuinely new evidence or a changed strategy may continue."
+                    "Progress assessment: no new source evidence, independent workspace progress, validation result, failure, process output or plan change was confirmed across {since_assessment} counted tool continuations ({sources} source reads or searches). Unclassified results may still be useful. Do not repeat equivalent observations or widen the search. From the evidence already retained, take the next decisive step: edit, validate or finish; batch every remaining read or check whose target is already known into one response; or name the exact unresolved dependency and the observation that would resolve it. This is an internal checkpoint, not a limit: genuinely new evidence or a changed strategy may continue."
                 ),
             ));
         }
@@ -510,7 +538,13 @@ impl TurnExecutionControl {
             return Some((
                 ConvergenceGuardKind::BatchingAdvice,
                 format!(
-                    "Batching advice: the last {} continuations each made at most one counted call, including local Code Mode projections. One cell may already cover several operations. Combine independent retained views (show_source on stored rows), reads, searches, Git observations or predetermined checks with known targets in one response (one cell) when results fit. Keep dependent steps separate and serialize work sharing a build target.",
+                    concat!(
+                        "Batching advice: the last {} single reads returned previously delivered evidence. ",
+                        "Reuse retained views (show_source on stored rows) where current. ",
+                        "Group independent reads of sibling branches, callers and consumers with known targets ",
+                        "in one response (one cell) when results fit. Finish the investigation before editing. ",
+                        "Keep dependent steps separate and serialize work sharing a build target.",
+                    ),
                     self.serial_single_action_streak
                 ),
             ));
@@ -525,7 +559,7 @@ impl TurnExecutionControl {
         evidence: &Value,
         artifact_id: Option<&str>,
         _mutation_revision: u64,
-    ) -> Option<bool> {
+    ) -> Option<SourceDelivery> {
         let source = evidence["source"].as_str()?;
         if !matches!(source, "read_file" | "artifact") {
             return None;
@@ -602,7 +636,13 @@ impl TurnExecutionControl {
             self.evidence_fingerprint.take();
         }
         self.delivered_coverage.insert(key, current);
-        Some(novel)
+        Some(if novel {
+            SourceDelivery::Novel
+        } else if delivered.ranges.is_empty() && delivered.query_proofs.is_empty() {
+            SourceDelivery::Empty
+        } else {
+            SourceDelivery::Covered
+        })
     }
 
     /// Repeated-cycle and owner decisions keep precedence. Otherwise a due

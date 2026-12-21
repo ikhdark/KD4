@@ -135,6 +135,12 @@ impl TurnDiffTracker {
                     }));
                 }
             }
+            self.edit_audit.observe(
+                self.next_owned_operation,
+                &paths,
+                &change.change,
+                continuous && !paths.iter().any(|path| self.unavailable_paths.contains(path)),
+            );
             self.apply_change(environment_id, change);
             for path in &paths {
                 self.collect_diff_partners(path, &mut changed);

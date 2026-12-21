@@ -36,7 +36,7 @@ impl Session {
             )
             .await?
         {
-            Some(UserInputOutcome::Response(response)) => Ok(Some(response)),
+            Some(UserInputOutcome::Response(response, _)) => Ok(Some(response)),
             None => Ok(None),
             Some(UserInputOutcome::Dismissed) => Err(std::io::Error::other(
                 "non-dismissible user input produced a dismissal",
@@ -214,7 +214,7 @@ impl Session {
                 response.interrupted = true;
                 response.answers.clear();
                 let _in_flight = in_flight;
-                let _ = tx_response.send(Ok(UserInputOutcome::Response(response)));
+                let _ = tx_response.send(Ok(UserInputOutcome::Response(response, None)));
                 return;
             }
             Some(RequestUserInputDisposition::Interrupted) => {
@@ -226,7 +226,7 @@ impl Session {
             _ => {}
         }
         if response.interrupted {
-            let outcome = UserInputOutcome::Response(response);
+            let outcome = UserInputOutcome::Response(response, None);
             // The interrupted reply adds no native decision. Preserve the
             // retained, sampling-fenced delivery without taking the history gate.
             let delivery = tokio::spawn(async move {
@@ -286,18 +286,19 @@ impl Session {
                         turn_context.model_info.truncation_policy.into(),
                     );
                     // The terminal barrier still owns stable-storage durability.
+                    return Ok::<_, std::io::Error>(item.id().map(ToString::to_string));
                 }
-                Ok::<(), std::io::Error>(())
+                Ok(None)
             }
             .await;
             if let Err(error) = &result {
                 warn!(target: "codex_core::session", "Could not persist native user decision: {error}");
             }
-            let _ = tx_response.send(result.map(|()| {
+            let _ = tx_response.send(result.map(|decision_id| {
                 if dismissed {
                     UserInputOutcome::Dismissed
                 } else {
-                    UserInputOutcome::Response(response)
+                    UserInputOutcome::Response(response, decision_id)
                 }
             }));
         });

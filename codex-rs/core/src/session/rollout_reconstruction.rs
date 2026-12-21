@@ -103,6 +103,23 @@ fn turn_ids_are_compatible(active_turn_id: Option<&str>, item_turn_id: Option<&s
         .is_none_or(|turn_id| item_turn_id.is_none_or(|item_turn_id| item_turn_id == turn_id))
 }
 
+fn is_validation_checkpoint(accepted: &TurnContextItem, checkpoint: &TurnContextItem) -> bool {
+    if checkpoint.turn_id.is_none()
+        || checkpoint.validation_mode.is_none()
+        || checkpoint.validation_root_turn.is_none()
+        || checkpoint.validation_attempts.is_empty()
+        || checkpoint.validation_attempts == accepted.validation_attempts
+    {
+        return false;
+    }
+    // Never transfer provenance to a new settings snapshot. Every other
+    // field (including turn and validation owner) must still match.
+    let mut expected = accepted.clone();
+    expected.context_provenance = None;
+    expected.validation_attempts.clone_from(&checkpoint.validation_attempts);
+    &expected == checkpoint
+}
+
 fn finalize_active_segment<'a>(
     active_segment: ActiveReplaySegment<'a>,
     state: FinalizedReplayState<'a, '_>,
@@ -241,7 +258,33 @@ impl Session {
         let mut review_marker_gap = false;
         let mut review_plan_indexes = HashSet::new();
         let mut review_turn_start = 0;
+        // Local and delegated validation admissions persist TurnContext as well.
+        // Identify only same-turn validation deltas against an actual accepted
+        // record. Keep the original records for policy restoration on resume.
+        let mut accepted_context: Option<&TurnContextItem> = None;
+        let mut validation_checkpoints = HashSet::new();
         for (index, item) in rollout_items.iter().enumerate() {
+            match item {
+                RolloutItem::TurnContext(ctx) => {
+                    if ctx.context_provenance.is_some() {
+                        accepted_context = Some(ctx);
+                    } else if accepted_context.is_some_and(|accepted| {
+                        is_validation_checkpoint(accepted, ctx)
+                    }) {
+                        validation_checkpoints.insert(index);
+                    } else {
+                        accepted_context = None;
+                    }
+                }
+                RolloutItem::SamplingBoundary(boundary) if boundary.unresolved_context => {
+                    accepted_context = None;
+                }
+                RolloutItem::Compacted(_)
+                | RolloutItem::EventMsg(EventMsg::TurnStarted(_) | EventMsg::ThreadRolledBack(_)) => {
+                    accepted_context = None;
+                }
+                _ => {}
+            }
             // Only canonical review lifecycle items establish foreign plan ownership.
             match item {
                 RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
@@ -407,7 +450,7 @@ impl Session {
                         if matches!(
                             active_segment.reference_context_item,
                             TurnReferenceContextItem::NeverSet
-                        ) {
+                        ) && !validation_checkpoints.contains(&index) {
                             active_segment.reference_context_item =
                                 if ctx.context_provenance.is_some() {
                                     TurnReferenceContextItem::Latest(Box::new(ctx.clone()))

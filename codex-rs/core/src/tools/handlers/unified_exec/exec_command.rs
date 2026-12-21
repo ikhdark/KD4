@@ -840,6 +840,7 @@ impl ExecCommandHandler {
                     stream_ranges: None,
                     environment_receipt: codex_utils_pty::process_observation::ProcessObservationContext::current()
                         .map(|context| context.snapshot()),
+                    collector_complete: None,
                     output_ranges: Some(crate::unified_exec::head_tail_buffer::OutputChunkRanges {
                         range: 0..output_text.len() as u64,
                         gap: None,

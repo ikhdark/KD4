@@ -125,6 +125,13 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             }
             return Err(FunctionCallError::Fatal(error.to_string()));
         }
+        // Audit the whole prepared operation while its workspace lease is held.
+        // A refused or cancelled proposal must not advance the committed edit clock.
+        let reedit = if let Some(tracker) = &tracker {
+            tracker.lock().await.review_reedit(&req.turn_environment.environment_id, &req.action)
+        } else {
+            None
+        };
         let mut orchestrator = ToolOrchestrator::new();
         let mut runtime = ApplyPatchRuntime::new();
         let admission = admission.map(Arc::new);
@@ -284,6 +291,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 {
                     output.diagnostics.push(note);
                 }
+                output.diagnostics.extend(reedit);
                 Ok(output)
             }
             Err(FunctionCallError::RespondToModel(text)) => {

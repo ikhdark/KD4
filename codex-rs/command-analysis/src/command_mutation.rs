@@ -288,7 +288,7 @@ fn is_known_mutating_command(command: &[String]) -> bool {
         return codex_shell_command::bash::possible_command_argvs(script)
             .iter()
             .any(|argv| is_known_mutating_argv(argv))
-            || has_shell_output_redirect(script);
+            || has_shell_output_redirect(script, RedirectSyntax::Posix);
     }
     if let Some((_, script)) =
         codex_shell_command::powershell::extract_powershell_command(command)
@@ -298,7 +298,7 @@ fn is_known_mutating_command(command: &[String]) -> bool {
         {
             return commands.iter().any(|argv| is_known_mutating_argv(argv));
         }
-        return opaque_shell_has_mutation_intent(script);
+        return opaque_shell_has_mutation_intent(script, RedirectSyntax::PowerShell);
     }
     if command
         .first()
@@ -310,7 +310,7 @@ fn is_known_mutating_command(command: &[String]) -> bool {
         if let Some(position) = command.iter().position(|arg| arg.eq_ignore_ascii_case("/c"))
             && let [script] = &command[position + 1..]
         {
-            return opaque_shell_has_mutation_intent(script);
+            return opaque_shell_has_mutation_intent(script, RedirectSyntax::Cmd);
         }
         return false;
     }
@@ -358,18 +358,25 @@ fn is_known_mutating_argv(command: &[String]) -> bool {
         .is_some_and(|program| is_known_mutating_program(program))
 }
 
-fn opaque_shell_has_mutation_intent(script: &str) -> bool {
+#[derive(Clone, Copy)]
+enum RedirectSyntax {
+    PowerShell,
+    Cmd,
+    Posix,
+}
+
+fn opaque_shell_has_mutation_intent(script: &str, syntax: RedirectSyntax) -> bool {
     // Keep a literal leading command or a shell output redirect, without
     // treating an arbitrary word inside opaque source as an executable.
     script
         .split_whitespace()
         .next()
         .is_some_and(|program| is_known_mutating_program(&program.to_ascii_lowercase()))
-        || has_shell_output_redirect(script)
+        || has_shell_output_redirect(script, syntax)
 }
 
-fn has_shell_output_redirect(script: &str) -> bool {
-    tokens_contain_redirect(&shell_filter_tokens(script))
+fn has_shell_output_redirect(script: &str, syntax: RedirectSyntax) -> bool {
+    tokens_contain_redirect(&shell_filter_tokens(script), syntax)
 }
 
 fn is_known_mutating_program(program: &str) -> bool {
@@ -707,8 +714,26 @@ fn shell_filter_tokens(command: &str) -> Vec<String> {
 /// character, keeps real redirects (which always write) while leaving such data
 /// alone. `shell_filter_tokens` splits on unquoted whitespace, so a `>` preceded
 /// by non-space text lands mid-token and is correctly ignored.
-fn tokens_contain_redirect(tokens: &[String]) -> bool {
+fn tokens_contain_redirect(tokens: &[String], syntax: RedirectSyntax) -> bool {
     tokens.iter().any(|token| {
+        // Stream duplication alone names no file. Keep inspecting other tokens
+        // and never promote an opaque script to a proven read-only operation.
+        let operator = token.trim_end_matches([';', '|', ')']);
+        if let Some((from, to)) = operator.split_once(">&") {
+            let descriptor = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            let stream_only = match syntax {
+                RedirectSyntax::PowerShell => {
+                    matches!(from, "2" | "3" | "4" | "5" | "6" | "*") && to == "1"
+                }
+                RedirectSyntax::Cmd => (from.is_empty() || descriptor(from) && from.len() == 1)
+                    && descriptor(to) && to.len() == 1,
+                RedirectSyntax::Posix => (from.is_empty() || descriptor(from))
+                    && (descriptor(to) || to == "-"),
+            };
+            if stream_only {
+                return false;
+            }
+        }
         // Strip a leading stream descriptor (e.g. `1`, `2`, `&`) so `2>`/`&>` match.
         let rest = token.trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '&');
         // Only a token that STARTS with the operator is a redirect; this covers both

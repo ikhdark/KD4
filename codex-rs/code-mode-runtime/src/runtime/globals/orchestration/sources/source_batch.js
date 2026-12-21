@@ -314,42 +314,51 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           }
           return { before, plan: { update } };
         },
-        // For uniformly terminated files the native line donors all
-        // agree. Never guess the postimage of an ambiguous line ending.
+        // Match materialize_line_edits: kept lines own their endings, but a generated
+        // separator at an unterminated EOF is only needed if another line follows.
         previewRanges(requests) {
           const result = batch.ranges(requests);
           const files = new Map();
           let remaining = 8 * 1024 * 1024;
+          const append = (file, part, pending) => {
+            if (file.pending) {
+              file.parts.push(file.newline);
+              remaining -= file.newline.length;
+            }
+            remaining -= part.length;
+            check(remaining >= 0, "preview exceeds 8 Mi UTF-16 units");
+            file.parts.push(part);
+            file.pending = pending;
+          };
+          const keep = (file, end) => {
+            if (end <= file.cursor) return;
+            const {original, offsets, cursor, bom} = file;
+            const kept = original.slice(cursor ? offsets[cursor] : bom.length, offsets[end]);
+            append(file, kept, !kept.endsWith("\n"));
+          };
           for (const [path, hash, start, end, replacement] of result.plan.update) {
             const {text, offsets} = lines(path);
             let file = files.get(path);
             if (!file) {
               const newline = text.includes("\r\n") ? "\r\n" : "\n";
-              check(text.endsWith("\n") && !/\r(?!\n)/.test(text) &&
-                (newline === "\n" || !/(?:^|[^\r])\n/.test(text)),
-                "preview needs uniform LF or CRLF and a final newline: " + path);
+              check(!/\r(?!\n)/.test(text) && (newline === "\n" || !/(?:^|[^\r])\n/.test(text)),
+                "preview needs uniform LF or CRLF line endings: " + path);
               const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
-              file = {path, hash, newline, parts:[bom], cursor:bom.length};
+              file = {path, hash, newline, original:text, offsets, bom, parts:[bom], cursor:0, pending:false};
               files.set(path, file);
               remaining -= bom.length;
             }
-            const at = offsets[start === "after" ? end : start - 1];
-            const kept = text.slice(file.cursor, at);
-            file.parts.push(kept);
-            remaining -= kept.length;
+            keep(file, start === "after" ? end : start - 1);
             for (const line of replacement) {
               check(!line.startsWith("\uFEFF") && line.isWellFormed(), "ambiguous signature or malformed line: " + path);
-              remaining -= line.length + file.newline.length;
-              check(remaining >= 0, "preview exceeds 8 Mi UTF-16 units");
-              file.parts.push(line, file.newline);
+              append(file, line, true);
             }
-            file.cursor = Math.max(file.cursor, offsets[end]);
+            file.cursor = end;
           }
-          const expected = Array.from(files.values(), ({path, hash, parts, cursor}) => {
-            const original = file(path).text;
-            remaining -= original.length - cursor;
-            check(remaining >= 0, "preview exceeds 8 Mi UTF-16 units");
-            parts.push(original.slice(cursor));
+          const expected = Array.from(files.values(), file => {
+            const {path, hash, original, offsets, parts} = file;
+            keep(file, offsets.length - 1);
+            if (file.pending && (!original || original.endsWith("\n"))) append(file, "", false);
             const text = parts.join("");
             check(text !== original, "unchanged postimage: " + path);
             return {path, source_sha256:hash, text};

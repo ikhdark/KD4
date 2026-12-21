@@ -495,6 +495,9 @@ pub(crate) fn run_turn<'a>(
                 completion_evidence = None;
                 provider_overflow_recovery_attempted = false;
                 turn_execution.accepted_context_input(recorded_input.instructions_changed);
+                if recorded_input.instructions_changed {
+                    turn_diff_tracker.lock().await.reset_edit_audit();
+                }
                 // Only incorporated input revokes this turn's answer-delivery grant.
                 // Request composition (including compaction) and output acceptance
                 // read the same grant; rejected or deferred input leaves it alone.
@@ -665,7 +668,8 @@ pub(crate) fn run_turn<'a>(
             let request_hooks = sess.hooks();
             let hold_stop_final = completion_stop_hook_event(&turn_context.session_source)
                 .is_some_and(|event| request_hooks.has_handler_for(event));
-            if ordinary_root || hold_stop_final || has_validation_receipts {
+            let hold_final_at_dispatch = ordinary_root || hold_stop_final || has_validation_receipts;
+            if hold_final_at_dispatch {
                 let _ = turn_context.extension_data.get_or_init(
                     crate::stream_events_utils::DeferredFinalOutput::default,
                 );
@@ -893,11 +897,17 @@ pub(crate) fn run_turn<'a>(
                     } else {
                         turn_execution.refresh_plan(plan);
                     }
-                    turn_execution.settle(&request_signals, &background_completions);
+                    let fresh_failure = turn_execution.settle(&request_signals, &background_completions);
+                    let rework_only = if fresh_failure || request_baselines.has_patch_effect(&settled_state) {
+                        turn_diff_tracker.lock().await.settle_edit_audit(fresh_failure)
+                    } else {
+                        false
+                    };
                     let (progress_kinds, progressed) = turn_execution.observe_progress(
                         &request_baselines,
                         &request_signals,
                         &settled_state,
+                        rework_only,
                     );
                     if let Some((guard, changed)) = turn_execution.take_guard_notice_outcome() {
                         turn_context
@@ -1816,7 +1826,7 @@ pub(crate) fn run_turn<'a>(
                         // Native handoffs and carried deliveries must retain the
                         // original input's eligibility through the history append.
                         if (gate_plan_final && turn_execution.plan_snapshot().is_some())
-                            || ordinary_root || hold_stop_final || reused_final || has_validation_receipts
+                            || hold_final_at_dispatch || reused_final
                             || turn_execution.plan_snapshot().is_some_and(|plan| {
                                 !authored_receipt_sealed()
                                     && !plan.validation_receipts.is_empty()

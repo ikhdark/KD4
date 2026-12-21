@@ -286,6 +286,15 @@ impl SamplingRequestSignalCollector {
         }
 
         if outcome.kind == SamplingToolOutcomeKind::Success
+            && let Some(id) = signal.as_ref()
+                .and_then(|signal| signal.get("accepted_decision_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        {
+            state.accepted_decisions.insert(id.to_owned());
+        }
+
+        if outcome.kind == SamplingToolOutcomeKind::Success
             && !canonical_artifact_required
             && let Some(message) = signal.as_ref()
                 .and_then(|signal| signal.get("artifact_handoff_completion"))

@@ -80,6 +80,27 @@ impl TurnDiffTracker {
         });
     }
 
+    /// The first preimage of this endpoint in a retained operation. Distinguish
+    /// eviction or an unknown alias from a known file creation.
+    pub(super) fn prior_patch_input(
+        &self,
+        sequence: u64,
+        path: &super::TrackedPath,
+    ) -> Option<Option<&str>> {
+        let operation = self.owned_operations.iter().rev().find(|op| {
+            op.sequence == sequence && op.environment_id == path.environment_id
+        })?;
+        let applied = operation.delta.changes().iter().find(|entry| {
+            let spelling = super::TrackedPath::new(&operation.environment_id, &entry.path);
+            self.endpoint_by_spelling.get(&spelling).unwrap_or(&spelling) == path
+        })?;
+        match &applied.change {
+            AppliedPatchFileChange::Add { overwritten_content, .. } => Some(overwritten_content.as_deref()),
+            AppliedPatchFileChange::Update { old_content, move_path: None, .. } => Some(Some(old_content)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn owned_operation_summary(&self) -> serde_json::Value {
         serde_json::json!({
             "available_operations": self.owned_operations.iter().map(|operation| operation.sequence).collect::<Vec<_>>(),

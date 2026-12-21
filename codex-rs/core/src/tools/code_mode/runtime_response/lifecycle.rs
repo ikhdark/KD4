@@ -56,7 +56,7 @@ pub(in crate::tools::code_mode) fn failed_code_mode_cell_item(
             cell_id.as_str(),
             "failed",
             DynamicToolCallStatus::Failed,
-            Some(bounded_failed_cell_error(error)),
+            Some(failed_cell_diagnostic(call_id, error)),
         ),
         RuntimeResponse::Terminated { cell_id, .. } => (
             cell_id.as_str(),
@@ -115,6 +115,19 @@ pub(in crate::tools::code_mode) fn failed_code_mode_cell_item(
         error,
         duration: Some(duration),
     })
+}
+
+// The lifecycle item is published before output retention. Show the diagnostic
+// and owner, not the private evidence-matching envelope or a promised artifact.
+fn failed_cell_diagnostic(call_id: &str, error: &str) -> String {
+    if let Some(receipt) = super::super::response_projection::helper_failure_receipt(error)
+        && let Some(diagnostic) = receipt["diagnostic"].as_str().filter(|s| !s.trim().is_empty())
+    {
+        return bounded_failed_cell_error(&format!(
+            "{diagnostic}\nCell owner: {call_id}. Check the tool result for recovery details; do not replay the cell."
+        ));
+    }
+    bounded_failed_cell_error(error)
 }
 
 fn bounded_failed_cell_error(error: &str) -> String {

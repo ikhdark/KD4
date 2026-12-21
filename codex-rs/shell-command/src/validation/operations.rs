@@ -270,6 +270,10 @@ pub(super) fn recognize_operations(binary: &str, args: &[String]) -> (Vec<Valida
             jvm_test_operation(binary, args).into_iter().collect(),
             false,
         ),
+        "git" | "node" | "tsc" | "vue-tsc" | "eslint" | "prettier" => (
+            super::static_checks::operation(binary, args).into_iter().collect(),
+            false,
+        ),
         "npm" | "pnpm" | "yarn" | "bun" => {
             let operations = node_operations(binary, args);
             // Script names describe intent, not their repository-owned bodies.

@@ -74,6 +74,8 @@ pub(super) struct Scan {
     original: BTreeMap<String, Hash>,
     deleted: BTreeSet<String>,
     complete: bool,
+    // Enumeration can succeed even if content or reference analysis did not.
+    membership_complete: bool,
     // None: projected endpoints only. Empty prefix: checkout-wide census.
     inventory_prefix: Option<String>,
 }
@@ -110,30 +112,37 @@ impl Scan {
                 "pre-patch reference scope was incomplete; readback cannot prove coverage".into(),
             );
         }
-        let actual = if let Some(prefix) = &self.inventory_prefix {
+        let actual = self.inventory_prefix.as_ref().map(|prefix| {
             inventory(root, prefix, &mut notes).files
-        } else {
-            self.expected.keys().cloned().collect()
-        };
+        });
+        let enumerated = !notes.incomplete;
         let mut remaining = BYTE_LIMIT;
-        for path in self.expected.keys() {
-            if !actual.contains(path) {
+        for (path, expected) in &self.expected {
+            // A bounded walk can stop before a guarded endpoint. Verify it
+            // directly under the same ordinary-file and byte limits.
+            if enumerated && actual.as_ref().is_some_and(|files| !files.contains(path)) {
                 notes.at(path, "expected eligible file missing after patch");
-            }
-        }
-        for path in actual {
-            let Some(expected) = self.expected.get(&path) else {
-                notes.at(&path, "unexpected eligible file after patch");
                 continue;
-            };
-            if let Some(bytes) = read(root, &path, &mut remaining, &mut notes)
+            }
+            if let Some(bytes) = read(root, path, &mut remaining, &mut notes)
                 && hash(&bytes) != *expected
             {
                 notes.at(
-                    &path,
+                    path,
                     "post-patch bytes differ from scanned or guarded postimage",
                 );
             }
+        }
+        for path in actual.into_iter().flatten() {
+            if self.expected.contains_key(&path) {
+                continue;
+            }
+            let detail = if !self.membership_complete {
+                "eligible file observed after patch; no verified baseline or projected hash"
+            } else {
+                "unexpected eligible file after patch"
+            };
+            notes.at(&path, detail);
         }
         for path in &self.deleted {
             // Check absence even if an endpoint has since become a directory
@@ -470,6 +479,7 @@ pub(super) fn scan(
         notes.at(&prefix, "Rust name search limited to this Cargo owner; other packages not certified");
     }
     let census = inventory(root, &prefix, &mut notes);
+    let census_complete = !notes.incomplete;
     let paths = directory_transitions(&census, transitions, projected, !notes.incomplete, &case);
     let declared_count = transitions.len();
     let transitions: Vec<_> = transitions
@@ -546,6 +556,7 @@ pub(super) fn scan(
     let mut remaining = BYTE_LIMIT;
     let mut literals = 0;
     let mut edit_bytes = 0;
+    let eligible_count = files.len();
     for path in files.into_iter().take(INVENTORY_LIMIT) {
         let overlay_text = overlay.get(&path).and_then(|entry| entry.as_deref());
         let bytes;
@@ -642,6 +653,7 @@ pub(super) fn scan(
         });
     }
     let complete = !notes.incomplete;
+    let membership_complete = census_complete && expected.len() == eligible_count;
     Scan {
         edits,
         diagnostics: notes.finish(),
@@ -649,6 +661,7 @@ pub(super) fn scan(
         original,
         deleted,
         complete,
+        membership_complete,
         inventory_prefix: Some(prefix),
         unrelated: unrelated.finish(),
         proven_directories: paths.proven,
@@ -705,6 +718,7 @@ fn projected_only(projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<
     Scan {
         edits: Vec::new(),
         complete: !notes.incomplete,
+        membership_complete: false,
         diagnostics: notes.finish(),
         expected,
         original: BTreeMap::new(),

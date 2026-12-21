@@ -13,7 +13,11 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
     let bytes = packet["canonical_bytes"].as_u64()?;
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
     let results = packet["results"].as_array()?;
-    if results.len() > 2048 { return None; }
+    // A matched freshness guard returns no selection, not a missing receipt.
+    // Its empty delivery must never confer inspection or semantic evidence.
+    let unchanged = packet["unchanged"] == true && packet["selection_status"] == "unchanged";
+    if results.len() > 2048 || (results.is_empty() && !unchanged) { return None; }
+    let mut known_empty = unchanged;
     let mut ranges = Vec::new();
     for result in results {
         if result["status"] != "ok" || result["complete"] != true {
@@ -23,19 +27,46 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
             // Count the actual delivered source bodies, not match coordinates,
             // missing context, or aliases of earlier windows in this packet.
             let parts = result["value"]["hydrated_ranges"].as_array()?;
-            if parts.is_empty() { return None; }
+            if parts.is_empty() {
+                let value = &result["value"];
+                if value["coverage_complete"] != true || value["search_exhausted"] != true
+                    || value["matches_returned"] != 0 || value["total_matches"] != 0
+                {
+                    return None;
+                }
+                known_empty = true;
+                continue;
+            }
             for part in parts {
                 if part["shared"] == true { continue; }
                 let start = part["canonical_range"]["start"].as_u64()?;
                 let end = part["canonical_range"]["end"].as_u64()?;
                 let len = part["exact_bytes"].as_u64()?;
+                // The selector owner emits standard padded base64 for a
+                // non-UTF-8 context window. Measure source bytes, not wire bytes.
+                let delivered = if let Some(text) = part["text"].as_str() {
+                    text.len() as u64
+                } else {
+                    let encoded = part["data_base64"].as_str()?;
+                    if encoded.len() % 4 != 0 { return None; }
+                    let padding = encoded.bytes().rev().take_while(|&b| b == b'=').count();
+                    if padding > 2 { return None; }
+                    (encoded.len() / 4 * 3).checked_sub(padding)? as u64
+                };
                 if ranges.len() >= 2048 || end > bytes || end.checked_sub(start)? != len
-                    || part["text"].as_str()?.len() as u64 != len
+                    || delivered != len
                 {
                     return None;
                 }
                 ranges.push((start, end));
             }
+            continue;
+        }
+        // Parsed values have no literal extent. Do not discard sibling
+        // command-log search windows or count the object itself as bytes.
+        if result["selector"]["kind"] == "structured" && result["value"].is_object()
+            && !result["text"].is_string() && !result["data_base64"].is_string()
+        {
             continue;
         }
         if ranges.len() >= 2048
@@ -47,7 +78,7 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
         if start > end || end > bytes { return None; }
         ranges.push((start, end));
     }
-    if ranges.is_empty() { return None; }
+    if ranges.is_empty() && !known_empty { return None; }
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::new();
     for (start, end) in ranges {

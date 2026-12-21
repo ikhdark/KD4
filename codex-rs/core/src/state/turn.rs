@@ -488,7 +488,8 @@ impl Drop for TurnTerminalPermit {
 }
 
 pub(crate) enum UserInputOutcome {
-    Response(RequestUserInputResponse),
+    /// Only a persisted native answer has a decision item identity.
+    Response(RequestUserInputResponse, Option<String>),
     Dismissed,
 }
 

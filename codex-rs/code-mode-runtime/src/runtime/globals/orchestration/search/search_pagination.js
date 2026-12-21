@@ -1,3 +1,4 @@
+const __codex_search_inventory_limit = 128;
 // Intended scope comes from the existing launch/path owner, never match paths.
 // Missing old-host provenance remains unknown, including on empty searches.
 const __codex_search_scope = (options, result) => {
@@ -23,7 +24,7 @@ const __codex_search_scope = (options, result) => {
       symlinks: "ripgrep_default_no_follow", configuration: "--no-config" },
     limits: { max_depth: null, max_directories: null,
       max_matches_per_file: options.page_size !== undefined ? null : options.lines ? options.max_per_file ?? 10 : null,
-      page_size: options.page_size ?? null, inventory_files: options.page_size !== undefined ? 128 : null,
+      page_size: options.page_size ?? null, inventory_files: options.page_size !== undefined ? __codex_search_inventory_limit : null,
       diagnostic_lines: 20, exact_capture: "bounded_by_native_file_search" } };
 };
 
@@ -126,9 +127,9 @@ const __codex_paginate_search = (search) => {
       if (previous === undefined || path < previous) files.set(key, path);
     }
     const paths = [...files.values()].sort();
-    if (paths.length > 128) {
-      const error = new Error("paged search scope exceeds 128 files; narrow path or glob");
-      error.evidence = { scope: receipt, inventory_files: paths.length, inventory_limit: 128 };
+    if (paths.length > __codex_search_inventory_limit) {
+      const error = new Error(`paged search scope exceeds ${__codex_search_inventory_limit} files (${paths.length} eligible); narrow path or glob, or omit page_size and cursor for unpaged discovery`);
+      error.evidence = { scope: receipt, inventory_files: paths.length, inventory_limit: __codex_search_inventory_limit };
       throw error;
     }
     return { paths, receipt };
@@ -300,7 +301,7 @@ const __codex_paginate_search = (search) => {
     try {
       const scope = await inventory(opts);
       currentScope = { ...scope.receipt, limits: { ...scope.receipt.limits,
-        max_matches_per_file: null, page_size: request.page_size, inventory_files: 128 } };
+        max_matches_per_file: null, page_size: request.page_size, inventory_files: __codex_search_inventory_limit } };
       if (state && !same(scope, state.scope)) return incomplete(pattern, "search_scope_changed");
       const sources = state ? state.sources : await identities(scope);
       if (state && !await identitiesMatch(scope, sources)) return incomplete(pattern, "source_changed");
@@ -391,7 +392,9 @@ const __codex_paginate_search = (search) => {
       if (cause?.evidence?.scope) currentScope = { ...cause.evidence.scope,
         limits: { ...currentScope.limits } };
       return { ...incomplete(pattern, "traversal_unavailable", cause?.message ?? String(cause)),
-        ...(cause?.evidence ? { evidence: cause.evidence } : {}),
+        ...(cause?.evidence?.inventory_limit ? {
+          hint: cause.message, evidence: { ...cause.evidence, scope: currentScope },
+        } : cause?.evidence ? { evidence: cause.evidence } : {}),
         ...(cause?.tool_failure ? { tool_failure: cause.tool_failure } : {}) };
     }
   };

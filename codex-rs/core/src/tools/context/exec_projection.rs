@@ -443,11 +443,13 @@ impl ExecCommandToolOutput {
         ProjectedModelOutput {
             reduced: summarized.is_some()
                 || was_truncated
+                || self.collector_complete == Some(false)
                 || self
                     .output_ranges
                     .as_ref()
                     .is_some_and(|ranges| ranges.gap.is_some())
                 || (self.output_ranges.is_none()
+                    && self.collector_complete != Some(true)
                     && !raw_output.is_empty()
                     && artifact_has_more_bytes),
             text: projected_text,

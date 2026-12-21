@@ -397,8 +397,15 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 let projected = codex_code_mode::model_visible_tool_result(
                     &ToolName::plain("read_file"), &output,
                 ).unwrap_or_else(|| output.clone());
-                let output = JsonToolOutput::with_success(output, Some(true))
+                let scope = json!({
+                    "path": resolved_path, "environment": environment_id, "canonical_uri": canonical_uri,
+                });
+                let receipt = native_read_measurement(&output, &scope);
+                let mut output = JsonToolOutput::with_success(output, Some(true))
                     .with_model_value(projected);
+                if let Some(receipt) = receipt {
+                    output = output.with_sampling_request_signal(json!({"native_read": receipt}));
+                }
                 crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
                 return Ok(boxed_tool_output(output));
             }

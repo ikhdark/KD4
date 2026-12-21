@@ -487,6 +487,9 @@ pub struct ExecCommandToolOutput {
     pub raw_output: Vec<u8>,
     /// Exact coordinates supplied by the collector, never inferred from artifact size.
     pub(crate) output_ranges: Option<crate::unified_exec::head_tail_buffer::OutputChunkRanges>,
+    /// This poll's buffer retained all bytes. Independent of whether display
+    /// notices or interleaved decoding prevent mapping into the cumulative log.
+    pub(crate) collector_complete: Option<bool>,
     /// Producer byte ranges consumed by this receipt, independently per pipe.
     pub(crate) stream_ranges: Option<[std::ops::Range<u64>; 2]>,
     pub(crate) stream_chunks: Option<[String; 2]>,

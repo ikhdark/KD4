@@ -377,24 +377,53 @@ async fn select_and_deliver(
         // Plain command logs bypass the snapshot path below. Completed native
         // selections must still discharge this artifact's recovery obligations.
         // Never treat a partial selection or merely retained bytes as delivery.
-        let evidence = (success && output["complete"] == true
-            && output["retained_artifact_complete"] == true)
-            .then(|| output["results"].as_array())
-            .flatten()
-            .map(|results| results.iter().filter_map(|result| {
-                if !result["text"].is_string() && !result["data_base64"].is_string() {
-                    return None;
+        let complete = success && output["complete"] == true
+            && output["retained_artifact_complete"] == true;
+        let receipt = complete.then(|| super::read_file::native_read_measurement(
+            &output, &serde_json::json!({"artifact":args.artifact_id, "thread":source_thread_id}),
+        )).flatten();
+        let evidence = if let Some(receipt) = &receipt {
+            // Search context lives under hydrated_ranges, not the top-level
+            // selector. Only measured bodies cover bytes. A search page also
+            // supplies a query observation, even when there were no matches.
+            let mut values = Vec::new();
+            for row in output["results"].as_array().into_iter().flatten() {
+                if row["selector"]["kind"] != "search" { continue; }
+                let value = &row["value"];
+                let mut digest = Sha256::new();
+                if serde_json::to_writer(DigestWriter(&mut digest), &(
+                    &value["query"], &value["regex"], &row["selector"]["case_insensitive"],
+                    &value["start_byte"], &value["matches"], &value["total_matches"],
+                    &value["coverage_complete"], &value["search_exhausted"],
+                )).is_ok() {
+                    values.push(hex::encode(digest.finalize()));
                 }
-                let start = result["canonical_range"]["start"].as_u64()?;
-                let end = result["canonical_range"]["end"].as_u64()?;
-                (start <= end && end <= output["canonical_bytes"].as_u64()?)
-                    .then(|| serde_json::json!([start, end]))
-            }).collect::<Vec<_>>())
-            .filter(|ranges| !ranges.is_empty())
-            .map(|ranges| serde_json::json!({
-                "source": "artifact", "scope": output["artifact_id"],
-                "identity": {"sha256": output["canonical_sha256"], "ranges": ranges},
-            }));
+            }
+            values.sort_unstable();
+            values.dedup();
+            Some(serde_json::json!({
+                "source":"artifact", "scope":output["artifact_id"],
+                "identity":{"sha256":output["canonical_sha256"], "ranges":receipt["ranges"], "values":values},
+            }))
+        } else {
+            // Mixed structured selections may lack a whole-packet measurement.
+            // Preserve independently delivered literal spans in that case.
+            complete.then(|| output["results"].as_array()).flatten()
+                .map(|results| results.iter().filter_map(|result| {
+                    if !result["text"].is_string() && !result["data_base64"].is_string() {
+                        return None;
+                    }
+                    let start = result["canonical_range"]["start"].as_u64()?;
+                    let end = result["canonical_range"]["end"].as_u64()?;
+                    (start <= end && end <= output["canonical_bytes"].as_u64()?)
+                        .then(|| serde_json::json!([start, end]))
+                }).collect::<Vec<_>>())
+                .filter(|ranges| !ranges.is_empty())
+                .map(|ranges| serde_json::json!({
+                    "source": "artifact", "scope": output["artifact_id"],
+                    "identity": {"sha256": output["canonical_sha256"], "ranges": ranges},
+                }))
+        };
         attempt.selected_identity = evidence.as_ref().map(|evidence| evidence["identity"].clone()).unwrap_or_default();
         attempt.phase = "command_delivery";
         attempt.native_response_bytes = Some(envelope_bytes as u64);
@@ -402,9 +431,7 @@ async fn select_and_deliver(
             .with_code_mode_failure_as_data();
         if let Some(evidence) = evidence {
             let mut signal = crate::tools::context::semantic_evidence_sampling_signal(evidence);
-            if let Some(receipt) = super::read_file::native_read_measurement(result.value(), &serde_json::json!({
-                "artifact":args.artifact_id, "thread":source_thread_id,
-            })) { signal["native_read"] = receipt; }
+            if let Some(receipt) = receipt { signal["native_read"] = receipt; }
             result = result.with_sampling_request_signal(signal);
         }
         if let Some(model_value) = model_value {

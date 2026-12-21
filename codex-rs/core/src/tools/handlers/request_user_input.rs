@@ -154,8 +154,8 @@ impl RequestUserInputHandler {
                 ))
             })?;
 
-        let response = match response {
-            UserInputOutcome::Response(response) => response,
+        let (response, decision_id) = match response {
+            UserInputOutcome::Response(response, decision_id) => (response, decision_id),
             UserInputOutcome::Dismissed => {
                 let receipt = serde_json::json!({"status": "dismissed"});
                 let content = serde_json::json!({
@@ -164,7 +164,7 @@ impl RequestUserInputHandler {
                     "disposition": "skipped",
                     "artifact_handoff": receipt,
                 });
-                return Ok(artifact_completion(content, receipt));
+                return Ok(input_output(content, None, Some(receipt)));
             }
         };
 
@@ -213,24 +213,35 @@ impl RequestUserInputHandler {
                         "size":artifact.bytes_hashed,
                     });
                     content["artifact_handoff"] = receipt.clone();
-                    return Ok(artifact_completion(content, receipt));
+                    return Ok(input_output(content, decision_id, Some(receipt)));
                 }
                 content["artifact_handoff"] = serde_json::json!({"status":"artifact_state_changed"});
             } else {
                 content["artifact_handoff"] = serde_json::json!({"status":"no_structured_selection"});
             }
         }
-        Ok(boxed_tool_output(JsonToolOutput::new(content)))
+        Ok(input_output(content, decision_id, None))
     }
 }
 
-fn artifact_completion(
+fn input_output(
     content: serde_json::Value,
-    receipt: serde_json::Value,
+    decision_id: Option<String>,
+    receipt: Option<serde_json::Value>,
 ) -> Box<dyn crate::tools::context::ToolOutput> {
-    boxed_tool_output(JsonToolOutput::new(content).with_sampling_request_signal(
-        serde_json::json!({"artifact_handoff_completion": receipt.to_string()}),
-    ))
+    let output = JsonToolOutput::new(content);
+    let mut signal = serde_json::Map::new();
+    if let Some(id) = decision_id {
+        signal.insert("accepted_decision_id".into(), id.into());
+    }
+    if let Some(receipt) = receipt {
+        signal.insert("artifact_handoff_completion".into(), receipt.to_string().into());
+    }
+    if signal.is_empty() {
+        boxed_tool_output(output)
+    } else {
+        boxed_tool_output(output.with_sampling_request_signal(signal.into()))
+    }
 }
 
 #[derive(serde::Deserialize)]
