@@ -27,10 +27,11 @@ use codex_protocol::request_user_input::RequestUserInputQuestionOption;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_rmcp_client::ElicitationResponse;
-use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
 use rmcp::model::RequestId;
 use tokio::sync::oneshot;
 
+use super::lock_recovering_poison;
+use super::permission_grants::PermissionGrants;
 use crate::agent::control::AgentExecutionGuard;
 use crate::session::InFlightTurnInput;
 use crate::session::PendingApproval;
@@ -140,10 +141,7 @@ pub(crate) struct ToolCallAcceptanceGate {
 
 impl ToolCallAcceptanceGate {
     pub(crate) fn try_accept(&self, accept: impl FnOnce() -> bool) -> bool {
-        let sealed = self
-            .sealed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sealed = lock_recovering_poison(&self.sealed);
         !*sealed && accept()
     }
 
@@ -154,10 +152,7 @@ impl ToolCallAcceptanceGate {
     }
 
     fn seal(&self, record_seal: impl FnOnce()) {
-        let mut sealed = self
-            .sealed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sealed = lock_recovering_poison(&self.sealed);
         if !*sealed {
             *sealed = true;
             self.process_handoff.cancel();
@@ -258,10 +253,7 @@ impl TurnTerminalCoordinator {
         self: &Arc<Self>,
         worker_finished: bool,
     ) -> Option<TurnTerminalPermit> {
-        let _decision = self
-            .terminal_decision_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _decision = lock_recovering_poison(&self.terminal_decision_gate);
         let mut interrupt_fence = self.interrupt_fence_state();
         if worker_finished && interrupt_fence == InterruptFenceState::PendingPersistence {
             interrupt_fence = InterruptFenceState::PersistenceFailed;
@@ -295,10 +287,7 @@ impl TurnTerminalCoordinator {
     /// accepted delivery before its consumer can claim terminal completion.
     pub(crate) async fn mark_interrupt_pending_if(&self, accept: impl FnOnce() -> bool) -> bool {
         let _admission_gate = self.sampling_admission_gate.lock().await;
-        let _decision = self
-            .terminal_decision_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _decision = lock_recovering_poison(&self.terminal_decision_gate);
         if self.claimed.load(Ordering::Acquire) || self.interaction_released() || !accept() {
             return false;
         }
@@ -322,10 +311,7 @@ impl TurnTerminalCoordinator {
     }
 
     fn sampling_admission_with<T>(&self, permit: T) -> SamplingAdmission<T> {
-        let _decision = self
-            .terminal_decision_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _decision = lock_recovering_poison(&self.terminal_decision_gate);
         if self.interrupt_fence_state().is_fenced() {
             // Tie the refusal to this generation, not a later interrupt that
             // might advance it before the caller starts waiting.
@@ -347,37 +333,34 @@ impl TurnTerminalCoordinator {
         &self,
         expected_generation: &SamplingGenerationId,
     ) -> TerminalWakeResult {
-        let _decision = self
-            .terminal_decision_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.wake_generation_matches(expected_generation) {
-            return TerminalWakeResult::Stale;
-        }
-        if self.interrupt_fence_state() == InterruptFenceState::PendingPersistence {
-            self.interrupt_fence_state
-                .store(InterruptFenceState::OutputDurable as u8, Ordering::Release);
-        }
-        self.interrupt_resolution_notify.notify_waiters();
-        TerminalWakeResult::Applied
+        self.resolve_interrupt_persistence(
+            expected_generation,
+            InterruptFenceState::OutputDurable,
+        )
     }
 
     pub(crate) fn mark_interrupt_persistence_failed(
         &self,
         expected_generation: &SamplingGenerationId,
     ) -> TerminalWakeResult {
-        let _decision = self
-            .terminal_decision_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.resolve_interrupt_persistence(
+            expected_generation,
+            InterruptFenceState::PersistenceFailed,
+        )
+    }
+
+    fn resolve_interrupt_persistence(
+        &self,
+        expected_generation: &SamplingGenerationId,
+        resolution: InterruptFenceState,
+    ) -> TerminalWakeResult {
+        let _decision = lock_recovering_poison(&self.terminal_decision_gate);
         if !self.wake_generation_matches(expected_generation) {
             return TerminalWakeResult::Stale;
         }
         if self.interrupt_fence_state() == InterruptFenceState::PendingPersistence {
-            self.interrupt_fence_state.store(
-                InterruptFenceState::PersistenceFailed as u8,
-                Ordering::Release,
-            );
+            self.interrupt_fence_state
+                .store(resolution as u8, Ordering::Release);
         }
         self.interrupt_resolution_notify.notify_waiters();
         TerminalWakeResult::Applied
@@ -391,10 +374,7 @@ impl TurnTerminalCoordinator {
             let notified = self.interrupt_resolution_notify.notified();
             {
                 // A newer interrupt's durable result cannot resolve an obsolete waiter.
-                let _decision = self
-                    .terminal_decision_gate
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _decision = lock_recovering_poison(&self.terminal_decision_gate);
                 if !self.wake_generation_matches(expected_generation) {
                     return TerminalWakeResult::Stale;
                 }
@@ -413,10 +393,7 @@ impl TurnTerminalCoordinator {
     }
 
     fn release_interrupt_fence(&self) {
-        let _decision = self
-            .terminal_decision_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _decision = lock_recovering_poison(&self.terminal_decision_gate);
         self.interrupt_fence_state
             .store(InterruptFenceState::Open as u8, Ordering::Release);
         self.interrupt_resolution_notify.notify_waiters();
@@ -465,10 +442,7 @@ impl TurnTerminalPermit {
     }
 
     pub(crate) fn complete_cleanup(mut self) {
-        self.coordinator
-            .interaction_released
-            .store(true, Ordering::Release);
-        self.coordinator.completion_notify.notify_waiters();
+        self.mark_interaction_released();
         self.coordinator.release_interrupt_fence();
         self.cleanup_completed = true;
     }
@@ -477,11 +451,7 @@ impl TurnTerminalPermit {
 impl Drop for TurnTerminalPermit {
     fn drop(&mut self) {
         if !self.cleanup_completed {
-            let _decision = self
-                .coordinator
-                .terminal_decision_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _decision = lock_recovering_poison(&self.coordinator.terminal_decision_gate);
             self.coordinator.claimed.store(false, Ordering::Release);
         }
     }
@@ -565,7 +535,7 @@ pub(crate) struct TurnState {
     /// finalizer owns its disposal or recovery after the recorder is quiescent.
     pub(crate) input_in_flight: InFlightTurnInput,
     mailbox_delivery_phase: MailboxDeliveryPhase,
-    granted_permissions_by_approval_scope_id: HashMap<String, UriAdditionalPermissionProfile>,
+    permission_grants: PermissionGrants,
     pub(crate) tool_calls: u64,
 }
 
@@ -575,6 +545,18 @@ pub(crate) struct PendingRequestPermissions {
     pub(crate) requested_permissions: RequestPermissionProfile,
     pub(crate) cwd: AbsolutePathBuf,
     pub(crate) approval_scope_id: String,
+}
+
+// A late response or cleanup must not consume a replacement under the same key.
+fn remove_pending_if<T>(
+    pending: &mut HashMap<String, T>,
+    key: &str,
+    predicate: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    if !pending.get(key).is_some_and(predicate) {
+        return None;
+    }
+    pending.remove(key)
 }
 
 impl TurnState {
@@ -595,20 +577,11 @@ impl TurnState {
         key: &str,
         predicate: impl FnOnce(&PendingApproval) -> bool,
     ) -> Option<PendingApproval> {
-        if !self.pending_approvals.get(key).is_some_and(predicate) {
-            return None;
-        }
-        self.remove_pending_approval(key)
+        remove_pending_if(&mut self.pending_approvals, key, predicate)
     }
 
     pub(crate) fn remove_closed_pending_approval(&mut self, key: &str) {
-        if self
-            .pending_approvals
-            .get(key)
-            .is_some_and(PendingApproval::is_closed)
-        {
-            self.pending_approvals.remove(key);
-        }
+        let _ = self.remove_pending_approval_if(key, PendingApproval::is_closed);
     }
 
 
@@ -642,13 +615,9 @@ impl TurnState {
         key: &str,
         cancellation_token: &Arc<CancellationToken>,
     ) {
-        if self
-            .pending_request_permissions
-            .get(key)
-            .is_some_and(|pending| Arc::ptr_eq(&pending.cancellation_token, cancellation_token))
-        {
-            self.pending_request_permissions.remove(key);
-        }
+        let _ = remove_pending_if(&mut self.pending_request_permissions, key, |pending| {
+            Arc::ptr_eq(&pending.cancellation_token, cancellation_token)
+        });
     }
 
     pub(crate) fn insert_pending_user_input(
@@ -672,27 +641,18 @@ impl TurnState {
         reply_id: &str,
         call_id: Option<&str>,
     ) -> Option<PendingUserInput> {
-        let pending = self.pending_user_input.get(key)?;
-        let matches = match call_id {
+        let counts = &self.user_input_request_counts;
+        remove_pending_if(&mut self.pending_user_input, key, |pending| match call_id {
             Some(call_id) => reply_id == key && call_id == pending.call_id,
             None => reply_id == pending.response_key
-                || (reply_id == key && self.user_input_request_counts.get(key) == Some(&1)),
-        };
-        if matches {
-            self.pending_user_input.remove(key)
-        } else {
-            None
-        }
+                || (reply_id == key && counts.get(key) == Some(&1)),
+        })
     }
 
     pub(crate) fn remove_closed_pending_user_input(&mut self, key: &str) {
-        if self
-            .pending_user_input
-            .get(key)
-            .is_some_and(|pending| pending.tx_response.is_closed())
-        {
-            self.pending_user_input.remove(key);
-        }
+        let _ = remove_pending_if(&mut self.pending_user_input, key, |pending| {
+            pending.tx_response.is_closed()
+        });
     }
 
 
@@ -735,27 +695,14 @@ impl TurnState {
         key: &str,
         turn_id: &str,
     ) -> Option<oneshot::Sender<DynamicToolOutcome>> {
-        if self
-            .pending_dynamic_tools
-            .get(key)
-            .is_some_and(|(owner, _)| owner == turn_id)
-        {
-            self.pending_dynamic_tools
-                .remove(key)
-                .map(|(_, sender)| sender)
-        } else {
-            None
-        }
+        remove_pending_if(&mut self.pending_dynamic_tools, key, |(owner, _)| owner == turn_id)
+            .map(|(_, sender)| sender)
     }
 
     pub(crate) fn remove_closed_pending_dynamic_tool(&mut self, key: &str) {
-        if self
-            .pending_dynamic_tools
-            .get(key)
-            .is_some_and(|(_, sender)| sender.is_closed())
-        {
-            self.pending_dynamic_tools.remove(key);
-        }
+        let _ = remove_pending_if(&mut self.pending_dynamic_tools, key, |(_, sender)| {
+            sender.is_closed()
+        });
     }
 
 
@@ -776,23 +723,13 @@ impl TurnState {
         approval_scope_id: &str,
         permissions: UriAdditionalPermissionProfile,
     ) {
-        let granted_permissions = merge_uri_permission_profiles(
-            self.granted_permissions_by_approval_scope_id
-                .get(approval_scope_id),
-            Some(&permissions),
-        );
-        if let Some(granted_permissions) = granted_permissions {
-            self.granted_permissions_by_approval_scope_id
-                .insert(approval_scope_id.to_string(), granted_permissions);
-        }
+        self.permission_grants.record(approval_scope_id, &permissions);
     }
 
     pub(crate) fn granted_permissions(
         &self,
         approval_scope_id: &str,
     ) -> Option<UriAdditionalPermissionProfile> {
-        self.granted_permissions_by_approval_scope_id
-            .get(approval_scope_id)
-            .cloned()
+        self.permission_grants.get(approval_scope_id)
     }
 }

@@ -1,7 +1,6 @@
 use super::APPROVED_PLAN_ID_PREFIX;
 use super::DELEGATION_ID_PREFIX;
 use super::INVENTORY_ID_PREFIX;
-use super::InventoryStatus;
 use super::mapped_requirement_ids;
 use super::PLAN_LINEAGE_GAP_ID;
 use super::PLAN_LINEAGE_GAP_TEXT;
@@ -38,8 +37,9 @@ impl PlanLineage {
     pub(super) fn requirement_completed(requirement: &PlanRequirement) -> bool {
         requirement.status == StepStatus::Completed
             && requirement.superseded_reason.is_none()
-            && !requirement.inventory.as_ref().and_then(|item| item.disposition.as_ref())
-                .is_some_and(|disposition| disposition.status == InventoryStatus::NotApplicable)
+            && requirement.inventory.as_ref().is_none_or(|item| {
+                item.disposition.as_ref().is_some_and(|disposition| disposition.status.closes())
+            })
     }
 
     pub(super) fn reduction_targets(

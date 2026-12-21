@@ -1,20 +1,43 @@
 //! Reversible JSON displays for numbered blocks and search hits.
 
-fn json_blocks(
-    s: &str,
-    heading: &str,
-    gather: fn(&serde_json::Value, &mut Vec<(String, String)>),
-) -> Option<String> {
+use serde_json::Value;
+
+type Block = (String, String);
+
+// Visit values in serialization order. Only a selected block hides its children.
+fn gather(value: &Value, project: fn(&Value) -> Option<Block>, parts: &mut Vec<Block>) {
+    if let Some(block) = project(value) {
+        parts.push(block);
+        return;
+    }
+    match value {
+        Value::Array(rows) => {
+            for row in rows {
+                gather(row, project, parts);
+            }
+        }
+        Value::Object(object) => {
+            for child in object.values() {
+                gather(child, project, parts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn json_blocks(s: &str, heading: &str, project: fn(&Value) -> Option<Block>) -> Option<String> {
+    if s.contains(['⟦', '⟧']) {
+        return None;
+    }
     let mut out = String::from(heading);
     let mut changed = false;
     for line in s.split_inclusive('\n') {
         let mut rest = line;
         if line.starts_with(['[', '{'])
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
-            && serde_json::to_string(&v).is_ok_and(|json| json == line.trim_end_matches(['\r', '\n']))
+            && let Some(v) = super::formats::lossless_json_line(line)
         {
             let mut parts = Vec::new();
-            gather(&v, &mut parts);
+            gather(&v, project, &mut parts);
             for (raw, new) in parts {
                 let (before, after) = rest.split_once(&raw)?;
                 out.push_str(before);
@@ -31,34 +54,29 @@ fn json_blocks(
 pub(super) mod numbered_json {
     // Consolidate numbered text, lists and pair arrays behind one typed block.
     // The row address is literal for sparse blocks and implicit only for a dense run.
+    use super::super::formats::numbered_line;
     use serde_json::{Value, json};
     const HEAD: &str = "JSON blocks ⟦[type,first,separator]⟧…⟦/⟧: lines in order. first=n means consecutive from n; null means explicit n|. Rebuild pairs, string list, or LF-joined text.\n";
     const END: &str = "⟦/⟧";
-    fn parse(l: &str) -> Option<(u64, &str, &str)> {
-        let cut = l.find(|c: char| !c.is_ascii_digit())?;
-        if !(1..=9).contains(&cut) || l.starts_with('0') {
-            return None;
-        }
-        let rest = &l[cut..];
-        let sep = [":", " ", "|", "\t"]
-            .into_iter()
-            .find(|p| rest.starts_with(p))?;
-        Some((l[..cut].parse().ok()?, sep, &rest[sep.len()..]))
-    }
-    fn block(v: &Value) -> Option<String> {
+    fn block<'a>(v: &'a Value) -> Option<String> {
         let mut rows = Vec::new();
         let mut sep = "";
+        let mut push_line = |line: &'a str| {
+            // A space after the colon is part of the original JSON string.
+            let (n, p, b) = numbered_line(line, true)?;
+            if !sep.is_empty() && sep != p {
+                return None;
+            }
+            sep = p;
+            rows.push((n as u64, b));
+            Some(())
+        };
         let kind = if let Some(text) = v.as_str() {
             if text.len() < 256 || !text.contains('\n') {
                 return None;
             }
             for l in text.split('\n') {
-                let (n, p, b) = parse(l)?;
-                if !sep.is_empty() && sep != p {
-                    return None;
-                }
-                sep = p;
-                rows.push((n, b));
+                push_line(l)?;
             }
             "text"
         } else {
@@ -68,12 +86,7 @@ pub(super) mod numbered_json {
             }
             if a[0].is_string() {
                 for item in a {
-                    let (n, p, b) = parse(item.as_str()?)?;
-                    if !sep.is_empty() && sep != p {
-                        return None;
-                    }
-                    sep = p;
-                    rows.push((n, b));
+                    push_line(item.as_str()?)?;
                 }
                 "list"
             } else {
@@ -107,30 +120,12 @@ pub(super) mod numbered_json {
         display.push_str(END);
         Some(display)
     }
-    fn gather(v: &Value, parts: &mut Vec<(String, String)>) {
-        if let Some(b) = block(v) {
-            let src = v.to_string();
-            if b.len() < src.len() {
-                parts.push((src, b));
-                return;
-            }
-        }
-        if let Some(rows) = v.as_array() {
-            for row in rows {
-                gather(row, parts)
-            }
-        }
-        if let Some(obj) = v.as_object() {
-            for val in obj.values() {
-                gather(val, parts)
-            }
-        }
-    }
     pub fn project(s: &str) -> Option<String> {
-        if s.contains(['⟦', '⟧']) {
-            return None;
-        }
-        super::json_blocks(s, HEAD, gather)
+        super::json_blocks(s, HEAD, |value| {
+            let display = block(value)?;
+            let raw = value.to_string();
+            (display.len() < raw.len()).then_some((raw, display))
+        })
     }
     pub fn restore(s: &str) -> Option<String> {
         let mut rest = s.strip_prefix(HEAD)?;
@@ -174,27 +169,11 @@ pub(super) mod numbered_json {
 pub(super) mod json_hits {
     // Group adjacent search hits inside JSON strings.
     // Keep paths, sparse coordinates and terminators.
-    use serde_json::Value;
+    use super::super::formats::adjacent_hits;
     const HEAD: &str = "JSON display: ⟦hits⟧…⟦/⟧ is one LF-joined string. @file N: P means prefix the next N records with P. Final LF only when last row is empty.\n";
     const START: &str = "⟦hits⟧\n";
     const END: &str = "\n⟦/⟧";
     const FILE: &str = "@file ";
-    fn path(l: &str) -> Option<(&str, &str)> {
-        let i = if l.as_bytes().get(1) == Some(&b':') {
-            2
-        } else {
-            0
-        };
-        let end = i + l.get(i..)?.find(':')? + 1;
-        let (p, r) = l.split_at(end);
-        let (n, _) = r.split_once(':')?;
-        (p.len() >= 6
-            && !p.contains(['\r', '\t', '"'])
-            && p.contains(['\\', '/'])
-            && !n.is_empty()
-            && n.bytes().all(|c| c.is_ascii_digit()))
-        .then_some((p, r))
-    }
     fn stream(s: &str) -> Option<String> {
         if s.len() < 256 || !s.contains('\n') || s.contains(['⟦', '⟧']) || s.contains(FILE) {
             return None;
@@ -203,18 +182,10 @@ pub(super) mod json_hits {
         let mut body = Vec::new();
         let mut compressed = false;
         while let Some(l) = lines.next() {
-            let Some((p, v)) = path(l) else {
+            let Some((p, hits)) = adjacent_hits(l, &mut lines, 6) else {
                 body.push(l.to_owned());
                 continue;
             };
-            let mut hits = vec![v];
-            while let Some((q, w)) = lines.peek().and_then(|l| path(l)) {
-                if p != q {
-                    break;
-                }
-                hits.push(w);
-                lines.next();
-            }
             if hits.len() >= 2 {
                 compressed = true;
                 body.push(format!("{FILE}{}: {p}", hits.len()));
@@ -225,28 +196,11 @@ pub(super) mod json_hits {
         }
         compressed.then(|| format!("{START}{}{END}", body.join("\n")))
     }
-    fn gather(v: &Value, parts: &mut Vec<(String, String)>) {
-        if let Some(s) = v.as_str()
-            && let Some(b) = stream(s)
-        {
-            parts.push((v.to_string(), b))
-        }
-        if let Some(rows) = v.as_array() {
-            for row in rows {
-                gather(row, parts)
-            }
-        }
-        if let Some(obj) = v.as_object() {
-            for val in obj.values() {
-                gather(val, parts)
-            }
-        }
-    }
     pub fn project(s: &str) -> Option<String> {
-        if s.contains(['⟦', '⟧']) {
-            return None;
-        }
-        super::json_blocks(s, HEAD, gather)
+        super::json_blocks(s, HEAD, |value| {
+            let display = stream(value.as_str()?)?;
+            Some((value.to_string(), display))
+        })
     }
     pub fn restore(s: &str) -> Option<String> {
         let mut rest = s.strip_prefix(HEAD)?;

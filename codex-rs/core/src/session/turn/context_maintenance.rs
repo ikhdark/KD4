@@ -12,13 +12,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use crate::client::ModelClientSession;
-use crate::compact::remote::run_inline_remote_auto_compact_task;
+use crate::compact::remote::run_inline_remote_compact_task;
 use crate::context::world_state::WorldState;
 use crate::session::context_window;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
-use crate::tasks::emit_compact_metric;
 
 use super::planning_failure_with_timing;
 
@@ -510,8 +509,7 @@ pub(super) fn run_auto_compact<'a>(
             Some(world_state) => world_state,
             None => Arc::new(sess.build_world_state_for_step(step_context.as_ref()).await),
         };
-        emit_compact_metric(&sess.services.session_telemetry, /*manual*/ false);
-        run_inline_remote_auto_compact_task(
+        run_inline_remote_compact_task(
             sess,
             &step_context,
             selected_skill_invocations,

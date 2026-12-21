@@ -72,7 +72,7 @@ const __codex_search_semantics = (pattern, {
       ? "ascii" : "ripgrep_unicode" };
 };
 const __codex_native_search = () => {
-  const search = globalThis.resolve_tool("inspect_files", { operation: "search" });
+  const search = resolveNativeTool("inspect_files", "search");
   if (typeof search !== "function")
     throw new TypeError("search_files requires the admitted inspect_files/search operation; use read_file search selectors for known files");
   return search;
@@ -139,7 +139,7 @@ const __codex_paginate_search = (search) => {
     if (scope.paths.length && (typeof environment !== "string" || !environment))
       throw new Error("search inventory owner unavailable");
     const acquire = async (path) => {
-      const source = await tools.inspect_files({ operation: "checksum", arguments: { path } });
+      const source = await capability("inspect_files")({ operation: "checksum", arguments: { path } });
       if (source.environment_id !== environment || typeof source.path !== "string" ||
           !/^[0-9a-f]{64}$/.test(source.sha256) || typeof source.source_identity !== "string")
         throw new Error("source identity unavailable");
@@ -152,12 +152,10 @@ const __codex_paginate_search = (search) => {
   const identitiesMatch = async (scope, expected) => {
     // Keep the same guarded raw checksums and the same inventory sandwiches.
     // Batch only the dispatch, not the freshness decision or the observation time.
-    const check = typeof globalThis.resolve_tool === "function"
-      ? globalThis.resolve_tool("inspect_files") : undefined;
+    const check = resolveNativeTool("inspect_files", "freshness");
     const environment = scope.receipt.environment_id;
     if (!Array.isArray(expected) || expected.length !== scope.paths.length) return false;
-    if (expected.length < 2 || typeof check !== "function" ||
-        typeof tools.inspect_files !== "function" || typeof environment !== "string")
+    if (expected.length < 2 || typeof check !== "function" || typeof environment !== "string")
       return same(await identities(scope), expected);
     if (!expected.every(source => source?.environment_id === environment)) return false;
 

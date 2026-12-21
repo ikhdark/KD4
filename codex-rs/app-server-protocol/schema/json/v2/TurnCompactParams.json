@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "expectedTurnId": {
+      "description": "Only compact this running turn. Never start or replace a turn.",
+      "minLength": 1,
+      "type": "string"
+    },
+    "threadId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "expectedTurnId",
+    "threadId"
+  ],
+  "title": "TurnCompactParams",
+  "type": "object"
+}

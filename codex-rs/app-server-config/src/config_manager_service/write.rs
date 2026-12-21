@@ -32,6 +32,23 @@ use std::path::PathBuf;
 use toml::Value as TomlValue;
 use toml_edit::Item as TomlItem;
 
+impl ConfigManagerError {
+    fn version_conflict() -> Self {
+        Self::write(
+            ConfigWriteErrorCode::ConfigVersionConflict,
+            "Configuration was modified since last read. Fetch latest version and retry.",
+        )
+    }
+
+    fn invalid_edit(message: String) -> Self {
+        Self::write(ConfigWriteErrorCode::ConfigValidationError, message)
+    }
+
+    fn invalid_config(err: impl std::fmt::Display) -> Self {
+        Self::invalid_edit(format!("Invalid configuration: {err}"))
+    }
+}
+
 impl ConfigManager {
     pub async fn write_value(
         &self,
@@ -99,10 +116,7 @@ impl ConfigManager {
         if let Some(expected) = expected_version.as_deref()
             && expected != user_layer.version
         {
-            return Err(ConfigManagerError::write(
-                ConfigWriteErrorCode::ConfigVersionConflict,
-                "Configuration was modified since last read. Fetch latest version and retry.",
-            ));
+            return Err(ConfigManagerError::version_conflict());
         }
 
         let mut user_config = user_layer.config.clone();
@@ -110,40 +124,22 @@ impl ConfigManager {
         let mut config_edits = Vec::new();
 
         for (key_path, value, strategy) in edits.into_iter() {
-            let mut segments = parse_key_path(&key_path).map_err(|message| {
-                ConfigManagerError::write(ConfigWriteErrorCode::ConfigValidationError, message)
-            })?;
+            let mut segments = parse_key_path(&key_path).map_err(ConfigManagerError::invalid_edit)?;
             let original_value = value_at_path(&user_config, &segments).cloned();
-            let parsed_value = parse_value(value).map_err(|message| {
-                ConfigManagerError::write(ConfigWriteErrorCode::ConfigValidationError, message)
-            })?;
-
-            let upsert = matches!(strategy, MergeStrategy::Upsert);
-            apply_merge(&mut user_config, &segments, parsed_value.as_ref(), strategy).map_err(
-                |err| match err {
-                    MergeError::Validation(message) => ConfigManagerError::write(
-                        ConfigWriteErrorCode::ConfigValidationError,
-                        message,
-                    ),
-                },
-            )?;
-            restore_redacted_otel_headers(&mut user_config, &user_layer.config).map_err(
-                |message| {
-                    ConfigManagerError::write(ConfigWriteErrorCode::ConfigValidationError, message)
-                },
-            )?;
+            let parsed_value = parse_value(value).map_err(ConfigManagerError::invalid_edit)?;
+            let upsert = match strategy {
+                MergeStrategy::Replace => false,
+                MergeStrategy::Upsert => true,
+            };
+            apply_merge(&mut user_config, &segments, parsed_value.as_ref(), upsert)
+                .map_err(ConfigManagerError::invalid_edit)?;
+            restore_redacted_otel_headers(&mut user_config, &user_layer.config)
+                .map_err(ConfigManagerError::invalid_edit)?;
 
             let updated_value = value_at_path(&user_config, &segments).cloned();
             if original_value != updated_value {
                 let edit = match updated_value {
-                    Some(value) => {
-                        ConfigEdit::SetPath {
-                            segments: segments.clone(),
-                            value: toml_value_to_item(&value).map_err(|err| {
-                                ConfigManagerError::anyhow("failed to build config edits", err)
-                            })?,
-                        }
-                    }
+                    Some(value) => set_path_edit(segments.clone(), &value)?,
                     None => ConfigEdit::ClearPath {
                         segments: segments.clone(),
                     },
@@ -184,12 +180,10 @@ impl ConfigManager {
                     ("trusted_content_hash", content),
                 ] {
                     let value = TomlValue::String(hash);
-                    config_edits.push(ConfigEdit::SetPath {
-                        segments: vec!["hooks".into(), "state".into(), key.clone(), field.into()],
-                        value: toml_value_to_item(&value).map_err(|err| {
-                            ConfigManagerError::anyhow("failed to build config edits", err)
-                        })?,
-                    });
+                    config_edits.push(set_path_edit(
+                        vec!["hooks".into(), "state".into(), key.clone(), field.into()],
+                        &value,
+                    )?);
                     state.insert(field.to_string(), value);
                 }
             }
@@ -198,35 +192,21 @@ impl ConfigManager {
         // A user layer can inherit its MCP transport. Validate its own
         // fields before overrides, then the complete effective document.
         let user_config_toml = codex_config::validate_user_config_fragment(
-            user_config.clone(), allowed_path.as_path(), self.strict_config,
-        ).map_err(|err| ConfigManagerError::write(
-            ConfigWriteErrorCode::ConfigValidationError,
-            format!("Invalid configuration: {err}"),
-        ))?;
+            user_config.clone(),
+            allowed_path.as_path(),
+            self.strict_config,
+        )
+        .map_err(ConfigManagerError::invalid_config)?;
         validate_feature_requirements_for_config_toml(
             &user_config_toml,
             layers.requirements().feature_requirements.as_ref(),
         )
-        .map_err(|err| {
-            ConfigManagerError::write(
-                ConfigWriteErrorCode::ConfigValidationError,
-                format!("Invalid configuration: {err}"),
-            )
-        })?;
+        .map_err(ConfigManagerError::invalid_config)?;
         let updated_layers = layers.with_user_config(&allowed_path, user_config);
         let effective_config = validate_config(updated_layers.effective_config())
-            .map_err(|err| {
-                ConfigManagerError::write(
-                    ConfigWriteErrorCode::ConfigValidationError,
-                    format!("Invalid configuration: {err}"),
-                )
-            })?;
-
+            .map_err(ConfigManagerError::invalid_config)?;
         codex_core::config::validate_runtime_settings(&effective_config)
-            .map_err(|err| ConfigManagerError::write(
-                ConfigWriteErrorCode::ConfigValidationError,
-                format!("Invalid configuration: {err}"),
-            ))?;
+            .map_err(ConfigManagerError::invalid_config)?;
 
         let builder = ConfigEditsBuilder::for_config_path(allowed_path.as_path())
             .with_edits(config_edits)
@@ -239,7 +219,7 @@ impl ConfigManager {
         // lock still held, so a policy change during staging cannot authorize it.
         let committed_config = tokio::task::spawn_blocking(move || {
             codex_protocol::timing::client_probe::record(711, observation, 0, 0, 0, [0; 4]);
-            manager.with_current_policy(policy_generation, || ())?;
+            manager.validate_policy_generation(policy_generation)?;
             let prepared = builder.prepare_blocking_with_config();
             manager.commit_config_with_current_policy(policy_generation, || {
                 prepared.and_then(|commit| commit())
@@ -249,12 +229,7 @@ impl ConfigManager {
             .map_err(|err| ConfigManagerError::io("config persistence task failed", std::io::Error::other(err)))?
             .map_err(|err| ConfigManagerError::io("configuration policy changed before commit", err))?
             .map_err(|err| ConfigManagerError::anyhow("failed to persist config.toml", err))?;
-        let Some(committed_config) = committed_config else {
-            return Err(ConfigManagerError::write(
-                ConfigWriteErrorCode::ConfigVersionConflict,
-                "Configuration was modified since last read. Fetch latest version and retry.",
-            ));
-        };
+        let committed_config = committed_config.ok_or_else(ConfigManagerError::version_conflict)?;
 
         codex_protocol::timing::client_probe::record(712, observation, 0, 0, 0, [0; 4]);
 
@@ -329,75 +304,57 @@ fn parse_value(value: JsonValue) -> Result<Option<TomlValue>, String> {
         .map_err(|err| format!("invalid value: {err}"))
 }
 
-#[derive(Debug)]
-enum MergeError {
-    Validation(String),
-}
-
 fn apply_merge(
     root: &mut TomlValue,
     segments: &[String],
     value: Option<&TomlValue>,
-    strategy: MergeStrategy,
-) -> Result<bool, MergeError> {
-    // Reads support array indices, but this write API only mutates table keys.
-    // Reject traversal before the special table-upsert path can normalize an
-    // array into a different tree and before no-op elimination can hide it.
-    let mut ancestor = &*root;
-    for segment in segments {
-        match ancestor {
-            TomlValue::Array(_) => return Err(MergeError::Validation(
-                "array-element keyPath mutations are not supported; replace the array instead".to_string(),
-            )),
-            TomlValue::Table(table) => match table.get(segment) {
-                Some(next) => ancestor = next,
-                None => break,
-            },
-            _ => break,
-        }
-    }
-    let Some(value) = value else {
-        return clear_path(root, segments);
-    };
-
+    upsert: bool,
+) -> Result<(), String> {
     let Some((last, parents)) = segments.split_last() else {
-        return Err(MergeError::Validation(
-            "keyPath must not be empty".to_string(),
-        ));
+        return Err("keyPath must not be empty".to_string());
     };
 
-    let existing = value_at_path(root, segments);
-    if matches!(strategy, MergeStrategy::Upsert)
-            && matches!(existing, Some(TomlValue::Table(_)))
-            && matches!(value, TomlValue::Table(_))
-    {
+    // Reads support array indices; all mutations, including clears and table
+    // upserts, must reach the leaf through tables. Missing clears are no-ops.
+    let mut current = &mut *root;
+    let mut parents = parents.iter();
+    let table = loop {
+        let table = match current {
+            TomlValue::Table(table) => table,
+            TomlValue::Array(_) => {
+                return Err(
+                    "array-element keyPath mutations are not supported; replace the array instead"
+                        .to_string(),
+                );
+            }
+            _ if value.is_none() => return Ok(()),
+            _ => return Err("cannot set value on non-table parent".to_string()),
+        };
+        let Some(segment) = parents.next() else {
+            break table;
+        };
+        current = if value.is_some() {
+            table
+                .entry(segment.clone())
+                .or_insert_with(|| TomlValue::Table(toml::map::Map::new()))
+        } else if let Some(next) = table.get_mut(segment) {
+            next
+        } else {
+            return Ok(());
+        };
+    };
+
+    let Some(value) = value else {
+        table.remove(last);
+        return Ok(());
+    };
+    if upsert && value.is_table() && table.get(last).is_some_and(TomlValue::is_table) {
         // Merge only the requested subtree into the original document.
         merge_owned_config_values(root, sparse_overlay(segments, value));
-        return Ok(true);
+    } else {
+        table.insert(last.clone(), value.clone());
     }
-
-    let mut current = root;
-
-    for segment in parents {
-        match current {
-            TomlValue::Table(table) => {
-                current = table
-                    .entry(segment.clone())
-                    .or_insert_with(|| TomlValue::Table(toml::map::Map::new()));
-            }
-            _ => {
-                return Err(MergeError::Validation("cannot set value on non-table parent".to_string()));
-            }
-        }
-    }
-
-    let table = current.as_table_mut().ok_or_else(|| {
-        MergeError::Validation("cannot set value on non-table parent".to_string())
-    })?;
-
-    let changed = table.get(last) != Some(value);
-    table.insert(last.clone(), value.clone());
-    Ok(changed)
+    Ok(())
 }
 
 fn sparse_overlay(segments: &[String], value: &TomlValue) -> TomlValue {
@@ -406,39 +363,15 @@ fn sparse_overlay(segments: &[String], value: &TomlValue) -> TomlValue {
     })
 }
 
-fn clear_path(root: &mut TomlValue, segments: &[String]) -> Result<bool, MergeError> {
-    let Some((last, parents)) = segments.split_last() else {
-        return Err(MergeError::Validation(
-            "keyPath must not be empty".to_string(),
-        ));
-    };
-
-    let mut current = root;
-    for segment in parents {
-        match current {
-            TomlValue::Table(table) => {
-                let Some(next) = table.get_mut(segment) else {
-                    return Ok(false);
-                };
-                current = next;
-            }
-            TomlValue::Array(_) => return Err(MergeError::Validation(
-                "array-element keyPath mutations are not supported; replace the array instead".to_string(),
-            )),
-            _ => return Ok(false),
-        }
-    }
-
-    let Some(parent) = current.as_table_mut() else {
-        if current.is_array() {
-            return Err(MergeError::Validation(
-                "array-element keyPath mutations are not supported; replace the array instead".to_string(),
-            ));
-        }
-        return Ok(false);
-    };
-
-    Ok(parent.remove(last).is_some())
+fn set_path_edit(
+    segments: Vec<String>,
+    value: &TomlValue,
+) -> Result<ConfigEdit, ConfigManagerError> {
+    Ok(ConfigEdit::SetPath {
+        segments,
+        value: toml_value_to_item(value)
+            .map_err(|err| ConfigManagerError::anyhow("failed to build config edits", err))?,
+    })
 }
 
 fn toml_value_to_item(value: &TomlValue) -> anyhow::Result<TomlItem> {
@@ -555,11 +488,7 @@ fn compute_override_metadata(
         });
     }
 
-    if user_value.is_some() && user_value == effective_value {
-        return None;
-    }
-
-    if user_value.is_none() && effective_value.is_none() {
+    if user_value == effective_value {
         return None;
     }
 

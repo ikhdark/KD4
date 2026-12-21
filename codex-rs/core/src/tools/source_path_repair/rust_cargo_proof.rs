@@ -46,6 +46,7 @@ use tree_sitter::Parser;
 use url::Url;
 
 use super::inventory;
+use super::inventory::reparse;
 
 mod workspace;
 
@@ -189,59 +190,21 @@ impl Snapshot {
         let Ok(stdout) = std::str::from_utf8(stdout) else {
             return false;
         };
-        if let Coverage::Workspace(coverage) = &self.coverage {
-            return coverage.accept(&self.launch.root, stdout);
-        }
-        let Coverage::Standalone { has_bin, .. } = &self.coverage else {
-            return false;
+        let has_bin = match &self.coverage {
+            Coverage::Workspace(coverage) => return coverage.accept(&self.launch.root, stdout),
+            Coverage::Standalone { has_bin, .. } => *has_bin,
         };
         let mut artifacts = BTreeSet::new();
-        let mut finished = false;
-        for (index, line) in stdout.lines().enumerate() {
-            if index >= MAX_RECORDS || finished {
-                return false;
-            }
-            let Ok(message) = serde_json::from_str::<CargoMessage>(line) else {
-                return false;
-            };
-            match message {
-                CargoMessage::CompilerArtifact {
-                    unit,
-                    profile,
-                    features,
-                    filenames,
-                    executable: (),
-                    fresh,
-                } => {
-                    let Some(target) = self.target(&unit) else {
-                        return false;
-                    };
-                    if fresh
-                        || profile.test
-                        || !features.is_empty()
-                        || filenames.len() != 1
-                        || !self.metadata_path(&filenames[0])
-                        || !artifacts.insert(target)
-                    {
-                        return false;
-                    }
-                }
-                CargoMessage::CompilerMessage { unit, message } => {
-                    if self.target(&unit).is_none()
-                        || !matches!(message.level.as_str(), "warning" | "note" | "help")
-                    {
-                        return false;
-                    }
-                }
-                CargoMessage::BuildFinished { success } => {
-                    if !success {
-                        return false;
-                    }
-                    finished = true;
-                }
-            }
-        }
-        finished && artifacts.len() == if *has_bin { 2 } else { 1 }
+        accept_messages(
+            stdout,
+            |unit| self.target(unit),
+            |target, fresh, features, filename| {
+                !fresh
+                    && features.is_empty()
+                    && self.metadata_path(filename)
+                    && artifacts.insert(target)
+            },
+        ) && artifacts.len() == if has_bin { 2 } else { 1 }
     }
 
     fn target(&self, unit: &TargetUnit) -> Option<&'static str> {
@@ -371,14 +334,62 @@ struct Diagnostic {
     level: String,
 }
 
+// Both proof modes require the same bounded stream, target-bound diagnostics
+// and one successful final record. Freshness, features and coverage are local
+// to the selected graph.
+fn accept_messages<T>(
+    stdout: &str,
+    target: impl Fn(&TargetUnit) -> Option<T>,
+    mut artifact: impl FnMut(T, bool, &[String], &str) -> bool,
+) -> bool {
+    let mut finished = false;
+    for (index, line) in stdout.lines().enumerate() {
+        if index >= MAX_RECORDS || finished {
+            return false;
+        }
+        let Ok(message) = serde_json::from_str::<CargoMessage>(line) else {
+            return false;
+        };
+        match message {
+            CargoMessage::CompilerArtifact {
+                unit,
+                profile,
+                features,
+                filenames,
+                executable: (),
+                fresh,
+            } => {
+                let (Some(unit), [filename]) = (target(&unit), filenames.as_slice()) else {
+                    return false;
+                };
+                if profile.test || !artifact(unit, fresh, &features, filename) {
+                    return false;
+                }
+            }
+            CargoMessage::CompilerMessage { unit, message } => {
+                if target(&unit).is_none()
+                    || !matches!(message.level.as_str(), "warning" | "note" | "help")
+                {
+                    return false;
+                }
+            }
+            CargoMessage::BuildFinished { success } => {
+                if !success {
+                    return false;
+                }
+                finished = true;
+            }
+        }
+    }
+    finished
+}
+
 fn source(root: &Path, affected: &BTreeSet<String>) -> Option<Source> {
     ordinary(root, true)?;
     // Cargo discovers enclosing manifests even without an explicit workspace
     // argument. Do not infer that an inaccessible ancestor has no settings.
     for ancestor in root.ancestors() {
-        no_cargo_directory_config(ancestor)?;
-        absent(&ancestor.join("rust-toolchain"))?;
-        absent(&ancestor.join("rust-toolchain.toml"))?;
+        no_local_overrides(ancestor)?;
         if ancestor != root {
             absent(&ancestor.join(MANIFEST))?;
         }
@@ -388,14 +399,7 @@ fn source(root: &Path, affected: &BTreeSet<String>) -> Option<Source> {
     }
     // Avoid project-local DLL shadowing during direct Windows execution; the
     // mutable artifact directory itself must not redirect the default output.
-    for entry in bounded_entries(root)? {
-        if entry
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
-        {
-            return None;
-        }
-    }
+    check_dlls(root)?;
     let target = root.join("target");
     if !is_absent(&target)? {
         ordinary(&target, true)?;
@@ -436,7 +440,7 @@ fn source(root: &Path, affected: &BTreeSet<String>) -> Option<Source> {
         || locked_package.package[0].version != package.version
         || !plain_name(&package.name)
         || !plain_version(&package.version)
-        || !matches!(package.edition.as_str(), "2015" | "2018" | "2021" | "2024")
+        || !valid_edition(&package.edition)
     {
         return None;
     }
@@ -613,14 +617,15 @@ fn bounded_entries(path: &Path) -> Option<Vec<PathBuf>> {
     Some(entries)
 }
 
-fn no_cargo_directory_config(dir: &Path) -> Option<()> {
+fn no_local_overrides(dir: &Path) -> Option<()> {
     let cargo = dir.join(".cargo");
     if !is_absent(&cargo)? {
         ordinary(&cargo, true)?;
         absent(&cargo.join("config"))?;
         absent(&cargo.join("config.toml"))?;
     }
-    Some(())
+    absent(&dir.join("rust-toolchain"))?;
+    absent(&dir.join("rust-toolchain.toml"))
 }
 
 fn absent(path: &Path) -> Option<()> {
@@ -672,14 +677,17 @@ fn safe_component(part: Option<&str>) -> bool {
     })
 }
 
-fn reparse(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
+fn check_dlls(dir: &Path) -> Option<()> {
+    bounded_entries(dir)?
+        .iter()
+        .all(|entry| {
+            !entry
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        })
+        .then_some(())
+}
+
+fn valid_edition(edition: &str) -> bool {
+    matches!(edition, "2015" | "2018" | "2021" | "2024")
 }

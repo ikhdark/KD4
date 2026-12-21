@@ -18,6 +18,7 @@ pub(crate) struct EnabledToolCatalog {
     pub(super) namespace_aliases: BTreeMap<(String, String), usize>,
     by_global_name: HashMap<String, usize>,
     by_requested_name: HashMap<String, Option<usize>>,
+    native_owners: Vec<bool>,
     operation_semantics: HashMap<usize, BTreeMap<String, ToolName>>,
     pub(super) read_file_full_snapshot: bool,
     input_bytes: usize,
@@ -74,15 +75,54 @@ impl EnabledToolCatalog {
                 .collect(),
         )?;
         catalog.configure_operation_semantics(definitions)?;
-        // A newer host can serve an older CLI. Use the admitted producer's
-        // argument schema, not the host's release or a rejected probe call.
-        catalog.read_file_full_snapshot = definitions.iter().any(|definition| {
-            definition.tool_name.namespace.is_none()
-                && definition.tool_name.name == "read_file"
-                && definition.input_schema.as_ref().is_some_and(|schema| {
-                    schema.pointer("/properties/full_snapshot/type").and_then(serde_json::Value::as_str)
-                        == Some("boolean")
+        // The V1 CLI stripped external schemas. Its exact full-snapshot marker
+        // identifies the utility catalog, not an arbitrary read_file schema.
+        // Never extend this inference to optional command or edit tools.
+        let legacy_utilities = catalog.index_of("read_file").is_some_and(|index| {
+            let reader = &definitions[index];
+            reader.tool_name == ToolName::plain("read_file")
+                && reader.name == "read_file"
+                && catalog.resolve_requested_name("read_file") == Some(index)
+                && reader.kind == CodeModeToolKind::Function
+                && reader.input_schema.as_ref().is_some_and(|metadata| {
+                    metadata == &serde_json::json!({"properties":{"full_snapshot":{"type":"boolean"}}})
                 })
+                && !definitions.iter().any(|tool| tool.input_schema.as_ref().is_some_and(|schema| {
+                    schema.get(codex_code_mode_protocol::ToolDefinition::NATIVE_OWNER_KEY).is_some()
+                }))
+        });
+        // Never use a normalized alias or namespace leaf for implicit dispatch.
+        catalog.native_owners = definitions.iter().enumerate().map(|(index, definition)| {
+            let name = definition.tool_name.name.as_str();
+            if definition.tool_name.namespace.is_some() || definition.name != name
+                || catalog.index_of(name) != Some(index)
+                || catalog.resolve_requested_name(name) != Some(index)
+            {
+                return false;
+            }
+            match definition.input_schema.as_ref().and_then(|schema| {
+                schema.get(codex_code_mode_protocol::ToolDefinition::NATIVE_OWNER_KEY)
+            }) {
+                Some(owner) => owner.as_str() == Some(name),
+                // In V1 these utilities preceded all supplied tools. The limited
+                // retrieval fixture admits neither the other utilities nor externals.
+                None if matches!(name, "read_file" | "read_tool_output" | "update_plan") => {
+                    legacy_utilities && definition.kind == CodeModeToolKind::Function
+                        && (name == "read_file" || definition.input_schema.is_none())
+                }
+                // Other legacy owners must have validated native group routing.
+                None => matches!(name, "manage_process" | "inspect_files" | "inspect_git")
+                    && catalog.operation_semantics.contains_key(&index),
+            }
+        }).collect();
+        catalog.input_bytes = catalog.input_bytes.saturating_add(catalog.native_owners.capacity());
+        // A newer host can serve an older CLI. Check support separately from
+        // ownership rather than probing a producer with an unsupported request.
+        catalog.read_file_full_snapshot = catalog.native_index("read_file").is_some_and(|index| {
+            definitions[index].input_schema.as_ref().is_some_and(|schema| {
+                schema.pointer("/properties/full_snapshot/type").and_then(serde_json::Value::as_str)
+                    == Some("boolean")
+            })
         });
         Ok(catalog)
     }
@@ -320,6 +360,7 @@ impl EnabledToolCatalog {
             namespace_aliases,
             by_global_name,
             by_requested_name,
+            native_owners: Vec::new(),
             operation_semantics: HashMap::new(),
             read_file_full_snapshot: false,
             input_bytes,
@@ -336,6 +377,10 @@ impl EnabledToolCatalog {
 
     pub(super) fn index_of(&self, global_name: &str) -> Option<usize> {
         self.by_global_name.get(global_name).copied()
+    }
+
+    pub(super) fn native_index(&self, name: &str) -> Option<usize> {
+        self.index_of(name).filter(|&index| self.native_owners[index])
     }
 
     /// Resolves a global name or the `namespace.name` identity that tool

@@ -31,6 +31,14 @@ impl TasklessTurnStartupGuard {
         }
     }
 
+    pub(crate) async fn recover(&mut self) {
+        // Keep Drop armed if cancellation interrupts the recovery itself.
+        self.session
+            .clear_taskless_placeholder(&self.turn_state)
+            .await;
+        self.disarm();
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
@@ -44,65 +52,42 @@ impl Drop for TasklessTurnStartupGuard {
         let session = Arc::clone(&self.session);
         let turn_state = Arc::clone(&self.turn_state);
         self.session.terminal_tasks.spawn(async move {
-            session
-                .recover_cancelled_taskless_placeholder(&turn_state)
-                .await;
+            session.clear_taskless_placeholder(&turn_state).await;
         });
     }
 }
 
 impl Session {
-    pub(crate) async fn clear_taskless_placeholder(
-        self: &Arc<Self>,
-        expected_turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
-    ) {
-        self.recover_cancelled_taskless_placeholder(expected_turn_state)
-            .await;
-    }
-
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "taskless placeholder identity and pending input extraction must remain atomic"
     )]
-    pub(super) async fn recover_cancelled_taskless_placeholder(
+    pub(crate) async fn clear_taskless_placeholder(
         self: &Arc<Self>,
         expected_turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
     ) {
-        let recovered = {
-            let mut active_turn = self.active_turn.lock().await;
-            if active_turn.as_ref().is_some_and(|active_turn| {
-                active_turn.task.is_none()
-                    && active_turn.terminal.is_none()
-                    && Arc::ptr_eq(&active_turn.turn_state, expected_turn_state)
-            }) {
-                let recovered_work = self
-                    .input_queue
-                    .recover_pending_input_for_turn_state(
-                        expected_turn_state.as_ref(),
-                        /*suppress_mail_start*/ false,
-                    )
-                    .await;
-                *active_turn = None;
-                Some((recovered_work, true))
-            } else if active_turn.as_ref().is_some_and(|active_turn| {
-                Arc::ptr_eq(&active_turn.turn_state, expected_turn_state)
-            }) {
-                None
-            } else {
-                Some((
-                    self.input_queue
-                        .recover_pending_input_for_turn_state(
-                            expected_turn_state.as_ref(),
-                            /*suppress_mail_start*/ false,
-                        )
-                        .await,
-                    false,
-                ))
+        let mut active = self.active_turn.lock().await;
+        let cleared_placeholder = match active.as_ref() {
+            Some(turn) if Arc::ptr_eq(&turn.turn_state, expected_turn_state) => {
+                if turn.task.is_some() || turn.terminal.is_some() {
+                    return;
+                }
+                true
             }
+            // A detached reservation may still own input, never its successor's slot.
+            _ => false,
         };
-        let Some((recovered_work, cleared_placeholder)) = recovered else {
-            return;
-        };
+        let recovered_work = self
+            .input_queue
+            .recover_pending_input_for_turn_state(
+                expected_turn_state.as_ref(),
+                /*suppress_mail_start*/ false,
+            )
+            .await;
+        if cleared_placeholder {
+            *active = None;
+        }
+        drop(active);
         if cleared_placeholder && !recovered_work {
             self.notify_taskless_turn_cleared();
         }
@@ -194,8 +179,7 @@ impl Session {
             Err(error) => {
                 // Release only this reservation and retain queued input. A later
                 // wake may succeed; do not retry an unavailable catalog in a loop.
-                self.clear_taskless_placeholder(&turn_state).await;
-                startup_guard.disarm();
+                startup_guard.recover().await;
                 drop(task_start_permit);
                 self.send_event_raw_without_materializing_rollout(codex_protocol::protocol::Event {
                     id: sub_id,

@@ -7,7 +7,7 @@ use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 
 const MCP_TOOL_CALL_EVENT_RESULT_MAX_BYTES: usize = DEFAULT_OUTPUT_BYTES_CAP;
 
-pub(super) fn truncate_mcp_tool_result_for_event(
+fn truncate_mcp_tool_result_for_event(
     result: &Result<CallToolResult, String>,
 ) -> Result<CallToolResult, String> {
     match result {
@@ -127,109 +127,60 @@ impl EventPreviewBudget {
     }
 }
 
-pub(super) async fn notify_mcp_tool_call_started(
-    sess: &Session,
-    turn_context: &TurnContext,
-    call_id: &str,
-    invocation: McpInvocation,
-    item_metadata: McpToolCallItemMetadata,
-) {
-    let McpInvocation {
-        server,
-        tool,
-        arguments,
-    } = invocation;
-    let item = TurnItem::McpToolCall(McpToolCallItem {
-        id: call_id.to_string(),
-        server,
-        tool,
-        arguments: arguments.unwrap_or(JsonValue::Null),
-        connector_id: None,
-        mcp_app_resource_uri: item_metadata.mcp_app_resource_uri,
-        link_id: None,
-        app_name: None,
-        template_id: None,
-        action_name: None,
-        plugin_id: item_metadata.plugin_id,
-        status: McpToolCallStatus::InProgress,
-        result: None,
-        error: None,
-        duration: None,
-    });
-    sess.emit_turn_item_started(turn_context, &item).await;
+pub(super) struct McpToolCallEvents<'a> {
+    pub(super) call_id: &'a str,
+    pub(super) invocation: &'a McpInvocation,
+    pub(super) metadata: Option<&'a McpToolApprovalMetadata>,
 }
 
-pub(super) async fn notify_mcp_tool_call_completed(
-    sess: &Session,
-    turn_context: &TurnContext,
-    call_id: &str,
-    invocation: McpInvocation,
-    item_metadata: McpToolCallItemMetadata,
-    duration: Duration,
-    result: Result<CallToolResult, String>,
-) {
-    let (status, result, error) = match result {
-        Ok(result) if result.is_error.unwrap_or(false) => {
-            (McpToolCallStatus::Failed, Some(result), None)
+impl McpToolCallEvents<'_> {
+    fn item(&self) -> McpToolCallItem {
+        McpToolCallItem {
+            id: self.call_id.to_string(),
+            server: self.invocation.server.clone(),
+            tool: self.invocation.tool.clone(),
+            arguments: self.invocation.arguments.clone().unwrap_or(JsonValue::Null),
+            connector_id: None,
+            mcp_app_resource_uri: self.metadata.and_then(|meta| meta.mcp_app_resource_uri.clone()),
+            link_id: None,
+            app_name: None,
+            template_id: None,
+            action_name: None,
+            plugin_id: self.metadata.and_then(|meta| meta.plugin_id.clone()),
+            status: McpToolCallStatus::InProgress,
+            result: None,
+            error: None,
+            duration: None,
         }
-        Ok(result) => (McpToolCallStatus::Completed, Some(result), None),
-        Err(message) => (
-            McpToolCallStatus::Failed,
-            None,
-            Some(McpToolCallError { message }),
-        ),
-    };
-    let McpInvocation {
-        server,
-        tool,
-        arguments,
-    } = invocation;
-    let item = TurnItem::McpToolCall(McpToolCallItem {
-        id: call_id.to_string(),
-        server,
-        tool,
-        arguments: arguments.unwrap_or(JsonValue::Null),
-        connector_id: None,
-        mcp_app_resource_uri: item_metadata.mcp_app_resource_uri,
-        link_id: None,
-        app_name: None,
-        template_id: None,
-        action_name: None,
-        plugin_id: item_metadata.plugin_id,
-        status,
-        result,
-        error,
-        duration: Some(duration),
-    });
-    sess.emit_turn_item_completed(turn_context, item).await;
-}
+    }
 
-pub(super) async fn notify_mcp_tool_call_skip(
-    sess: &Session,
-    turn_context: &TurnContext,
-    call_id: &str,
-    invocation: McpInvocation,
-    item_metadata: McpToolCallItemMetadata,
-    message: String,
-) -> Result<CallToolResult, String> {
-    notify_mcp_tool_call_started(
-        sess,
-        turn_context,
-        call_id,
-        invocation.clone(),
-        item_metadata.clone(),
-    )
-    .await;
+    pub(super) async fn started(&self, sess: &Session, turn_context: &TurnContext) {
+        let item = TurnItem::McpToolCall(self.item());
+        sess.emit_turn_item_started(turn_context, &item).await;
+    }
 
-    notify_mcp_tool_call_completed(
-        sess,
-        turn_context,
-        call_id,
-        invocation,
-        item_metadata,
-        Duration::ZERO,
-        truncate_mcp_tool_result_for_event(&Err(message.clone())),
-    )
-    .await;
-    Err(message)
+    pub(super) async fn completed(
+        &self,
+        sess: &Session,
+        turn_context: &TurnContext,
+        outcome: &McpToolCallOutcome,
+    ) {
+        let (status, result, error) = match truncate_mcp_tool_result_for_event(&outcome.result) {
+            Ok(result) if !result.success() => (McpToolCallStatus::Failed, Some(result), None),
+            Ok(result) => (McpToolCallStatus::Completed, Some(result), None),
+            Err(message) => (
+                McpToolCallStatus::Failed,
+                None,
+                Some(McpToolCallError { message }),
+            ),
+        };
+        let item = TurnItem::McpToolCall(McpToolCallItem {
+            status,
+            result,
+            error,
+            duration: Some(outcome.duration),
+            ..self.item()
+        });
+        sess.emit_turn_item_completed(turn_context, item).await;
+    }
 }

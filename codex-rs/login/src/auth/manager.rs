@@ -38,6 +38,7 @@ use rotation::AuthScopedRefreshFailure;
 use rotation::ManagedRefreshOutcome;
 use rotation::PendingRotation;
 pub use rotation::RefreshTokenError;
+use rotation::RefreshTrigger;
 
 const REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE: &str = "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.";
 
@@ -255,13 +256,35 @@ impl AuthManager {
             .and_then(|cached| cached.auth.clone())
     }
 
-    /// Identity/eligibility generation, independent of same-identity token rotation.
-    pub fn policy_auth_snapshot(&self) -> std::io::Result<(u64, Option<CodexAuth>)> {
-        let cached = self.state
+    fn read_cache(&self) -> std::io::Result<std::sync::RwLockReadGuard<'_, CachedAuth>> {
+        self.state
             .inner
             .read()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+            .map_err(|_| std::io::Error::other("auth lock is poisoned"))
+    }
+
+    /// Identity/eligibility generation, independent of same-identity token rotation.
+    pub fn policy_auth_snapshot(&self) -> std::io::Result<(u64, Option<CodexAuth>)> {
+        let cached = self.read_cache()?;
         Ok((cached.policy_epoch, cached.auth.clone()))
+    }
+
+    /// Read the load result and identity in one publication. Unlike
+    /// `policy_auth_snapshot`, never return an anchor from a failed load.
+    pub fn checked_policy_auth_snapshot(&self) -> std::io::Result<(u64, Option<CodexAuth>)> {
+        let cached = self.read_cache()?;
+        Self::check_cached_auth_load(&cached)?;
+        Ok((cached.policy_epoch, cached.auth.clone()))
+    }
+
+    /// Capture the credential revision under the same lock as its identity.
+    fn refresh_auth_snapshot(&self) -> std::io::Result<(u64, u64, Option<CodexAuth>)> {
+        let cached = self.read_cache()?;
+        Ok((
+            cached.policy_epoch,
+            *self.state.auth_change_tx.borrow(),
+            cached.auth.clone(),
+        ))
     }
 
     /// Request credential revision, or None when this snapshot is already stale.
@@ -279,10 +302,7 @@ impl AuthManager {
         epoch: u64,
         publish: impl FnOnce() -> T,
     ) -> std::io::Result<T> {
-        let cached = self.state
-            .inner
-            .read()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+        let cached = self.read_cache()?;
         if cached.policy_epoch != epoch {
             return Err(std::io::Error::other(
                 "authentication changed while loading managed policy",
@@ -299,8 +319,7 @@ impl AuthManager {
         epoch: u64,
         use_auth: impl FnOnce(&CodexAuth, u64, bool) -> T,
     ) -> std::io::Result<T> {
-        let cached = self.state.inner.read()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+        let cached = self.read_cache()?;
         if cached.policy_epoch != epoch {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
@@ -323,10 +342,7 @@ impl AuthManager {
         &self,
         publish: impl FnOnce(PolicyIdentity) -> T,
     ) -> std::io::Result<T> {
-        let cached = self.state
-            .inner
-            .read()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+        let cached = self.read_cache()?;
         Ok(publish(PolicyIdentity {
             first_epoch: cached.identity_epoch,
             current_epoch: cached.policy_epoch,
@@ -389,7 +405,7 @@ impl AuthManager {
         // inside the refresh would fail and log on every call until a load succeeds.
         if self.check_auth_load().is_ok()
             && Self::should_refresh_proactively(&auth)
-            && let Err(err) = self.refresh_token_internal(/*proactive*/ true).await
+            && let Err(err) = self.refresh_token_internal(RefreshTrigger::Proactive).await
         {
             tracing::error!("Failed to refresh token: {}", err);
             let (epoch, current) = self.policy_auth_snapshot().ok()?;
@@ -469,8 +485,7 @@ impl AuthManager {
 
     /// Distinguishes missing credentials from an unavailable or malformed store.
     pub fn check_auth_load(&self) -> std::io::Result<()> {
-        let cached = self.state.inner.read()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+        let cached = self.read_cache()?;
         Self::check_cached_auth_load(&cached)
     }
 
@@ -488,10 +503,7 @@ impl AuthManager {
     }
 
     fn load_publication_revision(&self) -> std::io::Result<u64> {
-        self.state.inner
-            .read()
-            .map(|cached| cached.load_publications)
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))
+        Ok(self.read_cache()?.load_publications)
     }
 
     fn start_load_publication(&self, keep_anchor: bool) -> std::io::Result<u64> {

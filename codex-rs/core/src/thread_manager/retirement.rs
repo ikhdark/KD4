@@ -85,23 +85,18 @@ impl ThreadManager {
             {
                 return false;
             }
-            let retirement = async {
-                expected_thread.request_shutdown().await?;
-                expected_thread.confirm_orderly_retirement().await
-            }.await;
-            if let Err(err) = &retirement {
+            if let Err(err) = expected_thread.confirm_orderly_retirement().await {
                 warn!(target: "codex_core::thread_manager", "failed to shut down rolled-back thread {thread_id}: {err}");
                 return false;
             }
             if !rollback_created_thread_persistence(&state.thread_store, thread_id).await {
                 return false;
             }
-            state.write_thread_map().await.remove(&thread_id);
-            state.forget_thread_created_instance_if_same(&thread_id, &expected_thread);
-            if AgentControl::is_v2_resident_thread(&expected_thread) {
+            let removed = state.detach_if_same(&lease, &expected_thread).await;
+            if removed && AgentControl::is_v2_resident_thread(&expected_thread) {
                 lease.retire_v2_residency(&expected_thread);
             }
-            true
+            removed
         })
         .await
         .unwrap_or(false)
@@ -110,7 +105,7 @@ impl ThreadManager {
     /// Roll back a resumed thread that failed before its creator could publish
     /// a successful response, preserving the pre-existing persisted thread.
     /// Returns true only after removing the exact runtime and confirming shutdown.
-    /// A resident V2 generation must confirm retirement before it can be removed.
+    /// An unconfirmed runtime remains registered for later retirement.
     #[doc(hidden)]
     pub async fn rollback_resumed_thread_spawn(
         &self,
@@ -119,7 +114,7 @@ impl ThreadManager {
     ) -> bool {
         match self
             .state
-            .rollback_resumed_runtime(thread_id, expected_thread, /*shutdown_if_detached*/ false)
+            .rollback_resumed_runtime(thread_id, expected_thread)
             .await
         {
             Ok(removed_expected) => removed_expected,
@@ -267,7 +262,22 @@ impl ThreadManagerState {
         expected_thread: &Arc<CodexThread>,
         cleanup: impl FnOnce(),
     ) -> bool {
-        let _thread_registry_lease = self.acquire_thread_registry_lease(*thread_id).await;
+        let lease = self.acquire_thread_registry_lease(*thread_id).await;
+        let removed = self.detach_if_same(&lease, expected_thread).await;
+        if removed {
+            cleanup();
+        }
+        removed
+    }
+
+    /// Remove only this generation, with its creation notification. The caller
+    /// keeps the ID fenced while dependent cleanup runs outside the map lock.
+    async fn detach_if_same(
+        &self,
+        lease: &ThreadRegistryLease,
+        expected_thread: &Arc<CodexThread>,
+    ) -> bool {
+        let thread_id = &lease.entry.thread_id;
         let mut threads = self.write_thread_map().await;
         if !threads
             .get(thread_id)
@@ -277,8 +287,6 @@ impl ThreadManagerState {
         }
         threads.remove(thread_id);
         self.forget_thread_created_instance_if_same(thread_id, expected_thread);
-        drop(threads);
-        cleanup();
         true
     }
 
@@ -301,12 +309,10 @@ impl ThreadManagerState {
         &self,
         thread_id: ThreadId,
         expected_thread: &Arc<CodexThread>,
-        shutdown_if_detached: bool,
     ) -> CodexResult<bool> {
         if AgentControl::is_v2_resident_thread(expected_thread) {
-            // Resuming publishes before setup completes. Other arbiters may
-            // already have charged this exact generation. Neither detach nor
-            // release those charges until teardown and persistence are proven.
+            // Other arbiters may already have charged this generation. Permit
+            // a failed loop only with independent teardown and writer receipts.
             let retirement = tokio::time::timeout(
                 RESUMED_THREAD_ROLLBACK_TIMEOUT,
                 expected_thread.retire_stopped_generation(),
@@ -320,11 +326,16 @@ impl ThreadManagerState {
                 .await;
         }
 
-        let removed = self.remove_thread_if_same(&thread_id, expected_thread).await;
-        if removed || shutdown_if_detached {
-            expected_thread.codex.shutdown_and_wait_for_terminals().await?;
+        // App-server treats an absent ID as safe for cleanup. Keep the
+        // registration on cancellation or failure, and never shut down a
+        // different generation that won a concurrent resume.
+        if !self.threads.read().await.get(&thread_id)
+            .is_some_and(|current| Arc::ptr_eq(current, expected_thread))
+        {
+            return Ok(false);
         }
-        Ok(removed)
+        expected_thread.codex.shutdown_and_wait_for_terminals().await?;
+        Ok(self.remove_thread_if_same(&thread_id, expected_thread).await)
     }
 
     /// Remove a positively retired generation and reconcile its residency
@@ -350,15 +361,7 @@ impl ThreadManagerState {
     ) -> CodexResult<bool> {
         AgentControl::confirm_stopped_v2_residency(expected_thread)?;
         let thread_id = lease.entry.thread_id;
-        let mut threads = self.write_thread_map().await;
-        let removed = threads
-            .get(&thread_id)
-            .is_some_and(|current| Arc::ptr_eq(current, expected_thread));
-        if removed {
-            threads.remove(&thread_id);
-            self.forget_thread_created_instance_if_same(&thread_id, expected_thread);
-        }
-        drop(threads);
+        let removed = self.detach_if_same(lease, expected_thread).await;
         if removed {
             // A successful eviction transfers its own exact charge to a pending
             // slot before retiring any other arbiter's charge for this generation.
@@ -398,9 +401,7 @@ impl ThreadManagerState {
         let retirement = if is_current {
             let proof = tokio::time::timeout(shutdown_timeout, async {
                 if allow_confirmed_loop_failure {
-                    let retirement = expected_thread.retire_stopped_generation().await?;
-                    AgentControl::confirm_stopped_v2_residency(expected_thread)?;
-                    Ok::<_, CodexErr>(retirement)
+                    expected_thread.retire_stopped_generation().await
                 } else {
                     expected_thread.confirm_orderly_retirement().await
                 }
@@ -413,31 +414,26 @@ impl ThreadManagerState {
         };
 
         let lease = self.acquire_thread_registry_lease(thread_id).await;
-        let (removed_expected, replacement) = {
-            let mut threads = self.write_thread_map().await;
+        let removed_expected = match retirement {
+            Some(proof) => {
+                self.detach_stopped_thread_if_same(&lease, expected_thread, &proof, || {})
+                    .await?
+            }
+            None => false,
+        };
+        let replacement = if removed_expected {
+            None
+        } else {
+            let threads = self.threads.read().await;
             match threads.get(&thread_id) {
                 Some(current) if Arc::ptr_eq(current, expected_thread) => {
-                    if retirement.is_none() {
-                        return Err(CodexErr::Fatal(format!(
-                            "thread {thread_id} is current but retirement is unconfirmed"
-                        )));
-                    }
-                    threads.remove(&thread_id);
-                    self.forget_thread_created_instance_if_same(&thread_id, expected_thread);
-                    (true, None)
+                    return Err(CodexErr::Fatal(format!(
+                        "thread {thread_id} is current but retirement is unconfirmed"
+                    )));
                 }
-                Some(current) => (false, Some(Arc::clone(current))),
-                None => (false, None),
+                current => current.cloned(),
             }
         };
-        if retirement.is_some() && AgentControl::is_v2_resident_thread(expected_thread) {
-            lease.retire_v2_residency(expected_thread);
-        }
-        if removed_expected
-            && let Some(StoppedThreadRetirement::ConfirmedAfterLoopFailure(failure)) = retirement
-        {
-            warn!(target: "codex_core::thread_manager", %thread_id, failure, "retired stopped generation after independent shutdown confirmation");
-        }
         cleanup(removed_expected, replacement.is_some()).await;
         drop(lease);
         if let Some(replacement) = replacement {

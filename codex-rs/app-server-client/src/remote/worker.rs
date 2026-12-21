@@ -2,17 +2,15 @@
 
 mod socket;
 
-use super::INVALID_PARAMS_ERROR_CODE;
-use super::METHOD_NOT_FOUND_ERROR_CODE;
 use super::REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE;
 use super::RemoteClientCommand;
-use super::RemoteResponseSender;
 use super::events::BudgetedRemoteEvent;
 use super::events::PendingRemoteEvents;
 use super::events::RemoteEventBudget;
 use super::events::app_server_event_from_notification;
 use super::events::deliver_disconnect;
 use super::events::forward_remote_event;
+use super::invalid_server_request;
 use super::jsonrpc_notification_from_client_notification;
 use socket::RemoteRead;
 use socket::RemoteWebSocket;
@@ -23,6 +21,7 @@ use socket::queue_remote_write;
 use socket::spawn_writer;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
@@ -30,8 +29,10 @@ use std::io::Result as IoResult;
 use std::time::Duration;
 
 use crate::AppServerEvent;
+use crate::command::CONTROL_REQUEST_CAPACITY;
+use crate::command::ClientAction;
+use crate::command::ResponseSender;
 use codex_app_server_protocol_types::JSONRPCError;
-use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::JSONRPCResponse;
 use codex_app_server_protocol_types::OverloadReason;
@@ -54,7 +55,8 @@ const HEARTBEAT_PONG_TIMEOUT: Duration = Duration::from_secs(30);
 struct PendingRemoteRequests {
     // Keep dispatched IDs reserved through caller cancellation: a late reply
     // must not be routed to a newer request with the same ID.
-    responses: HashMap<RequestId, RemoteResponseSender>,
+    responses: HashMap<RequestId, ResponseSender>,
+    control_requests: HashSet<RequestId>,
     possible_waiters: BTreeSet<RequestId>,
 }
 
@@ -63,16 +65,24 @@ impl PendingRemoteRequests {
         self.responses.contains_key(id)
     }
 
-    fn len(&self) -> usize {
-        self.responses.len()
+    fn at_capacity(&self, control: bool, channel_capacity: usize) -> bool {
+        if control {
+            self.control_requests.len() >= CONTROL_REQUEST_CAPACITY
+        } else {
+            self.responses.len().saturating_sub(self.control_requests.len()) >= channel_capacity
+        }
     }
 
-    fn insert(&mut self, id: RequestId, sender: RemoteResponseSender) {
+    fn insert(&mut self, id: RequestId, sender: ResponseSender, control: bool) {
+        if control {
+            self.control_requests.insert(id.clone());
+        }
         self.possible_waiters.insert(id.clone());
         self.responses.insert(id, sender);
     }
 
-    fn remove(&mut self, id: &RequestId) -> Option<RemoteResponseSender> {
+    fn remove(&mut self, id: &RequestId) -> Option<ResponseSender> {
+        self.control_requests.remove(id);
         self.possible_waiters.remove(id);
         self.responses.remove(id)
     }
@@ -119,7 +129,6 @@ where
         let mut peer_acknowledged_close = false;
         let mut shutdown_completed_tx = None;
         let mut staged_command = None;
-        let mut control_requests = std::collections::HashSet::<RequestId>::new();
         let mut pending_requests = PendingRemoteRequests::default();
         let mut pending_delivery = PendingRemoteEvents { events: VecDeque::new(), budget: event_budget };
         let mut skipped_events = 0usize;
@@ -232,47 +241,32 @@ where
                     if command.is_abandoned_request() {
                         continue;
                     }
-                    if writer_tx.capacity() == 0 {
-                        // Dequeue one bounded command so local duplicate/overload
-                        // rejection is independent of unrelated socket congestion.
-                        match command {
-                            RemoteClientCommand::Request { request, response_tx } if pending_requests.contains_key(&request.id) => {
-                                let _ = response_tx.send(Err(IoError::new(ErrorKind::InvalidInput, format!("duplicate remote app-server request id `{}`", request.id))));
-                            }
-                            RemoteClientCommand::Request { ref request, .. } if
-                                if codex_app_server_protocol_types::client_request_is_control(&request.method) {
-                                    control_requests.len() >= 8
-                                } else { pending_requests.len().saturating_sub(control_requests.len()) >= channel_capacity }
-                            => {
-                                let RemoteClientCommand::Request { response_tx, .. } = command else { unreachable!() };
-                                let _ = response_tx.send(Ok(Err(overloaded_error(OverloadReason::InFlightTaskCapacity, "remote app-server in-flight request capacity reached"))));
-                            }
-                            command => staged_command = Some(command),
-                        }
-                        continue;
-                    }
+                    // Reject duplicates and overload even when the writer is congested.
+                    // Staged commands pass through the same checks on resumption.
+                    let writer_full = writer_tx.capacity() == 0;
                     match command {
                         RemoteClientCommand::Request { request, response_tx } => {
-                            let request_id = request.id.clone();
-                            if pending_requests.contains_key(&request_id) {
+                            if pending_requests.contains_key(&request.id) {
                                 let _ = response_tx.send(Err(IoError::new(
                                     ErrorKind::InvalidInput,
-                                    format!("duplicate remote app-server request id `{request_id}`"),
+                                    format!("duplicate remote app-server request id `{}`", request.id),
                                 )));
                                 continue;
                             }
                             let control = codex_app_server_protocol_types::client_request_is_control(&request.method);
-                            if if control { control_requests.len() >= 8 } else {
-                                pending_requests.len().saturating_sub(control_requests.len()) >= channel_capacity
-                            } {
+                            if pending_requests.at_capacity(control, channel_capacity) {
                                 let _ = response_tx.send(Ok(Err(overloaded_error(
                                     OverloadReason::InFlightTaskCapacity,
                                     "remote app-server in-flight request capacity reached",
                                 ))));
                                 continue;
                             }
-                            pending_requests.insert(request_id.clone(), response_tx);
-                            if control { control_requests.insert(request_id.clone()); }
+                            if writer_full {
+                                staged_command = Some(RemoteClientCommand::Request { request, response_tx });
+                                continue;
+                            }
+                            let request_id = request.id.clone();
+                            pending_requests.insert(request_id.clone(), response_tx, control);
                             if let Err(err) = queue_remote_write(
                                 &writer_tx,
                                 Some(JSONRPCMessage::Request(*request)),
@@ -290,64 +284,27 @@ where
                                 break;
                             }
                         }
-                        RemoteClientCommand::Notify { notification, response_tx } => {
-                            let result = queue_remote_write(
-                                &writer_tx,
-                                Some(JSONRPCMessage::Notification(
+                        command if writer_full => staged_command = Some(command),
+                        RemoteClientCommand::Action { action, response_tx } => {
+                            let message = match action {
+                                ClientAction::Notify(notification) => JSONRPCMessage::Notification(
                                     jsonrpc_notification_from_client_notification(notification),
-                                )),
-                                Some(response_tx),
-                            );
-                            if let Err(err) = &result {
+                                ),
+                                ClientAction::Resolve { request_id, result } => {
+                                    JSONRPCMessage::Response(JSONRPCResponse { id: request_id, result })
+                                }
+                                ClientAction::Reject { request_id, error } => {
+                                    JSONRPCMessage::Error(JSONRPCError { id: request_id, error })
+                                }
+                            };
+                            if let Err(err) = queue_remote_write(&writer_tx, Some(message), Some(response_tx)) {
                                 worker_exit_error = Some((err.kind(), err.to_string()));
-                            }
-                            if worker_exit_error.is_some() {
                                 break;
                             }
                         }
-                        RemoteClientCommand::ResolveServerRequest {
-                            request_id,
-                            result,
-                            response_tx,
-                        } => {
-                            let result = queue_remote_write(
-                                &writer_tx,
-                                Some(JSONRPCMessage::Response(JSONRPCResponse {
-                                    id: request_id,
-                                    result,
-                                })),
-                                Some(response_tx),
-                            );
-                            if let Err(err) = &result {
-                                worker_exit_error = Some((err.kind(), err.to_string()));
-                            }
-                            if worker_exit_error.is_some() {
-                                break;
-                            }
-                        }
-                        RemoteClientCommand::RejectServerRequest {
-                            request_id,
-                            error,
-                            response_tx,
-                        } => {
-                            let result = queue_remote_write(
-                                &writer_tx,
-                                Some(JSONRPCMessage::Error(JSONRPCError {
-                                    error,
-                                    id: request_id,
-                                })),
-                                Some(response_tx),
-                            );
-                            if let Err(err) = &result {
-                                worker_exit_error = Some((err.kind(), err.to_string()));
-                            }
-                            if worker_exit_error.is_some() {
-                                break;
-                            }
-                        }
-                        RemoteClientCommand::Shutdown { completed_tx } => {
+                        RemoteClientCommand::Shutdown { response_tx } => {
                             closing = true;
-                            shutdown_completed_tx = Some(completed_tx);
+                            shutdown_completed_tx = Some(response_tx);
                             if let Err(error) = queue_remote_frame(&writer_tx, RemoteWriteMessage::ShutdownClose, None) {
                                 worker_exit_error = Some((error.kind(), error.to_string()));
                                 break;
@@ -401,13 +358,11 @@ where
                             };
                             match serde_json::from_str::<JSONRPCMessage>(&text) {
                                 Ok(JSONRPCMessage::Response(response)) => {
-                                    control_requests.remove(&response.id);
                                     if let Some(response_tx) = pending_requests.remove(&response.id) {
                                         let _ = response_tx.send(Ok(Ok(response.result)));
                                     }
                                 }
                                 Ok(JSONRPCMessage::Error(error)) => {
-                                    control_requests.remove(&error.id);
                                     if let Some(response_tx) = pending_requests.remove(&error.id) {
                                         let _ = response_tx.send(Ok(Err(error.error)));
                                     }
@@ -488,13 +443,7 @@ where
                                             if let Err(reject_err) = queue_remote_write(
                                                 &writer_tx,
                                                 Some(JSONRPCMessage::Error(JSONRPCError {
-                                                    error: JSONRPCErrorError {
-                                                        code: if ServerRequest::is_known_method(&method) { INVALID_PARAMS_ERROR_CODE } else { METHOD_NOT_FOUND_ERROR_CODE },
-                                                        message: if ServerRequest::is_known_method(&method) {
-                                                            format!("invalid parameters for remote app-server request `{method}`: {err}")
-                                                        } else { format!("unsupported remote app-server request `{method}`") },
-                                                        data: None,
-                                                    },
+                                                    error: invalid_server_request(&method, &err),
                                                     id: request_id,
                                                 })),
                                                 None,
@@ -584,8 +533,8 @@ where
             )
         });
         let worker_result = disconnect_message.as_ref().map_or(Ok(()), |_| Err(IoError::new(err_kind, err_message.clone())));
-        let PendingRemoteRequests { responses, possible_waiters } = pending_requests;
-        drop(possible_waiters);
+        let PendingRemoteRequests { responses, control_requests, possible_waiters } = pending_requests;
+        drop((control_requests, possible_waiters));
         for response_tx in responses.into_values() {
             let _ = response_tx.send(Err(IoError::new(err_kind, err_message.clone())));
         }

@@ -30,6 +30,9 @@ use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
+use crate::request_processors::thread_access::load_thread;
+use crate::request_processors::thread_access::parse_thread_id_for_request;
+use crate::request_processors::thread_access::submit_core_op;
 
 fn thread_background_terminal_from_core(
     terminal: codex_core::BackgroundTerminalInfo,
@@ -54,9 +57,9 @@ impl ThreadRequestProcessor {
     ) -> Result<ThreadBackgroundTerminalsCleanResponse, JSONRPCErrorError> {
         let ThreadBackgroundTerminalsCleanParams { thread_id } = params;
 
-        let (_, thread) = self.load_thread(&thread_id).await?;
+        let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
         thread
-            .clean_background_terminals(self.request_trace_context(request_id).await)
+            .clean_background_terminals(self.outgoing.request_trace_context(request_id).await)
             .await
             .map_err(|err| {
                 internal_error(format!("failed to clean background terminals: {err}"))
@@ -74,7 +77,7 @@ impl ThreadRequestProcessor {
             limit,
         } = params;
 
-        let (_, thread) = self.load_thread(&thread_id).await?;
+        let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
         let terminals = thread
             .list_background_terminals()
             .await
@@ -99,7 +102,7 @@ impl ThreadRequestProcessor {
             invalid_request(format!("invalid background terminal process id: {err}"))
         })?;
 
-        let (_, thread) = self.load_thread(&thread_id).await?;
+        let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
         let terminated = thread.terminate_background_terminal(process_id).await;
         Ok(ThreadBackgroundTerminalsTerminateResponse { terminated })
     }
@@ -114,14 +117,15 @@ impl ThreadRequestProcessor {
         if command.is_empty() {
             return Err(invalid_request("command must not be empty"));
         }
-        let (_, thread) = self.load_thread(&thread_id).await?;
+        let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
         match thread.primary_environment_has_shell().await {
             None | Some(false) => {
                 return Err(internal_error("local shell is unavailable for this thread"));
             }
             Some(true) => {}
         }
-        self.submit_core_op(
+        submit_core_op(
+            &self.outgoing,
             request_id,
             thread.as_ref(),
             Op::RunUserShellCommand { command },
@@ -143,8 +147,7 @@ impl ThreadRequestProcessor {
             item_id,
             cursor,
         } = params;
-        let thread_id = ThreadId::from_string(&thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_id = parse_thread_id_for_request(&thread_id)?;
         let no_data = |status| ThreadCommandOutputReadResponse {
             status,
             data_base64: None,

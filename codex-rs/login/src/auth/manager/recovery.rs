@@ -1,7 +1,5 @@
 //! Bounded 401 recovery tied to the identity and credential revision of the rejected request.
 
-use codex_protocol::auth::RefreshTokenFailedError;
-use codex_protocol::auth::RefreshTokenFailedReason;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,13 +8,6 @@ use super::CodexAuth;
 use super::REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE;
 use super::RefreshTokenError;
 use super::ReloadOutcome;
-
-fn permanent_auth_error(message: impl Into<String>) -> RefreshTokenError {
-    RefreshTokenError::Permanent(RefreshTokenFailedError::new(
-        RefreshTokenFailedReason::Other,
-        message,
-    ))
-}
 
 enum UnauthorizedRecoveryStep {
     Reload,
@@ -122,89 +113,93 @@ impl UnauthorizedRecovery {
         rejected_revision: Option<u64>,
     ) -> Result<UnauthorizedRecoveryStepResult, RefreshTokenError> {
         if !self.has_next() {
-            return Err(RefreshTokenError::Permanent(RefreshTokenFailedError::new(
-                RefreshTokenFailedReason::Other,
-                "No more recovery steps available.",
-            )));
+            return Err(RefreshTokenError::permanent("No more recovery steps available."));
         }
-
-        let (current_epoch, current_revision, current_auth) = self.manager.recovery_auth_snapshot()?;
-        if current_epoch != self.expected_epoch
-            || current_auth.as_ref().and_then(CodexAuth::get_account_id)
-                != self.expected_account_id
-        {
-            self.step = UnauthorizedRecoveryStep::Done;
-            return Err(permanent_auth_error(
-                REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE,
-            ));
-        }
-        if rejected_revision.is_none_or(|revision| current_revision != revision) {
+        let (revision, _) = self.checked_snapshot()?;
+        if rejected_revision != Some(revision) {
             return Ok(self.reuse_replacement());
         }
+
         match self.step {
             UnauthorizedRecoveryStep::Reload => {
-                match self
+                let changed = match self
                     .manager
                     .reload_if_account_id_matches(self.expected_account_id.as_deref())
                     .await?
                 {
-                    ReloadOutcome::ReloadedChanged => {
-                        if self.manager.recovery_auth_snapshot()?.0 != self.expected_epoch {
-                            self.step = UnauthorizedRecoveryStep::Done;
-                            return Err(permanent_auth_error(
-                                REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE,
-                            ));
-                        }
-                        self.step = UnauthorizedRecoveryStep::RefreshToken;
-                        return Ok(UnauthorizedRecoveryStepResult {
-                            auth_state_changed: Some(true),
-                        });
-                    }
-                    ReloadOutcome::ReloadedNoChange => {
-                        self.step = UnauthorizedRecoveryStep::RefreshToken;
-                        return Ok(UnauthorizedRecoveryStepResult {
-                            auth_state_changed: Some(false),
-                        });
-                    }
-                    ReloadOutcome::Skipped => {
-                        self.step = UnauthorizedRecoveryStep::Done;
-                        return Err(RefreshTokenError::Permanent(RefreshTokenFailedError::new(
-                            RefreshTokenFailedReason::Other,
-                            REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE.to_string(),
-                        )));
-                    }
-                }
+                    ReloadOutcome::ReloadedChanged => true,
+                    ReloadOutcome::ReloadedNoChange => false,
+                    ReloadOutcome::Skipped => return Err(self.account_changed()),
+                };
+                // Even an unchanged bearer can accompany a user or plan change.
+                self.checked_snapshot()?;
+                self.step = UnauthorizedRecoveryStep::RefreshToken;
+                Ok(UnauthorizedRecoveryStepResult {
+                    auth_state_changed: Some(changed),
+                })
             }
-            UnauthorizedRecoveryStep::RefreshToken => {
-                let refreshed = self.manager
-                    .refresh_token_for_recovery(
-                        self.expected_epoch,
-                        self.expected_account_id.as_deref(),
-                        rejected_revision,
-                    )
-                    .await?;
-                if !refreshed {
-                    return Ok(self.reuse_replacement());
-                }
-                self.step = UnauthorizedRecoveryStep::Done;
-                return Ok(UnauthorizedRecoveryStepResult {
-                    auth_state_changed: Some(true),
-                });
+            UnauthorizedRecoveryStep::RefreshToken => self.refresh_rejected(revision).await,
+            UnauthorizedRecoveryStep::Done => {
+                Err(RefreshTokenError::permanent("No more recovery steps available."))
             }
-            UnauthorizedRecoveryStep::Done => {}
         }
+    }
+
+    fn account_changed(&mut self) -> RefreshTokenError {
+        self.step = UnauthorizedRecoveryStep::Done;
+        RefreshTokenError::permanent(REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE)
+    }
+
+    /// Use the same identity fence across reload, waiting for another
+    /// refresh, and publishing a replacement.
+    fn checked_snapshot(&mut self) -> Result<(u64, CodexAuth), RefreshTokenError> {
+        let (epoch, revision, auth) = self.manager.refresh_auth_snapshot()?;
+        if epoch == self.expected_epoch
+            && let Some(auth) = auth
+            && auth.get_account_id() == self.expected_account_id
+        {
+            Ok((revision, auth))
+        } else {
+            Err(self.account_changed())
+        }
+    }
+
+    async fn refresh_rejected(
+        &mut self,
+        rejected_revision: u64,
+    ) -> Result<UnauthorizedRecoveryStepResult, RefreshTokenError> {
+        let started = Instant::now();
+        let refresh_permit = self.manager.acquire_refresh_permit().await?;
+        let (revision, auth) = self.checked_snapshot()?;
+        if revision != rejected_revision {
+            // A preceding recovery replaced the rejected credentials while we waited.
+            return Ok(self.reuse_replacement());
+        }
+        self.manager
+            .refresh_token_from_snapshot(Some(auth), &refresh_permit, started)
+            .await?;
+        let (next_revision, _) = self.checked_snapshot()?;
+        if next_revision == revision {
+            return Err(std::io::Error::other(
+                "OAuth refresh did not replace the rejected request credentials",
+            )
+            .into());
+        }
+        self.step = UnauthorizedRecoveryStep::Done;
         Ok(UnauthorizedRecoveryStepResult {
-            auth_state_changed: None,
+            auth_state_changed: Some(true),
         })
     }
 
     fn reuse_replacement(&mut self) -> UnauthorizedRecoveryStepResult {
         self.step = match self.step {
             UnauthorizedRecoveryStep::Reload => UnauthorizedRecoveryStep::RefreshToken,
-            _ if self.replacement_retried => UnauthorizedRecoveryStep::Done,
-            UnauthorizedRecoveryStep::RefreshToken => UnauthorizedRecoveryStep::RefreshToken,
-
-            UnauthorizedRecoveryStep::Done => UnauthorizedRecoveryStep::Done,
+            UnauthorizedRecoveryStep::RefreshToken if !self.replacement_retried => {
+                UnauthorizedRecoveryStep::RefreshToken
+            }
+            UnauthorizedRecoveryStep::RefreshToken | UnauthorizedRecoveryStep::Done => {
+                UnauthorizedRecoveryStep::Done
+            }
         };
         // Reusing a predecessor's credentials is not an authority refresh. Keep
         // that step available if the replacement itself is rejected, but allow
@@ -219,55 +214,5 @@ impl UnauthorizedRecovery {
 impl AuthManager {
     pub fn unauthorized_recovery(self: &Arc<Self>) -> UnauthorizedRecovery {
         UnauthorizedRecovery::new(Arc::clone(self))
-    }
-
-    fn recovery_auth_snapshot(&self) -> std::io::Result<(u64, u64, Option<CodexAuth>)> {
-        let cached = self.state.inner.read()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
-        Ok((cached.policy_epoch, *self.state.auth_change_tx.borrow(), cached.auth.clone()))
-    }
-
-    async fn refresh_token_for_recovery(
-        &self,
-        epoch: u64,
-        account: Option<&str>,
-        rejected_revision: Option<u64>,
-    ) -> Result<bool, RefreshTokenError> {
-        let started = Instant::now();
-        let refresh_permit = Arc::new(
-            Arc::clone(&self.state.refresh_lock)
-                .acquire_owned()
-                .await
-                .map_err(|_| std::io::Error::other("auth refresh lock closed"))?,
-        );
-        let (current_epoch, current_revision, auth) = self.recovery_auth_snapshot()?;
-        if current_epoch != epoch
-            || auth.as_ref().and_then(CodexAuth::get_account_id).as_deref() != account
-        {
-            return Err(permanent_auth_error(
-                REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE,
-            ));
-        }
-        if rejected_revision.is_none_or(|revision| current_revision != revision) {
-            // A preceding recovery replaced the rejected credentials while we
-            // waited. Retry those credentials instead of rotating them again.
-            // Identity/eligibility checks above must still run on this path.
-            return Ok(false);
-        }
-        let managed = auth.is_some();
-        self.refresh_token_from_snapshot(auth, &refresh_permit, started)
-            .await?;
-        if managed {
-            let (next_epoch, next_revision, _) = self.recovery_auth_snapshot()?;
-            if next_epoch != epoch {
-                return Err(permanent_auth_error(REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE));
-            }
-            if next_revision == current_revision {
-                return Err(std::io::Error::other(
-                    "OAuth refresh did not replace the rejected request credentials",
-                ).into());
-            }
-        }
-        Ok(true)
     }
 }

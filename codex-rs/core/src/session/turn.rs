@@ -433,6 +433,8 @@ pub(crate) fn run_turn<'a>(
 
         let mut next_step_context = Some(first_step_context);
         let mut first_router = Some(first_router);
+        let compaction = turn_context.extension_data
+            .get::<crate::compact::inline::InlineCompaction>();
         'sampling_loop: loop {
             // Metadata belongs to this attempt, while underlying evidence stays in
             // the turn execution owner across repairs and pending-input continuations.
@@ -452,6 +454,30 @@ pub(crate) fn run_turn<'a>(
                 )
                 .await;
                 break 'sampling_loop;
+            }
+            // Dispatch explicit maintenance before draining steering or preparing
+            // another request. The prior response and all its tool outputs have
+            // settled; no generation, new user input or turn restart is required.
+            if compaction.as_ref().is_some_and(|queue| queue.pending())
+                && Box::pin(crate::compact::inline::compact_at_boundary(
+                    &sess,
+                    &turn_context,
+                    &selected_skill_invocations,
+                    &mut client_session,
+                    &cancellation_token,
+                ))
+                .await?
+            {
+                next_step_context = None;
+                first_router = None;
+                blocked_delivery = None;
+                pending_soft_limit_waiver = false;
+                one_request_soft_limit_waiver = None;
+                pending_continuation_cause = Some(ContinuationCause::Compaction);
+                unsampled_overflow_relief = Some(ContextPressureRelief::Compaction);
+                if let Some(id) = unsampled_checkpoint.take() {
+                    super::workflow_checkpoint::rearm_lost_workflow_checkpoint(&sess, id).await;
+                }
             }
             // A final-looking item is not terminal authority. Every admitted
             // regular continuation (including provider-false and Stop repairs)
@@ -479,12 +505,7 @@ pub(crate) fn run_turn<'a>(
                 drain_and_record_pending_inputs(&sess, &turn_context, initial_mailbox_only, &input)
                     .await?
             } else {
-                RecordedInputOutcome {
-                    should_stop: false,
-                    accepted_context_input: false,
-                    instructions_changed: false,
-                    renews_generation_budget: false,
-                }
+                RecordedInputOutcome::default()
             };
 
             if recorded_input.accepted_context_input {
@@ -506,7 +527,7 @@ pub(crate) fn run_turn<'a>(
                 blocked_delivery = None;
                 turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);
             }
-            if recorded_input.renews_generation_budget {
+            if recorded_input.instructions_changed {
                 logical_generation_budget.accepted_user_input();
                 // A queued disposition describes the previous instructions.
                 // Do not apply its delivery-only fence or failure identity to

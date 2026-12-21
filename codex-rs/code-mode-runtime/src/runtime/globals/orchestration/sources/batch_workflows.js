@@ -34,7 +34,7 @@ function installBatchWorkflows(walkStructured) {
     const absolute = /^[a-zA-Z]:[\\/]/;
     let prefix;
     if (files.some(target => absolute.test(target))) {
-      const boundary = await tools.inspect_files({ operation: "paths", arguments: { paths: [root] } });
+      const boundary = await capability("inspect_files")({ operation: "paths", arguments: { paths: [root] } });
       const entry = boundary.results?.[0];
       check(boundary.results?.length === 1 && entry?.path === root && entry.status === "resolved" &&
         string(entry.absolute_path) && absolute.test(entry.absolute_path),
@@ -66,7 +66,7 @@ function installBatchWorkflows(walkStructured) {
     const probes = [], selected = new Map();
     for (let i = 0; i < candidates.length; i += 32) {
       const paths = candidates.slice(i, i + 32);
-      const page = await tools.inspect_files({ operation: "paths", arguments: { paths } });
+      const page = await capability("inspect_files")({ operation: "paths", arguments: { paths } });
       probes.push(page);
       check(page.results?.length === paths.length &&
         paths.every((path, j) => page.results[j].path === path), "incomplete guidance probe", probes);
@@ -185,7 +185,7 @@ function installBatchWorkflows(walkStructured) {
     const scope = distinct(paths, 64);
     check(scope.every(p => p.split(/[\\/]/).every(part => part && part !== "." && part !== ".." &&
       !part.includes(":"))), "use repository-relative literal paths");
-    const status = await tools.inspect_git({ operation: "status", arguments: {
+    const status = await capability("inspect_git")({ operation: "status", arguments: {
       paths: scope, include_ownership: true, ownership_only: true, compact_files: true, max_files: 50,
     } });
     check(string(status.repository_root) && status.ownership_hints, "status unavailable", status);
@@ -199,7 +199,7 @@ function installBatchWorkflows(walkStructured) {
   define("recent_files", async function recent_files(options, limit = 10) {
     check(Number.isSafeInteger(limit) && limit >= 1 && limit <= 1000 &&
       options && !options.summary_only, "expected a listing scope and 1–1000 results");
-    const listing = await tools.inspect_files({ operation: "list",
+    const listing = await capability("inspect_files")({ operation: "list",
       arguments: { ...options, include_metadata: true } });
     check(listing.exists !== false && listing.status !== "not_found", "listing root not found", listing);
     check(listing.complete === true && listing.truncated === false && !listing.errors?.length,
@@ -258,7 +258,7 @@ function installBatchWorkflows(walkStructured) {
   define("snapshot_search", async function snapshot_search(path, selector) {
     check(string(path) && selector?.kind === "search", "expected one native search selector");
     const requested = { ...selector };
-    const first = await tools.read_file({ path, intent: "exact", selectors: [requested] });
+    const first = await capability("read_file")({ path, intent: "exact", selectors: [requested] });
     const { artifact_id, canonical_sha256, canonical_bytes } = first;
     const pages = [first], matches = [], hydrated_ranges = [];
     let page = first, start = requested.start_byte ?? 0;
@@ -279,13 +279,13 @@ function installBatchWorkflows(walkStructured) {
         "unavailable, stalled or excessive search continuation", pages);
       start = next.start_byte;
       try {
-        page = await tools.read_tool_output({ artifact_id, selectors: [next], max_bytes: 1024 * 1024 });
+        page = await capability("read_tool_output")({ artifact_id, selectors: [next], max_bytes: 1024 * 1024 });
       } catch (cause) {
         throw Object.assign(new Error("search continuation failed", { cause }), { evidence: pages });
       }
       pages.push(page);
-      check(page.artifact_id === artifact_id && page.canonical_sha256 === canonical_sha256 &&
-        page.canonical_bytes === canonical_bytes && page.historical_authenticity === "authenticated" &&
+      check(sameSnapshotPage(page, artifact_id, canonical_sha256, canonical_bytes) &&
+        page.historical_authenticity === "authenticated" &&
         page.delivered_selection_complete === true, "search snapshot changed", pages);
     }
     return { path, source_sha256: first.source_sha256, pages, matches, hydrated_ranges,

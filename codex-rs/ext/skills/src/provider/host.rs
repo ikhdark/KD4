@@ -234,9 +234,5 @@ fn catalog_entry_from_skill(
     if !enabled {
         entry = entry.disabled();
     }
-    if !skill.allows_implicit_invocation() {
-        entry = entry.hidden_from_prompt();
-    }
-
-    entry
+    entry.with_implicit_invocation(skill.allows_implicit_invocation())
 }

@@ -26,13 +26,11 @@ use tracing::warn;
 use self::driver::ConnectionDriver;
 use self::driver::DriverCommand;
 use self::driver::DriverEvent;
-use self::driver::DriverLifecycle;
 use self::driver::DriverOutgoingFrame;
 use self::driver::ExecuteClaims;
 pub(super) use self::driver::RemoteSession;
 pub(super) use self::driver::SessionCleanup;
 pub(super) use self::requests::ControlRequestError;
-use self::transport::NegotiatedCapabilities;
 use self::transport::drive_reader;
 use self::transport::drive_writer;
 
@@ -55,11 +53,16 @@ const SHUTDOWN_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct Connection {
     observation: ObservedProcess,
-    interrupt_cause_supported: bool,
     command_tx: mpsc::Sender<DriverCommand>,
     execute_claims: Arc<ExecuteClaims>,
-    alive: Arc<AtomicBool>,
-    failure: Arc<std::sync::Mutex<Option<String>>>,
+    lifecycle: Arc<ConnectionLifecycle>,
+}
+
+// Admission closes before the supervisor drains accepted responses. A forced
+// retirement also cancels I/O; both paths preserve the first failure.
+struct ConnectionLifecycle {
+    alive: AtomicBool,
+    failure: std::sync::Mutex<Option<String>>,
     cancellation: CancellationToken,
 }
 
@@ -122,9 +125,7 @@ impl Drop for HostProcessGuard {
 struct ConnectionSupervisor {
     process: HostProcessGuard,
     event_tx: mpsc::Sender<DriverEvent>,
-    cancellation: CancellationToken,
-    alive: Arc<AtomicBool>,
-    failure: Arc<std::sync::Mutex<Option<String>>>,
+    lifecycle: Arc<ConnectionLifecycle>,
     driver_task: JoinHandle<()>,
     reader_task: JoinHandle<Result<(), String>>,
     writer_task: JoinHandle<Result<(), String>>,
@@ -228,14 +229,7 @@ impl Connection {
                 return Err("timed out negotiating with the code-mode host".to_string());
             }
         };
-        let NegotiatedCapabilities {
-            tool_catalog_references,
-            named_state_snapshots,
-            receipt_recovery,
-            timeout_pause,
-            interrupt_cause_supported,
-            nested_parent_join,
-        } = match handshake_result {
+        let capabilities = match handshake_result {
             Ok(enabled) => enabled,
             Err(err) => {
                 process.cleanup().await;
@@ -248,44 +242,36 @@ impl Connection {
         let (command_tx, command_rx) = mpsc::channel(IPC_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(IPC_CHANNEL_CAPACITY);
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<DriverOutgoingFrame>(OUTGOING_FRAME_CAPACITY);
-        let cancellation = CancellationToken::new();
-        let alive = Arc::new(AtomicBool::new(true));
-        let failure = Arc::new(std::sync::Mutex::new(None));
+        let lifecycle = Arc::new(ConnectionLifecycle {
+            alive: AtomicBool::new(true),
+            failure: std::sync::Mutex::new(None),
+            cancellation: CancellationToken::new(),
+        });
 
-        let writer_cancellation = cancellation.clone();
+        let writer_cancellation = lifecycle.cancellation.clone();
         let writer_task = tokio::spawn(drive_writer(writer, outgoing_rx, writer_cancellation));
 
         let reader_events = event_tx.clone();
-        let reader_cancellation = cancellation.clone();
+        let reader_cancellation = lifecycle.cancellation.clone();
         let reader_task =
             tokio::spawn(
                 async move { drive_reader(reader, reader_events, reader_cancellation).await },
             );
 
-        let (mut driver, execute_claims) = ConnectionDriver::new(
+        let (driver, execute_claims) = ConnectionDriver::new(
             command_rx,
             event_rx,
             event_tx.clone(),
             outgoing_tx,
-            DriverLifecycle {
-                alive: Arc::clone(&alive),
-                failure: Arc::clone(&failure),
-                cancellation: cancellation.clone(),
-            },
+            Arc::clone(&lifecycle),
+            capabilities,
         );
-        driver.tool_catalog_references = tool_catalog_references;
-        driver.named_state_snapshots = named_state_snapshots;
-        driver.receipt_recovery = receipt_recovery;
-        driver.timeout_pause = timeout_pause;
-        driver.nested_parent_join = nested_parent_join;
         let driver_task = tokio::spawn(driver.run());
         tokio::spawn(
             ConnectionSupervisor {
                 process,
                 event_tx,
-                cancellation: cancellation.clone(),
-                alive: Arc::clone(&alive),
-                failure: Arc::clone(&failure),
+                lifecycle: Arc::clone(&lifecycle),
                 driver_task,
                 reader_task,
                 writer_task,
@@ -295,35 +281,25 @@ impl Connection {
 
         Ok(Self {
             observation,
-            interrupt_cause_supported,
             command_tx,
             execute_claims,
-            alive,
-            failure,
-            cancellation,
+            lifecycle,
         })
     }
 
     pub(super) fn is_alive(&self) -> bool {
         if self.command_tx.is_closed() {
-            mark_connection_dead(
-                &self.alive,
-                &self.failure,
-                "code-mode connection driver closed".to_string(),
-            );
+            self.lifecycle
+                .mark_dead("code-mode connection driver closed".to_string());
         }
-        self.alive.load(Ordering::Acquire)
+        self.lifecycle.is_alive()
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        mark_connection_dead(
-            &self.alive,
-            &self.failure,
-            "code-mode host connection closed".to_string(),
-        );
-        self.cancellation.cancel();
+        self.lifecycle
+            .retire("code-mode host connection closed".to_string());
     }
 }
 
@@ -334,7 +310,7 @@ impl ConnectionSupervisor {
         let mut driver_finished = false;
         let reason = tokio::select! {
             biased;
-            _ = self.cancellation.cancelled() => failure_message(&self.failure),
+            _ = self.lifecycle.cancellation.cancelled() => self.lifecycle.failure_message(),
             result = &mut self.driver_task => {
                 driver_finished = true;
                 match result {
@@ -357,8 +333,8 @@ impl ConnectionSupervisor {
                 }
             }
         };
-        mark_connection_dead(&self.alive, &self.failure, reason.clone());
-        if !driver_finished && !self.cancellation.is_cancelled() {
+        self.lifecycle.mark_dead(reason.clone());
+        if !driver_finished && !self.lifecycle.cancellation.is_cancelled() {
             // Exit closes admission, not response custody. Drain stdout before
             // queueing retirement behind the reader's already-decoded messages.
             // Inherited pipes or a stuck driver must not delay explicit teardown.
@@ -368,11 +344,11 @@ impl ConnectionSupervisor {
             );
             tokio::select! {
                 biased;
-                _ = self.cancellation.cancelled() => {},
+                _ = self.lifecycle.cancellation.cancelled() => {},
                 _ = tokio::time::timeout(HOST_RESPONSE_DRAIN_TIMEOUT, drain) => {},
             }
         }
-        self.cancellation.cancel();
+        self.lifecycle.cancellation.cancel();
         if root_reaped {
             self.process.record_reaped();
         } else {
@@ -455,17 +431,33 @@ fn task_failure(
     }
 }
 
-fn mark_connection_dead(
-    alive: &AtomicBool,
-    failure: &std::sync::Mutex<Option<String>>,
-    reason: String,
-) -> String {
-    let mut failure = failure
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let reason = failure.get_or_insert(reason);
-    alive.store(false, Ordering::Release);
-    reason.clone()
+impl ConnectionLifecycle {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn mark_dead(&self, reason: String) -> String {
+        let mut failure = self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reason = failure.get_or_insert(reason);
+        self.alive.store(false, Ordering::Release);
+        reason.clone()
+    }
+
+    fn retire(&self, reason: String) {
+        self.mark_dead(reason);
+        self.cancellation.cancel();
+    }
+
+    fn failure_message(&self) -> String {
+        self.failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "code-mode host connection closed".to_string())
+    }
 }
 
 async fn drain_host_stderr(stderr: tokio::process::ChildStderr, host_process_id: Option<u32>) {
@@ -504,14 +496,6 @@ async fn drain_host_stderr(stderr: tokio::process::ChildStderr, host_process_id:
             return;
         }
     }
-}
-
-fn failure_message(failure: &std::sync::Mutex<Option<String>>) -> String {
-    failure
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .unwrap_or_else(|| "code-mode host connection closed".to_string())
 }
 
 /// Whether this process is attached to a console, with or without a window.

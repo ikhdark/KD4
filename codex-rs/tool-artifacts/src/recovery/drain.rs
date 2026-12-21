@@ -60,18 +60,16 @@ fn bound_recovery_source_bytes(output: &mut ReadToolOutputResult, max_bytes: usi
         if matches!(result.selector, ToolOutputSelector::Structured { .. }) {
             // Projections carry no canonical range: charge delivered JSON, not
             // invented exact-source coverage, against an explicit byte limit.
-            let bytes = result.value.as_ref().and_then(|value| serde_json::to_vec(value).ok())
-                .map_or(0, |value| value.len() as u64);
+            let bytes = crate::recovery_source_charge(result);
             if bytes <= remaining {
                 remaining -= bytes;
             } else {
                 // Selection already fit rows to this same remainder, so only a
                 // page whose empty frame cannot fit lands here.
-                result.status = ToolOutputSelectorStatus::SelectorTooLarge;
-                result.complete = false;
-                result.value = None;
-                result.continuation = None;
-                result.message = Some("Structured page exceeds the max_bytes left by earlier selections; request this selector without siblings or with a larger max_bytes.".into());
+                crate::structured::mark_page_too_large(
+                    result,
+                    "Structured page exceeds the max_bytes left by earlier selections; request this selector without siblings or with a larger max_bytes.",
+                );
                 output.complete = false;
             }
             continue;
@@ -231,12 +229,8 @@ async fn drain_recovery_snapshot_with_source_budget(
     let structured_bytes = |results: &[ToolOutputSelectorResult]| {
         results
             .iter()
-            .filter(|result| {
-                result.status == ToolOutputSelectorStatus::Ok
-                    && matches!(result.selector, ToolOutputSelector::Structured { .. })
-            })
-            .filter_map(|result| serde_json::to_vec(result.value.as_ref()?).ok())
-            .map(|value| value.len() as u64)
+            .filter(|result| matches!(result.selector, ToolOutputSelector::Structured { .. }))
+            .map(crate::recovery_source_charge)
             .sum::<u64>()
     };
     let mut projected_bytes = structured_bytes(&state.output.results);

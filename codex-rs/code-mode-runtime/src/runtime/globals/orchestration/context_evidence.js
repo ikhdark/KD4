@@ -2,11 +2,6 @@
 // No new authority is granted, and no producer or source is reopened on restore.
 (() => {
   const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-  const tool = name => {
-    const call = resolve_tool(name);
-    if (typeof call !== "function") throw new TypeError(`required tool unavailable: ${name}`);
-    return call;
-  };
   const fail = (message, evidence) => {
     const error = new Error(`read_context: ${message}`);
     error.evidence = evidence;
@@ -98,7 +93,7 @@
         return rememberUnchanged(receipt, queryKey, prior);
       }
 
-      const initial = await tool("read_file")({
+      const initial = await capability("read_file")({
         path, intent: "exact", selectors: detail === "defer" ? [{ kind: "bytes", start: 0, end: 1 }] : selectors,
         ...(prior && { if_source_hash: prior.source_sha256 }),
       });

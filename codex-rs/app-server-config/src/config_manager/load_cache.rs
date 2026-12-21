@@ -38,6 +38,12 @@ struct ConfigLoadCacheEntry {
     config: Arc<Config>,
 }
 
+impl ConfigLoadCacheEntry {
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation && self.loaded_at.elapsed() <= CONFIG_LOAD_CACHE_TTL
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ConfigLoadCache {
     ready: VecDeque<ConfigLoadCacheEntry>,
@@ -49,9 +55,7 @@ pub(super) struct ConfigLoadCache {
 impl ConfigLoadCache {
     fn ready_config(&self, key: &ConfigLoadCacheKey, generation: u64) -> Option<Arc<Config>> {
         self.ready.iter().find_map(|entry| {
-            (entry.generation == generation
-                && entry.key.as_ref() == key
-                && entry.loaded_at.elapsed() <= CONFIG_LOAD_CACHE_TTL)
+            (entry.key.as_ref() == key && entry.is_current(generation))
                 .then(|| Arc::clone(&entry.config))
         })
     }
@@ -82,9 +86,7 @@ impl ConfigLoadFlight {
         cache.flights.retain(|(_, _, flight)| !std::ptr::eq(flight.as_ptr(), self));
         if let Some(ready) = ready {
             cache.ready.retain(|entry| {
-                entry.generation == ready.generation
-                    && entry.loaded_at.elapsed() <= CONFIG_LOAD_CACHE_TTL
-                    && entry.key != ready.key
+                entry.is_current(ready.generation) && entry.key != ready.key
             });
             cache.ready.push_back(ready);
             while cache.ready.len() > CONFIG_LOAD_CACHE_ENTRIES {
@@ -231,7 +233,7 @@ impl ConfigManager {
             fallback_cwd: fallback_cwd.clone(),
             ignore_project_config,
         };
-        let generation = self.load_generation.load(Ordering::Acquire);
+        let generation = self.policy_generation();
         if let Some(config) = self.cached_config(&cache_key, generation) {
             let config = Config::clone(&config);
             return self.with_current_policy(generation, || config);
@@ -277,16 +279,9 @@ impl ConfigManager {
         }
         self.validate_policy_generation(generation)?;
 
-        let builder = codex_core::config::ConfigBuilder::default()
-            .codex_home(self.codex_home.clone())
-            .cli_overrides(merged_cli_overrides)
-            .loader_overrides(self.loader_overrides.clone())
-            .strict_config(self.strict_config)
-            .harness_overrides(typesafe_overrides)
-            .fallback_cwd(fallback_cwd)
-            .cloud_config_bundle(self.current_cloud_config_bundle())
-            .thread_config_loader(self.current_thread_config_loader())
-            .ignore_project_config(ignore_project_config);
+        let builder = self
+            .config_builder(merged_cli_overrides, fallback_cwd, ignore_project_config)
+            .harness_overrides(typesafe_overrides);
         let builder = match persisted_permission_profile {
             Some(snapshot) => builder.persisted_permission_profile(snapshot),
             None => builder,
@@ -301,8 +296,7 @@ impl ConfigManager {
                 return Err(returned);
             }
         };
-        self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
+        self.apply_runtime_overrides(&mut config);
         self.with_current_policy(generation, || {
             let config = Arc::new(config);
             *result = Some(Ok(Arc::clone(&config)));

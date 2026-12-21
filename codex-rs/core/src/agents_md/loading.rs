@@ -15,10 +15,8 @@ pub(crate) async fn discover_project_instructions_with_markers(
     }
 
     let complete = environments.starting().is_none();
-    let workspace = if let (Some(environment), Some(filesystem)) = (
-        environments.primary(),
-        environments.primary_host_path_filesystem(),
-    ) {
+    let workspace = if let Some(environment) = environments.primary() {
+        let filesystem = environment.environment.get_filesystem();
         // Discover only applicable ancestors. Optional descendant inventories
         // must not spawn a repository walk at every sampling boundary.
         let result = agents_md_paths_with_markers(
@@ -58,6 +56,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
         remaining_rendered_bytes.min(PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES);
     remaining_rendered_bytes = remaining_rendered_bytes.saturating_sub(aggregate_reserve);
     let mut omitted_documents = Vec::new();
+    let mut fallback_notice = None;
     let mut retained_sources = Vec::new();
     let mut complete = discovery.complete;
     if remaining_source_bytes == 0 {
@@ -83,6 +82,21 @@ pub(crate) async fn load_project_instructions_with_fallback(
                     environment_id,
                     "error trying to find AGENTS.md docs: {err:#}"
                 );
+                // Retained source bytes cannot reconstruct paths that were never admitted.
+                // Preserve the same-scope notice, but only advertise a verified locator.
+                if let Some((previous, _)) = previous
+                    && let Some(mut entry) = previous.omission_notice().cloned()
+                {
+                    if previous.has_unverified_omission_receipt(None) {
+                        let verified =
+                            ProjectDocOmissionRecovery::verified_manifest_notice(omission_recovery)
+                                .await;
+                        if previous.has_unverified_omission_receipt(verified.as_deref()) {
+                            entry.strip_omission_receipt();
+                        }
+                    }
+                    fallback_notice = Some(entry);
+                }
                 let retained = retain_failed_environment(previous, &environment_id, &cwd);
                 let candidates = retained.iter().map(|doc| doc.candidate.clone()).collect();
                 (candidates, Some(retained))
@@ -93,13 +107,11 @@ pub(crate) async fn load_project_instructions_with_fallback(
         } else {
             0
         };
+        let omitted_candidate = |candidate: &ProjectDocCandidate| {
+            ProjectDocOmission::new(&environment_id, &cwd, &candidate.path, candidate.size)
+        };
         if generated_overhead >= remaining_rendered_bytes {
-            omitted_documents.extend(candidates.iter().map(|candidate| ProjectDocOmission {
-                environment_id: environment_id.clone(),
-                cwd: cwd.inferred_native_path_string(),
-                path: candidate.path.inferred_native_path_string(),
-                source_bytes: candidate.size,
-            }));
+            omitted_documents.extend(candidates.iter().map(omitted_candidate));
         } else if !candidates.is_empty() {
             remaining_rendered_bytes -= generated_overhead;
             let source_order = candidates
@@ -117,12 +129,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
                     previous.map(|(_, sources)| (sources, environment_id.as_str(), &cwd)),
                 ).await;
                 complete &= failed_sources.is_empty();
-                omitted_documents.extend(skipped.iter().map(|candidate| ProjectDocOmission {
-                    environment_id: environment_id.clone(),
-                    cwd: cwd.inferred_native_path_string(),
-                    path: candidate.path.inferred_native_path_string(),
-                    source_bytes: candidate.size,
-                }));
+                omitted_documents.extend(skipped.iter().map(omitted_candidate));
                 project_docs
             };
             // Allocation uses actual retained prefixes, including fallback bodies
@@ -167,6 +174,8 @@ pub(crate) async fn load_project_instructions_with_fallback(
             contents: notice,
             provenance: InstructionProvenance::Internal,
         });
+    } else if let Some(entry) = fallback_notice {
+        loaded.entries.push(entry);
     }
 
     ProjectInstructionsLoad {
@@ -261,8 +270,8 @@ async fn read_discovered_project_docs<'a>(
             project_doc.retained_data.truncate(valid_up_to);
         }
         let allowance = remaining.load(std::sync::atomic::Ordering::Relaxed);
-        let retained_bytes = retained_project_doc_bytes(&project_doc.retained_data, allowance);
-        project_doc.retained_data.truncate(retained_bytes);
+        truncate_project_doc_to_budget(&mut project_doc, allowance);
+        let retained_bytes = project_doc.retained_data.len();
         project_docs.push(LoadedProjectDoc {
             candidate,
             read: project_doc,

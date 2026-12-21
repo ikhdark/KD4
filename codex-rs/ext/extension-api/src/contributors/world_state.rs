@@ -89,7 +89,6 @@ type LegacyFragmentMatcher = dyn Fn(&str, &str) -> bool + Send + Sync;
 #[derive(Clone)]
 pub struct WorldStateSectionContribution {
     id: &'static str,
-    unavailable: bool,
     snapshot: Value,
     render_diff: Option<Arc<RenderDiff>>,
     matches_legacy_fragment: Option<Arc<LegacyFragmentMatcher>>,
@@ -115,7 +114,6 @@ impl WorldStateSectionContribution {
     ) -> Self {
         Self {
             id,
-            unavailable: false,
             snapshot,
             render_diff: Some(Arc::new(render_diff)),
             matches_legacy_fragment: None,
@@ -131,7 +129,6 @@ impl WorldStateSectionContribution {
     pub fn unavailable(id: &'static str) -> Self {
         Self {
             id,
-            unavailable: true,
             snapshot: Value::Null,
             render_diff: None,
             matches_legacy_fragment: None,
@@ -141,7 +138,8 @@ impl WorldStateSectionContribution {
     }
 
     pub fn is_unavailable(&self) -> bool {
-        self.unavailable
+        // A present renderer may itself return None for an unchanged snapshot.
+        self.render_diff.is_none()
     }
 
     pub fn with_legacy_matcher(

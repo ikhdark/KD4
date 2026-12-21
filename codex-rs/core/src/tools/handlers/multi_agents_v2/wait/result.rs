@@ -43,6 +43,17 @@ pub(super) fn wait_cancelled() -> FunctionCallError {
     FunctionCallError::RespondToModel("wait_agent cancelled".to_string())
 }
 
+pub(super) fn decode_previous_delivery(
+    delivery: Option<String>,
+) -> Result<Option<JsonValue>, FunctionCallError> {
+    delivery
+        .map(|value| serde_json::from_str(&value))
+        .transpose()
+        .map_err(|error| FunctionCallError::RespondToModel(format!(
+            "wait_agent prior delivery is invalid: {error}"
+        )))
+}
+
 pub(super) fn unopened_wait_result(
     turn: &crate::session::turn_context::TurnContext,
     args: &WaitArgs,
@@ -113,24 +124,7 @@ pub(super) fn input_only_result(
     cursor: Option<WakeEventId>,
     started: Instant,
 ) -> WaitAgentResult {
-    turn.session_telemetry.counter(
-        "codex.multi_agent.root_wait",
-        1,
-        &[(
-            "outcome",
-            match outcome {
-                WaitOutcome::Steered => "steered",
-                WaitOutcome::MailboxActivity => "mailbox",
-                WaitOutcome::TimedOut => "timed_out",
-                _ => "deferred_completion",
-            },
-        )],
-    );
-    turn.session_telemetry.histogram(
-        "codex.multi_agent.root_wait_duration_ms",
-        i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-        &[],
-    );
+    record_delivered_wait(turn, outcome, started);
     // No durable page has been delivered. The cursor is unchanged (or
     // uninitialized), and no authoritative completion or delivery receipt exists.
     WaitAgentResult::from_outcome(
@@ -156,19 +150,28 @@ pub(super) fn nudge_sentence(nudged_assignment_ids: &[String]) -> String {
     )
 }
 
-pub(super) fn admission_fold_note(count: usize) -> String {
+fn admission_fold_note(count: usize) -> String {
     format!(
         " Skipped {count} admission-only (accepted) event(s) without waking; admission is not progress."
     )
 }
 
-pub(super) fn completion_fold_note(count: usize) -> String {
+fn completion_fold_note(count: usize) -> String {
     format!(
         " Skipped {count} completion event(s) whose agent results were already delivered as messages."
     )
 }
 
 impl WaitAgentResult {
+    pub(super) fn append_fold_notes(&mut self, admissions: usize, completions: usize) {
+        if admissions > 0 {
+            self.message.push_str(&admission_fold_note(admissions));
+        }
+        if completions > 0 {
+            self.message.push_str(&completion_fold_note(completions));
+        }
+    }
+
     pub(super) fn from_outcome(
         outcome: WaitOutcome,
         cursor: Option<String>,
@@ -208,13 +211,7 @@ impl WaitAgentResult {
 }
 
 impl ToolOutput for WaitAgentResult {
-    fn log_preview(&self) -> String {
-        tool_output_json_text(self, "wait_agent")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
+    json_output_methods!("wait_agent", None);
 
     fn sampling_request_signal(&self) -> Option<JsonValue> {
         self.authoritative_wait_signal.clone()
@@ -229,14 +226,6 @@ impl ToolOutput for WaitAgentResult {
             metadata.essential_inline["previous_delivery"] = receipt.clone();
         }
         Some(metadata)
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, /*success*/ None, "wait_agent")
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, "wait_agent")
     }
 
     fn deterministic_continuation_receipts(

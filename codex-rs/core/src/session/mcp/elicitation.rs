@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::approvals::interactive_approval_owner;
 use crate::state::ElicitationReply;
 use crate::turn_timing::InteractiveWaitKind;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY as MCP_ELICITATION_APPROVAL_KIND_KEY;
@@ -78,49 +79,34 @@ impl Session {
         let request_id = RequestId::String(token.clone().into());
         let (tx_response, rx_response) = oneshot::channel();
         let (owner, cleanup, originating_turn_state, prev_entry, _elicitation) = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut().filter(|at| {
-                // Terminal claim removes the task under this same lock. A
-                // taskless startup reservation cannot own an interaction.
-                at.task.as_ref().is_some_and(|task| {
-                    task.turn_context.sub_id == turn_context.sub_id
-                        && !task.cancellation_token.is_cancelled()
-                }) && at
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|terminal| terminal.turn_id() == turn_context.sub_id)
-            }) {
-                Some(at) => {
-                    let Some(task) = at.task.as_ref() else {
-                        unreachable!("matched task");
-                    };
-                    let owner = task.cancellation_token.clone();
-                    let mut ts = at.turn_state.lock().await;
-                    let cleanup = owner.child_token();
-                    self.turn_mcp_elicitation_lifetimes.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(token.clone(), cleanup.clone());
-                    let previous = ts.insert_pending_elicitation(
-                        server_name.clone(),
-                        request_id.clone(),
-                        tx_response,
-                    );
-                    (
-                        owner,
-                        cleanup,
-                        Arc::clone(&at.turn_state),
-                        previous,
-                        self.services.elicitations.register(),
-                    )
-                }
-                None => {
-                    return McpServerElicitationOutcome {
-                        response: None,
-                        failure: None,
-                        sent: false,
-                    };
-                }
-            }
+            let active = self.active_turn.lock().await;
+            let (Some(at), Some(owner)) = (
+                active.as_ref(),
+                interactive_approval_owner(active.as_ref(), &turn_context.sub_id),
+            ) else {
+                return McpServerElicitationOutcome {
+                    response: None,
+                    failure: None,
+                    sent: false,
+                };
+            };
+            let mut ts = at.turn_state.lock().await;
+            let cleanup = owner.child_token();
+            self.turn_mcp_elicitation_lifetimes.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(token.clone(), cleanup.clone());
+            let previous = ts.insert_pending_elicitation(
+                server_name.clone(),
+                request_id.clone(),
+                tx_response,
+            );
+            (
+                owner,
+                cleanup,
+                Arc::clone(&at.turn_state),
+                previous,
+                self.services.elicitations.register(),
+            )
         };
         let _cleanup_on_drop = cleanup.clone().drop_guard();
         {
@@ -206,15 +192,18 @@ impl Session {
             rmcp::model::NumberOrString::String(value)
                 if value.starts_with("codex-turn-elicitation-"));
         let entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) if turn_owned && at.task.as_ref()
-                    .is_some_and(|task| !task.cancellation_token.is_cancelled()) =>
-                {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.remove_pending_elicitation(&server_name, &id)
-                }
-                _ => None,
+            let active = self.active_turn.lock().await;
+            if turn_owned && let Some(at) = active.as_ref() {
+                let mut ts = at.turn_state.lock().await;
+                // Settle only this exact waiter. If interrupted, dropping its
+                // sender releases the request without forwarding a decision.
+                ts.remove_pending_elicitation(&server_name, &id).filter(|_| {
+                    at.terminal.as_ref().is_some_and(|terminal| {
+                        interactive_approval_owner(Some(at), terminal.turn_id()).is_some()
+                    })
+                })
+            } else {
+                None
             }
         };
         if let Some(tx_response) = entry {

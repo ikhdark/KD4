@@ -1,5 +1,16 @@
 //! Record, renew, and verify native validation and source inspection evidence.
 use super::*;
+use codex_protocol::validation::ValidationTerminalStatus;
+use codex_protocol::validation::validate_direct_validation_values;
+
+fn validate_call_id(call_id: &str) -> StoreResult<()> {
+    if call_id.trim().is_empty() {
+        return Err(StoreError::InvalidAssignment(
+            "validation call id cannot be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 impl LocalAgentTaskStore {
     async fn record_validation_call_impl(&self, call: ValidationCall) -> StoreResult<()> {
@@ -15,11 +26,7 @@ impl LocalAgentTaskStore {
         completed_native_observation: bool,
         native_worker: Option<(&str, &str)>,
     ) -> StoreResult<()> {
-        if call.call_id.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "validation call id cannot be empty".to_string(),
-            ));
-        }
+        validate_call_id(&call.call_id)?;
         if call.command_summary.trim().is_empty() {
             return Err(StoreError::InvalidAssignment(
                 "validation command summary cannot be empty".to_string(),
@@ -162,10 +169,7 @@ impl LocalAgentTaskStore {
                 .execute(&mut *transaction)
                 .await?;
         }
-        if call.status.is_terminal()
-            && attempt_is_active
-            && call.status == crate::ValidationCallStatus::Succeeded
-        {
+        if attempt_is_active && call.status.is_success() {
             let workspace_id =
                 assignment_workspace_id_tx(&mut transaction, attempt.assignment_id).await?;
             let progress_at = comparison_now();
@@ -191,11 +195,7 @@ impl LocalAgentTaskStore {
         &self,
         call_id: String,
     ) -> StoreResult<Option<ValidationCall>> {
-        if call_id.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "validation call id cannot be empty".to_string(),
-            ));
-        }
+        validate_call_id(&call_id)?;
         sqlx::query_scalar::<_, String>("SELECT body_json FROM validation_calls WHERE call_id = ?")
             .bind(call_id)
             .fetch_optional(&self.pool)
@@ -303,9 +303,7 @@ impl LocalAgentTaskStore {
                 let mut alternate = None;
                 let mut ambiguous = false;
                 for requirement in &required {
-                    let Some(path) = requirement.strip_prefix("inspect:").filter(|path| {
-                        *path != "." && is_normalized_repository_relative_scope(path)
-                    }) else { continue; };
+                    let Some(path) = crate::inspection_path(requirement) else { continue; };
                     if path == relative {
                         canonical_binding = Some(path);
                     } else if std::fs::canonicalize(root.join(path)).ok().as_ref() != Some(&canonical) {
@@ -483,6 +481,8 @@ impl LocalAgentTaskStore {
     }
 }
 
+// Keep the historical row shape separate from live ValidationResult decoding:
+// call identity is matched to the owning row, not re-admitted as a new wire ID.
 #[allow(dead_code)]
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -492,7 +492,7 @@ struct StoredValidationResult {
     call_id: String,
     #[serde(default)]
     process_id: Option<String>,
-    status: StoredValidationTerminalStatus,
+    status: ValidationTerminalStatus,
     duration_ms: u64,
     #[serde(default)]
     summary: Option<String>,
@@ -504,20 +504,10 @@ struct StoredValidationResult {
     raw_artifact_sha256: Option<String>,
 }
 
-#[derive(PartialEq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StoredValidationTerminalStatus {
-    Succeeded,
-    Unverified,
-    Failed,
-}
-
 pub(crate) fn verified_evidence_kind(
     call: &ValidationCall,
 ) -> Option<crate::CriterionEvidenceKind> {
-    if call.status != ValidationCallStatus::Succeeded
-        || call.evidence.end_epoch != Some(call.evidence.start_epoch)
-    {
+    if !call.status.is_success() || call.evidence.end_epoch != Some(call.evidence.start_epoch) {
         return None;
     }
     if let Some(inspection) = call.evidence.validation_result.as_ref().and_then(|value| {
@@ -526,9 +516,7 @@ pub(crate) fn verified_evidence_kind(
         return (inspection.version == 1
             && inspection.kind == "source_inspection"
             && inspection.call_id == call.call_id
-            && is_normalized_repository_relative_scope(&inspection.path)
-            && inspection.path != "."
-            && call.command_summary == format!("inspect:{}", inspection.path)
+            && crate::inspection_path(&call.command_summary) == Some(inspection.path.as_str())
             && inspection.source_sha256.len() == 64
             && inspection
                 .source_sha256
@@ -545,51 +533,14 @@ pub(crate) fn verified_evidence_kind(
         .validation_result
         .as_ref()
         .and_then(|result| serde_json::from_value::<StoredValidationResult>(result.clone()).ok())?;
-    (call.status == ValidationCallStatus::Succeeded
-        && call.evidence.end_epoch == Some(call.evidence.start_epoch)
-        && result.call_id == call.call_id
-        && result.status == StoredValidationTerminalStatus::Succeeded
-        // Empty positional arguments are valid; only the executable must be
-        // nonempty, matching the public ValidationResult wire contract.
-        && result.argv.first().is_some_and(|value| !value.trim().is_empty())
-        && !result.covered_paths.is_empty()
-        && stored_covered_paths_are_normalized(&result.covered_paths))
+    (result.call_id == call.call_id
+        && result.status.is_success()
+        && validate_direct_validation_values(&result.argv, &result.covered_paths).is_ok())
     .then_some(crate::CriterionEvidenceKind::ValidationExecution)
 }
 
 pub(super) fn native_command_result(call: &ValidationCall) -> Option<crate::NativeCommandResult> {
     serde_json::from_value(call.evidence.validation_result.as_ref()?.clone()).ok()
-}
-
-fn stored_covered_paths_are_normalized(covered_paths: &[String]) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    covered_paths.iter().all(|path| {
-        if !is_normalized_repository_relative_scope(path) {
-            return false;
-        }
-        // Historical wire paths have no live filesystem case policy.
-        seen.insert(path.as_str())
-    })
-}
-
-fn is_normalized_repository_relative_scope(path: &str) -> bool {
-    if path == "." {
-        return true;
-    }
-    if path.is_empty()
-        || path.contains('\0')
-        || path.trim() != path
-        || path.contains('\\')
-        || path.starts_with('/')
-        || path.starts_with('~')
-        || path.ends_with('/')
-        || path.contains("//")
-        || path.as_bytes().get(1) == Some(&b':')
-    {
-        return false;
-    }
-    path.split('/')
-        .all(|component| !component.is_empty() && !matches!(component, "." | ".."))
 }
 
 pub(super) async fn active_validation_leases_tx(

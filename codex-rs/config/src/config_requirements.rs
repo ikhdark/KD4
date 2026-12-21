@@ -25,6 +25,7 @@ use wildmatch::WildMatchPattern;
 
 use super::requirements_exec_policy::RequirementsExecPolicyToml;
 use crate::ManagedHooksRequirementsToml;
+use crate::host_name::normalize_host_name;
 use crate::mcp_requirements::McpServerRequirement;
 use crate::mcp_types::AppToolApproval;
 pub use crate::permissions_toml::NetworkDomainPermissionToml;
@@ -604,14 +605,9 @@ impl ConfigRequirementsWithSources {
     }
 }
 
-fn normalize_hostname(hostname: &str) -> Option<String> {
-    let hostname = hostname.trim().trim_end_matches('.');
-    (!hostname.is_empty()).then(|| hostname.to_ascii_lowercase())
-}
-
 fn hostname_matches_any_pattern(hostname: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|pattern| {
-        normalize_hostname(pattern)
+        normalize_host_name(pattern)
             .map(|pattern| WildMatchPattern::<'*', '?'>::new_case_insensitive(&pattern))
             .is_some_and(|pattern| pattern.matches(hostname))
     })
@@ -655,7 +651,7 @@ impl ConfigRequirementsToml {
         let Some(remote_sandbox_config) = self.remote_sandbox_config.as_ref() else {
             return;
         };
-        let Some(hostname) = hostname.and_then(normalize_hostname) else {
+        let Some(hostname) = hostname.and_then(normalize_host_name) else {
             return;
         };
         let Some(matched_config) = remote_sandbox_config

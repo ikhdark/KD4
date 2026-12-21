@@ -25,10 +25,7 @@ impl PriorUserTurnTracker {
         if let Some(start) = self.explicit_turn.instruction_start(items, idx, item) {
             push_instruction_start(&mut self.rollback_turn_positions, start);
         }
-        if self.explicit_turn.user_projection_anchor.map_or_else(
-            || is_mail_instruction(item),
-            |anchor| anchor == idx,
-        ) {
+        if self.explicit_turn.user_projection_anchor == Some(idx) {
             self.user_turn_positions.push(idx);
         }
         if let RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) = item {
@@ -44,7 +41,8 @@ impl PriorUserTurnTracker {
     }
 
     pub(crate) fn has_prior_user_turns(&self) -> bool {
-        !self.user_turn_positions.is_empty()
+        // Mail counts for first-turn behavior, but never as a user fork boundary.
+        !self.rollback_turn_positions.is_empty()
     }
 }
 
@@ -71,29 +69,11 @@ fn is_mail_instruction(item: &RolloutItem) -> bool {
 /// including inter-agent instructions, so we track those boundaries separately from the real
 /// user-message positions returned by this function.
 pub(crate) fn user_message_positions_in_rollout(items: &[RolloutItem]) -> Vec<usize> {
-    let mut explicit_turn = ExplicitTurn::default();
-    let mut rollback_turn_positions = Vec::new();
-    let mut user_positions = Vec::new();
+    let mut tracker = PriorUserTurnTracker::default();
     for (idx, item) in items.iter().enumerate() {
-        explicit_turn.observe(items, idx, item);
-        if let Some(start) = explicit_turn.instruction_start(items, idx, item) {
-            push_instruction_start(&mut rollback_turn_positions, start);
-        }
-        match item {
-            _ if explicit_turn.user_projection_anchor == Some(idx) => user_positions.push(idx),
-            RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {
-                let num_turns = usize::try_from(rollback.num_turns).unwrap_or(usize::MAX);
-                if let Some(rollback_start_idx) = apply_rollback_to_instruction_turn_positions(
-                    &mut rollback_turn_positions,
-                    num_turns,
-                ) {
-                    user_positions.retain(|position| *position < rollback_start_idx);
-                }
-            }
-            _ => {}
-        }
+        tracker.observe(items, idx, item);
     }
-    user_positions
+    tracker.user_turn_positions
 }
 
 #[derive(Default)]
@@ -107,8 +87,8 @@ struct ExplicitTurn {
 /// messages can also have a user role but do not own an accepted input ID.
 fn accepted_user_projection(item: &RolloutItem) -> Option<(&str, bool)> {
     match item {
-        RolloutItem::ResponseItem(ResponseItem::Message { id: Some(id), role, .. })
-            if role == "user" && event_mapping::is_user_input_item_id(id.as_str()) =>
+        RolloutItem::ResponseItem(response @ ResponseItem::Message { id: Some(id), .. })
+            if is_recorded_user_message(response) =>
         {
             Some((id.as_str(), true))
         }
@@ -197,12 +177,8 @@ fn apply_rollback_to_instruction_turn_positions(
     if num_turns == 0 {
         return None;
     }
-    let rollback_start_idx = rollback_turn_positions
-        .len()
-        .checked_sub(num_turns)
-        .map(|rollback_start| rollback_turn_positions[rollback_start])
-        .or_else(|| rollback_turn_positions.first().copied())?;
     let new_len = rollback_turn_positions.len().saturating_sub(num_turns);
+    let rollback_start_idx = *rollback_turn_positions.get(new_len)?;
     rollback_turn_positions.truncate(new_len);
     Some(rollback_start_idx)
 }

@@ -147,10 +147,7 @@ impl UnifiedExecProcessManager {
     pub(super) fn background_completion_ready(entry: &ProcessEntry) -> bool {
         !entry.tty
             && !entry.initial_exec_command_active.load(Ordering::Acquire)
-            && entry.process.has_exited()
-            && !entry.process.shutdown_is_pending()
-            && entry.process.output_is_closed()
-            && entry.process.terminal_completion_is_ready()
+            && entry.process.terminal_output_is_ready()
     }
 
     /// Terminal results of yielded background commands that exited before the

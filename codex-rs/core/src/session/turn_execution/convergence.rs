@@ -149,21 +149,17 @@ impl TurnExecutionControl {
         settled: &SamplingRequestSettledState,
         rework_only: bool,
     ) -> (Vec<TurnTimingProgressKind>, bool) {
-        // Both lock the collector state; read them before holding it below.
-        let mut process_progress = signals.observed_successful_process_monitor();
-        let wait_calls_only = signals.is_wait_only();
         let state = signals
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut process_progress = state.observed_successful_process_monitor();
+        let wait_calls_only = state.is_wait_only();
         let mut progress = Vec::new();
         if baselines.has_patch_effect(settled) {
             progress.push(TurnTimingProgressKind::WorkspaceMutation);
         }
-        let calls = state
-            .registered_count
-            .saturating_sub(state.direct_code_mode_exec_count)
-            .saturating_add(state.code_mode_nested_tool_count);
+        let calls = state.effective_call_count();
         let tool_free_exec = calls == 0 && state.direct_code_mode_exec_count != 0;
         let mut visible_projection = false;
         let mut covered_source_read = false;
@@ -492,7 +488,7 @@ impl TurnExecutionControl {
     /// Count from the last assessment or real progress. Carrying an old
     /// continuation count forward could re-trigger after one large batch,
     /// or delay the classified threshold by every earlier unknown result.
-    fn reset_assessment(&mut self, threshold: u32) {
+    pub(super) fn reset_assessment(&mut self, threshold: u32) {
         self.no_progress_streak = 0;
         self.continuations_without_progress = 0;
         self.source_actions_since_progress = 0;

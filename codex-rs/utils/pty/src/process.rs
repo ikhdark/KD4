@@ -33,15 +33,6 @@ pub enum ProcessSignal {
     Interrupt,
 }
 
-pub(crate) fn unsupported_signal(signal: ProcessSignal) -> io::Error {
-    match signal {
-        ProcessSignal::Interrupt => io::Error::new(
-            io::ErrorKind::Unsupported,
-            "process interrupt is not supported by this process backend",
-        ),
-    }
-}
-
 pub(crate) fn exit_code_from_status(status: ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
@@ -62,7 +53,14 @@ pub(crate) fn publish_exit_status(
 }
 
 pub(crate) trait ChildTerminator: Send + Sync {
-    fn signal(&mut self, signal: ProcessSignal) -> io::Result<()>;
+    fn signal(&mut self, signal: ProcessSignal) -> io::Result<()> {
+        match signal {
+            ProcessSignal::Interrupt => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "process interrupt is not supported by this process backend",
+            )),
+        }
+    }
 
     fn kill(&mut self) -> io::Result<()>;
 

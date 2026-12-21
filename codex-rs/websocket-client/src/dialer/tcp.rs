@@ -162,52 +162,28 @@ where
     let mut last_error = None;
 
     loop {
-        if addresses.is_empty() {
-            match attempts.next().await {
-                Some(Ok(stream)) => return Ok(stream),
-                Some(Err(error)) => {
-                    if attempts.is_empty() {
-                        return Err(error);
-                    }
-                    last_error = Some(error);
-                }
-                None => {
-                    return Err(last_error.unwrap_or_else(|| {
-                        io::Error::other("connection attempts ended without an error")
-                    }));
-                }
+        // A failed attempt or the stagger timer releases one more address.
+        // Once the queue drains, wait only on the outstanding attempts.
+        let completion = if addresses.is_empty() {
+            attempts.next().await
+        } else {
+            tokio::select! {
+                result = attempts.next() => result,
+                _ = sleep_until(next_attempt_at) => None,
             }
-            continue;
+        };
+        match completion {
+            Some(Ok(stream)) => return Ok(stream),
+            Some(Err(error)) => last_error = Some(error),
+            None => {}
         }
-
-        tokio::select! {
-            result = attempts.next() => {
-                match result {
-                    Some(Ok(stream)) => return Ok(stream),
-                    Some(Err(error)) => {
-                        last_error = Some(error);
-                        let address = take_next_address(&mut addresses)?;
-                        attempts.push(connect(address));
-                        next_attempt_at = Instant::now() + HAPPY_EYEBALLS_DELAY;
-                    }
-                    None => {
-                        let address = take_next_address(&mut addresses)?;
-                        attempts.push(connect(address));
-                        next_attempt_at = Instant::now() + HAPPY_EYEBALLS_DELAY;
-                    }
-                }
-            }
-            _ = sleep_until(next_attempt_at) => {
-                let address = take_next_address(&mut addresses)?;
-                attempts.push(connect(address));
-                next_attempt_at = Instant::now() + HAPPY_EYEBALLS_DELAY;
-            }
+        if let Some(address) = addresses.pop_front() {
+            attempts.push(connect(address));
+            next_attempt_at = Instant::now() + HAPPY_EYEBALLS_DELAY;
+        } else if attempts.is_empty() {
+            return Err(last_error.unwrap_or_else(|| {
+                io::Error::other("connection attempts ended without an error")
+            }));
         }
     }
-}
-
-fn take_next_address(addresses: &mut VecDeque<SocketAddr>) -> io::Result<SocketAddr> {
-    addresses
-        .pop_front()
-        .ok_or_else(|| io::Error::other("connection address queue unexpectedly empty"))
 }

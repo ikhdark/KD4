@@ -13,7 +13,6 @@ pub(super) fn path_uri_from_segments<'a>(
         url.set_host(Some(host)).ok()?;
     }
     let anchor_depth = usize::from(convention == PathConvention::Windows);
-    let mut depth = 0;
     let mut normalized_segments = Vec::new();
     let mut has_trailing_separator = false;
     for segment in segments {
@@ -22,14 +21,12 @@ pub(super) fn path_uri_from_segments<'a>(
             "." => has_trailing_separator = false,
             ".." => {
                 has_trailing_separator = false;
-                if depth > anchor_depth {
+                if normalized_segments.len() > anchor_depth {
                     normalized_segments.pop();
-                    depth -= 1;
                 }
             }
             segment => {
                 normalized_segments.push(segment);
-                depth += 1;
                 has_trailing_separator = false;
             }
         }
@@ -50,7 +47,9 @@ pub(super) fn path_uri_from_segments<'a>(
         return Some(PathUri::from_opaque_path_bytes(native.as_bytes()));
     }
     if has_trailing_separator
-        || (convention == PathConvention::Windows && host.is_none() && depth == anchor_depth)
+        || (convention == PathConvention::Windows
+            && host.is_none()
+            && normalized_segments.len() == anchor_depth)
     {
         normalized_segments.push("");
     }

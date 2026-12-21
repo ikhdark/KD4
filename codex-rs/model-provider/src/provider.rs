@@ -15,8 +15,7 @@ use codex_protocol::error::Result;
 
 use crate::auth::ResolvedProviderAuth;
 use crate::auth::catalog_identity;
-use crate::auth::resolve_provider_auth_for_scope;
-use crate::auth::resolve_unscoped_provider_auth;
+use crate::auth::resolve_provider_auth;
 use crate::models_endpoint::OpenAiModelsEndpoint;
 
 /// The fixed endpoint and credentials resolved for a specific model request.
@@ -74,12 +73,8 @@ pub(crate) fn request_api_provider(auth_manager: Option<&AuthManager>) -> Result
     let mut headers = http::HeaderMap::new();
     headers.insert("version", http::HeaderValue::from_static(version));
     if version != package_version {
-        let originator = codex_login::default_client::originator().value;
-        let user_agent = codex_login::default_client::get_codex_user_agent();
-        if let Some(rest) = user_agent.strip_prefix(&format!("{originator}/{package_version}"))
-            && let Ok(user_agent) =
-                http::HeaderValue::from_str(&format!("{originator}/{version}{rest}"))
-        {
+        let user_agent = codex_login::default_client::get_codex_user_agent_with_version(version);
+        if let Ok(user_agent) = http::HeaderValue::from_str(&user_agent) {
             headers.insert(http::header::USER_AGENT, user_agent);
         }
     }
@@ -125,23 +120,15 @@ impl ModelProvider {
     }
 
     pub async fn resolve_unscoped_client_setup(&self) -> Result<(Provider, SharedAuthProvider)> {
-        let (_, resolved) = resolve_unscoped_provider_auth(self.auth_manager.as_ref()).await?;
-        Ok((request_api_provider(self.auth_manager.as_deref())?, resolved))
+        let setup = self.resolve_client_setup().await?;
+        Ok((setup.api_provider, setup.resolved_auth.auth))
     }
 
     pub async fn resolve_client_setup(&self) -> Result<ResolvedModelProviderClientSetup> {
-        let manager = self.auth_manager.as_ref().ok_or_else(crate::auth::missing_codex_auth)?;
-        let (auth, epoch) = crate::auth::load_unscoped_provider_auth(manager).await?;
-        let auth = auth.ok_or_else(crate::auth::missing_codex_auth)?;
-        let resolved_auth = resolve_provider_auth_for_scope(manager, &auth, epoch)?;
-        if manager.policy_auth_snapshot()?.0 != epoch {
-            return Err(CodexErr::UnsupportedOperation(
-                "authentication changed while preparing request; rebuild request state".into(),
-            ));
-        }
+        let (auth, resolved_auth) = resolve_provider_auth(self.auth_manager.as_ref()).await?;
         Ok(ResolvedModelProviderClientSetup {
             auth: Some(auth),
-            api_provider: request_api_provider(Some(manager.as_ref()))?,
+            api_provider: request_api_provider(self.auth_manager.as_deref())?,
             resolved_auth,
         })
     }
@@ -150,13 +137,13 @@ impl ModelProvider {
         let Some(manager) = &self.auth_manager else {
             return Ok(None);
         };
-        manager.check_auth_load().map_err(|err| {
+        let (_, auth) = manager.checked_policy_auth_snapshot().map_err(|err| {
             codex_login::AuthFileSizeError::from_io(&err).map_or_else(
                 || ProviderAccountError::CredentialsUnavailable(err.kind()),
                 ProviderAccountError::AuthFileTooLarge,
             )
         })?;
-        let Some(auth) = manager.auth_cached() else {
+        let Some(auth) = auth else {
             return Ok(None);
         };
         if manager.refresh_failure_for_auth(&auth).is_some() {

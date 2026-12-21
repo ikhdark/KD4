@@ -35,6 +35,19 @@ pub use rollout::build_turns_from_rollout_items;
 pub use rollout::build_turns_from_rollout_items_with_items_view;
 pub use rollout::build_turns_from_rollout_items_with_observer;
 
+/// Select the opening user message and the last uninterrupted agent reply.
+/// Callers hydrate, clone or move the selected items from their own source.
+pub fn turn_summary_item_indices<T>(
+    items: &[T],
+    item: impl Fn(&T) -> &ThreadItem,
+) -> (Option<usize>, Option<usize>) {
+    let user = items.iter().position(|entry| matches!(item(entry), ThreadItem::UserMessage { .. }));
+    let agent = items.iter()
+        .rposition(|entry| matches!(item(entry), ThreadItem::AgentMessage { interruption: None, .. }))
+        .filter(|&index| user.is_none_or(|user| item(&items[user]).id() != item(&items[index]).id()));
+    (user, agent)
+}
+
 pub fn turn_abort_status(reason: &TurnAbortReason) -> TurnStatus {
     match reason {
         TurnAbortReason::InternalError | TurnAbortReason::ProcessLost => TurnStatus::Failed,

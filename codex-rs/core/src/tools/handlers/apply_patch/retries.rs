@@ -231,7 +231,24 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
     Ok((id, amendments))
 }
 
+/// Exact-site edits require fresh reconciliation, including after an amendment or hook.
+pub(super) fn validate_retry_hunks(hunks: &[Hunk]) -> Result<(), &'static str> {
+    if hunks.iter().any(Hunk::has_exact_anchor) {
+        return Err("codex-anchor-exact cannot be used in a retained retry; submit a fresh reconciled patch");
+    }
+    Ok(())
+}
+
 impl RetainedPatches {
+    fn take(&mut self, id: &str) -> Result<RetainedPatch, String> {
+        let saved = self
+            .patches
+            .remove(id)
+            .ok_or_else(|| self.retirement_detail(id))?;
+        self.bytes -= saved.patch.len();
+        Ok(saved)
+    }
+
     /// Rotate the receipt atomically: the old payload must never become
     /// replayable, even if execution is cancelled before workspace admission.
     pub(in crate::tools::handlers) fn replace_after_hook(
@@ -240,11 +257,7 @@ impl RetainedPatches {
         patch: &str,
         call_id: &str,
     ) -> Result<Value, String> {
-        let saved = self
-            .patches
-            .remove(id)
-            .ok_or_else(|| self.retirement_detail(id))?;
-        self.bytes -= saved.patch.len();
+        let saved = self.take(id)?;
         let receipt = self.retain(
             patch,
             &saved.environment_id,
@@ -315,6 +328,7 @@ impl RetainedPatches {
                 }
             }
         }
+        validate_retry_hunks(&args.hunks)?;
         args.patch = render_patch(&args.hunks, &args.revision_guards);
         Ok(PreparedRetry {
             id,
@@ -328,11 +342,7 @@ impl RetainedPatches {
     /// Consume under the workspace gate, immediately before verification. Two
     /// concurrent calls cannot both execute the same retained mutation.
     pub(in crate::tools::handlers) fn consume(&mut self, id: &str) -> Result<(), String> {
-        let saved = self
-            .patches
-            .remove(id)
-            .ok_or_else(|| self.retirement_detail(id))?;
-        self.bytes -= saved.patch.len();
+        self.take(id)?;
         self.mark_retired(id, RetirementCause::Consumed);
         Ok(())
     }

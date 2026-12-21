@@ -32,6 +32,7 @@ use crate::StoredTurnStatus;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::TurnPage;
+use crate::history_page_indexes;
 
 pub(in crate::local) async fn list_turns(
     store: &LocalThreadStore,
@@ -156,20 +157,17 @@ impl LocalThreadProjection {
         }
         let anchor_index =
             anchor.and_then(|anchor| self.turn_positions.get(&anchor.turn_id).copied());
-        if anchor.is_some() && anchor_index.is_none() {
-            return Err(ThreadStoreError::InvalidRequest {
-                message: "invalid cursor: anchor turn is no longer present".to_string(),
-            });
-        }
-
-        let (start, end) = page_bounds(
+        let indexes = history_page_indexes(
             self.turn_order.len(),
             anchor_index,
             anchor.map(|anchor| anchor.include_anchor),
-            params.sort_direction,
-        );
-        let has_more = end - start > params.page_size;
-        let turns = ordered_page_indexes(start, end, params.sort_direction)
+            params.sort_direction == SortDirection::Desc,
+        )
+        .ok_or_else(|| ThreadStoreError::InvalidRequest {
+            message: "invalid cursor: anchor turn is no longer present".to_string(),
+        })?;
+        let has_more = indexes.len() > params.page_size;
+        let turns = indexes
             .take(params.page_size)
             .map(|index| self.materialize_turn(&self.turn_order[index], params.items_view))
             .collect::<ThreadStoreResult<Vec<_>>>()?;
@@ -208,23 +206,18 @@ impl LocalThreadProjection {
                     .then(|| turn.item_indexes.get(&anchor.item_id).copied())
                     .flatten()
             });
-            if anchor.is_some() && anchor_index.is_none() {
-                return Err(ThreadStoreError::InvalidRequest {
-                    message: "invalid cursor: anchor item is no longer present".to_string(),
-                });
-            }
-
-            let (start, end) = page_bounds(
+            let indexes = history_page_indexes(
                 turn.items.len(),
                 anchor_index,
                 anchor.map(|anchor| anchor.include_anchor),
-                params.sort_direction,
-            );
-            has_more = end - start > params.page_size;
-            page_items.reserve(params.page_size.min(end - start));
-            for index in
-                ordered_page_indexes(start, end, params.sort_direction).take(params.page_size)
-            {
+                params.sort_direction == SortDirection::Desc,
+            )
+            .ok_or_else(|| ThreadStoreError::InvalidRequest {
+                message: "invalid cursor: anchor item is no longer present".to_string(),
+            })?;
+            has_more = indexes.len() > params.page_size;
+            page_items.reserve(params.page_size.min(indexes.len()));
+            for index in indexes.take(params.page_size) {
                 page_items.push(self.materialize_item(turn_id, &turn.items[index])?);
             }
         } else {
@@ -236,23 +229,18 @@ impl LocalThreadProjection {
                     })
                     .copied()
             });
-            if anchor.is_some() && anchor_index.is_none() {
-                return Err(ThreadStoreError::InvalidRequest {
-                    message: "invalid cursor: anchor item is no longer present".to_string(),
-                });
-            }
-
-            let (start, end) = page_bounds(
+            let indexes = history_page_indexes(
                 self.item_order.len(),
                 anchor_index,
                 anchor.map(|anchor| anchor.include_anchor),
-                params.sort_direction,
-            );
-            has_more = end - start > params.page_size;
-            page_items.reserve(params.page_size.min(end - start));
-            for index in
-                ordered_page_indexes(start, end, params.sort_direction).take(params.page_size)
-            {
+                params.sort_direction == SortDirection::Desc,
+            )
+            .ok_or_else(|| ThreadStoreError::InvalidRequest {
+                message: "invalid cursor: anchor item is no longer present".to_string(),
+            })?;
+            has_more = indexes.len() > params.page_size;
+            page_items.reserve(params.page_size.min(indexes.len()));
+            for index in indexes.take(params.page_size) {
                 let key = &self.item_order[index];
                 let item = self
                     .turns
@@ -415,53 +403,9 @@ fn require_positive_page_size(page_size: usize) -> ThreadStoreResult<()> {
     Ok(())
 }
 
-fn page_bounds(
-    len: usize,
-    anchor_index: Option<usize>,
-    include_anchor: Option<bool>,
-    sort_direction: SortDirection,
-) -> (usize, usize) {
-    match (sort_direction, anchor_index, include_anchor) {
-        (SortDirection::Asc, Some(anchor), Some(true)) => (anchor, len),
-        (SortDirection::Asc, Some(anchor), _) => (anchor.saturating_add(1), len),
-        (SortDirection::Asc, None, _) => (0, len),
-        (SortDirection::Desc, Some(anchor), Some(true)) => (0, anchor.saturating_add(1)),
-        (SortDirection::Desc, Some(anchor), _) => (0, anchor),
-        (SortDirection::Desc, None, _) => (0, len),
-    }
-}
-
-fn ordered_page_indexes(
-    start: usize,
-    end: usize,
-    sort_direction: SortDirection,
-) -> Box<dyn Iterator<Item = usize>> {
-    match sort_direction {
-        SortDirection::Asc => Box::new(start..end),
-        SortDirection::Desc => Box::new((start..end).rev()),
-    }
-}
-
 fn summary_items(items: &[ProjectedItem]) -> Vec<ThreadItem> {
-    let first_user_message = items
-        .iter()
-        .map(|item| &item.item)
-        .find(|item| matches!(item, ThreadItem::UserMessage { .. }))
-        .cloned();
-    let final_agent_message = items
-        .iter()
-        .rev()
-        .map(|item| &item.item)
-        .find(|item| matches!(item, ThreadItem::AgentMessage { interruption: None, .. }))
-        .cloned();
-    match (first_user_message, final_agent_message) {
-        (Some(user_message), Some(agent_message)) if user_message.id() != agent_message.id() => {
-            vec![user_message, agent_message]
-        }
-        (Some(user_message), _) => vec![user_message],
-        (None, Some(agent_message)) => vec![agent_message],
-        (None, None) => Vec::new(),
-    }
+    let (user, agent) = codex_app_server_protocol::turn_summary_item_indices(items, |entry| &entry.item);
+    user.into_iter().chain(agent).map(|index| items[index].item.clone()).collect()
 }
 
 fn stored_turn_status(status: &TurnStatus) -> StoredTurnStatus {

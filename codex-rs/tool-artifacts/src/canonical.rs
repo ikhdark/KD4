@@ -6,6 +6,7 @@ pub(super) mod retention;
 pub(super) mod staging;
 
 use std::fs::File;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -24,6 +25,9 @@ use crate::canonical::metadata::{CanonicalMetadataBudget, normalized_unavailable
 use crate::canonical::staging::{
     ARTIFACT_STAGE_ADMISSION_WAIT, StageOwner, StagedLogicalSegment, retained_staged_segment,
 };
+use crate::logical_transaction::finish_logical_artifact_transaction;
+use crate::retention::index::{RetentionIndexToken, publish_known_path, reject_stale_delta};
+use crate::retention::listing::artifact_retention_record_with_bytes_blocking;
 use crate::retention::locks::{
     record_retention_sweep_permit_failure, retention_sweep_admission_for_directory,
 };
@@ -133,6 +137,38 @@ impl StagedCanonicalOutput {
                 self.canonical.exact_bytes, &self.canonical.unavailable_ranges, retained_bytes,
             ),
             error: Some(error),
+        }
+    }
+
+    // Creation and attachment hold their own leases through the transaction
+    // barrier. Only a committed family can publish a known retention delta.
+    fn finish_transaction(
+        &mut self,
+        path: &Path,
+        token: &RetentionIndexToken,
+    ) -> CanonicalOutputArtifact {
+        let prepared = &mut self.prepared;
+        let error = match finish_logical_artifact_transaction(path) {
+            Ok(()) => {
+                // Segment and sidecar sizes are known without a directory scan.
+                let disk_bytes = prepared.retained_bytes
+                    .saturating_add(prepared.metadata_bytes.len() as u64);
+                publish_known_path(
+                    token, path, artifact_retention_record_with_bytes_blocking(path, disk_bytes),
+                );
+                None
+            }
+            Err(err) => {
+                reject_stale_delta(token);
+                Some(format!("failed to commit artifact transaction: {err}"))
+            }
+        };
+        CanonicalOutputArtifact {
+            id: Some(self.id),
+            retained_bytes: prepared.retained_bytes,
+            complete: error.is_none() && prepared.complete,
+            unavailable_ranges: std::mem::take(&mut prepared.unavailable_ranges),
+            error,
         }
     }
 

@@ -15,8 +15,8 @@ use crate::request_processors::ThreadState;
 use crate::request_processors::ThreadUnsubscribeParams;
 use crate::request_processors::ThreadUnsubscribeResponse;
 use crate::request_processors::ThreadUnsubscribeStatus;
-use crate::request_processors::invalid_request;
 use crate::request_processors::log_listener_attach_result;
+use crate::request_processors::thread_access::parse_thread_id_for_request;
 use crate::request_processors::thread_started_notification;
 use crate::request_processors::warn;
 
@@ -26,8 +26,7 @@ impl ThreadRequestProcessor {
         params: ThreadUnsubscribeParams,
         connection_id: ConnectionId,
     ) -> Result<ThreadUnsubscribeResponse, JSONRPCErrorError> {
-        let thread_id = ThreadId::from_string(&params.thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_id = parse_thread_id_for_request(&params.thread_id)?;
 
         if self.thread_manager.get_thread(thread_id).await.is_err() {
             self.finalize_thread_teardown(thread_id).await;

@@ -21,6 +21,15 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
+/// Local or provider input minus the logical prompt categories, clamped only
+/// after subtraction so that large, nearly equal totals retain their difference.
+pub fn prompt_token_residual(input: impl Into<i128>, logical_total: u64) -> i64 {
+    input
+        .into()
+        .saturating_sub(i128::from(logical_total))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 fn process_clock() -> &'static (String, Instant) {
     static CLOCK: OnceLock<(String, Instant)> = OnceLock::new();
     CLOCK.get_or_init(|| (uuid::Uuid::new_v4().to_string(), Instant::now()))

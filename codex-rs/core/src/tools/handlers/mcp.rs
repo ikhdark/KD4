@@ -15,7 +15,6 @@ use crate::tools::handlers::parse_function_argument_value;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
-use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::ToolTelemetryTags;
@@ -35,7 +34,6 @@ use codex_tools::ToolSpec;
 use codex_tools::can_request_original_image_detail;
 use codex_tools::mcp_tool_to_responses_api_tool;
 use codex_tools::schema_search_text;
-use serde_json::Map;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -511,17 +509,6 @@ impl CoreToolRuntime for McpHandler {
         matches!(payload, ToolPayload::Function { .. }).then(|| self.hook_tool_name())
     }
 
-    fn pre_tool_use_payload(&self, invocation: &ToolInvocation) -> Option<PreToolUsePayload> {
-        let ToolPayload::Function { arguments } = &invocation.payload else {
-            return None;
-        };
-
-        Some(PreToolUsePayload {
-            tool_name: self.pre_tool_use_hook_name(&invocation.tool_name, &invocation.payload)?,
-            tool_input: mcp_hook_tool_input(arguments),
-        })
-    }
-
     fn post_tool_use_hook_name(&self, invocation: &ToolInvocation) -> Option<HookToolName> {
         matches!(&invocation.payload, ToolPayload::Function { .. }).then(|| self.hook_tool_name())
     }
@@ -592,19 +579,6 @@ fn create_tool_spec(
             tools: vec![ResponsesApiNamespaceTool::Function(tool)],
         },
     ))
-}
-
-fn mcp_hook_tool_input(raw_arguments: &str) -> Value {
-    if raw_arguments.trim().is_empty() {
-        return Value::Object(Map::new());
-    }
-
-    match crate::tools::handlers::parsed_function_argument_value(raw_arguments) {
-        Some(Ok(value)) => value,
-        Some(Err(_)) => Value::String(raw_arguments.to_string()),
-        None => serde_json::from_str(raw_arguments)
-            .unwrap_or_else(|_| Value::String(raw_arguments.to_string())),
-    }
 }
 
 fn build_mcp_search_text(info: &ToolInfo, registered_spec: &ToolSpec) -> String {

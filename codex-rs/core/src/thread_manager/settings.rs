@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::PermissionProfileSnapshot;
+use crate::session::session::SessionConfiguration;
 use codex_config::types::WindowsSandboxModeToml;
 use codex_extension_api::LoadedUserInstructions;
 use codex_login::default_client::CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR;
@@ -66,16 +66,35 @@ fn restore_inherited_user_instructions(
     }).transpose()
 }
 
-pub(super) fn resolve_persisted_thread_settings(
-    history: &InitialHistory,
-    reconstruction: &mut ThreadSettingsReconstruction,
-) -> PersistedThreadSettings {
-    reconstruction.precomputed.take().unwrap_or_else(|| {
-        reduce_persisted_thread_settings(
-            history.get_rollout_items(),
-            std::mem::take(&mut reconstruction.fallback),
-        )
-    })
+impl ThreadSettingsReconstruction {
+    /// Apply the selected prefix once, retaining the same masked settings for
+    /// runtime-only restoration and the fork's authoritative snapshot.
+    pub(super) async fn apply_to(
+        self,
+        mut config: Config,
+        history: &InitialHistory,
+    ) -> CodexResult<(Config, PersistedThreadSettings)> {
+        let mut settings = self.precomputed.unwrap_or_else(|| {
+            reduce_persisted_thread_settings(history.get_rollout_items(), self.fallback)
+        });
+        let mask = self.explicit_overrides;
+        if mask.cwd
+            && !mask.workspace_roots
+            && let Some(cwd) = &settings.cwd
+            && let Some(roots) = &mut settings.workspace_roots
+        {
+            SessionConfiguration::retarget_workspace_roots(roots, cwd, &config.cwd);
+        }
+        settings.remove_explicit_overrides(&mask);
+        tokio::task::spawn_blocking(move || {
+            apply_reconstructed_settings_to_config(&mut config, &settings)?;
+            Ok((config, settings))
+        })
+        .await
+        .map_err(|error| {
+            CodexErr::Fatal(format!("thread settings projection worker failed: {error}"))
+        })?
+    }
 }
 
 fn originator_from_service_name(service_name: Option<&str>) -> Option<String> {
@@ -106,22 +125,6 @@ pub(super) fn invalid_reconstructed_setting(error: impl std::fmt::Display) -> Co
     CodexErr::InvalidRequest(format!(
         "persisted thread settings are no longer allowed by the active configuration: {error}"
     ))
-}
-
-pub(super) async fn apply_reconstructed_settings_to_config_async(
-    mut config: Config,
-    settings: &PersistedThreadSettings,
-) -> CodexResult<Config> {
-    let settings = settings.clone();
-    // Reconstruct the saved settings before publishing the resumed thread.
-    tokio::task::spawn_blocking(move || {
-        apply_reconstructed_settings_to_config(&mut config, &settings)?;
-        Ok(config)
-    })
-    .await
-    .map_err(|error| {
-        CodexErr::Fatal(format!("thread settings projection worker failed: {error}"))
-    })?
 }
 
 fn apply_reconstructed_settings_to_config(
@@ -155,18 +158,9 @@ fn apply_reconstructed_settings_to_config(
     let workspace_roots = if let Some(workspace_roots) = settings.workspace_roots.as_ref() {
         Some(workspace_roots.clone())
     } else if config.cwd != previous_cwd && config.workspace_roots.contains(&previous_cwd) {
-        let mut retargeted = Vec::with_capacity(config.workspace_roots.len());
-        for root in &config.workspace_roots {
-            let root = if root == &previous_cwd {
-                config.cwd.clone()
-            } else {
-                root.clone()
-            };
-            if !retargeted.contains(&root) {
-                retargeted.push(root);
-            }
-        }
-        Some(retargeted)
+        let mut roots = config.workspace_roots.clone();
+        SessionConfiguration::retarget_workspace_roots(&mut roots, &previous_cwd, &config.cwd);
+        Some(roots)
     } else {
         None
     };
@@ -187,18 +181,11 @@ fn apply_reconstructed_settings_to_config(
         // Missing provenance in an older snapshot is not evidence that the
         // current process's active profile or profile roots belonged to the
         // historical thread. Apply such records as legacy permission state.
-        let active_permission_profile = settings.active_permission_profile.clone().flatten();
-        let profile_workspace_roots = settings.profile_workspace_roots.clone().unwrap_or_default();
-        let snapshot = match active_permission_profile.as_ref() {
-            Some(active_permission_profile) => {
-                PermissionProfileSnapshot::active_with_profile_workspace_roots(
-                    permission_profile.clone(),
-                    active_permission_profile.clone(),
-                    profile_workspace_roots,
-                )
-            }
-            None => PermissionProfileSnapshot::from_session_snapshot(permission_profile.clone(), None),
-        };
+        let snapshot = SessionConfiguration::permission_profile_snapshot(
+            permission_profile.clone(),
+            settings.active_permission_profile.clone().flatten(),
+            settings.profile_workspace_roots.clone(),
+        );
         config
             .permissions
             .set_permission_profile_from_session_snapshot(snapshot)
@@ -220,29 +207,6 @@ fn apply_reconstructed_settings_to_config(
     }
 
     Ok(())
-}
-
-pub(super) fn remove_explicit_overrides_and_retarget_roots(
-    config: &Config,
-    settings: &mut PersistedThreadSettings,
-    mask: &PersistedThreadSettingsOverrideMask,
-) {
-    let explicit_cwd = config.cwd.clone();
-    let persisted_cwd = settings.cwd.clone();
-    settings.remove_explicit_overrides(mask);
-    if mask.cwd
-        && !mask.workspace_roots
-        && let Some(persisted_cwd) = persisted_cwd
-        && let Some(workspace_roots) = settings.workspace_roots.as_mut()
-    {
-        for root in workspace_roots.iter_mut() {
-            if root == &persisted_cwd {
-                *root = explicit_cwd.clone();
-            }
-        }
-        let mut seen = HashSet::new();
-        workspace_roots.retain(|root| seen.insert(root.clone()));
-    }
 }
 
 impl ThreadManagerState {

@@ -1,10 +1,13 @@
 use serde_json::Value as JsonValue;
 use toml::Value as TomlValue;
 
+const OTEL_EXPORTERS: [&str; 3] = ["exporter", "trace_exporter", "metrics_exporter"];
+const OTEL_HEADER_PLACEHOLDER: &str = "[REDACTED]";
+
 /// Replaces OTEL exporter header values (for example `Authorization`) in a public
 /// config projection; names, endpoints, protocol and TLS fields are kept.
 pub(super) fn redact_otel_exporter_headers(otel: &mut JsonValue) {
-    for field in ["exporter", "trace_exporter", "metrics_exporter"] {
+    for field in OTEL_EXPORTERS {
         let Some(exporter) = otel.get_mut(field).and_then(JsonValue::as_object_mut) else {
             continue;
         };
@@ -20,8 +23,6 @@ pub(super) fn redact_otel_exporter_headers(otel: &mut JsonValue) {
     }
 }
 
-const OTEL_HEADER_PLACEHOLDER: &str = "[REDACTED]";
-
 /// A client that writes back a redacted read projection must not replace a
 /// stored exporter credential with the placeholder: keep the stored user value,
 /// and reject a placeholder that has no stored value to stand for.
@@ -29,7 +30,7 @@ pub(super) fn restore_redacted_otel_headers(config: &mut TomlValue, stored: &Tom
     let Some(otel) = config.get_mut("otel").and_then(TomlValue::as_table_mut) else {
         return Ok(());
     };
-    for field in ["exporter", "trace_exporter", "metrics_exporter"] {
+    for field in OTEL_EXPORTERS {
         let Some(exporter) = otel.get_mut(field).and_then(TomlValue::as_table_mut) else {
             continue;
         };

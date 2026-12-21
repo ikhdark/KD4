@@ -86,7 +86,6 @@ pub struct TurnDiffTracker {
     first_invalidation_cause: Option<serde_json::Value>,
     invalidation_causes: Vec<serde_json::Value>,
     owned_operations: VecDeque<OwnedPatchOperation>,
-    observed_patch_paths: BTreeSet<PathBuf>,
     next_owned_operation: u64,
     owned_operation_bytes: usize,
     owned_operations_complete: bool,
@@ -102,9 +101,7 @@ pub struct TurnDiffTracker {
     /// Commands classified as mutating from argv, for reporting only.
     command_mutation_intent_revision: u64,
     read_only_command_calls: HashSet<String>,
-    /// Exact patch effects since each validation baseline, in validation
-    /// revisions. Unknown effects invalidate the proof without discarding the
-    /// ordinary net diff.
+    /// Cached UI fragments by display order and exact environment/endpoint identity.
     rendered_diffs: BTreeMap<(String, TrackedPath), String>,
     unavailable_paths: BTreeSet<TrackedPath>,
     /// Observed workspace changes that no command declared and no tracked path
@@ -131,7 +128,6 @@ impl Default for TurnDiffTracker {
             first_invalidation_cause: None,
             invalidation_causes: Vec::new(),
             owned_operations: VecDeque::new(),
-            observed_patch_paths: BTreeSet::new(),
             next_owned_operation: 0,
             owned_operation_bytes: 0,
             owned_operations_complete: true,

@@ -81,7 +81,7 @@ pub async fn verify_apply_patch_args(
             (Hunk::DeleteFile { .. }, Some(prepared)) => ApplyPatchFileChange::Delete {
                 content: prepared.original_contents.to_string(),
             },
-            (Hunk::UpdateFile { move_path, .. }, Some(candidate)) => {
+            (Hunk::UpdateFile { .. }, Some(candidate)) => {
                 if has_successor[index] {
                     continue;
                 }
@@ -103,16 +103,7 @@ pub async fn verify_apply_patch_args(
                     original_contents: source.original_contents.clone(),
                     new_contents: candidate.new_contents.clone(),
                 };
-                updates.insert(
-                    path,
-                    (
-                        preview,
-                        move_path
-                            .as_ref()
-                            .map(|path| cwd.join(&path.to_string_lossy()))
-                            .transpose()?,
-                    ),
-                );
+                updates.insert(path, (preview, hunk.resolve_move_path(cwd)?));
                 continue;
             }
             (Hunk::DeleteFile { .. } | Hunk::UpdateFile { .. }, None) => {
@@ -129,7 +120,7 @@ pub async fn verify_apply_patch_args(
             unified_diff,
             content: new_content,
             ..
-        } = prepared.into_file_update(/*context*/ 1).await?;
+        } = prepared.into_file_update().await?;
         changes.insert(
             path,
             ApplyPatchFileChange::Update {
@@ -389,10 +380,8 @@ pub(super) async fn capture_destination_preimages_interruptible(
     let mut destinations = HashMap::new();
     for hunk in hunks {
         check_patch_cancelled(is_cancelled)?;
-        let path = match hunk {
-            Hunk::AddFile { .. } => hunk.resolve_path(cwd)?,
-            Hunk::UpdateFile { move_path: Some(path), .. } => cwd.join(&path.to_string_lossy())?,
-            _ => continue,
+        let Some(path) = hunk.resolve_destination(cwd)? else {
+            continue;
         };
         let content = match fs.read_file_text(&path, sandbox).await {
             Ok(content) => Some(content),

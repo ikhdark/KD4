@@ -21,6 +21,12 @@ use crate::retention::locks::{
     retention_sweep_permit_blocking,
 };
 
+fn has_complete_bytes(canonical: &CanonicalToolResult) -> bool {
+    canonical.complete
+        && canonical.unavailable_ranges.is_empty()
+        && canonical.exact_bytes == canonical.bytes.len() as u64
+}
+
 /// Retains recovery owned by a durable receipt outside conversation history.
 /// Its protection survives history pruning and lasts until the existing
 /// unresumable-thread artifact reclamation removes the containing store.
@@ -30,9 +36,7 @@ pub async fn create_durable_receipt_artifact(
     canonical: &CanonicalToolResult,
 ) -> CanonicalOutputArtifact {
     // Validate the loader contract before any filesystem staging or protection.
-    if !canonical.complete
-        || !canonical.unavailable_ranges.is_empty()
-        || canonical.exact_bytes != canonical.bytes.len() as u64
+    if !has_complete_bytes(canonical)
         || decode_durable_receipt(&canonical.bytes).is_none()
         || hex::encode(Sha256::digest(&canonical.bytes)) != canonical.sha256
     {
@@ -58,10 +62,7 @@ pub async fn create_durable_recovery_artifact(
     thread_id: &str,
     canonical: &CanonicalToolResult,
 ) -> CanonicalOutputArtifact {
-    if !canonical.complete
-        || !canonical.unavailable_ranges.is_empty()
-        || canonical.exact_bytes != canonical.bytes.len() as u64
-    {
+    if !has_complete_bytes(canonical) {
         return CanonicalOutputArtifact {
             id: None,
             retained_bytes: 0,
@@ -199,10 +200,7 @@ pub async fn load_durable_receipt_checked(
     artifact_id: &str,
 ) -> Result<serde_json::Value, DurableReceiptLoadError> {
     use DurableReceiptLoadError as Error;
-    let id = artifact_id.parse::<ToolOutputArtifactId>().map_err(|_| Error::InvalidId)?;
-    if id.to_string() != artifact_id {
-        return Err(Error::InvalidId);
-    }
+    let id = ToolOutputArtifactId::parse_canonical(artifact_id).ok_or(Error::InvalidId)?;
     let path = codex_home.join("tool-output").join(thread_id).join(format!("{id}.log"));
     let marker = ArtifactProtection::DurableReceipt.path(&path);
     if tokio::fs::metadata(&marker).await.map_err(Error::from_io)?.len()
@@ -220,9 +218,7 @@ pub async fn load_durable_receipt_checked(
         _ => Error::Unauthenticated,
     })?;
     if snapshot.historical_authenticity() != "authenticated"
-        || !snapshot.metadata.capture_complete
-        || !snapshot.metadata.complete
-        || !snapshot.metadata.unavailable_ranges.is_empty()
+        || !snapshot.metadata.coverage_complete()
     {
         return Err(Error::Unauthenticated);
     }

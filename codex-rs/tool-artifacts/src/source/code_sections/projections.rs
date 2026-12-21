@@ -7,10 +7,6 @@ use serde_json::json;
 
 use super::CodeItem;
 
-fn is_import(item: &CodeItem) -> bool {
-    matches!(item.kind, "use" | "import")
-}
-
 pub(in crate::source) fn item_sections(
     items: &[CodeItem],
     parse_complete: bool,
@@ -21,7 +17,7 @@ pub(in crate::source) fn item_sections(
         if Instant::now() >= deadline {
             return None;
         }
-        let value = (!is_import(item)).then(|| {
+        let value = (!item.is_import()).then(|| {
             let mut identity = json!({
                 "kind": item.kind,
                 "start_line": item.start_line,
@@ -77,7 +73,7 @@ pub(in crate::source) fn code_outline_sections(
         if Instant::now() >= deadline {
             return None;
         }
-        let import = is_import(item);
+        let import = item.is_import();
         if !import && item.qualified_name.is_empty() {
             continue;
         }

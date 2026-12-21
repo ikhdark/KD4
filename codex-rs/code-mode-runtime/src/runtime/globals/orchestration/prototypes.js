@@ -1,6 +1,6 @@
 (() => {
   const expose = (name, value) => Object.defineProperty(globalThis, name, {value});
-  const inspect = (operation, args) => tools.inspect_files({operation, arguments:args});
+  const inspect = (operation, args) => capability("inspect_files")({operation, arguments:args});
   const query = async ({paths, ...query}) => {
     const sources = Array.from(paths);
     const result = await inspect("query_structured", {paths:sources, query});
@@ -90,7 +90,7 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
     const args={};
     if (turns!==undefined) args.turns=turns;
     if (paths!==undefined) args.paths=paths;
-    const preview=await tools.workspace_ledger(args);
+    const preview=await capability("workspace_ledger")(args);
     if (dry_run || preview.conflicts.length || !Object.keys(preview.plan).length) return preview;
     return apply_patch_plan(preview.plan);
   });
@@ -158,7 +158,7 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
   };
   const operations = new Map([
     ["query",query],["verify",verify],["checksum",args=>digest(args.path)],
-    ["read",args=>tools.read_file(args)],["project",args=>args],
+    ["read",args=>capability("read_file")(args)],["project",args=>args],
   ]);
   expose("register_workflow",(name,{inputs,nodes})=>{
     const k=key(name);

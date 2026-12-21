@@ -9,7 +9,6 @@ use crate::thread_manager::V2ResidencyRegistration;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::protocol::SessionSource;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -250,12 +249,7 @@ impl V2Residency {
                             .state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let fits = state
-                            .residents
-                            .len()
-                            .saturating_add(state.pending_slots)
-                            .saturating_add(state.evicting.len())
-                            <= capacity;
+                        let fits = state.charged_slots() <= capacity;
                         drop(state);
                         if fits {
                             return Ok(slot);
@@ -309,13 +303,7 @@ impl V2Residency {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state
-            .residents
-            .len()
-            .saturating_add(state.pending_slots)
-            .saturating_add(state.evicting.len())
-            >= capacity
-        {
+        if state.charged_slots() >= capacity {
             return None;
         }
         if Instant::now() >= deadline {
@@ -558,9 +546,7 @@ impl V2Residency {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(evicting) = state.evicting.get(&resident.thread_id)
-            && evicting.resident.thread.ptr_eq(&resident.thread)
-        {
+        if let Some(evicting) = state.evicting_generation(&resident) {
             return Some(evicting.completion.subscribe());
         }
         touch_resident(&mut state.residents, resident);
@@ -600,11 +586,7 @@ impl V2Residency {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pending_slots = state.pending_slots.saturating_sub(1);
-        if !state
-            .evicting
-            .get(&resident.thread_id)
-            .is_some_and(|evicting| evicting.resident.thread.ptr_eq(&resident.thread))
-        {
+        if state.evicting_generation(&resident).is_none() {
             touch_resident(&mut state.residents, resident);
         }
     }
@@ -621,9 +603,7 @@ impl V2Residency {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .evicting
-            .get(&claim.resident.thread_id)
-            .is_some_and(|evicting| Arc::ptr_eq(&evicting.completion, &claim.completion))
+            .is_current_claim(claim)
     }
 
     fn finish_eviction(&self, claim: &V2EvictionClaim, disposition: EvictionDisposition) -> bool {
@@ -633,11 +613,7 @@ impl V2Residency {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let thread_id = claim.resident.thread_id;
-            if !state
-                .evicting
-                .get(&thread_id)
-                .is_some_and(|evicting| Arc::ptr_eq(&evicting.completion, &claim.completion))
-            {
+            if !state.is_current_claim(claim) {
                 return false;
             }
             state.evicting.remove(&thread_id);
@@ -657,6 +633,26 @@ impl V2Residency {
 }
 
 impl V2ResidencyState {
+    // A claimed eviction still owns its charge until retirement is confirmed.
+    fn charged_slots(&self) -> usize {
+        self.residents
+            .len()
+            .saturating_add(self.pending_slots)
+            .saturating_add(self.evicting.len())
+    }
+
+    fn evicting_generation(&self, resident: &ResidentGeneration) -> Option<&EvictingGeneration> {
+        self.evicting
+            .get(&resident.thread_id)
+            .filter(|evicting| evicting.resident.thread.ptr_eq(&resident.thread))
+    }
+
+    fn is_current_claim(&self, claim: &V2EvictionClaim) -> bool {
+        self.evicting
+            .get(&claim.resident.thread_id)
+            .is_some_and(|evicting| Arc::ptr_eq(&evicting.completion, &claim.completion))
+    }
+
     fn can_claim(
         &self,
         thread_id: ThreadId,
@@ -753,11 +749,7 @@ fn touch_resident(residents: &mut VecDeque<ResidentGeneration>, resident: Reside
 }
 
 fn is_resident_candidate(thread: &CodexThread) -> bool {
-    is_v2_resident_session_source(&thread.session_source)
-}
-
-pub(super) fn is_v2_resident_session_source(session_source: &SessionSource) -> bool {
-    matches!(session_source, SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. }))
+    super::is_thread_spawn(&thread.session_source)
 }
 
 async fn is_unloadable(thread: &CodexThread) -> bool {

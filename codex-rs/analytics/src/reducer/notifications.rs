@@ -2,13 +2,16 @@
 
 use super::AnalyticsDropSite;
 use super::AnalyticsReducer;
+use super::AnalyticsToolItem;
 use super::CompletedTurnState;
+use super::ItemReviewSummary;
 use super::PendingToolItem;
 use super::REDUCER_TARGET;
 use super::ToolItemKey;
 use super::tool_items::ToolItemEventInput;
 use super::tool_items::tool_item_event;
 use crate::dispatch::DispatchEvents;
+use crate::events::TrackEventRequest;
 use crate::events::ToolItemTerminalStatus;
 use crate::facts::AnalyticsNotification;
 use crate::facts::TurnStatus;
@@ -30,18 +33,10 @@ impl AnalyticsReducer {
         match notification {
             AnalyticsNotification::Protocol(notification) => match *notification {
                 ServerNotification::ThreadClosed(notification) => {
-                    if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
-                        thread.retire_when_unreferenced = true;
-                        self.retirement_pending = true;
-                        self.retirement_dirty = true;
-                    }
+                    self.retire_thread_when_unreferenced(&notification.thread_id);
                 }
                 ServerNotification::ThreadArchived(notification) => {
-                    if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
-                        thread.retire_when_unreferenced = true;
-                        self.retirement_pending = true;
-                        self.retirement_dirty = true;
-                    }
+                    self.retire_thread_when_unreferenced(&notification.thread_id);
                 }
                 ServerNotification::ThreadUnarchived(notification) => {
                     if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
@@ -114,33 +109,14 @@ impl AnalyticsReducer {
                 else {
                     return;
                 };
-                let approval_policy = self
-                    .turns
-                    .get(&turn_id)
-                    .and_then(|turn| turn.resolved_config.as_ref())
-                    .map(|config| &config.approval_policy);
-                let (review_summary, pending_review) = self.review_at_tool_terminal(&key, review_summary);
-                let review_history_complete = !pending_review && self.turns.get(&turn_id)
-                    .is_some_and(|turn| !turn.review_history_incomplete);
-                let Some((connection_state, thread_state, thread_metadata)) = self
-                    .thread_context_or_warn(AnalyticsDropSite::tool_item_parts(&thread_id, &turn_id, item_id))
-                else {
-                    return;
-                };
-                if let Some(event) = tool_item_event(ToolItemEventInput {
-                    thread_id: &thread_id,
-                    turn_id: &turn_id,
-                    item: &item,
-                    started_at_ms: pending_item.started_at_ms,
+                if let Some(event) = self.terminal_tool_event(
+                    &key,
+                    &item,
+                    pending_item.started_at_ms,
                     completed_at_ms,
-                    terminal_status_override: None,
-                    review_history_complete,
-                    approval_policy,
-                    connection_state,
-                    thread_state,
-                    thread_metadata,
-                    review_summary: review_summary.as_ref(),
-                }) {
+                    None,
+                    review_summary,
+                ) {
                     out.push(event);
                 }
             }
@@ -233,44 +209,54 @@ impl AnalyticsReducer {
                 continue;
             }
             let review_summary = self.item_review_summaries.remove(&key);
-            let (review_summary, pending_review) = self.review_at_tool_terminal(&key, review_summary);
-            let (approval_policy, review_history_complete) = {
-                let Some(turn_state) = self.turns.get_mut(turn_id) else {
-                    continue;
-                };
-                turn_state.tool_counts.record(&pending_item.item);
-                let policy = turn_state
-                    .resolved_config
-                    .as_ref()
-                    .map(|config| config.approval_policy);
-                (policy, !pending_review && !turn_state.review_history_incomplete)
-            };
-            let Some((connection_state, thread_state, thread_metadata)) = self
-                .thread_context_or_warn(AnalyticsDropSite::tool_item_parts(
-                    thread_id,
-                    turn_id,
-                    &key.item_id,
-                ))
-            else {
+            let Some(turn_state) = self.turns.get_mut(turn_id) else {
                 continue;
             };
-            if let Some(event) = tool_item_event(ToolItemEventInput {
-                thread_id,
-                turn_id,
-                item: &pending_item.item,
-                started_at_ms: pending_item.started_at_ms,
+            turn_state.tool_counts.record(&pending_item.item);
+            if let Some(event) = self.terminal_tool_event(
+                &key,
+                &pending_item.item,
+                pending_item.started_at_ms,
                 completed_at_ms,
-                terminal_status_override: Some(terminal_status),
-                review_history_complete,
-                approval_policy: approval_policy.as_ref(),
-                connection_state,
-                thread_state,
-                thread_metadata,
-                review_summary: review_summary.as_ref(),
-            }) {
+                Some(terminal_status),
+                review_summary,
+            ) {
                 out.push(event);
             }
         }
+    }
+
+    fn terminal_tool_event(
+        &self,
+        key: &ToolItemKey,
+        item: &AnalyticsToolItem,
+        started_at_ms: u64,
+        completed_at_ms: u64,
+        terminal_status_override: Option<ToolItemTerminalStatus>,
+        review_summary: Option<ItemReviewSummary>,
+    ) -> Option<TrackEventRequest> {
+        let turn = self.turns.get(&key.turn_id)?;
+        let (review_summary, pending_review) = self.review_at_tool_terminal(key, review_summary);
+        let (connection_state, thread_state, thread_metadata) =
+            self.thread_context_or_warn(AnalyticsDropSite::tool_item_parts(
+                &key.thread_id,
+                &key.turn_id,
+                &key.item_id,
+            ))?;
+        tool_item_event(ToolItemEventInput {
+            thread_id: &key.thread_id,
+            turn_id: &key.turn_id,
+            item,
+            started_at_ms,
+            completed_at_ms,
+            terminal_status_override,
+            review_history_complete: !pending_review && !turn.review_history_incomplete,
+            approval_policy: turn.resolved_config.as_ref().map(|config| &config.approval_policy),
+            connection_state,
+            thread_state,
+            thread_metadata,
+            review_summary: review_summary.as_ref(),
+        })
     }
 }
 

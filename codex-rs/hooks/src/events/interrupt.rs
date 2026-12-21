@@ -3,8 +3,6 @@ use std::path::PathBuf;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
-use codex_protocol::protocol::HookOutputEntry;
-use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -35,21 +33,11 @@ pub struct InterruptOutcome {
     pub hook_events: Vec<HookCompletedEvent>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-struct InterruptHandlerData;
-
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::matching_handlers(
-        handlers,
-        HookEventName::Interrupt,
-        /*matcher_input*/ None,
-    )
-    .filter(|handler| gate.admits(handler))
-    .map(dispatcher::running_summary)
-    .collect()
+    dispatcher::preview_handlers(handlers, gate, HookEventName::Interrupt, &[])
 }
 
 pub(crate) async fn run(
@@ -58,13 +46,7 @@ pub(crate) async fn run(
     request: InterruptRequest,
     gate: &ScopedRunGate<'_>,
 ) -> InterruptOutcome {
-    let matched: Vec<_> = dispatcher::matching_handlers(
-        handlers,
-        HookEventName::Interrupt,
-        /*matcher_input*/ None,
-    )
-    .filter_map(|handler| gate.claim(handler))
-    .collect();
+    let matched = dispatcher::claim_handlers(handlers, gate, HookEventName::Interrupt, &[]);
     if matched.is_empty() {
         return InterruptOutcome::default();
     }
@@ -117,69 +99,29 @@ fn parse_completed(
     handler: &ConfiguredHandler,
     run_result: CommandRunResult,
     turn_id: Option<String>,
-) -> dispatcher::ParsedHandler<InterruptHandlerData> {
+) -> dispatcher::ParsedHandler<()> {
     let mut entries = Vec::new();
     let mut status = HookRunStatus::Completed;
 
-    match run_result.error.as_deref() {
-        Some(error) => {
-            status = HookRunStatus::Failed;
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(error, &run_result.stderr),
-            });
-        }
-        None => match run_result.exit_code {
-            Some(0) => match output_parser::parse_interrupt(&run_result.stdout) {
-                Ok(parsed) => {
-                    if let Some(system_message) = parsed.system_message {
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Warning,
-                            text: system_message,
-                        });
-                    }
-                }
-                Err(OutputParseError::Empty) => {}
-                Err(OutputParseError::NonJson) => {
-                    status = HookRunStatus::Failed;
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: "Interrupt hook returned non-JSON stdout".to_string(),
-                    });
-                }
-                Err(error) => {
-                    status = HookRunStatus::Failed;
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: common::output_parse_error_message("Interrupt", &error),
-                    });
-                }
-            },
-            Some(exit_code) => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
-                });
+    match common::command_output(&run_result) {
+        Err(error) => status = common::record_failure(&mut entries, error),
+        Ok(stdout) => match output_parser::parse_interrupt(stdout) {
+            Ok(parsed) => common::append_system_message(&mut entries, parsed.system_message),
+            Err(OutputParseError::Empty) => {}
+            Err(OutputParseError::NonJson) => {
+                status = common::record_failure(
+                    &mut entries,
+                    "Interrupt hook returned non-JSON stdout".to_string(),
+                );
             }
-            None => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(None, &run_result.stderr),
-                });
+            Err(error) => {
+                status = common::record_parse_failure(&mut entries, handler.event_name, &error);
             }
         },
     }
 
-    let completed = HookCompletedEvent {
-        turn_id,
-        run: dispatcher::completed_summary(handler, &run_result, status, entries),
-    };
-
     dispatcher::ParsedHandler {
-        completed,
-        data: InterruptHandlerData,
-        completion_order: 0,
+        completed: dispatcher::completed_event(handler, &run_result, turn_id, status, entries),
+        data: (),
     }
 }

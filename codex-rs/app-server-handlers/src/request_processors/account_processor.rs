@@ -21,7 +21,6 @@ use super::ClientResponsePayload;
 use super::CodexAuth;
 use super::Config;
 use super::ConfigManager;
-use super::config_errors::ConfigLoadResultExt;
 use super::Duration;
 use super::GetAccountParams;
 use super::GetAccountRateLimitsResponse;
@@ -46,6 +45,7 @@ use super::WorkspaceMessageType;
 use super::create_model_provider;
 use super::internal_error;
 use super::invalid_request;
+use super::load_latest_config;
 use chrono::DateTime;
 
 const ACCOUNT_TOKEN_USAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 10);
@@ -184,10 +184,7 @@ impl AccountRequestProcessor {
 
     async fn current_config(&self) -> Result<Config, JSONRPCErrorError> {
         let generation = self.config_manager.policy_generation();
-        let config = self.config_manager
-            .load_latest_config(/*fallback_cwd*/ None)
-            .await
-            .map_config_load_error()?;
+        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         let mut guard = self.active_login.transition().await;
         if self.config_manager.publish_account_login_restrictions(
             generation, &self.auth_manager, &config,

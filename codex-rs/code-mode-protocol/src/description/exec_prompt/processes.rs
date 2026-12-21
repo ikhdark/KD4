@@ -14,7 +14,10 @@ text("Compilation passed.");
         )
     } else {
         (
-            "No nested `exec_command` is registered. `console.log` aliases `text`.",
+            concat!(
+                "No native `exec_command` is registered. ",
+                "`console.log` aliases `text`.",
+            ),
             "",
         )
     }

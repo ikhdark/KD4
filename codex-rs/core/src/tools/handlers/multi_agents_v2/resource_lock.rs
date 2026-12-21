@@ -174,37 +174,8 @@ impl CoreToolRuntime for Handler {
     }
 }
 
-impl ToolOutput for AgentLockResult {
-    fn log_preview(&self) -> String {
-        tool_output_json_text(self, "agent_lock")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        // Busy, stale-token and blocked-recovery are explicit protocol states,
-        // not failed invocations. Code Mode must return them, not throw away
-        // their structured status in an exception. Invalid/unauthorized calls
-        // still use FunctionCallError before constructing this result.
-        true
-    }
-
-    fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(
-            self,
-            self.success_for_logging(),
-        )
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(
-            call_id,
-            payload,
-            self,
-            Some(self.success_for_logging()),
-            "agent_lock",
-        )
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, "agent_lock")
-    }
-}
+// Busy, stale-token and blocked-recovery are explicit protocol states,
+// not failed invocations. Code Mode must return them, not throw away
+// their structured status in an exception. Invalid/unauthorized calls
+// still use FunctionCallError before constructing this result.
+impl_json_output!(AgentLockResult, "agent_lock");

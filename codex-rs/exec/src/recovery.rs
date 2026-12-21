@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use codex_app_server_client::InProcessAppServerRequestHandle;
@@ -16,20 +15,20 @@ use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStatus;
 use uuid::Uuid;
 
+use crate::event_processor::MAX_ITEM_ID_BYTES;
 use crate::event_processor::authoritative_final_message;
 use crate::event_processor::final_message_candidate;
 use crate::event_processor::item_is_in_progress;
 use crate::server::RequestIdSequencer;
 
 const MAX_ITEMS: usize = 4096;
-const MAX_ITEM_ID_BYTES: usize = 512;
 
 /// Delivery evidence, not a second history store. Overflow and observed lag
 /// conservatively keep the authoritative history recovery path.
 #[derive(Default)]
 pub(crate) struct ExecRecoveryState {
     pending: HashSet<String>,
-    completed: HashMap<String, Option<[u8; 32]>>,
+    completed: HashSet<String>,
     final_item: Option<ThreadItem>,
     uncertain: bool,
 }
@@ -47,7 +46,7 @@ impl ExecRecoveryState {
         match notification {
             ServerNotification::ItemStarted(event) => {
                 let id = event.item.id();
-                if self.completed.contains_key(id) || self.pending.contains(id) {
+                if self.completed.contains(id) || self.pending.contains(id) {
                     return; // replay must not reopen a settled identity
                 }
                 if id.len() > MAX_ITEM_ID_BYTES
@@ -78,21 +77,15 @@ impl ExecRecoveryState {
                     }
                     return;
                 }
-                let revision = match item {
-                    ThreadItem::OmittedTool { .. } => return,
-                    _ => None,
-                };
-                if self.completed.get(id) == Some(&revision) {
-                    return; // immutable replay, or an unchanged plan
+                if matches!(item, ThreadItem::OmittedTool { .. }) || self.completed.contains(id) {
+                    return;
                 }
                 self.pending.remove(id);
-                if !self.completed.contains_key(id)
-                    && self.pending.len() + self.completed.len() >= MAX_ITEMS
-                {
+                if self.pending.len() + self.completed.len() >= MAX_ITEMS {
                     self.mark_gap();
                     return;
                 }
-                self.completed.insert(id.to_owned(), revision);
+                self.completed.insert(id.to_owned());
                 if let Some((_, rank)) = final_message_candidate(item)
                     && self.final_item.as_ref().and_then(final_message_candidate)
                         .is_none_or(|(_, selected_rank)| rank >= selected_rank)

@@ -131,9 +131,9 @@ impl RawOutputArtifact {
             Some(Self::Empty) => (None, None, Some(0), true, "unavailable"),
             Some(Self::Pending { thread_id, .. }) =>
                 (Some(thread_id.as_str()), None, None, false, "pending"),
-            Some(Self::Stored { id, path, bytes, finalized, truncated, .. }) => (
+            Some(stored @ Self::Stored { id, path, bytes, finalized, .. }) => (
                 path.parent().and_then(Path::file_name).and_then(|name| name.to_str()),
-                Some(*id), Some(*bytes), *finalized && !*truncated,
+                Some(*id), Some(*bytes), stored.capture_finalized_complete(),
                 if *finalized { "available" } else { "pending" },
             ),
             Some(Self::Failed { id, owned_path, bytes, .. }) => (
@@ -309,21 +309,16 @@ impl RawOutputArtifact {
     }
 
     pub fn retention_limit_hit(&self) -> bool {
-        matches!(self, Self::Stored { ceiling_gap: Some(_), .. })
-            || !self.is_plain_command_log() && matches!(
-                self,
-                Self::Stored {
-                    truncated: true,
-                    ..
-                }
-            )
+        self.retention_limit_reason().is_some()
     }
 
     pub fn retention_limit_reason(&self) -> Option<&'static str> {
-        if matches!(self, Self::Stored { ceiling_gap: Some(_), .. }) {
-            return Some("per_command_log_ceiling");
+        match self {
+            Self::Stored { ceiling_gap: Some(_), .. } => Some("per_command_log_ceiling"),
+            Self::Stored { truncated: true, .. } if !self.is_plain_command_log() => {
+                Some("per_artifact_safety_limit")
+            }
+            Self::Empty | Self::Pending { .. } | Self::Stored { .. } | Self::Failed { .. } => None,
         }
-        self.retention_limit_hit()
-            .then_some("per_artifact_safety_limit")
     }
 }

@@ -1,7 +1,6 @@
 use super::config_errors::ConfigLoadResultExt;
 use super::Arc;
 use super::ClientResponsePayload;
-use super::CodexThread;
 use super::Config;
 use super::ConfigManager;
 use super::ConnectionRequestId;
@@ -19,13 +18,13 @@ use super::McpServerToolCallParams;
 use super::McpServerToolCallResponse;
 use super::McpSnapshotDetail;
 use super::Result;
-use super::ThreadId;
 use super::ThreadManager;
 use super::collect_mcp_server_status_snapshot_for_servers_with_detail;
 use super::internal_error;
 use super::invalid_params;
 use super::invalid_request;
 use super::read_mcp_resource_without_thread;
+use super::thread_access::load_thread;
 use codex_app_server_protocol_types::MCP_STATUS_MAX_PAGE_SIZE;
 use codex_mcp::McpResourceReadResult;
 use std::future::Future;
@@ -115,22 +114,6 @@ impl McpRequestProcessor {
             .map_config_load_error()
     }
 
-    async fn load_thread(
-        &self,
-        thread_id: &str,
-    ) -> Result<(ThreadId, Arc<CodexThread>), JSONRPCErrorError> {
-        let thread_id = ThreadId::from_string(thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-
-        let thread = self
-            .thread_manager
-            .get_thread(thread_id)
-            .await
-            .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
-
-        Ok((thread_id, thread))
-    }
-
     async fn list_mcp_server_status(
         &self,
         request_id: &ConnectionRequestId,
@@ -138,7 +121,7 @@ impl McpRequestProcessor {
     ) -> Result<ListMcpServerStatusResponse, JSONRPCErrorError> {
         let (config, thread) = match params.thread_id.as_deref() {
             Some(thread_id) => {
-                let (_, thread) = self.load_thread(thread_id).await?;
+                let (_, thread) = load_thread(&self.thread_manager, thread_id).await?;
                 let thread_config = thread.config_for_project_discovery().await;
                 let config = self
                     .config_manager
@@ -279,7 +262,7 @@ impl McpRequestProcessor {
         } = params;
 
         if let Some(thread_id) = thread_id {
-            let (_, thread) = self.load_thread(&thread_id).await?;
+            let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
             let result = thread.read_mcp_resource(&server, &uri).await;
             return Self::mcp_resource_read_response(result);
         }
@@ -327,7 +310,7 @@ impl McpRequestProcessor {
         params: McpServerToolCallParams,
     ) -> Result<McpServerToolCallResponse, JSONRPCErrorError> {
         let thread_id = params.thread_id.clone();
-        let (_, thread) = self.load_thread(&thread_id).await?;
+        let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
         let to_object = |entries: std::collections::BTreeMap<_, _>| {
             serde_json::Value::Object(entries.into_iter().collect())
         };

@@ -9,13 +9,11 @@ use crate::tools::context::ToolPayload;
 pub(super) fn build_nested_tool_payload(
     tool_kind: CodeModeToolKind,
     tool_name: &ToolName,
+    native_name: Option<&str>,
     input: Option<JsonValue>,
 ) -> Result<ToolPayload, String> {
     match tool_kind {
-        CodeModeToolKind::Function
-            if tool_name.namespace.is_none()
-                && tool_name.name == codex_tools::TOOL_SEARCH_TOOL_NAME =>
-        {
+        CodeModeToolKind::Function if native_name == Some(codex_tools::TOOL_SEARCH_TOOL_NAME) => {
             build_tool_search_payload(tool_name, input)
         }
         CodeModeToolKind::Function => build_function_tool_payload(tool_name, input),

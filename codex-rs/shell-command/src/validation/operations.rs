@@ -580,25 +580,24 @@ fn wrapper_operations(binary: &str, args: &[String]) -> (Vec<ValidationOperation
             index += 1;
             continue;
         }
-        let found = exact_selector_operations(selector);
-        if found.is_empty() {
-            has_unclassified_targets = true;
+        if let Some(operation) = selector_operation(&selector.to_ascii_lowercase()) {
+            push_unique(&mut operations, operation);
         } else {
-            extend_unique(&mut operations, found);
+            has_unclassified_targets = true;
         }
         index += 1;
     }
     (operations, has_unclassified_targets)
 }
 
-fn exact_selector_operations(selector: &str) -> Vec<ValidationOperation> {
-    match selector.to_ascii_lowercase().as_str() {
-        "test" | "tests" | "testing" => vec![ValidationOperation::Test],
-        "check" | "checks" => vec![ValidationOperation::Check],
-        "lint" | "lints" | "clippy" => vec![ValidationOperation::Lint],
-        "bench" | "benchmark" | "benchmarks" => vec![ValidationOperation::Bench],
-        "fuzz" | "fuzzing" => vec![ValidationOperation::Fuzz],
-        _ => Vec::new(),
+fn selector_operation(word: &str) -> Option<ValidationOperation> {
+    match word {
+        "test" | "tests" | "testing" => Some(ValidationOperation::Test),
+        "check" | "checks" => Some(ValidationOperation::Check),
+        "lint" | "lints" | "clippy" => Some(ValidationOperation::Lint),
+        "bench" | "benchmark" | "benchmarks" => Some(ValidationOperation::Bench),
+        "fuzz" | "fuzzing" => Some(ValidationOperation::Fuzz),
+        _ => None,
     }
 }
 
@@ -610,26 +609,20 @@ pub(super) fn selector_operations(selector: &str) -> Vec<ValidationOperation> {
         .filter(|component| !component.is_empty())
     {
         let operation = match component {
-            "test" | "tests" | "testing" => Some(ValidationOperation::Test),
-            "check" | "checks" => Some(ValidationOperation::Check),
-            "lint" | "lints" | "clippy" | "fmt" | "format" => Some(ValidationOperation::Lint),
-            "bench" | "benchmark" | "benchmarks" => Some(ValidationOperation::Bench),
-            "fuzz" | "fuzzing" => Some(ValidationOperation::Fuzz),
-            _ => None,
+            // Package-script names can express format intent; an exact
+            // wrapper recipe named fmt does not prove a check.
+            "fmt" | "format" => Some(ValidationOperation::Lint),
+            _ => selector_operation(component),
         };
-        if let Some(operation) = operation
-            && !operations.contains(&operation)
-        {
-            operations.push(operation);
+        if let Some(operation) = operation {
+            push_unique(&mut operations, operation);
         }
     }
     operations
 }
 
-fn extend_unique(operations: &mut Vec<ValidationOperation>, additional: Vec<ValidationOperation>) {
-    for operation in additional {
-        if !operations.contains(&operation) {
-            operations.push(operation);
-        }
+fn push_unique(operations: &mut Vec<ValidationOperation>, operation: ValidationOperation) {
+    if !operations.contains(&operation) {
+        operations.push(operation);
     }
 }

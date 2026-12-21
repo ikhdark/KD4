@@ -38,7 +38,7 @@ impl PluginSnapshot {
         source: &AbsolutePathBuf,
         cancelled: &dyn Fn() -> bool,
     ) -> io::Result<(Self, String)> {
-        check_cancelled(cancelled)?;
+        super::ensure_active(cancelled)?;
         let temp = tempfile::Builder::new().prefix("codex-plugin-version-").tempdir()?;
         let root = AbsolutePathBuf::from_absolute_path(temp.path())
             .map_err(io::Error::other)?;
@@ -53,7 +53,7 @@ impl PluginSnapshot {
         // cannot add or replace entries while descendants are being sealed.
         let mut pending = vec![snapshot.root.to_path_buf()];
         while let Some(path) = pending.pop() {
-            check_cancelled(cancelled)?;
+            super::ensure_active(cancelled)?;
             let pin = if path == snapshot.root.as_path() {
                 snapshot.root_pin.take().unwrap_or_else(|| unreachable!("unsealed snapshot root"))
             } else {
@@ -64,7 +64,7 @@ impl PluginSnapshot {
             snapshot.sealed.push((path.clone(), pin));
             if is_directory {
                 for entry in fs::read_dir(path)? {
-                    check_cancelled(cancelled)?;
+                    super::ensure_active(cancelled)?;
                     pending.push(entry?.path());
                 }
             }
@@ -89,14 +89,6 @@ impl Drop for PluginSnapshot {
             }
         }
         drop(self.root_pin.take());
-    }
-}
-
-fn check_cancelled(cancelled: &dyn Fn() -> bool) -> io::Result<()> {
-    if cancelled() {
-        Err(io::Error::from(io::ErrorKind::Interrupted))
-    } else {
-        Ok(())
     }
 }
 

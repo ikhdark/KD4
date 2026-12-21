@@ -261,16 +261,11 @@ fn truncate_over_budget_lines_with_markers(
         let tail = retained_bytes - head - middle;
         let middle_start = (content.len() - middle) / 2;
         candidate.clear();
-        let head_text = retained_text(content, 0, content.floor_char_boundary(head));
+        let (head_text, tail_text) = retained_ends(content, head, tail);
         let middle_text = retained_text(
             content,
             content.ceil_char_boundary(middle_start),
             content.floor_char_boundary(middle_start + middle),
-        );
-        let tail_text = retained_text(
-            content,
-            content.ceil_char_boundary(content.len() - tail),
-            content.len(),
         );
         let middle_offset = middle_text.as_ptr() as usize - content.as_ptr() as usize;
         let tail_offset = tail_text.as_ptr() as usize - content.as_ptr() as usize;
@@ -311,18 +306,28 @@ fn truncate_over_budget_lines_with_markers(
                 Some(spans),
             );
         }
-        // Scale by the observed token density; a token delta is not a byte delta.
-        retained_bytes = retained_bytes
-            .saturating_mul(max_tokens - marker_tokens)
-            .checked_div(actual_tokens - marker_tokens)
-            .unwrap_or(0)
-            // Guarantee geometric progress even when the sampled density
-            // changes across UTF-8 boundaries or retained regions.
-            .min(retained_bytes.saturating_sub(retained_bytes.div_ceil(8)));
+        retained_bytes = shrink_retained_bytes(retained_bytes, max_tokens, marker_tokens, actual_tokens);
         if retained_bytes < 3 {
             return truncate_middle(source_lines);
         }
     }
+}
+
+// Scale by the observed token density; a token delta is not a byte delta.
+// Guarantee geometric progress even when the sampled density changes
+// across UTF-8 boundaries or retained regions.
+fn shrink_retained_bytes(bytes: usize, max_tokens: usize, marker_tokens: usize, actual_tokens: usize) -> usize {
+    bytes
+        .saturating_mul(max_tokens - marker_tokens)
+        .checked_div(actual_tokens - marker_tokens)
+        .unwrap_or(0)
+        .min(bytes.saturating_sub(bytes.div_ceil(8)))
+}
+
+fn retained_ends(content: &str, head: usize, tail: usize) -> (&str, &str) {
+    let head_text = retained_text(content, 0, content.floor_char_boundary(head));
+    let tail_start = content.ceil_char_boundary(content.len() - tail);
+    (head_text, retained_text(content, tail_start, content.len()))
 }
 
 // Prefer complete source lines at omission seams. If a sampled region cannot
@@ -357,9 +362,8 @@ fn truncate_middle_to_token_ceiling(content: &str, max_tokens: usize) -> (String
     } else {
         ""
     };
-    let mut bytes =
-        approx_bytes_for_tokens(max_tokens - approx_token_count(marker)).min(content.len());
     let marker_tokens = approx_token_count(marker);
+    let mut bytes = approx_bytes_for_tokens(max_tokens - marker_tokens).min(content.len());
     let mut candidate = String::new();
     loop {
         let mut head = if marker.is_empty() {
@@ -372,12 +376,7 @@ fn truncate_middle_to_token_ceiling(content: &str, max_tokens: usize) -> (String
         }
         let tail = bytes - head;
         candidate.clear();
-        let head_text = retained_text(content, 0, content.floor_char_boundary(head));
-        let tail_text = retained_text(
-            content,
-            content.ceil_char_boundary(content.len() - tail),
-            content.len(),
-        );
+        let (head_text, tail_text) = retained_ends(content, head, tail);
         let _ = write!(candidate, "{head_text}{marker}{tail_text}");
         let tokens = approx_token_count(&candidate);
         if tokens <= max_tokens {
@@ -386,11 +385,7 @@ fn truncate_middle_to_token_ceiling(content: &str, max_tokens: usize) -> (String
                 [(0, head_text.len()), (0, 0), (content.len() - tail_text.len(), content.len())],
             );
         }
-        bytes = bytes
-            .saturating_mul(max_tokens - marker_tokens)
-            .checked_div(tokens - marker_tokens)
-            .unwrap_or(0)
-            .min(bytes.saturating_sub(bytes.div_ceil(8)));
+        bytes = shrink_retained_bytes(bytes, max_tokens, marker_tokens, tokens);
     }
 }
 
@@ -488,10 +483,7 @@ pub(super) fn formatted_truncate_text_to_token_ceiling(
         );
     }
     let source_lines = NewlineAnchors::new(content);
-    let warning = format!(
-        "Warning: truncated output (estimated original tokens: {original_tokens})\nTotal output lines: {}\n\n",
-        source_lines.line_count(content),
-    );
+    let warning = super::truncation_warning(original_tokens, source_lines.line_count(content));
     let warning_tokens = approx_token_count(&warning);
     // Keep at least half the budget for source evidence. At small budgets the
     // inline omission marker communicates truncation without consuming the

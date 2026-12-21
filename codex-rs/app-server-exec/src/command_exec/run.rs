@@ -10,8 +10,6 @@ use base64::engine::general_purpose::STANDARD;
 use codex_app_server_protocol_types::CommandExecOutputStream;
 use codex_app_server_protocol_types::CommandExecResponse;
 use codex_app_server_rpc::error_code::internal_error;
-use codex_core::exec::ExecExpirationOutcome;
-use codex_core::exec::IO_DRAIN_TIMEOUT_MS;
 use codex_protocol::exec_output::bytes_to_string_smart_with_truncation;
 use codex_utils_pty::SpawnedProcess;
 use tokio::sync::watch;
@@ -24,12 +22,13 @@ use self::delivery::spawn_process_output;
 use super::CommandControl;
 use super::CommandControlRequest;
 use super::RunCommandParams;
-use crate::native_process::EXEC_TIMEOUT_EXIT_CODE;
 use crate::native_process::NativeExitObservation;
 use crate::native_process::handle_process_resize;
 use crate::native_process::observe_process_exit;
 use crate::native_process::recover_unobserved_process_exit;
+use crate::native_process::reported_exit_code;
 use crate::native_process::request_terminate_off_runtime;
+use crate::output::drain_stdio;
 use crate::stdin::spawn_stdin_writer;
 
 pub(super) async fn run_command(params: RunCommandParams) {
@@ -216,16 +215,13 @@ pub(super) async fn run_command(params: RunCommandParams) {
     // Retain the identifier for delivery, but reject controls immediately.
     drop(control_rx);
     if let Some(relay) = delivery_relay.as_ref() { relay.begin_settlement(); }
-    stdin_writer_handle.abort();
-    let _ = stdin_writer_handle.await;
-
-    let timeout_handle = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(IO_DRAIN_TIMEOUT_MS)).await;
-        let _ = stdio_timeout_tx.send(true);
-    });
-
-    let stdout = stdout_handle.await;
-    let stderr = stderr_handle.await;
+    let (stdout, stderr) = drain_stdio(
+        stdin_writer_handle,
+        stdio_timeout_tx,
+        stdout_handle,
+        stderr_handle,
+    )
+    .await;
     let native_capture = session.output_capture();
     let stdout_capture =
         stdout.as_ref().ok().map(
@@ -243,7 +239,6 @@ pub(super) async fn run_command(params: RunCommandParams) {
                 drain_timed_out: output.drain_timed_out,
             },
         );
-    timeout_handle.abort();
     drop(delivery_relay);
     let undelivered = if let Some(delivery_handle) = delivery_handle {
         let result = delivery_handle.await;
@@ -288,11 +283,7 @@ pub(super) async fn run_command(params: RunCommandParams) {
     let Some(exit_code) = exit_code else {
         return;
     };
-    let exit_code = if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
-        EXEC_TIMEOUT_EXIT_CODE
-    } else {
-        exit_code
-    };
+    let exit_code = reported_exit_code(exit_code, expiration_outcome);
     let stdout_truncated = stdout_capture
         .as_ref()
         .is_some_and(|capture| capture.cap_reached || !capture.reached_eof);

@@ -64,6 +64,15 @@ pub(in crate::remote_session::connection) enum DriverCommand {
     },
 }
 
+impl DriverCommand {
+    pub(in crate::remote_session::connection) fn is_destructive_control(&self) -> bool {
+        match self {
+            Self::Terminate { .. } | Self::ShutdownSession { .. } => true,
+            Self::OpenSession { .. } | Self::Execute { .. } | Self::Wait { .. } => false,
+        }
+    }
+}
+
 pub(in crate::remote_session::connection) enum DriverEvent {
     HostMessage(Box<HostToClient>),
     DelegateCompleted {

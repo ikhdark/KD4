@@ -43,6 +43,7 @@ pub use retained_capture::RetainedRequestCapture;
 pub use retained_capture::RetainedRequestCaptureCallback;
 pub use retained_capture::RetainedRequestEvidence;
 pub use retained_capture::RetainedRequestIdentity;
+pub(crate) use history::omit_response_item_id_from_wire;
 pub(crate) use history::websocket_history_items_match;
 pub(crate) use retained_capture::PendingRequestCapture;
 

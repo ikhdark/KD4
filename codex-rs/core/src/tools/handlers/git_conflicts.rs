@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
+use crate::tools::handlers::git_inspection::GitRead;
 use crate::tools::handlers::git_inspection::git_observation_output;
 use crate::tools::handlers::git_inspection::native_limit_retry;
 use crate::tools::handlers::git_inspection::prepare_git_read;
@@ -77,17 +78,7 @@ impl ToolExecutor<ToolInvocation> for GitConflictsHandler {
                 ));
             };
             let args: Arguments = parse_arguments(arguments)?;
-            let environment = prepare_git_read(
-                &invocation,
-                "git_conflicts",
-                "remote/restricted reads are unsupported",
-            )
-            .await?;
-            let cwd = environment
-                .cwd()
-                .to_abs_path()
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
-                .to_path_buf();
+            let (environment, cwd) = prepare_git_read(&invocation, GitRead::Conflicts).await?;
             let max_files = args.max_files.unwrap_or(50);
             let max_markers = args.max_markers.unwrap_or(20);
             let result = tokio::select! {

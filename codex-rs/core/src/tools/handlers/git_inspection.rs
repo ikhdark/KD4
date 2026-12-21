@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use codex_git_utils::DiffComparison;
 use codex_git_utils::DiffInspection;
 use codex_git_utils::DiffRequest;
@@ -23,14 +25,28 @@ mod spec;
 
 pub(crate) struct GitInspectionHandler;
 
-/// The common authorization/startup boundary for native read-only Git tools.
-/// Keep operation schemas and cancellation owners separate: status may wait for
-/// changes, while the other operations are bounded immediate observations.
+pub(super) enum GitRead<'a> {
+    Diff,
+    Status,
+    Conflicts,
+    Blame,
+    Classify(&'a str),
+}
+
+/// Authorize the selected environment and resolve the repository directory
+/// before starting Git. Each operation owns its own cancellation and delivery.
 pub(super) async fn prepare_git_read(
     invocation: &ToolInvocation,
-    label: &str,
-    restriction: &str,
-) -> Result<TurnEnvironment, FunctionCallError> {
+    operation: GitRead<'_>,
+) -> Result<(TurnEnvironment, PathBuf), FunctionCallError> {
+    const RESTRICTED: &str = "; remote/restricted reads are unsupported";
+    let (label, restriction, repository) = match operation {
+        GitRead::Diff => ("Git inspection", RESTRICTED, None),
+        GitRead::Status => ("git_status", RESTRICTED, None),
+        GitRead::Conflicts => ("git_conflicts", RESTRICTED, None),
+        GitRead::Blame => ("git_blame", "; remote/restricted Git reads are not supported", None),
+        GitRead::Classify(path) => ("classify_paths", "", Some(path)),
+    };
     let environment = wait_for_tool_environment(
         &invocation.step_context.environments,
         &invocation.cancellation_token,
@@ -42,13 +58,13 @@ pub(super) async fn prepare_git_read(
         ))
     })?;
     if !invocation
-            .step_context
-            .turn
-            .file_system_sandbox_policy()
-            .has_full_disk_read_access()
+        .step_context
+        .turn
+        .file_system_sandbox_policy()
+        .has_full_disk_read_access()
     {
         return Err(FunctionCallError::RespondToModel(format!(
-            "{label} requires a local environment with full disk read access; {restriction}"
+            "{label} requires a local environment with full disk read access{restriction}"
         )));
     }
     tokio::select! {
@@ -60,7 +76,16 @@ pub(super) async fn prepare_git_read(
         }
         () = crate::tools::parallel::wait_for_workspace_baseline() => {}
     }
-    Ok(environment)
+    let cwd = match repository {
+        Some(path) => environment
+            .cwd()
+            .join(path)
+            .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
+            .to_abs_path(),
+        None => environment.cwd().to_abs_path(),
+    }
+    .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+    Ok((environment, cwd.to_path_buf()))
 }
 
 pub(super) async fn git_observation_output(
@@ -196,17 +221,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                     "select_after_renames requires comparison:revisions without include_history and with paths".into(),
                 ));
             }
-            let environment = prepare_git_read(
-                &invocation,
-                "Git inspection",
-                "remote/restricted reads are unsupported",
-            )
-            .await?;
-            let cwd = environment
-                .cwd()
-                .to_abs_path()
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
-                .to_path_buf();
+            let (environment, cwd) = prepare_git_read(&invocation, GitRead::Diff).await?;
             if args.layer_view {
                 let operation = DiffInspection::inspect_path_layers(
                     cwd,
@@ -337,9 +352,10 @@ fn add_capture_limit_guidance(
     }
 }
 
+const PATH_LAYERS: [&str; 3] = ["committed", "index", "worktree"];
 
 fn encode_layer_payloads(value: &mut serde_json::Value, encoding: LayerEncoding) {
-    for layer in ["committed", "index", "worktree"] {
+    for layer in PATH_LAYERS {
         if let Some(content) = value[layer].as_object_mut() {
             encode_layer_body(content, encoding);
         }
@@ -371,7 +387,7 @@ fn encode_layer_body(
 /// keeps its own mode/OID, byte count and raw SHA-256.
 fn compact_layer_payloads(value: &mut serde_json::Value, encoding: LayerEncoding) {
     let mut bodies: Vec<serde_json::Value> = Vec::new();
-    for layer in ["committed", "index", "worktree"] {
+    for layer in PATH_LAYERS {
         let Some(content) = value[layer].as_object_mut() else {
             continue;
         };

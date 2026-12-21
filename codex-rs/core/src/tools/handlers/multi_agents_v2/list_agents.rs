@@ -364,10 +364,7 @@ async fn retain_agent_reports(
         "agent_status": report.status.as_ref(),
     })).collect::<Vec<_>>()});
     let canonical = Arc::new(codex_tools::CanonicalToolResult::json(snapshot));
-    let artifact = session.create_source_snapshot_artifact(call_id.clone(), Arc::clone(&canonical), None).await;
-    let artifact_id = artifact.artifact_id().filter(|_| {
-        artifact.complete && artifact.retained_bytes == canonical.exact_bytes && artifact.unavailable_ranges.is_empty()
-    }).ok_or_else(|| artifact.error.unwrap_or_else(|| "incomplete snapshot".into()))?;
+    let artifact_id = retain_snapshot(session, call_id.clone(), &canonical).await?;
     *session.agent_report_snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some(Arc::new(AgentReportSnapshot {
             reports: reports.iter().map(|report| {
@@ -403,13 +400,7 @@ fn agent_path_matches_prefix(agent_path: &str, prefix: &AgentPath) -> bool {
 }
 
 impl ToolOutput for ListAgentsResult {
-    fn log_preview(&self) -> String {
-        tool_output_json_text(self, "list_agents")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
+    json_output_methods!("list_agents", Some(true));
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
         let mut metadata = crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(self, true)?;
@@ -422,13 +413,5 @@ impl ToolOutput for ListAgentsResult {
             metadata.essential_inline["completed_report_recovery"] = recovery.clone();
         }
         Some(metadata)
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, Some(true), "list_agents")
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, "list_agents")
     }
 }

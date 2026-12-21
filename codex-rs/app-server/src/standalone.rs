@@ -205,7 +205,8 @@ impl ProcessorTask<'_> {
                         shutdown_state.on_signal(signal, connections.len(), running_turn_count);
                         processor.begin_drain();
                     }
-                    changed = running_turn_count_rx.changed(), if graceful_signal_restart_enabled && shutdown_state.requested() => {
+                    // Dropping run_main requests a drain even without a signal listener.
+                    changed = running_turn_count_rx.changed(), if shutdown_state.requested() => {
                         if changed.is_err() {
                             warn!(target: APP_SERVER_LOG_TARGET, "running-turn watcher closed during graceful restart drain");
                         }
@@ -274,6 +275,14 @@ impl ProcessorTask<'_> {
                                 let worker_connection = Arc::clone(&connection);
                                 let worker_processor = Arc::clone(&processor);
                                 let outgoing = Arc::clone(&initialize_notification_sender);
+                                // Rejections can arrive before the request worker's first poll.
+                                // Register the route before the dispatcher can consume them.
+                                outgoing.connection_opened_with_runtime(
+                                    connection_id,
+                                    origin,
+                                    Arc::clone(&connection.outbound_initialized),
+                                    connection.disconnect.clone(),
+                                ).await;
                                 let worker_transport = transport.clone();
                                 let status_rx = remote_control_status_rx.clone();
                                 let status_publication = Arc::clone(&remote_status_publication);
@@ -283,19 +292,6 @@ impl ProcessorTask<'_> {
                                     // the worker's first poll if it is aborted.
                                     let disconnect_on_exit = disconnect_on_exit;
                                     let cancelled = worker_connection.session.rpc_gate.cancellation_token();
-                                    tokio::select! {
-                                        biased;
-                                        _ = cancelled.cancelled() => {
-                                            disconnect_on_exit.disarm();
-                                            return;
-                                        },
-                                        _ = outgoing.connection_opened_with_runtime(
-                                            connection_id,
-                                            origin,
-                                            Arc::clone(&worker_connection.outbound_initialized),
-                                            worker_connection.disconnect.clone(),
-                                        ) => {},
-                                    }
                                     loop {
                                         let next = tokio::select! {
                                             biased;

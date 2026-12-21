@@ -10,15 +10,13 @@ use rmcp::model::CallToolResponse;
 use rmcp::model::CallToolResult;
 use rmcp::model::ClientNotification;
 use rmcp::model::ClientRequest;
+use rmcp::model::ConstString;
 use rmcp::model::CustomNotification;
 use rmcp::model::CustomRequest;
 use rmcp::model::DEFAULT_MRTR_MAX_ROUNDS;
 use rmcp::model::Extensions;
-use rmcp::model::ListResourceTemplatesRequest;
 use rmcp::model::ListResourceTemplatesResult;
-use rmcp::model::ListResourcesRequest;
 use rmcp::model::ListResourcesResult;
-use rmcp::model::ListToolsRequest;
 use rmcp::model::ListToolsResult;
 use rmcp::model::PaginatedRequestParams;
 use rmcp::model::ProtocolVersion;
@@ -26,6 +24,7 @@ use rmcp::model::ReadResourceRequest;
 use rmcp::model::ReadResourceRequestParams;
 use rmcp::model::ReadResourceResult;
 use rmcp::model::RequestMetaObject;
+use rmcp::model::RequestOptionalParam;
 use rmcp::model::ServerResult;
 use rmcp::service;
 use serde_json::Value;
@@ -65,34 +64,49 @@ fn supports_input_rounds(service: &RunningClientService) -> bool {
 }
 
 impl RmcpClient {
+    // Keep page dispatch under the same tracking, timeout and response
+    // validation boundary. The request variant determines the timeout label.
+    async fn list_page_with_timing<M: ConstString, Page: 'static>(
+        &self,
+        params: Option<PaginatedRequestParams>,
+        timeout: Option<Duration>,
+        request: fn(RequestOptionalParam<M, PaginatedRequestParams>) -> ClientRequest,
+        page: fn(ServerResult) -> Option<Page>,
+    ) -> Result<(Page, Duration)> {
+        self.run_service_operation_with_timing(M::VALUE, timeout, move |service, tracker| {
+            let request = request(RequestOptionalParam {
+                method: M::default(),
+                params: params.clone(),
+                extensions: Extensions::default(),
+            });
+            async move {
+                let response = send_tracked_request(
+                    service,
+                    tracker,
+                    request,
+                    service::PeerRequestOptions::no_options(),
+                )
+                .await?;
+                page(response).ok_or(service::ServiceError::UnexpectedResponse)
+            }
+            .boxed()
+        })
+        .await
+    }
+
     /// Reports active time so paged discovery can share one timeout budget.
     pub async fn list_tools_with_timing(
         &self,
         params: Option<PaginatedRequestParams>,
         timeout: Option<Duration>,
     ) -> Result<(ListToolsResult, Duration)> {
-        self.run_service_operation_with_timing(
-            "tools/list",
+        self.list_page_with_timing(
+            params,
             timeout,
-            move |service, tracker| {
-                let request = params
-                    .clone()
-                    .map(ListToolsRequest::with_param)
-                    .unwrap_or_default();
-                async move {
-                    match send_tracked_request(
-                        service,
-                        tracker,
-                        ClientRequest::ListToolsRequest(request),
-                        rmcp::service::PeerRequestOptions::no_options(),
-                    )
-                    .await?
-                    {
-                        ServerResult::ListToolsResult(result) => Ok(result),
-                        _ => Err(rmcp::service::ServiceError::UnexpectedResponse),
-                    }
-                }
-                .boxed()
+            ClientRequest::ListToolsRequest,
+            |response| match response {
+                ServerResult::ListToolsResult(page) => Some(page),
+                _ => None,
             },
         )
         .await
@@ -103,29 +117,17 @@ impl RmcpClient {
         params: Option<PaginatedRequestParams>,
         timeout: Option<Duration>,
     ) -> Result<ListResourcesResult> {
-        let result = self
-            .run_service_operation_with_timing("resources/list", timeout, move |service, tracker| {
-                let request = params
-                    .clone()
-                    .map(ListResourcesRequest::with_param)
-                    .unwrap_or_default();
-                async move {
-                    match send_tracked_request(
-                        service,
-                        tracker,
-                        ClientRequest::ListResourcesRequest(request),
-                        rmcp::service::PeerRequestOptions::no_options(),
-                    )
-                    .await?
-                    {
-                        ServerResult::ListResourcesResult(result) => Ok(result),
-                        _ => Err(rmcp::service::ServiceError::UnexpectedResponse),
-                    }
-                }
-                .boxed()
-            })
-            .await;
-        result.map(|(page, _)| page)
+        self.list_page_with_timing(
+            params,
+            timeout,
+            ClientRequest::ListResourcesRequest,
+            |response| match response {
+                ServerResult::ListResourcesResult(page) => Some(page),
+                _ => None,
+            },
+        )
+        .await
+        .map(|(page, _)| page)
     }
 
     pub async fn list_resource_templates(
@@ -133,33 +135,17 @@ impl RmcpClient {
         params: Option<PaginatedRequestParams>,
         timeout: Option<Duration>,
     ) -> Result<ListResourceTemplatesResult> {
-        let result = self
-            .run_service_operation_with_timing(
-                "resources/templates/list",
-                timeout,
-                move |service, tracker| {
-                    let request = params
-                        .clone()
-                        .map(ListResourceTemplatesRequest::with_param)
-                        .unwrap_or_default();
-                    async move {
-                        match send_tracked_request(
-                            service,
-                            tracker,
-                            ClientRequest::ListResourceTemplatesRequest(request),
-                            rmcp::service::PeerRequestOptions::no_options(),
-                        )
-                        .await?
-                        {
-                            ServerResult::ListResourceTemplatesResult(result) => Ok(result),
-                            _ => Err(rmcp::service::ServiceError::UnexpectedResponse),
-                        }
-                    }
-                    .boxed()
-                },
-            )
-            .await;
-        result.map(|(page, _)| page)
+        self.list_page_with_timing(
+            params,
+            timeout,
+            ClientRequest::ListResourceTemplatesRequest,
+            |response| match response {
+                ServerResult::ListResourceTemplatesResult(page) => Some(page),
+                _ => None,
+            },
+        )
+        .await
+        .map(|(page, _)| page)
     }
 
     pub async fn read_resource(

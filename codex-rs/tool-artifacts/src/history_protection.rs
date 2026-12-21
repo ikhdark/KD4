@@ -6,13 +6,10 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_tools::CanonicalJsonIndex;
-use codex_tools::CanonicalToolResultKind;
-
 use crate::{
     ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION, ACTIVE_TOOL_HISTORY_PROTECTION_MARKER_BYTES,
     LogicalArtifactMetadata, ReadToolOutputError, ToolOutputArtifactId, artifact_residency_file,
-    defer_artifact_sync, logical_metadata_path, logical_segment_path, raw_json_pointer_index,
+    defer_artifact_sync, logical_metadata_path, logical_segment_path,
     run_blocking_artifact_io, sync_parent_directory,
 };
 use crate::artifact_family::{
@@ -88,11 +85,9 @@ pub(super) fn verify_tool_history_artifact_blocking(
         })?;
     let (mut metadata, snapshot, family_lease) =
         load_logical_metadata_with_snapshot(path, id).map_err(ArtifactVerificationError::read)?;
-    if !metadata.capture_complete
-        || !metadata.complete
+    if !metadata.coverage_complete()
         || metadata.canonical_bytes != expected_bytes
         || metadata.retained_bytes != expected_bytes
-        || !metadata.unavailable_ranges.is_empty()
     {
         return Err(ArtifactVerificationError::Invalid(
             "artifact byte count does not match receipt metadata".to_string(),
@@ -110,12 +105,7 @@ pub(super) fn verify_tool_history_artifact_blocking(
     }
     if let Some(expected_metadata) = expected_metadata {
         if let Some(bytes) = &snapshot {
-            metadata.json_pointers = CanonicalJsonIndex::from_wire_map(
-                raw_json_pointer_index(bytes).unwrap_or_default(),
-            );
-            if !metadata.json_pointers.is_empty() {
-                metadata.canonical_kind = CanonicalToolResultKind::Json;
-            }
+            metadata.derive_raw_json_addresses(bytes);
         }
         if &metadata != expected_metadata {
             return Err(ArtifactVerificationError::Invalid(
@@ -195,10 +185,7 @@ async fn protect_tool_history_artifact_batch(
             .map_err(|error| format!("failed to acquire artifact protection residency: {error}"))?;
         let mut verified = Vec::new();
         for (id, (bytes, sha256)) in &references {
-            let result = id
-                .parse::<ToolOutputArtifactId>()
-                .ok()
-                .filter(|parsed| parsed.to_string() == *id)
+            let result = ToolOutputArtifactId::parse_canonical(id)
                 .ok_or_else(|| {
                     ArtifactVerificationError::Invalid(
                         "invalid tool-output artifact id".to_string(),

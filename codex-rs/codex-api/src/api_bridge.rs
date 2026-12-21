@@ -152,19 +152,15 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                     // Do not turn an auth or unsupported HTTP rejection into
                     // a stream retry. Preserve upgrade/capacity status and
                     // still honor specific provider rejections.
-                    if !retain_status
-                        || !matches!(
-                            &classified,
-                            ApiError::ServerOverloaded { .. } | ApiError::Retryable { .. }
-                        )
-                    {
-                        return map_api_error(classified).with_retry_after(retry_after);
+                    match classified {
+                        ApiError::ServerOverloaded { retry_after: advice }
+                        | ApiError::Retryable { delay: advice, .. }
+                            if retain_status =>
+                        {
+                            retry_after = retry_after.or(advice);
+                        }
+                        other => return map_api_error(other).with_retry_after(retry_after),
                     }
-                    retry_after = retry_after.or(match classified {
-                        ApiError::ServerOverloaded { retry_after } => retry_after,
-                        ApiError::Retryable { delay, .. } => delay,
-                        _ => None,
-                    });
                 }
 
                 if status == http::StatusCode::BAD_REQUEST {
@@ -226,7 +222,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                         // This text reaches clients and logs. Provider query
                         // parameters and userinfo can be credentials; the
                         // scheme, host and path are enough for diagnosis.
-                        url: url.as_deref().map(crate::files::diagnostic_url),
+                        url: url.as_deref().map(codex_http_client::diagnostic_url),
                         cf_ray: extract_header(headers.as_ref(), CF_RAY_HEADER),
                         request_id: extract_request_id(headers.as_ref()),
                         identity_authorization_error: extract_header(
@@ -339,8 +335,9 @@ fn extract_header(headers: Option<&HeaderMap>, name: &str) -> Option<String> {
     })
 }
 
-fn extract_x_error_json_code(headers: Option<&HeaderMap>) -> Option<String> {
-    let encoded = extract_header(headers, X_ERROR_JSON_HEADER)?;
+/// Extract the identity layer's string `error.code`, ignoring absent or malformed headers.
+pub fn extract_x_error_json_code(headers: Option<&HeaderMap>) -> Option<String> {
+    let encoded = headers?.get(X_ERROR_JSON_HEADER)?.to_str().ok()?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;

@@ -1,30 +1,38 @@
 //! Reversible displays for successful single-text exec results. Each decoder
 //! sees only the packet just made, never arbitrary history as encoded input.
 
+pub(super) fn lossless_json_line(line: &str) -> Option<serde_json::Value> {
+    super::super::retain_lossless_json(
+        line.trim_end_matches(['\r', '\n']),
+        serde_json::from_str(line).ok()?,
+    )
+}
+
+pub(super) fn numbered_line(s: &str, keep_space: bool) -> Option<(usize, &str, &str)> {
+    let cut = s.find(|c: char| !c.is_ascii_digit())?;
+    if cut == 0 || cut > 9 || s.starts_with('0') {
+        return None;
+    }
+    let n = s[..cut].parse().ok()?;
+    let tail = &s[cut..];
+    // With a bare colon gutter, a following space is source indentation.
+    // Retain the original colon-space interpretation as a competing layout.
+    if keep_space
+        && let Some(body) = tail.strip_prefix(':')
+    {
+        return Some((n, ":", body));
+    }
+    let sep = [": ", ":", " ", "\t", "|"]
+        .into_iter()
+        .find(|p| tail.starts_with(p))?;
+    Some((n, sep, &tail[sep.len()..]))
+}
+
 pub(super) mod line_ranges {
     // Consecutive source coordinates: keep a literal block and an inclusive range.
     // Do not manufacture intervening lines across gaps or changed separators.
     const MARK: &str = "@@ consecutive lines ";
 
-    pub(super) fn split(s: &str, keep_space: bool) -> Option<(usize, &str, &str)> {
-        let cut = s.find(|c: char| !c.is_ascii_digit())?;
-        if cut == 0 || cut > 9 || s.starts_with('0') {
-            return None;
-        }
-        let n = s[..cut].parse().ok()?;
-        let tail = &s[cut..];
-        // With a bare colon gutter, a following space is source indentation.
-        // Retain the original colon-space interpretation as a competing layout.
-        if keep_space
-            && let Some(body) = tail.strip_prefix(':')
-        {
-            return Some((n, ":", body));
-        }
-        let sep = [": ", ":", " ", "\t", "|"]
-            .into_iter()
-            .find(|p| tail.starts_with(p))?;
-        Some((n, sep, &tail[sep.len()..]))
-    }
     pub fn project(s: &str, mut offer: impl FnMut(Option<String>)) {
         let mut mixed = false;
         offer(packet(s, false, &mut mixed));
@@ -42,12 +50,16 @@ pub(super) mod line_ranges {
         let mut changed = false;
         while let Some(l) = lines.next() {
             let prefix = if l.starts_with('#') { "#" } else { "" };
-            let Some((start, sep, body)) = split(&l[prefix.len()..], keep_space) else {
+            let Some((start, sep, body)) = super::numbered_line(&l[prefix.len()..], keep_space)
+            else {
                 out.push_str(l);
                 continue;
             };
             let mut block = vec![body];
-            while let Some((n, p, b)) = lines.peek().and_then(|l| split(l.strip_prefix(prefix)?, keep_space)) {
+            while let Some((n, p, b)) = lines
+                .peek()
+                .and_then(|l| super::numbered_line(l.strip_prefix(prefix)?, keep_space))
+            {
                 if b.is_empty() || n != start + block.len() {
                     break;
                 }
@@ -96,11 +108,12 @@ pub(super) mod line_ranges {
     }
 }
 
-pub(super) mod hit_sections {
-    // Group adjacent path:line: rows even when the script printed raw stdout
-    // rather than a command receipt. No sorting or separator normalization.
-    const KEY: &str = "@@ prepend to next ";
-    fn row(l: &str) -> Option<(&str, &str)> {
+pub(super) fn adjacent_hits<'a>(
+    line: &'a str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    min_path_bytes: usize,
+) -> Option<(&'a str, Vec<&'a str>)> {
+    fn row(l: &str, min_path_bytes: usize) -> Option<(&str, &str)> {
         let start = if l.as_bytes().get(1) == Some(&b':') {
             2
         } else {
@@ -109,13 +122,30 @@ pub(super) mod hit_sections {
         let index = start + l.get(start..)?.find(':')? + 1;
         let (path, rest) = l.split_at(index);
         let n = rest.split_once(':')?.0;
-        (path.len() >= 8
+        (path.len() >= min_path_bytes
             && path.contains(['\\', '/'])
             && !path.contains(['\r', '\n', '\t', '"'])
             && !n.is_empty()
             && n.bytes().all(|b| b.is_ascii_digit()))
         .then_some((path, rest))
     }
+
+    let (path, rest) = row(line, min_path_bytes)?;
+    let mut hits = vec![rest];
+    while let Some((next_path, body)) = lines.peek().and_then(|l| row(l, min_path_bytes)) {
+        if next_path != path {
+            break;
+        }
+        hits.push(body);
+        lines.next();
+    }
+    Some((path, hits))
+}
+
+pub(super) mod hit_sections {
+    // Group adjacent path:line: rows even when the script printed raw stdout
+    // rather than a command receipt. No sorting or separator normalization.
+    const KEY: &str = "@@ prepend to next ";
     pub fn project(s: &str) -> Option<String> {
         if s.contains(KEY) {
             return None;
@@ -124,18 +154,10 @@ pub(super) mod hit_sections {
         let mut out = String::new();
         let mut used = false;
         while let Some(line) = lines.next() {
-            let Some((p, rest)) = row(line) else {
+            let Some((p, hits)) = super::adjacent_hits(line, &mut lines, 8) else {
                 out.push_str(line);
                 continue;
             };
-            let mut hits = vec![rest];
-            while let Some((q, b)) = lines.peek().and_then(|l| row(l)) {
-                if q != p {
-                    break;
-                }
-                hits.push(b);
-                lines.next();
-            }
             if hits.len() >= 3 {
                 used = true;
                 out.push_str(&format!("{KEY}{} lines: {p}\n", hits.len()));
@@ -500,7 +522,7 @@ pub(super) mod window_bridge {
         let prefix = if l.starts_with('#') { "#" } else { "" };
         // A colon-only gutter keeps indentation literal even when the next
         // source line is unindented. The complete packet must round-trip.
-        if let Some((n, sep, body)) = super::line_ranges::split(&l[prefix.len()..], keep_space) {
+        if let Some((n, sep, body)) = super::numbered_line(&l[prefix.len()..], keep_space) {
             return Line { prefix, n, sep, body };
         }
         Line { prefix: "", n: 0, sep: "", body: l }
@@ -645,8 +667,7 @@ pub(super) mod window_bridge {
         let mut out = Vec::new();
         if l.starts_with(['[', '{'])
             && l.contains("\\n")
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(l)
-            && serde_json::to_string(&v).is_ok_and(|json| json == l.trim_end_matches(['\r', '\n']))
+            && let Some(v) = super::lossless_json_line(l)
         {
             strings(&v, "", &mut out)
         }

@@ -178,15 +178,7 @@ pub fn rg_search_dependency_paths(argv: &[String], cwd: &Path) -> Option<RgSearc
     if !roles.no_config {
         unresolved_inputs.push("ambient_ripgrep_configuration");
     }
-    let targets = if roles.path_indices.is_empty() {
-        vec![cwd.to_path_buf()]
-    } else {
-        roles
-            .path_indices
-            .iter()
-            .map(|index| cwd.join(&argv[*index]))
-            .collect()
-    };
+    let targets = roles.search_roots(argv, cwd);
     let inputs = roles
         .input_files
         .iter()
@@ -319,15 +311,7 @@ pub fn skipped_hidden_rg_directories_with_cancellation(
     if roles.max_depth.is_some_and(|depth| depth <= 1) {
         return Vec::new();
     }
-    let roots = if roles.path_indices.is_empty() {
-        vec![cwd.to_path_buf()]
-    } else {
-        roles
-            .path_indices
-            .iter()
-            .map(|index| cwd.join(&argv[*index]))
-            .collect()
-    };
+    let roots = roles.search_roots(&argv, cwd);
     // Match ripgrep's ignore walk with the hidden filter disabled so that the
     // only paths we suggest are directories the ignore rules let us reach.
     // Prune at the first hidden directory; this is not a second content search.
@@ -452,6 +436,14 @@ struct RgArgumentRoles<'a> {
 }
 
 impl<'a> RgArgumentRoles<'a> {
+    fn search_roots(&self, argv: &[String], cwd: &Path) -> Vec<PathBuf> {
+        if self.path_indices.is_empty() {
+            vec![cwd.to_path_buf()]
+        } else {
+            self.path_indices.iter().map(|index| cwd.join(&argv[*index])).collect()
+        }
+    }
+
     fn unresolved_file_inputs(&self, argv: &[String]) -> Vec<&'static str> {
         let mut unresolved = Vec::new();
         for (present, reason) in [

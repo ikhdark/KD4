@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 static FILE_POINTERS: OnceLock<ExactResultCache<String, CanonicalJsonIndex>> = OnceLock::new();
 
 fn file_pointer_index(canonical: &CanonicalToolResult) -> CanonicalJsonIndex {
-    if canonical.bytes.len() > 16 * 1024 {
+    if canonical.bytes.len() > crate::json_pointers::MAX_FULL_JSON_INDEX_BYTES {
         return CanonicalJsonIndex::default();
     }
     let cache = FILE_POINTERS.get_or_init(|| ExactResultCache::new(16, 512 * 1024));
@@ -184,12 +184,12 @@ fn visit_recovery_selectors(output: &Value, mut visit: impl FnMut(&Value)) {
             children.into_iter().flatten().for_each(&mut visit);
         }
         if let Some(continuation) = result.get("continuation").filter(|value| !value.is_null()) {
-            if result["selector"]["kind"] == "search" && result["status"] == "ok" {
+            if is_search {
                 // Recover only the undelivered portion of the requested page,
                 // not another full page beyond the caller's max_results.
                 let requested = result["selector"]["max_results"]
                     .as_u64()
-                    .unwrap_or(20)
+                    .unwrap_or(crate::ARTIFACT_SEARCH_DEFAULT_MAX_RESULTS as u64)
                     .min(crate::ARTIFACT_SEARCH_MAX_RESULTS as u64)
                     .min(result["value"]["total_matches"].as_u64().unwrap_or(0));
                 let remaining = requested

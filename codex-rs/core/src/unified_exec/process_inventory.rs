@@ -212,35 +212,39 @@ impl UnifiedExecProcessManager {
         incarnation: uuid::Uuid,
     ) -> Result<Value, String> {
         let store = self.process_store.lock().await;
-        let (status, exit_code, error, output_drained, sandbox_denied) = if let Some(entry) = store.processes.get(&process_id) {
-            if entry.process.incarnation() != incarnation {
-                return Err("stale process incarnation; no status observed".into());
-            }
-            let exited = entry.process.has_exited();
-            let error = entry.process.failure_message();
-            (
-                if entry.process.shutdown_is_pending() { "uncertain" } else if exited { "exited" } else if error.is_some() { "uncertain" } else { "running" },
-                exited.then(|| entry.process.exit_code()).flatten(),
-                error,
-                Some(entry.process.output_is_closed()),
-                false,
-            )
-        } else {
-            if store.issued_process_incarnation(process_id) != Some(incarnation) {
-                return Err("process handle is unavailable or its incarnation is stale; no status observed".into());
-            }
-            match store.finished.iter().find(|(id, _, _)| *id == process_id) {
-                Some((_, output, _)) => (
-                    if output.process_exited { "exited" } else { "uncertain" },
-                    output.process_exited.then_some(output.exit_code).flatten(),
-                    output.error.clone(),
-                    output.output_drained(),
-                    output.sandbox_denied,
-                ),
-                // An issued ID alone is not evidence that a process exited.
-                None => ("unavailable", None, None, None, false),
-            }
-        };
+        let (status, exit_code, error, output_drained, sandbox_denied, shutdown, shutdown_error) =
+            if let Some(entry) = store.processes.get(&process_id) {
+                if entry.process.incarnation() != incarnation {
+                    return Err("stale process incarnation; no status observed".into());
+                }
+                let state = entry.process.observed_state();
+                (
+                    state.observation_status(),
+                    state.has_exited.then_some(state.exit_code).flatten(),
+                    state.failure_message,
+                    Some(entry.process.output_is_closed()),
+                    false,
+                    state.shutdown,
+                    state.shutdown_error,
+                )
+            } else {
+                if store.issued_process_incarnation(process_id) != Some(incarnation) {
+                    return Err("process handle is unavailable or its incarnation is stale; no status observed".into());
+                }
+                match store.finished.iter().find(|(id, _, _)| *id == process_id) {
+                    Some((_, output, _)) => (
+                        if output.process_exited { "exited" } else { "uncertain" },
+                        output.process_exited.then_some(output.exit_code).flatten(),
+                        output.error.clone(),
+                        output.output_drained(),
+                        output.sandbox_denied,
+                        output.session_capabilities.and_then(|caps| caps.shutdown),
+                        None,
+                    ),
+                    // An issued ID alone is not evidence that a process exited.
+                    None => ("unavailable", None, None, None, false, None, None),
+                }
+            };
         let mut result = serde_json::json!({
             "status_only": true,
             "session_id": process_id,
@@ -249,10 +253,8 @@ impl UnifiedExecProcessManager {
             "exit_code": exit_code,
             "output_drained": output_drained,
             "error": error.map(|message| message.chars().take(1024).collect::<String>()),
-            "shutdown": store.processes.get(&process_id).and_then(|entry| entry.process.shutdown_status())
-                .or_else(|| store.finished.iter().find(|(id, _, _)| *id == process_id)
-                    .and_then(|(_, output, _)| output.session_capabilities.and_then(|capabilities| capabilities.shutdown))),
-            "shutdown_error": store.processes.get(&process_id).and_then(|entry| entry.process.shutdown_error()),
+            "shutdown": shutdown,
+            "shutdown_error": shutdown_error,
         });
         if sandbox_denied {
             result["tool_failure"] =
@@ -271,9 +273,7 @@ impl UnifiedExecProcessManager {
         let store = self.process_store.lock().await;
         let mut entries = Vec::new();
         for entry in store.processes.values() {
-            let exited = entry.process.has_exited();
-            let uncertain = entry.process.shutdown_is_pending()
-                || !exited && entry.process.failure_message().is_some();
+            let state = entry.process.observed_state();
             let (artifact_id, _, artifact_error) = entry
                 .process
                 .try_raw_output_artifact()
@@ -287,10 +287,10 @@ impl UnifiedExecProcessManager {
                 "command_preview": entry.hook_command.chars().take(160).collect::<String>(),
                 "command_preview_truncated": entry.hook_command.chars().take(161).count() > 160,
                 "cwd": entry.cwd,
-                "status": if uncertain { "uncertain" } else if exited { "exited" } else { "running" },
-                "shutdown": entry.process.shutdown_status(),
-                "shutdown_error": entry.process.shutdown_error(),
-                "exit_code": exited.then(|| entry.process.exit_code()).flatten(),
+                "status": state.observation_status(),
+                "shutdown": state.shutdown,
+                "shutdown_error": state.shutdown_error,
+                "exit_code": state.has_exited.then_some(state.exit_code).flatten(),
                 "raw_output_artifact_id": artifact_id.map(|id| id.to_string()),
                 "raw_output_artifact_error": artifact_error,
                 "recovery": "originating exec_command or manage_process/interact receipt",

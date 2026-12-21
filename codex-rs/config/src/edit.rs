@@ -5,6 +5,13 @@ pub(super) mod marketplace;
 pub(super) mod mcp;
 pub(super) mod plugin;
 
+/// Group child settings without rendering an empty parent table header.
+pub fn new_implicit_table() -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
+    table.set_implicit(true);
+    table
+}
+
 pub(crate) fn read_or_create_config_document(
     config_path: Option<&std::path::Path>,
 ) -> std::io::Result<toml_edit::DocumentMut> {

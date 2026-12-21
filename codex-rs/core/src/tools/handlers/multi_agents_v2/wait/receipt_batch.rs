@@ -2,6 +2,7 @@
 //! Individual durable recovery remains available if batching cannot complete.
 
 use super::super::ReportBudget;
+use super::super::retain_snapshot;
 use crate::session::Session;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 use codex_agent_task_store::AgentReceipt;
@@ -43,13 +44,7 @@ impl ReceiptBatch {
         let canonical = Arc::new(codex_tools::CanonicalToolResult::json(json!({
             "receipts": self.receipts,
         })));
-        let artifact = session.create_source_snapshot_artifact(
-            call_id.to_string(), Arc::clone(&canonical), None,
-        ).await;
-        let artifact_id = artifact.artifact_id().filter(|_| {
-            artifact.complete && artifact.retained_bytes == canonical.exact_bytes
-                && artifact.unavailable_ranges.is_empty()
-        })?;
+        let artifact_id = retain_snapshot(session, call_id.to_string(), &canonical).await.ok()?;
         Some(json!({
             "tool": "read_tool_output",
             "arguments": {

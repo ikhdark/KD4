@@ -26,11 +26,12 @@ use super::PermissionProfileSummary;
 use super::Result;
 use super::SkillsWatcher;
 use super::Stage;
-use super::ThreadId;
 use super::ThreadManager;
 use super::internal_error;
 use super::invalid_params;
 use super::invalid_request;
+use super::load_catalog_config;
+use super::load_latest_config;
 use super::workspace_settings;
 use codex_core::build_models_manager;
 use codex_core::config::permission_profile_catalog;
@@ -190,7 +191,7 @@ impl CatalogRequestProcessor {
         &self,
         params: ModelListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let config = self.load_latest_config(None).await?;
+        let config = load_latest_config(&self.config_manager, None).await?;
         let http_clients = config.http_client_factory();
         let manager = if config.codex_home == self.config.codex_home {
             self.models_manager.clone()
@@ -278,16 +279,6 @@ impl CatalogRequestProcessor {
         Ok((cwd_abs, config_layer_stack))
     }
 
-    async fn load_latest_config(
-        &self,
-        fallback_cwd: Option<PathBuf>,
-    ) -> Result<Config, JSONRPCErrorError> {
-        self.config_manager
-            .load_latest_config(fallback_cwd)
-            .await
-            .map_config_load_error()
-    }
-
     async fn list_models(
         models_manager: SharedModelsManager,
         http_client_factory: codex_http_client::HttpClientFactory,
@@ -364,25 +355,12 @@ impl CatalogRequestProcessor {
         let effective_limit = limit.map_or(total, |limit| limit.max(1) as usize);
         let end = start.saturating_add(effective_limit).min(total);
 
-        let mut active = None;
-        let config = match thread_id.as_deref() {
-            Some(thread_id) => {
-                let thread_id = ThreadId::from_string(thread_id)
-                    .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-                let thread = self
-                    .thread_manager
-                    .get_thread(thread_id)
-                    .await
-                    .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
-                let thread_config = thread.config().await;
-                active = Some(Arc::clone(&thread_config));
-                self.config_manager
-                    .load_latest_config_for_thread(thread_config.as_ref())
-                    .await
-                    .map_config_load_error()?
-            }
-            None => self.load_latest_config(/*fallback_cwd*/ None).await?,
-        };
+        let (config, active) = load_catalog_config(
+            &self.config_manager,
+            &self.thread_manager,
+            thread_id.as_deref(),
+        )
+        .await?;
         let data = codex_features::user_settable_features()
             .skip(start)
             .take(end - start)

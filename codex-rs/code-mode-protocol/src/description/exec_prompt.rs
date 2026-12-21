@@ -63,7 +63,7 @@ pub fn build_exec_tool_description(
         edits::RECIPES,
         output::RECOVERY,
         sources::READS,
-        processes::COLLECTION,
+        if has_nested_exec_command { processes::COLLECTION } else { "" },
         sources::GUIDANCE,
         prototypes::GUIDANCE,
     ]

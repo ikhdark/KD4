@@ -62,11 +62,8 @@ impl FileWatcher {
                     "failed to change file watch mode for {}: {err}",
                     old_actual.path.display()
                 );
-                Self::mark_watch_degraded(&old_actual.path, inner_guard);
-                Self::mark_subscribers_rescan_for_path(state, &old_actual.path);
-                if let Some(reconcile_tx) = reconcile_tx {
-                    request_reconciliation(reconcile_tx);
-                }
+                Self::degrade_watch_and_rescan(state, &old_actual.path, inner_guard);
+                request_reconciliation(reconcile_tx);
                 return false;
             }
             state
@@ -99,11 +96,8 @@ impl FileWatcher {
                 "failed to move file watch to {}: {err}",
                 new_actual.path.display()
             );
-            Self::mark_watch_degraded(&new_actual.path, inner_guard);
-            Self::mark_subscribers_rescan_for_path(state, &new_actual.path);
-            if let Some(reconcile_tx) = reconcile_tx {
-                request_reconciliation(reconcile_tx);
-            }
+            Self::degrade_watch_and_rescan(state, &new_actual.path, inner_guard);
+            request_reconciliation(reconcile_tx);
             return false;
         }
 
@@ -121,20 +115,15 @@ impl FileWatcher {
             .path_ref_counts
             .insert(new_actual.path.clone(), next_new_counts);
 
-        if let Err(err) = &old_reconfigure_result {
+        if let Err(err) = old_reconfigure_result {
             warn!(
                 target: TRACE_TARGET,
                 "failed to release previous file watch {} after moving to {}: {err}",
                 old_actual.path.display(),
                 new_actual.path.display()
             );
-        }
-        if old_reconfigure_result.is_err() {
-            Self::mark_watch_degraded(&old_actual.path, inner_guard);
-            Self::mark_subscribers_rescan_for_path(state, &old_actual.path);
-            if let Some(reconcile_tx) = reconcile_tx {
-                request_reconciliation(reconcile_tx);
-            }
+            Self::degrade_watch_and_rescan(state, &old_actual.path, inner_guard);
+            request_reconciliation(reconcile_tx);
         } else {
             Self::set_watch_degraded(&old_actual.path, next_old_mode, inner_guard);
         }
@@ -485,9 +474,7 @@ impl FileWatcher {
                 rearm_all,
             );
             Self::reconcile_native_reattach(&state, guard, /* retry */ false);
-            if !guard.native_reattach.is_empty()
-                && let Some(reconcile_tx) = reconcile_tx
-            {
+            if !guard.native_reattach.is_empty() {
                 request_reconciliation(reconcile_tx);
             }
         }
@@ -542,9 +529,7 @@ impl FileWatcher {
                             subscriber.tx.mark_rescan_required();
                         }
                     }
-                    if let Some(reconcile_tx) = reconcile_tx {
-                        request_reconciliation(reconcile_tx);
-                    }
+                    request_reconciliation(reconcile_tx);
                 }
             }
         }
@@ -568,15 +553,11 @@ impl FileWatcher {
                 if let Some(subscriber) = state.subscribers.get(&subscriber_id) {
                     subscriber.tx.mark_rescan_required();
                 }
-                if let Some(tx) = reconcile_tx {
-                    request_reconciliation(tx);
-                }
+                request_reconciliation(reconcile_tx);
             }
         }
-        if filter_changed {
-            admission.refresh(&state);
-        } else if filtering_suspended {
-            admission.resume();
+        if filtering_suspended || filter_changed {
+            admission.finish_update(&state, filter_changed);
         }
 
         // Only after every watch is re-resolved and re-armed: a subscriber

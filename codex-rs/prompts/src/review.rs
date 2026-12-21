@@ -27,12 +27,12 @@ static BASE_BRANCH_PROMPT_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
         .unwrap_or_else(|err| panic!("base branch review prompt must parse: {err}"))
 });
 
-const COMMIT_PROMPT_WITH_TITLE: &str = "Review the code changes introduced by commit {{sha}} (\"{{title}}\"). Run `{{diff_command}}` to inspect the host-selected immutable comparison: merge commits compare with their first parent, and root commits compare with the empty tree. Do not substitute current workspace contents for immutable commit source. Provide prioritized, actionable findings.";
-const COMMIT_PROMPT: &str = "Review the code changes introduced by commit {{sha}}. Run `{{diff_command}}` to inspect the host-selected immutable comparison: merge commits compare with their first parent, and root commits compare with the empty tree. Do not substitute current workspace contents for immutable commit source. Provide prioritized, actionable findings.";
-static COMMIT_PROMPT_WITH_TITLE_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
-    Template::parse(COMMIT_PROMPT_WITH_TITLE)
-        .unwrap_or_else(|err| panic!("commit review prompt with title must parse: {err}"))
-});
+const COMMIT_PROMPT: &str = concat!(
+    "Review the code changes introduced by commit {{sha}}{{title_suffix}}. ",
+    "Run `{{diff_command}}` to inspect the host-selected immutable comparison: merge commits compare with their first parent, and root commits compare with the empty tree. ",
+    "Do not substitute current workspace contents for immutable commit source. ",
+    "Provide prioritized, actionable findings.",
+);
 static COMMIT_PROMPT_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
     Template::parse(COMMIT_PROMPT)
         .unwrap_or_else(|err| panic!("commit review prompt must parse: {err}"))
@@ -82,21 +82,18 @@ fn review_prompt_for_scope(
         let diff_command = source_scope
             .commit_diff_command()
             .map_err(anyhow::Error::msg)?;
-        return Ok(if let Some(title) = title {
-            render_review_prompt(
-                &COMMIT_PROMPT_WITH_TITLE_TEMPLATE,
-                [
-                    ("sha", revision),
-                    ("title", title.as_str()),
-                    ("diff_command", diff_command.as_str()),
-                ],
-            )
-        } else {
-            render_review_prompt(
-                &COMMIT_PROMPT_TEMPLATE,
-                [("sha", revision), ("diff_command", diff_command.as_str())],
-            )
-        });
+        let title_suffix = title
+            .as_ref()
+            .map(|title| format!(" (\"{title}\")"))
+            .unwrap_or_default();
+        return Ok(render_review_prompt(
+            &COMMIT_PROMPT_TEMPLATE,
+            [
+                ("sha", revision),
+                ("title_suffix", title_suffix.as_str()),
+                ("diff_command", diff_command.as_str()),
+            ],
+        ));
     }
     review_prompt(target, cwd)
 }

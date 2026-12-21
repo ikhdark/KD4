@@ -89,6 +89,7 @@ export type { ConnectorMetadata } from "./ConnectorMetadata";
 export type { ConsumeAccountRateLimitResetCreditOutcome } from "./ConsumeAccountRateLimitResetCreditOutcome";
 export type { ConsumeAccountRateLimitResetCreditParams } from "./ConsumeAccountRateLimitResetCreditParams";
 export type { ConsumeAccountRateLimitResetCreditResponse } from "./ConsumeAccountRateLimitResetCreditResponse";
+export type { ContextCompactionSource } from "./ContextCompactionSource";
 export type { ContextCompactionStatus } from "./ContextCompactionStatus";
 export type { CreditsSnapshot } from "./CreditsSnapshot";
 export type { CyberAccessProgram } from "./CyberAccessProgram";
@@ -506,6 +507,8 @@ export type { ToolRequestUserInputQuestion } from "./ToolRequestUserInputQuestio
 export type { ToolRequestUserInputResponse } from "./ToolRequestUserInputResponse";
 export type { ToolsV2 } from "./ToolsV2";
 export type { Turn } from "./Turn";
+export type { TurnCompactParams } from "./TurnCompactParams";
+export type { TurnCompactResponse } from "./TurnCompactResponse";
 export type { TurnCompletedNotification } from "./TurnCompletedNotification";
 export type { TurnCompletionAssessment } from "./TurnCompletionAssessment";
 export type { TurnDiffUpdatedNotification } from "./TurnDiffUpdatedNotification";

@@ -67,6 +67,20 @@ impl LocalAgentTaskStore {
     /// Register custody before mailbox admission. The same identity can be
     /// retried, but never rebound to a different receiver or attempt.
     pub async fn register_followup_coverage(&self, record: FollowupCoverage<'_>) -> StoreResult<()> {
+        self.register_coverage(record, None).await
+    }
+
+    /// A missing sender row and an existing registration can mean rollback.
+    /// Neither that mismatch nor the converse authorizes a new dispatch.
+    pub async fn register_followup_dispatch(
+        &self, record: FollowupCoverage<'_>, new_coverage: bool,
+    ) -> StoreResult<()> {
+        self.register_coverage(record, Some(new_coverage)).await
+    }
+
+    async fn register_coverage(
+        &self, record: FollowupCoverage<'_>, new_coverage: Option<bool>,
+    ) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
         let assignment_id = record.assignment_id.to_string();
         let attempt_id = record.attempt_id.to_string();
@@ -92,7 +106,13 @@ impl LocalAgentTaskStore {
         .bind(encode(&AttemptState::Active)?)
         .execute(&mut *tx)
         .await?;
-        if inserted.rows_affected() == 0 {
+        let fresh = inserted.rows_affected() != 0;
+        if new_coverage.is_some_and(|expected| expected != fresh) {
+            return Err(StoreError::InvalidAssignment(
+                "follow-up registration and sender coverage disagree; recover the original dispatch".into(),
+            ));
+        }
+        if !fresh {
             let same: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM followup_coverage WHERE message_id = ?
                  AND root_session_id = ? AND sender_thread_id = ? AND turn_id = ?

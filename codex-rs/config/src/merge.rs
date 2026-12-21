@@ -1,3 +1,4 @@
+use codex_features::MULTI_AGENT_V2_CONFIG_KEY;
 use toml::Value as TomlValue;
 
 /// Merge config `overlay` into `base`, giving `overlay` precedence.
@@ -38,7 +39,7 @@ pub fn merge_owned_toml_values(base: &mut TomlValue, overlay: TomlValue) {
 pub fn is_multi_agent_v2_feature_path<S: AsRef<str>>(path: &[S]) -> bool {
     match path {
         [features, feature] => {
-            features.as_ref() == "features" && feature.as_ref() == "multi_agent_v2"
+            features.as_ref() == "features" && feature.as_ref() == MULTI_AGENT_V2_CONFIG_KEY
         }
         _ => false,
     }

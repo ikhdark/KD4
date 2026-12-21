@@ -41,13 +41,17 @@ impl TurnDiffTracker {
 
         let left_header = git_quote_path(&format!("a/{left_display}"));
         let right_header = git_quote_path(&format!("b/{right_display}"));
-        if left_text == right_text {
-            // A content-preserving move still changes the workspace. Include
-            // Git's rename metadata so exact exports can replay it.
-            return Some(format!(
-                "diff --git {left_header} {right_header}\nsimilarity index 100%\nrename from {}\nrename to {}\n",
-                git_quote_path(left_display), git_quote_path(right_display)
-            ));
+        let mut diff = format!("diff --git {left_header} {right_header}\n");
+        if left_path != right_path {
+            // Git also needs the move metadata when this patch edits the file.
+            if left_text == right_text {
+                diff.push_str("similarity index 100%\n");
+            }
+            let _ = writeln!(diff, "rename from {}", git_quote_path(left_display));
+            let _ = writeln!(diff, "rename to {}", git_quote_path(right_display));
+            if left_text == right_text {
+                return Some(diff);
+            }
         }
         let left_oid = left_content.map_or(ZERO_OID, |content| {
             content
@@ -61,7 +65,6 @@ impl TurnDiffTracker {
                 .get_or_init(|| git_blob_oid(content.content.as_bytes()))
                 .as_str()
         });
-        let mut diff = format!("diff --git {left_header} {right_header}\n");
         match (left_content, right_content) {
             (None, Some(_)) => {
                 if let Some(mode) = right_content

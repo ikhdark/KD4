@@ -168,9 +168,6 @@ pub(super) async fn record(
 // Rebase the reverse diff (post -> pre) over edits (post -> current).
 // Use LF-inclusive slices to retain exact terminators. No fuzzy relocation.
 fn invert(pre: &str, post: &str, current: &str) -> Result<String, Value> {
-    if post == current {
-        return Ok(pre.to_owned());
-    }
     let a = post.split_inclusive('\n').collect::<Vec<_>>();
     let b = pre.split_inclusive('\n').collect::<Vec<_>>();
     let mut c = current.split_inclusive('\n').collect::<Vec<_>>();

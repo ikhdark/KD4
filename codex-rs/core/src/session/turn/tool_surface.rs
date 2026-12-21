@@ -319,6 +319,7 @@ pub(crate) async fn built_tools(
         selected_skill_invocations,
         &loaded_plugins,
         all_mcp_tools,
+        &step_context.mcp.config().mcp_server_catalog,
     );
     for diagnostic in &selected_skill_mcp_exposure.diagnostics {
         warn!("{diagnostic}");

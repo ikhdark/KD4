@@ -16,6 +16,7 @@ use thiserror::Error;
 const SYSTEM_SKILLS_DIR: Dir = include_dir::include_dir!("$OUT_DIR/bundled-skills");
 
 const SYSTEM_SKILLS_DIR_NAME: &str = ".system";
+const SYSTEM_SKILLS_BACKUP_DIR_NAME: &str = ".system-backup";
 const SKILLS_DIR_NAME: &str = "skills";
 const SYSTEM_SKILLS_MARKER_FILENAME: &str = ".codex-system-skills.marker";
 const SYSTEM_SKILLS_MARKER_SALT: &str = "v1";
@@ -41,10 +42,14 @@ pub fn install_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), SystemS
     let expected_fingerprint = EMBEDDED_FINGERPRINT.get_or_init(embedded_system_skills_fingerprint);
     let _lock = lock_system_skills(codex_home)?;
     let skills_root_dir = codex_home.join(SKILLS_DIR_NAME);
-    let backup = skills_root_dir.join(".system-backup");
+    let backup = skills_root_dir.join(SYSTEM_SKILLS_BACKUP_DIR_NAME);
     let dest_system = system_cache_root_dir(codex_home);
     let mut previous = cache_metadata(dest_system.as_path())
         .map_err(|source| SystemSkillsError::io("inspect system skills cache", source))?;
+    let restore_backup = || {
+        fs::rename(backup.as_path(), dest_system.as_path())
+            .map_err(|source| SystemSkillsError::io("restore system skills backup", source))
+    };
 
     // Recover a process exit between moving the previous entry and publishing the new one.
     if let Some(backup_metadata) = cache_metadata(backup.as_path())
@@ -55,8 +60,7 @@ pub fn install_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), SystemS
                 SystemSkillsError::io("remove previous system skills backup", source)
             })?;
         } else {
-            fs::rename(backup.as_path(), dest_system.as_path())
-                .map_err(|source| SystemSkillsError::io("restore system skills backup", source))?;
+            restore_backup()?;
             previous = Some(backup_metadata);
         }
     }
@@ -90,8 +94,7 @@ pub fn install_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), SystemS
     }
     if let Err(source) = fs::rename(staging.path(), dest_system.as_path()) {
         if had_previous {
-            fs::rename(backup.as_path(), dest_system.as_path())
-                .map_err(|source| SystemSkillsError::io("restore system skills backup", source))?;
+            restore_backup()?;
         }
         return Err(SystemSkillsError::io("publish system skills dir", source));
     }
@@ -164,9 +167,10 @@ fn lock_system_skills(codex_home: &AbsolutePathBuf) -> Result<fs::File, SystemSk
 /// Remove cached system skills using the same shared-home lock as installation.
 pub fn uninstall_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), SystemSkillsError> {
     let _lock = lock_system_skills(codex_home)?;
+    let skills_root_dir = codex_home.join(SKILLS_DIR_NAME);
     for path in [
         system_cache_root_dir(codex_home),
-        codex_home.join(SKILLS_DIR_NAME).join(".system-backup"),
+        skills_root_dir.join(SYSTEM_SKILLS_BACKUP_DIR_NAME),
     ] {
         if let Some(metadata) = cache_metadata(path.as_path())
             .map_err(|source| SystemSkillsError::io("inspect system skills cache", source))?
@@ -175,7 +179,7 @@ pub fn uninstall_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), Syste
                 .map_err(|source| SystemSkillsError::io("remove system skills dir", source))?;
         }
     }
-    remove_abandoned_staging_dirs(&codex_home.join(SKILLS_DIR_NAME));
+    remove_abandoned_staging_dirs(&skills_root_dir);
     Ok(())
 }
 

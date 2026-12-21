@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::session::step_context::StepContext;
 use crate::session::turn_execution::PendingOwnerDrainedContinuation;
 use crate::turn_timing::TurnTimingState;
 
@@ -63,54 +64,32 @@ impl CodeModeDispatchBroker {
     }
 
     pub(super) fn mark_cell_ready_for_dispatch(&self, cell_id: &CellId) {
-        dispatch_gate(&self.cells, cell_id).send_replace(true);
+        // Binding precedes readiness. A close in between must not recreate a gate.
+        let cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cell) = cells.get(cell_id)
+            && !cell.terminal
+        {
+            cell.ready.send_replace(true);
+        }
     }
 
     pub(super) fn take_closed_cells(&self) -> Vec<CellId> {
         std::mem::take(&mut *self.closed_cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
-    pub(super) fn bind_cell_environments(
-        &self,
-        cell_id: &CellId,
-        environments: &crate::environment_selection::TurnEnvironmentSnapshot,
-    ) {
-        dispatch_gate(&self.cells, cell_id);
+    pub(super) fn bind_cell_step(&self, cell_id: &CellId, step: &StepContext) {
+        // Publish the authoring step as one snapshot, before opening dispatch.
+        let environments = &step.environments;
+        let environment_scope = (environments.generation, environments.cwd().cloned());
+        let plan_sampling = step.plan_sampling_revision.clone();
         let mut cells = self
             .cells
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cell) = cells.get_mut(cell_id) {
-            cell.environment_scope = Some((environments.generation, environments.cwd().cloned()));
-        }
-    }
-
-    pub(super) fn bind_cell_user_intent(&self, cell_id: &CellId, epoch: u64) {
-        dispatch_gate(&self.cells, cell_id);
-        if let Some(cell) = self
-            .cells
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(cell_id)
-        {
-            cell.user_intent_epoch = epoch;
-        }
-    }
-
-    pub(super) fn bind_cell_plan_sampling(
-        &self,
-        cell_id: &CellId,
-        plan_sampling: Option<crate::plan_store::PlanSamplingRevision>,
-    ) {
-        dispatch_gate(&self.cells, cell_id);
-        if let Some(cell) = self
-            .cells
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(cell_id)
-        {
-            cell.plan_sampling = plan_sampling;
-        }
+        let cell = dispatch_state(&mut cells, cell_id);
+        cell.environment_scope = Some(environment_scope);
+        cell.user_intent_epoch = step.user_intent_epoch;
+        cell.plan_sampling = plan_sampling;
     }
 
     pub(super) fn bind_cell_parent_timing(&self, cell_id: &CellId, timing: &Arc<TurnTimingState>) {
@@ -209,14 +188,6 @@ impl CodeModeDispatchBroker {
             cells.remove(cell_id);
         }
     }
-}
-
-fn dispatch_gate(
-    cells: &Mutex<HashMap<CellId, CellDispatchState>>,
-    cell_id: &CellId,
-) -> watch::Sender<bool> {
-    let mut cells = cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    dispatch_state(&mut cells, cell_id).ready.clone()
 }
 
 fn dispatch_state<'a>(

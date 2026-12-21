@@ -85,8 +85,7 @@ impl ProcessExecRequestProcessor {
             .sessions
             .lock()
             .await
-            .get(&process_key)
-            .and_then(Option::as_ref)
+            .active(&process_key)
             .cloned()
             .ok_or_else(|| no_active_process_error(&process_key.process_handle))?;
         validate_stdin_close(session.tty, params.close_stdin)?;
@@ -166,7 +165,7 @@ impl ProcessExecRequestProcessor {
     async fn close_connection_processes(&self, connection_id: ConnectionId) {
         let shutdowns = {
             let mut sessions = self.sessions.lock().await;
-            let controls = sessions.connection_values_mut(connection_id).filter_map(Option::take);
+            let controls = sessions.detach_controls(connection_id);
             futures::future::join_all(controls.map(|control| async move {
                 let _ = control
                     .control_tx
@@ -194,8 +193,7 @@ impl ProcessExecRequestProcessor {
             .sessions
             .lock()
             .await
-            .get(&process_key)
-            .and_then(Option::as_ref)
+            .active(&process_key)
             .cloned()
             .ok_or_else(|| no_active_process_error(&process_key.process_handle))?;
         let (response_tx, response_rx) = oneshot::channel();

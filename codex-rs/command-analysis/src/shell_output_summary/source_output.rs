@@ -274,6 +274,7 @@ pub(super) fn powershell_command_segments(script: &str) -> Option<Vec<&str>> {
 }
 
 /// Only a proved standalone search owns the whole process status.
+/// Never override the launch owner's argv and environment checks for rg.
 /// A trailing search may never execute (exit, exec, throw, cancellation, etc.).
 pub fn ends_with_native_search(command: &str) -> bool {
     let Some(argv) = codex_shell_command::validation::standalone_argv(command) else {
@@ -289,6 +290,6 @@ pub fn ends_with_native_search(command: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         program.strip_suffix(".exe").unwrap_or(&program),
-        "rg" | "grep" | "findstr"
+        "grep" | "findstr"
     )
 }

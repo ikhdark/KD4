@@ -34,7 +34,7 @@ use crate::directory_guard::lock_normalized_directory_chain;
 use crate::directory_guard::missing_guarded_root;
 use crate::directory_guard::normalize_guarded_path;
 use crate::directory_guard::open_pinned_existing;
-use crate::handle_info::file_id_info;
+use crate::handle_info::native_file_identity;
 use crate::handle_info::file_information;
 
 /// Outcome of enforcing a preimage and applying a conditional file mutation.
@@ -440,12 +440,12 @@ fn unidentified_capture(retained_path: PathBuf, error: io::Error) -> FileMutatio
 }
 
 fn retained_identity(file: &File) -> io::Result<RetainedFileIdentity> {
-    if let Some(info) = file_id_info(file)
-        && info.FileId.Identifier != [0; 16]
+    if let Ok(info) = native_file_identity(file)
+        && info.file_id != [0; 16]
     {
         return Ok(RetainedFileIdentity::FileIdInfoV2 {
-            volume: info.VolumeSerialNumber,
-            id: info.FileId.Identifier,
+            volume: info.volume_serial_number,
+            id: info.file_id,
         });
     }
 

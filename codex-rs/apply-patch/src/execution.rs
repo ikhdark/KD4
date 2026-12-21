@@ -227,10 +227,8 @@ impl CreatedParentJournal {
         let mut seen = HashSet::new();
         for hunk in hunks {
             check_patch_cancelled(is_cancelled)?;
-            let path = match hunk {
-                Hunk::AddFile { .. } => hunk.resolve_path(cwd)?,
-                Hunk::UpdateFile { move_path: Some(path), .. } => cwd.join(&path.to_string_lossy())?,
-                _ => continue,
+            let Some(path) = hunk.resolve_destination(cwd)? else {
+                continue;
             };
             if !destinations.get(&path).is_some_and(Option::is_none) {
                 continue;

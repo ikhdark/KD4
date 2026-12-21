@@ -27,7 +27,7 @@ fn compute_host_name() -> Option<String> {
     Some(kernel_hostname)
 }
 
-fn normalize_host_name(hostname: &str) -> Option<String> {
+pub(crate) fn normalize_host_name(hostname: &str) -> Option<String> {
     let hostname = hostname.trim().trim_end_matches('.');
     (!hostname.is_empty()).then(|| hostname.to_ascii_lowercase())
 }

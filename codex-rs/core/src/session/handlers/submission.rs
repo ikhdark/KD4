@@ -9,6 +9,10 @@ use codex_protocol::protocol::Submission;
 use tracing::info_span;
 use tracing::debug;
 
+fn is_cancellable_preparation(op: &Op) -> bool {
+    matches!(op, Op::UserInput { .. } | Op::Review { .. } | Op::Compact)
+}
+
 pub(in crate::session) async fn submission_loop(
     sess: Arc<Session>,
     config: Arc<Config>,
@@ -41,7 +45,7 @@ pub(in crate::session) async fn submission_loop(
                     let sub_id = sub_id.clone();
                     rx_sub.close();
                     while let Ok(queued) = rx_sub.try_recv() {
-                        let cancellable = matches!(queued.submission.op, Op::UserInput { .. } | Op::Review { .. } | Op::Compact);
+                        let cancellable = is_cancellable_preparation(&queued.submission.op);
                         cancel_queued_preparation(&sess, queued.submission.id, cancellable, TurnAbortReason::SessionShutdown).await;
                     }
                     finish_shutdown(&sess, sub_id, runtime_shutdown).await;
@@ -57,7 +61,7 @@ pub(in crate::session) async fn submission_loop(
                         {
                             dispatch_submission(Arc::clone(&sess), Arc::clone(&config), queued, Some(&mut exec_approval_tail)).await;
                         } else {
-                            let cancellable = matches!(queued.submission.op, Op::UserInput { .. } | Op::Review { .. } | Op::Compact);
+                            let cancellable = is_cancellable_preparation(&queued.submission.op);
                             cancel_queued_preparation(&sess, queued.submission.id, cancellable, TurnAbortReason::SessionShutdown).await;
                         }
                     }
@@ -75,10 +79,7 @@ pub(in crate::session) async fn submission_loop(
             && let Some(queued) = ordered.pop_front()
         {
             let queued: crate::session::QueuedSubmission = queued;
-            let cancellable = matches!(
-                queued.submission.op,
-                Op::UserInput { .. } | Op::Review { .. } | Op::Compact
-            );
+            let cancellable = is_cancellable_preparation(&queued.submission.op);
             pending = Some((
                 queued.submission.id.clone(),
                 cancellable,
@@ -145,10 +146,7 @@ pub(in crate::session) async fn submission_loop(
             }
             let mut retained = std::collections::VecDeque::new();
             while let Some(deferred) = ordered.pop_front() {
-                let cancellable = matches!(
-                    deferred.submission.op,
-                    Op::UserInput { .. } | Op::Review { .. } | Op::Compact
-                );
+                let cancellable = is_cancellable_preparation(&deferred.submission.op);
                 if shutting_down || cancellable {
                     cancel_queued_preparation(
                         &sess,
@@ -193,10 +191,7 @@ pub(in crate::session) async fn submission_loop(
         cancel_queued_preparation(&sess, id, cancellable, TurnAbortReason::SessionShutdown).await;
     }
     for queued in ordered {
-        let cancellable = matches!(
-            queued.submission.op,
-            Op::UserInput { .. } | Op::Review { .. } | Op::Compact
-        );
+        let cancellable = is_cancellable_preparation(&queued.submission.op);
         cancel_queued_preparation(
             &sess,
             queued.submission.id,

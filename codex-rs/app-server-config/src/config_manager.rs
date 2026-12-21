@@ -12,6 +12,7 @@ use codex_config::LoaderOverrides;
 use codex_config::ThreadConfigLoader;
 use codex_config::loader::load_config_layers_state;
 use codex_core::config::Config;
+use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
 use codex_core::config::PermissionProfileSnapshot;
 use codex_exec_server::LOCAL_FS;
@@ -132,20 +133,12 @@ impl ConfigManager {
         chatgpt_base_url: String,
         http_client_factory: codex_http_client::HttpClientFactory,
     ) {
-        let mut guard = self
-            .cloud_config_bundle
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = self.install_cloud_config_bundle_loader(
-            &mut guard,
+        self.install_cloud_config_bundle_loader(
             auth_manager,
             chatgpt_base_url,
             http_client_factory,
+            |_| true,
         );
-        drop(guard);
-        // Loader-owned values may have destructors; never run them while a
-        // publication lock is held or before the new value invalidates the cache.
-        drop(previous);
     }
 
     pub fn replace_thread_config_loader(
@@ -202,27 +195,10 @@ impl ConfigManager {
                     // update_policy owns its auth-epoch fence. Hold only the
                     // configuration publication fence here, avoiding recursive
                     // acquisition of the auth lock inside publish_if_current.
-                    let _policy = self
-                        .cloud_config_bundle
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if self.policy_generation() != generation {
+                    let Ok(_policy) = self.read_policy_generation(generation) else {
                         return false;
-                    }
-                    let denied = config
-                        .config_layer_stack
-                        .requirements()
-                        .allow_remote_control
-                        .as_ref()
-                        .is_some_and(|requirement| !requirement.value);
-                    return handle.update_policy(
-                        epoch,
-                        if denied {
-                            RemoteControlPolicy::DisabledByRequirements
-                        } else {
-                            RemoteControlPolicy::Allowed
-                        },
-                    );
+                    };
+                    return handle.update_policy(epoch, Self::resolved_remote_control_policy(&config));
                 }
                 true
             }
@@ -233,6 +209,21 @@ impl ConfigManager {
                 );
                 false
             }
+        }
+    }
+
+    /// Only for a successfully resolved configuration, never repair defaults.
+    pub fn resolved_remote_control_policy(config: &Config) -> RemoteControlPolicy {
+        if config
+            .config_layer_stack
+            .requirements()
+            .allow_remote_control
+            .as_ref()
+            .is_some_and(|requirement| !requirement.value)
+        {
+            RemoteControlPolicy::DisabledByRequirements
+        } else {
+            RemoteControlPolicy::Allowed
         }
     }
 
@@ -255,6 +246,28 @@ impl ConfigManager {
         self.with_current_policy(generation, || ())
     }
 
+    // Generation-only fence for callers that own their own auth admission.
+    // Do not call publish_if_current recursively while holding the auth lock.
+    fn read_policy_generation(
+        &self,
+        generation: u64,
+    ) -> std::io::Result<std::sync::RwLockReadGuard<'_, CloudConfigLoader>> {
+        let loader = self
+            .cloud_config_bundle
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check_generation_locked(generation)?;
+        Ok(loader)
+    }
+
+    // The caller must hold the config publication lock (read or write).
+    fn check_generation_locked(&self, generation: u64) -> std::io::Result<()> {
+        if self.policy_generation() != generation {
+            return Err(std::io::Error::other(ConfigGenerationChanged));
+        }
+        Ok(())
+    }
+
     /// Publish the restrictions read from one admitted configuration generation.
     pub fn publish_account_login_restrictions(
         &self,
@@ -266,11 +279,7 @@ impl ConfigManager {
         auth.check_credential_store_config(config)?;
         // Auth publication takes an auth write lock. Hold just the config
         // publication fence here, not the auth read fence in with_current_policy.
-        let _policy = self.cloud_config_bundle.read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.policy_generation() != generation {
-            return Err(std::io::Error::other(ConfigGenerationChanged));
-        }
+        let _policy = self.read_policy_generation(generation)?;
         auth.set_login_restrictions(
             config.forced_chatgpt_workspace_id.clone(),
             config.managed_auth_policy(),
@@ -303,26 +312,12 @@ impl ConfigManager {
         if !needs_rebind(&self.current_cloud_config_loader()) {
             return false;
         }
-        let mut guard = self
-            .cloud_config_bundle
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !needs_rebind(&guard) {
-            return false;
-        }
-        // Built only once the replacement is certain: constructing a loader
-        // spawns its first bundle fetch. Construction itself awaits nothing.
-        let previous = self.install_cloud_config_bundle_loader(
-            &mut guard,
+        self.install_cloud_config_bundle_loader(
             auth_manager,
             chatgpt_base_url,
             http_client_factory,
-        );
-        drop(guard);
-        // As in `replace_cloud_config_bundle_loader`: run loader destructors
-        // only after the publication lock is released.
-        drop(previous);
-        true
+            needs_rebind,
+        )
     }
 
     // Cloud-config publication acquires the loader lock before the auth lock.
@@ -330,11 +325,20 @@ impl ConfigManager {
     // cannot overwrite a newer one merely because it was delayed before locking.
     fn install_cloud_config_bundle_loader(
         &self,
-        slot: &mut CloudConfigLoader,
         auth_manager: Arc<AuthManager>,
         chatgpt_base_url: String,
         http_client_factory: codex_http_client::HttpClientFactory,
-    ) -> CloudConfigLoader {
+        should_replace: impl FnOnce(&CloudConfigLoader) -> bool,
+    ) -> bool {
+        let mut guard = self
+            .cloud_config_bundle
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !should_replace(&guard) {
+            return false;
+        }
+        // Built only once the replacement is certain: constructing a loader
+        // spawns its first bundle fetch. Construction itself awaits nothing.
         let bundle = cloud_config_bundle_loader(
             auth_manager,
             chatgpt_base_url,
@@ -342,14 +346,18 @@ impl ConfigManager {
             http_client_factory,
         );
         let previous = std::mem::replace(
-            slot,
+            &mut *guard,
             CloudConfigLoader {
                 bundle,
                 supplied_at_startup: false,
             },
         );
         self.invalidate_load_cache_locked("cloud_config_loader");
-        previous
+        drop(guard);
+        // Loader-owned values may have destructors; never run them while a
+        // publication lock is held or before the new value invalidates the cache.
+        drop(previous);
+        true
     }
 
     pub(crate) fn with_current_policy<T>(
@@ -357,13 +365,7 @@ impl ConfigManager {
         generation: u64,
         publish: impl FnOnce() -> T,
     ) -> std::io::Result<T> {
-        let loader = self
-            .cloud_config_bundle
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.policy_generation() != generation {
-            return Err(std::io::Error::other(ConfigGenerationChanged));
-        }
+        let loader = self.read_policy_generation(generation)?;
         loader
             .bundle
             .publish_if_current(publish)
@@ -382,9 +384,7 @@ impl ConfigManager {
             .cloud_config_bundle
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.policy_generation() != generation {
-            return Err(std::io::Error::other(ConfigGenerationChanged));
-        }
+        self.check_generation_locked(generation)?;
 
         let mut committed = false;
         let result = loader.bundle.publish_if_current(|| {
@@ -510,29 +510,35 @@ impl ConfigManager {
 
     /// Catalog-wide settings must not inherit the server process's repository.
     pub async fn load_non_project_config(&self) -> std::io::Result<Config> {
-        self.load_uncached_config(None, true).await
+        self.load_uncached_config(None).await
     }
 
-    async fn load_uncached_config(
+    fn config_builder(
         &self,
-        cwd: Option<PathBuf>,
+        cli_overrides: Vec<(String, TomlValue)>,
+        fallback_cwd: Option<PathBuf>,
         ignore_project_config: bool,
-    ) -> std::io::Result<Config> {
-        let generation = self.policy_generation();
-        self.validate_policy_generation(generation)?;
-        let mut config = codex_core::config::ConfigBuilder::default()
+    ) -> ConfigBuilder {
+        ConfigBuilder::default()
             .codex_home(self.codex_home.clone())
-            .cli_overrides(self.current_cli_overrides())
+            .cli_overrides(cli_overrides)
             .loader_overrides(self.loader_overrides.clone())
             .strict_config(self.strict_config)
             .cloud_config_bundle(self.current_cloud_config_bundle())
             .thread_config_loader(self.current_thread_config_loader())
-            .fallback_cwd(cwd)
+            .fallback_cwd(fallback_cwd)
             .ignore_project_config(ignore_project_config)
+    }
+
+    async fn load_uncached_config(&self, cwd: Option<PathBuf>) -> std::io::Result<Config> {
+        let generation = self.policy_generation();
+        self.validate_policy_generation(generation)?;
+        let ignore_project_config = cwd.is_none();
+        let mut config = self
+            .config_builder(self.current_cli_overrides(), cwd, ignore_project_config)
             .build()
             .await?;
-        self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
+        self.apply_runtime_overrides(&mut config);
         self.with_current_policy(generation, || config)
     }
 
@@ -547,8 +553,7 @@ impl ConfigManager {
         let mut config = thread_config
             .rebuild_preserving_session_layers(&refreshed_config)
             .await?;
-        self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
+        self.apply_runtime_overrides(&mut config);
         self.with_current_policy(generation, || config)
     }
 
@@ -571,8 +576,7 @@ impl ConfigManager {
                 )
                 .into();
         }
-        self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
+        self.apply_runtime_overrides(&mut config);
         Ok(config)
     }
 
@@ -581,13 +585,8 @@ impl ConfigManager {
         request_overrides: Option<HashMap<String, serde_json::Value>>,
         typesafe_overrides: ConfigOverrides,
     ) -> std::io::Result<Config> {
-        self.load_with_cli_overrides(
-            &self.current_cli_overrides(),
-            request_overrides,
-            typesafe_overrides,
-            /*fallback_cwd*/ None,
-        )
-        .await
+        self.load_for_cwd(request_overrides, typesafe_overrides, /*cwd*/ None)
+            .await
     }
 
     pub async fn load_for_cwd(
@@ -654,11 +653,7 @@ impl ConfigManager {
         &self,
         cwd: AbsolutePathBuf,
     ) -> codex_core_plugins::marketplace_upgrade::ConfigLayerReload {
-        let manager = self.clone();
-        let runtime = tokio::runtime::Handle::current();
-        Arc::new(move || runtime
-            .block_on(manager.load_uncached_config(Some(cwd.to_path_buf()), false))
-            .map(|config| config.config_layer_stack.as_ref().clone()))
+        self.plugin_config_reload(Some(cwd.to_path_buf()))
     }
 
     /// Reloads config layers without deriving project context from the server
@@ -666,11 +661,20 @@ impl ConfigManager {
     pub fn plugin_config_reload_global(
         &self,
     ) -> codex_core_plugins::marketplace_upgrade::ConfigLayerReload {
+        self.plugin_config_reload(None)
+    }
+
+    fn plugin_config_reload(
+        &self,
+        cwd: Option<PathBuf>,
+    ) -> codex_core_plugins::marketplace_upgrade::ConfigLayerReload {
         let manager = self.clone();
         let runtime = tokio::runtime::Handle::current();
-        Arc::new(move || runtime
-            .block_on(manager.load_non_project_config())
-            .map(|config| config.config_layer_stack.as_ref().clone()))
+        Arc::new(move || {
+            runtime
+                .block_on(manager.load_uncached_config(cwd.clone()))
+                .map(|config| config.config_layer_stack.as_ref().clone())
+        })
     }
 
     pub async fn load_config_layers(
@@ -714,7 +718,8 @@ impl ConfigManager {
         }
     }
 
-    fn apply_arg0_paths(&self, config: &mut Config) {
+    fn apply_runtime_overrides(&self, config: &mut Config) {
+        self.apply_runtime_feature_enablement(config);
         config.codex_self_exe = self.arg0_paths.codex_self_exe.clone();
     }
 }

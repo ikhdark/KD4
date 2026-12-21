@@ -16,12 +16,23 @@ use super::AuthoritativeWaitObservation;
 use super::AuthoritativeWaitOwnerResult;
 use super::ExplicitCompletion;
 use super::SamplingRequestSignalCollector;
+use super::SamplingRequestSignalState;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::canonical_tool_payload;
 use super::action_identity::tool_name_matches;
 use super::tool_outcomes::canonical_authoritative_result;
+
+impl SamplingRequestSignalState {
+    /// A duplicate outcome must not stand in for a still-pending sibling or nested call.
+    fn all_outcomes_recorded(&self) -> bool {
+        let expected = self.registered_count.saturating_add(self.code_mode_nested_tool_count);
+        self.outcomes.len() == expected
+            && self.outcomes.iter().map(|outcome| outcome.ordinal).collect::<BTreeSet<_>>().len()
+                == expected
+    }
+}
 
 impl SamplingRequestSignalCollector {
     pub(crate) fn record_direct_wait_owner_result(
@@ -105,16 +116,7 @@ impl SamplingRequestSignalCollector {
                 "multi_agent_v2" | "code_mode_cell"
             )
         {
-            let expected = state
-                .registered_count
-                .saturating_add(state.code_mode_nested_tool_count);
-            let observed = state
-                .outcomes
-                .iter()
-                .map(|outcome| outcome.ordinal)
-                .collect::<BTreeSet<_>>();
-            if state.outcomes.len() != expected
-                || observed.len() != expected
+            if !state.all_outcomes_recorded()
                 || state.outcomes.iter().any(|outcome| {
                     outcome.kind != SamplingToolOutcomeKind::Success
                         || outcome.canonical_artifact_required
@@ -228,18 +230,8 @@ impl SamplingRequestSignalCollector {
         // Every registered sibling and nested call must be accounted for. A
         // yielded command is settled only by a later successful observation of
         // that same process; its original running receipt remains evidence.
-        // A count alone would let duplicate outcomes hide pending work.
-        let expected = state
-            .registered_count
-            .saturating_add(state.code_mode_nested_tool_count);
-        let observed = state
-            .outcomes
-            .iter()
-            .map(|outcome| outcome.ordinal)
-            .collect::<BTreeSet<_>>();
         if state.conflicting_explicit_completions
-            || state.outcomes.len() != expected
-            || observed.len() != expected
+            || !state.all_outcomes_recorded()
             || state.outcomes.iter().any(|outcome| {
                 let successful_terminal = outcome.kind == SamplingToolOutcomeKind::Success
                     && outcome.background_process_id.is_none();

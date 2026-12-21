@@ -72,6 +72,39 @@ impl SessionConfiguration {
         &self.cwd
     }
 
+    /// Replace only roots tied to the former cwd. Preserve first occurrence
+    /// order when the new cwd was also an explicit root.
+    pub(crate) fn retarget_workspace_roots(
+        roots: &mut Vec<AbsolutePathBuf>,
+        previous_cwd: &AbsolutePathBuf,
+        cwd: &AbsolutePathBuf,
+    ) {
+        let mut seen = std::collections::HashSet::new();
+        roots.retain_mut(|root| {
+            if root == previous_cwd {
+                root.clone_from(cwd);
+            }
+            seen.insert(root.clone())
+        });
+    }
+
+    pub(crate) fn permission_profile_snapshot(
+        profile: PermissionProfile,
+        active: Option<ActivePermissionProfile>,
+        profile_roots: Option<Vec<AbsolutePathBuf>>,
+    ) -> crate::config::PermissionProfileSnapshot {
+        use crate::config::PermissionProfileSnapshot;
+
+        match active {
+            Some(active) => PermissionProfileSnapshot::active_with_profile_workspace_roots(
+                profile,
+                active,
+                profile_roots.unwrap_or_default(),
+            ),
+            None => PermissionProfileSnapshot::from_session_snapshot(profile, None),
+        }
+    }
+
     pub(crate) fn codex_home(&self) -> &AbsolutePathBuf {
         &self.codex_home
     }
@@ -173,32 +206,18 @@ impl SessionConfiguration {
         if let Some(workspace_roots) = updates.workspace_roots.clone() {
             next_configuration.workspace_roots = workspace_roots;
         } else if cwd_changed && self.workspace_roots.contains(&current_cwd) {
-            let mut retargeted_workspace_roots =
-                Vec::with_capacity(next_configuration.workspace_roots.len());
-            for root in &self.workspace_roots {
-                let root = if root == &current_cwd {
-                    next_configuration.cwd().clone()
-                } else {
-                    root.clone()
-                };
-                if !retargeted_workspace_roots.contains(&root) {
-                    retargeted_workspace_roots.push(root);
-                }
-            }
-            next_configuration.workspace_roots = retargeted_workspace_roots;
+            Self::retarget_workspace_roots(
+                &mut next_configuration.workspace_roots,
+                &current_cwd,
+                &next_configuration.cwd,
+            );
         }
         if let Some(permission_profile) = updates.permission_profile.clone() {
-            let snapshot = match updates.active_permission_profile.clone() {
-                Some(active) => crate::config::PermissionProfileSnapshot::active_with_profile_workspace_roots(
-                    permission_profile,
-                    active,
-                    updates.profile_workspace_roots.clone().unwrap_or_default(),
-                ),
-                None => crate::config::PermissionProfileSnapshot::from_session_snapshot(
-                    permission_profile,
-                    None,
-                ),
-            };
+            let snapshot = Self::permission_profile_snapshot(
+                permission_profile,
+                updates.active_permission_profile.clone(),
+                updates.profile_workspace_roots.clone(),
+            );
             next_configuration
                 .permission_profile_state
                 .set_permission_profile_snapshot(snapshot)?;

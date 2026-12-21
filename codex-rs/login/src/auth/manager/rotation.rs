@@ -43,6 +43,13 @@ pub enum RefreshTokenError {
 }
 
 impl RefreshTokenError {
+    pub(super) fn permanent(message: impl Into<String>) -> Self {
+        Self::Permanent(RefreshTokenFailedError::new(
+            RefreshTokenFailedReason::Other,
+            message,
+        ))
+    }
+
     pub fn failed_reason(&self) -> Option<RefreshTokenFailedReason> {
         match self {
             Self::Permanent(error) => Some(error.reason),
@@ -62,19 +69,14 @@ impl From<RefreshTokenError> for std::io::Error {
 
 #[derive(Clone)]
 pub(super) struct AuthScopedRefreshFailure {
-    auth: CodexAuth,
-    managed: Option<ManagedRefreshKey>,
+    key: ManagedRefreshKey,
     recheck_managed_successor: bool,
     pub(super) error: RefreshTokenFailedError,
 }
 
 impl AuthScopedRefreshFailure {
     pub(super) fn matches(&self, auth: &CodexAuth) -> bool {
-        if let Some(managed) = &self.managed {
-            ManagedRefreshKey::from_auth(auth).as_ref() == Some(managed)
-        } else {
-            AuthManager::auths_equal_for_refresh(Some(auth), Some(&self.auth))
-        }
+        ManagedRefreshKey::from_auth(auth).as_ref() == Some(&self.key)
     }
 }
 
@@ -87,11 +89,15 @@ struct ManagedRefreshKey {
 
 impl ManagedRefreshKey {
     fn from_auth(auth: &CodexAuth) -> Option<Self> {
-        let snapshot = auth.current_auth_json();
-        Some(Self {
-            lifecycle: auth.storage.lifecycle_id(),
-            tokens: snapshot.tokens?,
-            authority: OAuthRefreshAuthority::from_context(snapshot.oauth_context.as_ref()).ok()?,
+        Self::from_snapshot(auth, &auth.state.snapshot()).ok()
+    }
+
+    fn from_snapshot(auth: &CodexAuth, snapshot: &AuthDotJson) -> std::io::Result<Self> {
+        Ok(Self {
+            lifecycle: auth.lifecycle_id(),
+            tokens: snapshot.tokens.clone()
+                .ok_or_else(|| std::io::Error::other("Token data is not available."))?,
+            authority: OAuthRefreshAuthority::from_context(snapshot.oauth_context.as_ref())?,
         })
     }
 }
@@ -130,19 +136,23 @@ fn persist_tokens(
     })
 }
 
+pub(super) enum RefreshTrigger {
+    Proactive,
+    Requested,
+    Authority,
+}
+
 impl AuthManager {
     /// Records a permanent refresh failure only if the failed refresh was
     /// attempted against the auth snapshot that is still cached.
     fn record_permanent_refresh_failure_if_unchanged(
         &self,
-        attempted_auth: &CodexAuth,
-        managed: Option<ManagedRefreshKey>,
+        key: ManagedRefreshKey,
         recheck_managed_successor: bool,
         error: &RefreshTokenFailedError,
     ) {
         let failure = AuthScopedRefreshFailure {
-            auth: attempted_auth.clone(),
-            managed,
+            key,
             recheck_managed_successor,
             error: error.clone(),
         };
@@ -158,29 +168,49 @@ impl AuthManager {
     /// we can assume that the source already refreshed it. Otherwise, ask the
     /// token authority to refresh.
     pub async fn refresh_token(&self) -> Result<(), RefreshTokenError> {
-        self.refresh_token_internal(/*proactive*/ false).await
+        self.refresh_token_internal(RefreshTrigger::Requested).await
     }
 
-    pub(super) async fn refresh_token_internal(&self, proactive: bool) -> Result<(), RefreshTokenError> {
+    /// Attempt to refresh the current auth token from the authority that issued
+    /// it and update the shared cache. If the token refresh fails, returns the
+    /// error to the caller.
+    pub async fn refresh_token_from_authority(&self) -> Result<(), RefreshTokenError> {
+        self.refresh_token_internal(RefreshTrigger::Authority).await
+    }
+
+    pub(super) async fn acquire_refresh_permit(&self) -> std::io::Result<Arc<OwnedSemaphorePermit>> {
+        Arc::clone(&self.state.refresh_lock)
+            .acquire_owned()
+            .await
+            .map(Arc::new)
+            .map_err(|_| std::io::Error::other("auth refresh lock closed"))
+    }
+
+    pub(super) async fn refresh_token_internal(
+        &self,
+        trigger: RefreshTrigger,
+    ) -> Result<(), RefreshTokenError> {
+        // A waiter must not rotate a replacement login or a predecessor's successor.
         let started = Instant::now();
         let auth_revision = *self.state.auth_change_tx.borrow();
-        let refresh_permit = Arc::new(
-            Arc::clone(&self.state.refresh_lock)
-                .acquire_owned()
-                .await
-                .map_err(|_| {
-                    RefreshTokenError::Permanent(RefreshTokenFailedError::new(
-                        RefreshTokenFailedReason::Other,
-                        REFRESH_TOKEN_UNKNOWN_MESSAGE.to_string(),
-                    ))
-                })?,
-        );
-        if self.commit_pending_rotation(&refresh_permit).await?
-            || *self.state.auth_change_tx.borrow() != auth_revision
-        {
+        let refresh_permit = self.acquire_refresh_permit().await
+            .map_err(|_| RefreshTokenError::permanent(REFRESH_TOKEN_UNKNOWN_MESSAGE))?;
+        let proactive = match trigger {
+            RefreshTrigger::Authority => {
+                return self.refresh_current_revision(auth_revision, &refresh_permit, started).await;
+            }
+            RefreshTrigger::Requested => false,
+            RefreshTrigger::Proactive => true,
+        };
+
+        // Guarded refreshes finish any pending commit before reloading the store.
+        if self.commit_pending_rotation(&refresh_permit).await? {
             return Ok(());
         }
-        let auth_before_reload = self.auth_cached();
+        let (_, revision, auth_before_reload) = self.refresh_auth_snapshot()?;
+        if revision != auth_revision {
+            return Ok(());
+        }
         if let Some(key) = auth_before_reload.as_ref().and_then(ManagedRefreshKey::from_auth)
             && self.reuse_managed_refresh_outcome(&key, started)?
         {
@@ -210,47 +240,26 @@ impl AuthManager {
                 Ok(())
             }
             ReloadOutcome::ReloadedNoChange => {
-                self.refresh_token_from_authority_impl(&refresh_permit, started).await
+                self.refresh_current_revision(auth_revision, &refresh_permit, started).await
             }
-            ReloadOutcome::Skipped => Err(RefreshTokenError::Permanent(RefreshTokenFailedError::new(
-                RefreshTokenFailedReason::Other,
-                REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE.to_string(),
-            ))),
+            ReloadOutcome::Skipped => Err(RefreshTokenError::permanent(
+                REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE,
+            )),
         }
     }
 
-    /// Attempt to refresh the current auth token from the authority that issued
-    /// it and update the shared cache. If the token refresh fails, returns the
-    /// error to the caller.
-    pub async fn refresh_token_from_authority(&self) -> Result<(), RefreshTokenError> {
-        // Several sessions can reject the same credentials at once. Serialize
-        // refreshes, but do not rotate credentials that a preceding waiter has
-        // already replaced. A later refresh can run outside the failure cooldown.
-        let started = Instant::now();
-        let auth_revision = *self.state.auth_change_tx.borrow();
-        let refresh_permit = Arc::new(
-            Arc::clone(&self.state.refresh_lock)
-                .acquire_owned()
-                .await
-                .map_err(|_| {
-                    RefreshTokenError::Permanent(RefreshTokenFailedError::new(
-                        RefreshTokenFailedReason::Other,
-                        REFRESH_TOKEN_UNKNOWN_MESSAGE.to_string(),
-                    ))
-                })?,
-        );
-        if *self.state.auth_change_tx.borrow() != auth_revision {
-            return Ok(());
-        }
-        self.refresh_token_from_authority_impl(&refresh_permit, started).await
-    }
-
-    async fn refresh_token_from_authority_impl(
+    async fn refresh_current_revision(
         &self,
+        expected_revision: u64,
         refresh_permit: &Arc<OwnedSemaphorePermit>,
         started: Instant,
     ) -> Result<(), RefreshTokenError> {
-        self.refresh_token_from_snapshot(self.auth_cached(), refresh_permit, started)
+        // A concurrent publication can intervene even after a no-change reload.
+        let (_, revision, auth) = self.refresh_auth_snapshot()?;
+        if revision != expected_revision {
+            return Ok(());
+        }
+        self.refresh_token_from_snapshot(auth, refresh_permit, started)
             .await
     }
 
@@ -346,14 +355,7 @@ impl AuthManager {
         started: Instant,
     ) -> Result<(), RefreshTokenError> {
         let expected = auth.current_auth_json();
-        let tokens = expected.tokens.clone()
-            .ok_or_else(|| std::io::Error::other("Token data is not available."))?;
-        let authority = OAuthRefreshAuthority::from_context(expected.oauth_context.as_ref())?;
-        let key = ManagedRefreshKey {
-            lifecycle: auth.storage.lifecycle_id(),
-            tokens,
-            authority,
-        };
+        let key = ManagedRefreshKey::from_snapshot(auth, &expected)?;
         if self.reuse_managed_refresh_outcome(&key, started)? {
             return Ok(());
         }
@@ -411,8 +413,7 @@ impl AuthManager {
                     }
                 }
                 self.record_permanent_refresh_failure_if_unchanged(
-                    auth,
-                    Some(key.clone()),
+                    key.clone(),
                     predecessor_may_have_rotated,
                     &failure,
                 );
@@ -459,7 +460,7 @@ impl AuthManager {
         {
             return Err(std::io::Error::other("managed credentials changed during refresh"));
         }
-        validate_chatgpt_tokens(&tokens.access_token, Some(&tokens.refresh_token))?;
+        validate_chatgpt_tokens(&tokens.access_token, &tokens.refresh_token)?;
         let replaced_access = tokens.access_token != predecessor.access_token
             && usable_refresh_access_token(&tokens.access_token);
         let next = CodexAuth {
@@ -551,8 +552,7 @@ impl AuthManager {
             if !has_usable_access_token {
                 return Err(malformed_refresh_response().into());
             }
-            let cached = manager.state.inner.read()
-                .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+            let cached = manager.read_cache()?;
             Self::check_cached_auth_load(&cached)?;
             if !cached.auth.as_ref().is_some_and(|auth| {
                 auth.lifecycle_id() == lifecycle

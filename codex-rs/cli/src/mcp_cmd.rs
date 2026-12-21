@@ -5,7 +5,6 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use codex_config::load_global_mcp_server_names;
-use codex_config::types::AppToolApproval;
 use codex_config::types::McpServerConfig;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
@@ -406,12 +405,7 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
         out_println!("  tool_timeout_sec: {}", timeout.as_secs_f64())?;
     }
     if let Some(approval_mode) = server.default_tools_approval_mode {
-        let approval_mode = match approval_mode {
-            AppToolApproval::Auto => "auto",
-            AppToolApproval::Prompt => "prompt",
-            AppToolApproval::Writes => "writes",
-            AppToolApproval::Approve => "approve",
-        };
+        let approval_mode = approval_mode.as_str();
         out_println!("  default_tools_approval_mode: {approval_mode}")?;
     }
     // The remove command can edit only the global config. An entry there

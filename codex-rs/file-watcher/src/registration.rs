@@ -194,11 +194,8 @@ impl FileWatcher {
         let admission = Arc::clone(&state.admission);
         admission.suspend();
         let result = self.register_paths_locked(&mut state, subscriber_id, watched_paths, abandoned);
-        if std::mem::take(&mut state.admission_dirty) {
-            admission.refresh(&state);
-        } else {
-            admission.resume();
-        }
+        let filter_changed = std::mem::take(&mut state.admission_dirty);
+        admission.finish_update(&state, filter_changed);
         result
     }
 
@@ -218,14 +215,8 @@ impl FileWatcher {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
         check_registration_active(abandoned)?;
-        if inner_guard
-            .as_ref()
-            .is_some_and(|guard| guard.raw_tx.upgrade().is_none_or(|tx| tx.is_closed()))
-        {
-            state.terminal = true;
-            for subscriber in state.subscribers.values() {
-                subscriber.tx.close();
-            }
+        if inner_guard.as_ref().is_some_and(|guard| !guard.observer_live()) {
+            state.terminate();
             return Err(notify::Error::generic("filesystem observer has terminated"));
         }
         let mut newly_covered_paths = Vec::new();
@@ -235,11 +226,7 @@ impl FileWatcher {
                 continue;
             }
             let needs_refresh = inner_guard.as_ref().is_some_and(|guard| {
-                guard.needs_rebuild
-                    || Self::native_reattach_overlaps(guard, &registration.actual.path)
-                    || guard.degraded_paths.iter().any(|path| {
-                        path_namespaces_overlap(path, &registration.actual.path)
-                    })
+                guard.coverage_needs_refresh([registration.actual.path.as_path()])
             }) || state.pending_requests.iter().any(|(_, key)| {
                 path_namespaces_overlap(&key.requested.path, &registration.key.requested.path)
             });
@@ -302,14 +289,13 @@ impl FileWatcher {
         let modes = changed_watch_modes(&staged_counts);
         if let Err(err) = self.configure_registration_watches(state, &modes, &mut inner_guard) {
             for path in modes.keys() {
-                Self::mark_watch_degraded(path, &mut inner_guard);
-                Self::mark_subscribers_rescan_for_path(state, path);
+                Self::degrade_watch_and_rescan(state, path, &mut inner_guard);
             }
             state.admission_dirty |= !moved_keys.is_empty();
             state
                 .pending_requests
                 .extend(moved_keys.into_iter().map(|key| (subscriber_id, key)));
-            self.request_degraded_reconciliation();
+            request_reconciliation(self.reconcile_tx.as_ref());
             return Err(err);
         }
 
@@ -423,7 +409,7 @@ impl FileWatcher {
                     if let Some(subscriber) = state.subscribers.get(&subscriber_id) {
                         subscriber.tx.mark_rescan_required();
                     }
-                    self.request_degraded_reconciliation();
+                    request_reconciliation(self.reconcile_tx.as_ref());
                     return Err(notify::Error::generic(
                         "failed to reconcile the requested watch namespace",
                     ));
@@ -442,8 +428,7 @@ impl FileWatcher {
             let modes = changed_watch_modes(&staged_counts);
             if let Err(err) = self.configure_registration_watches(state, &modes, inner_guard) {
                 for path in modes.keys() {
-                    Self::mark_watch_degraded(path, inner_guard);
-                    Self::mark_subscribers_rescan_for_path(state, path);
+                    Self::degrade_watch_and_rescan(state, path, inner_guard);
                 }
                 for (key, _, _, _, moved, _) in resolutions {
                     if moved {
@@ -454,7 +439,7 @@ impl FileWatcher {
                 if let Some(subscriber) = state.subscribers.get(&subscriber_id) {
                     subscriber.tx.mark_rescan_required();
                 }
-                self.request_degraded_reconciliation();
+                request_reconciliation(self.reconcile_tx.as_ref());
                 return Err(err);
             }
             commit_path_counts(state, staged_counts);
@@ -529,7 +514,7 @@ impl FileWatcher {
                 Self::mark_subscribers_rescan_for_path(state, path);
             }
         }
-        self.request_degraded_reconciliation();
+        request_reconciliation(self.reconcile_tx.as_ref());
         Ok(())
     }
 
@@ -550,11 +535,7 @@ impl FileWatcher {
                 Self::stage_unregister_path(&mut state, subscriber_id, key, &mut retired);
         }
         self.commit_unregistration(&mut state, retired, &mut None);
-        if filter_changed {
-            admission.refresh(&state);
-        } else {
-            admission.resume();
-        }
+        admission.finish_update(&state, filter_changed);
     }
 
     fn stage_unregister_path(
@@ -589,12 +570,9 @@ impl FileWatcher {
         admission.suspend();
         let pending_count = state.pending_requests.len();
         state.pending_requests.retain(|(id, _)| *id != subscriber_id);
+        let pending_changed = pending_count != state.pending_requests.len();
         let Some(subscriber) = state.subscribers.remove(&subscriber_id) else {
-            if pending_count != state.pending_requests.len() {
-                admission.refresh(&state);
-            } else {
-                admission.resume();
-            }
+            admission.finish_update(&state, pending_changed);
             return;
         };
 
@@ -605,11 +583,7 @@ impl FileWatcher {
                 .decrement(watch.actual.recursive, watch.count);
         }
         self.commit_unregistration(&mut state, retired, &mut None);
-        if has_watches || pending_count != state.pending_requests.len() {
-            admission.refresh(&state);
-        } else {
-            admission.resume();
-        }
+        admission.finish_update(&state, has_watches || pending_changed);
     }
 
     fn commit_unregistration<'a>(
@@ -629,17 +603,10 @@ impl FileWatcher {
                 if Self::set_watch_degraded(&path, desired_mode, inner_guard)
                     || inner_guard.as_ref().is_some_and(|guard| guard.needs_rebuild)
                 {
-                    Self::mark_watch_degraded(&path, inner_guard);
-                    Self::mark_subscribers_rescan_for_path(state, &path);
+                    Self::degrade_watch_and_rescan(state, &path, inner_guard);
                 }
             }
-            self.request_degraded_reconciliation();
-        }
-    }
-
-    fn request_degraded_reconciliation(&self) {
-        if let Some(reconcile_tx) = &self.reconcile_tx {
-            request_reconciliation(reconcile_tx);
+            request_reconciliation(self.reconcile_tx.as_ref());
         }
     }
 }

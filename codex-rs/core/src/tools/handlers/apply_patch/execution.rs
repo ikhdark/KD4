@@ -295,12 +295,13 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 Ok(output)
             }
             Err(FunctionCallError::RespondToModel(text)) => {
-                let exact_anchor = parsed.as_ref().is_none_or(|args|
-                    args.hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor));
+                let replayable = parsed.as_ref().is_some_and(|args| {
+                    super::retries::validate_retry_hunks(&args.hunks).is_ok()
+                });
                 // A receipt replays its revision guards, so a stale guard
                 // needs a fresh reconciled patch instead.
                 let retry = (!runtime.revision_guard_mismatch()
-                    && !exact_anchor
+                    && replayable
                     && !terminal_failure.as_ref().is_some_and(|failure|
                         matches!(failure.code, ToolFailureCode::PermissionDenied | ToolFailureCode::Cancelled)))
                     .then(|| {

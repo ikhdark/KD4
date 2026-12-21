@@ -2,7 +2,6 @@ mod pacing;
 
 pub use self::pacing::capped_backoff;
 pub use self::pacing::paced_retry_deadline;
-use self::pacing::saturating_deadline;
 use crate::telemetry::RequestTelemetry;
 use crate::telemetry::RetryBudget;
 use codex_http_client::Request;
@@ -119,10 +118,27 @@ where
 /// start before the caller's cutoff. The caller still bounds in-flight work.
 pub async fn run_with_retry_observed_until<T, F, Fut>(
     policy: RetryPolicy,
+    make_req: impl FnMut() -> Request,
+    op: F,
+    telemetry: Option<&dyn RequestTelemetry>,
+    cutoff: Option<Instant>,
+) -> Result<T, TransportError>
+where
+    F: Fn(Request, u64) -> Fut,
+    Fut: Future<Output = Result<T, TransportError>>,
+{
+    run_retry_loop(policy, make_req, op, telemetry, cutoff, RetryOn::should_retry).await
+}
+
+// Only the replay predicate differs. Non-idempotent operations reject all HTTP
+// responses, so they never reach the provider-advice path.
+async fn run_retry_loop<T, F, Fut>(
+    policy: RetryPolicy,
     mut make_req: impl FnMut() -> Request,
     op: F,
     telemetry: Option<&dyn RequestTelemetry>,
     cutoff: Option<Instant>,
+    should_retry: fn(&RetryOn, &TransportError, u64, u64) -> bool,
 ) -> Result<T, TransportError>
 where
     F: Fn(Request, u64) -> Fut,
@@ -136,11 +152,7 @@ where
         }
         match op(req, attempt).await {
             Ok(resp) => return Ok(resp),
-            Err(err)
-                if policy
-                    .retry_on
-                    .should_retry(&err, attempt, policy.max_retries) =>
-            {
+            Err(err) if should_retry(&policy.retry_on, &err, attempt, policy.max_retries) => {
                 let retry_after = err.retry_after();
                 if retry_after.is_some_and(codex_http_client::RetryAfter::is_out_of_range) {
                     // An unbounded owner must not sleep to an approximate floor and retry early.
@@ -192,7 +204,7 @@ where
 
 pub async fn run_with_retry_non_idempotent_observed<T, F, Fut>(
     policy: RetryPolicy,
-    mut make_req: impl FnMut() -> Request,
+    make_req: impl FnMut() -> Request,
     op: F,
     telemetry: Option<&dyn RequestTelemetry>,
 ) -> Result<T, TransportError>
@@ -200,34 +212,15 @@ where
     F: Fn(Request, u64) -> Fut,
     Fut: Future<Output = Result<T, TransportError>>,
 {
-    let mut attempt = 0;
-    loop {
-        let req = make_req();
-        if let Some(telemetry) = telemetry {
-            telemetry.on_retry_budget(policy.budget(attempt));
-        }
-        match op(req, attempt).await {
-            Ok(resp) => return Ok(resp),
-            Err(err)
-                if policy.retry_on.should_retry_non_idempotent(
-                    &err,
-                    attempt,
-                    policy.max_retries,
-                ) =>
-            {
-                let retry_number = attempt + 1;
-                let deadline = saturating_deadline(
-                    Instant::now(),
-                    capped_backoff(policy.base_delay, retry_number, MAX_RETRY_DELAY),
-                );
-                notify_retry_scheduled(telemetry, attempt, &err, deadline);
-                drop(err);
-                observe_retry_wait(telemetry, attempt, deadline).await;
-                attempt = retry_number;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    run_retry_loop(
+        policy,
+        make_req,
+        op,
+        telemetry,
+        None,
+        RetryOn::should_retry_non_idempotent,
+    )
+    .await
 }
 
 fn notify_retry_scheduled(

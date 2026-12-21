@@ -36,6 +36,7 @@ use notify::event::ModifyKind;
 use notify::event::RenameMode;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::time::sleep;
 use tracing::info;
 use tracing::warn;
@@ -47,7 +48,6 @@ use ingress::RawEventAdmission;
 use ingress::RawEventIngress;
 use ingress::RawOverflowCause;
 use ingress::create_backend;
-use paths::path_namespaces_overlap;
 
 // Keep the original crate-level target when logging from worker modules.
 const TRACE_TARGET: &str = module_path!();
@@ -96,6 +96,16 @@ struct WatchState {
     next_subscriber_id: SubscriberId,
     path_ref_counts: HashMap<PathBuf, PathWatchCounts>,
     subscribers: HashMap<SubscriberId, SubscriberState>,
+}
+
+impl WatchState {
+    fn terminate(&mut self) {
+        self.terminal = true;
+        self.pending_requests.clear();
+        for subscriber in self.subscribers.values() {
+            subscriber.tx.close();
+        }
+    }
 }
 
 struct SubscriberState {
@@ -199,6 +209,7 @@ pub struct FileWatcher {
     inner: Option<Arc<Mutex<FileWatcherInner>>>,
     state: Arc<RwLock<WatchState>>,
     reconcile_tx: Option<mpsc::Sender<()>>,
+    observer: Option<watch::Receiver<()>>,
 }
 
 impl FileWatcher {
@@ -231,13 +242,15 @@ impl FileWatcher {
         let state = Arc::new(RwLock::new(state));
         let inner = Arc::new(Mutex::new(inner));
         let (reconcile_tx, reconcile_rx) = mpsc::channel(1);
+        let (lifetime, observer) = watch::channel(());
         let file_watcher = Self {
             _shared_slot: None,
             inner: Some(Arc::clone(&inner)),
             state,
-            reconcile_tx: Some(reconcile_tx),
+            reconcile_tx: Some(reconcile_tx.clone()),
+            observer: Some(observer),
         };
-        file_watcher.spawn_event_loop(&handle, raw_rx, raw_ingress);
+        file_watcher.spawn_event_loop(&handle, raw_rx, raw_ingress, reconcile_tx, lifetime);
         file_watcher.spawn_reconcile_loop(&handle, reconcile_rx, &inner);
         Ok(file_watcher)
     }
@@ -305,13 +318,14 @@ impl FileWatcher {
             inner: None,
             state: Arc::new(RwLock::new(WatchState::default())),
             reconcile_tx: None,
+            observer: None,
         }
     }
 
     /// Adds a new subscriber and returns both its registration handle and its
     /// dedicated event receiver.
     pub fn add_subscriber(self: &Arc<Self>) -> (FileWatcherSubscriber, Receiver) {
-        let (tx, rx) = watch_channel();
+        let (tx, rx) = watch_channel(self.observer.clone());
         let mut state = self
             .state
             .write()
@@ -346,9 +360,7 @@ impl FileWatcher {
                 inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .raw_tx
-                    .upgrade()
-                    .is_some_and(|tx| !tx.is_closed())
+                    .observer_live()
             })
     }
 
@@ -382,15 +394,10 @@ impl FileWatcher {
         let guard = inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        !guard.needs_rebuild
-            && guard.raw_tx.upgrade().is_some_and(|tx| !tx.is_closed())
-            && !subscriber.watched_paths.values().any(|watch| {
-                Self::native_reattach_overlaps(&guard, &watch.actual.path)
-                    || guard
-                    .degraded_paths
-                    .iter()
-                    .any(|path| path_namespaces_overlap(path, &watch.actual.path))
-            })
+        guard.observer_live()
+            && !guard.coverage_needs_refresh(
+                subscriber.watched_paths.values().map(|watch| watch.actual.path.as_path()),
+            )
     }
 
     fn spawn_reconcile_loop(
@@ -418,7 +425,9 @@ impl FileWatcher {
                         Ok(true) => {}
                         Err(err) => {
                             warn!("file watcher reconciliation worker failed: {err}");
-                            break;
+                            // Dropping the retry receiver also stops the event
+                            // loop. Its subscribers can no longer assume repair.
+                            return;
                         }
                     }
 
@@ -521,15 +530,19 @@ impl FileWatcher {
         handle: &Handle,
         mut raw_rx: mpsc::Receiver<QueuedRawEvent>,
         raw_ingress: Arc<RawEventIngress>,
+        reconcile_tx: mpsc::Sender<()>,
+        lifetime: watch::Sender<()>,
     ) {
         let state = Arc::clone(&self.state);
         let inner = self.inner.as_ref().map(Arc::downgrade);
-        let reconcile_tx = self.reconcile_tx.clone();
         handle.spawn(async move {
+            // The sole sender drops even if the task is cancelled before its first poll.
+            let _lifetime = lifetime;
             loop {
                 let mut raw_events = Vec::new();
                 let closed = tokio::select! {
                     biased;
+                    _ = reconcile_tx.closed() => break,
                     raw_event = raw_rx.recv() => match raw_event {
                         Some(raw_event) => {
                             raw_events.push(raw_event);
@@ -560,43 +573,41 @@ impl FileWatcher {
                             "file watcher lost exact changes; affected subscribers must rescan"
                         );
                     }
-                }
-                if overflow || !raw_events.is_empty() {
                     let inner = inner.as_ref().and_then(std::sync::Weak::upgrade);
-                    Self::reconcile_changes(
+                    if let Err(err) = Self::reconcile_changes(
                         &state,
                         inner.as_ref(),
-                        reconcile_tx.as_ref(),
+                        &reconcile_tx,
                         raw_events,
                         overflow,
                     )
-                    .await;
+                    .await
+                    {
+                        warn!("file watcher event reconciliation worker failed: {err}");
+                        break;
+                    }
                 }
                 if closed {
-                    let mut state = state
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.terminal = true;
-                    state.pending_requests.clear();
-                    for subscriber in state.subscribers.values() {
-                        subscriber.tx.close();
-                    }
                     break;
                 }
             }
+            state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .terminate();
         });
     }
 
     async fn reconcile_changes(
         state: &Arc<RwLock<WatchState>>,
         inner: Option<&Arc<Mutex<FileWatcherInner>>>,
-        reconcile_tx: Option<&mpsc::Sender<()>>,
+        reconcile_tx: &mpsc::Sender<()>,
         raw_events: Vec<QueuedRawEvent>,
         overflow: bool,
-    ) {
+    ) -> Result<(), tokio::task::JoinError> {
         let state = Arc::clone(state);
         let inner = inner.cloned();
-        let reconcile_tx = reconcile_tx.cloned();
+        let reconcile_tx = reconcile_tx.clone();
         let subscribers_to_notify = tokio::task::spawn_blocking(move || {
             let mut changes = ObservedChanges {
                 rescan_required: overflow,
@@ -613,17 +624,13 @@ impl FileWatcher {
                 return Vec::new();
             }
             changes.normalize();
-            Self::reconcile_subscribers(&state, inner.as_ref(), reconcile_tx.as_ref(), &changes)
+            Self::reconcile_subscribers(&state, inner.as_ref(), Some(&reconcile_tx), &changes)
         })
-        .await;
-        match subscribers_to_notify {
-            Ok(subscribers) => {
-                for (subscriber, changed_paths) in subscribers {
-                    subscriber.add_changed_paths(&changed_paths).await;
-                }
-            }
-            Err(err) => warn!("file watcher event reconciliation worker failed: {err}"),
+        .await?;
+        for (subscriber, changed_paths) in subscribers_to_notify {
+            subscriber.add_changed_paths(&changed_paths).await;
         }
+        Ok(())
     }
 }
 
@@ -634,8 +641,10 @@ fn check_registration_active(abandoned: Option<&AtomicBool>) -> notify::Result<(
     Ok(())
 }
 
-fn request_reconciliation(reconcile_tx: &mpsc::Sender<()>) {
-    let _ = reconcile_tx.try_send(());
+fn request_reconciliation(reconcile_tx: Option<&mpsc::Sender<()>>) {
+    if let Some(tx) = reconcile_tx {
+        let _ = tx.try_send(());
+    }
 }
 
 fn is_mutating_event(event: &Event) -> bool {

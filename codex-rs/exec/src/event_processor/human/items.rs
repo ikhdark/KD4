@@ -8,7 +8,9 @@ use codex_app_server_protocol::ThreadItem;
 use owo_colors::OwoColorize;
 
 use super::EventProcessorWithHumanOutput;
+use crate::event_processor::MAX_ITEM_ID_BYTES;
 use crate::event_processor::bounded_progress_text;
+use crate::event_processor::can_track_output_item;
 
 impl EventProcessorWithHumanOutput {
     pub(super) fn finish_live_line(&mut self) {
@@ -35,7 +37,7 @@ impl EventProcessorWithHumanOutput {
         let output = if let Some(output) = self.live_output.get_mut(item_id) {
             output
         } else {
-            if item_count >= MAX_ITEMS || item_id.len() > 512 {
+            if item_count >= MAX_ITEMS || item_id.len() > MAX_ITEM_ID_BYTES {
                 if !self.live_output_limit_reported {
                     self.finish_live_line();
                     stderrln!(self, "[live output limit reached; completed items remain authoritative]");
@@ -103,7 +105,7 @@ impl EventProcessorWithHumanOutput {
                 self.render_live_text(id, text.clone(), "codex (streaming)");
             }
             ThreadItem::CommandExecution { id, command, cwd, .. } => {
-                if id.len() <= 512 && self.displayed_command_starts.len() < 32_768 {
+                if can_track_output_item(id, self.displayed_command_starts.len()) {
                     self.displayed_command_starts.insert(id.clone());
                 }
                 stderrln!(self,
@@ -136,23 +138,16 @@ impl EventProcessorWithHumanOutput {
     pub(super) fn render_item_completed(&mut self, item: ThreadItem, recovered: bool) {
         let in_progress = crate::event_processor::item_is_in_progress(&item);
         if !in_progress {
-            let revision = match &item {
-                ThreadItem::OmittedTool { .. } => return,
-                _ => None,
-            };
-            let can_track_new = item.id().len() <= 512 && self.terminal_items.len() < 32_768;
-            match self.terminal_items.get_mut(item.id()) {
-                Some(previous) if *previous == revision || recovered => return,
-                Some(previous) => *previous = revision,
-                None if can_track_new => {
-                    self.terminal_items.insert(item.id().to_owned(), revision);
-                }
-                None => {
-                    if !self.terminal_items_limit_reported {
-                        self.terminal_items_limit_reported = true;
-                        stderrln!(self, "[item tracking limit reached; recovery may repeat outcomes]");
-                    }
-                }
+            if matches!(&item, ThreadItem::OmittedTool { .. })
+                || self.terminal_items.contains(item.id())
+            {
+                return;
+            }
+            if can_track_output_item(item.id(), self.terminal_items.len()) {
+                self.terminal_items.insert(item.id().to_owned());
+            } else if !self.terminal_items_limit_reported {
+                self.terminal_items_limit_reported = true;
+                stderrln!(self, "[item tracking limit reached; recovery may repeat outcomes]");
             }
         }
         if self.streamed_final_message.observe(&item) {

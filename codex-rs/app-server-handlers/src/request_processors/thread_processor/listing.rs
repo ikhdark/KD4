@@ -49,13 +49,6 @@ fn thread_store_sort_key(sort_key: Option<ThreadSortKey>) -> StoreThreadSortKey 
     }
 }
 
-fn thread_store_sort_direction(sort_direction: SortDirection) -> StoreSortDirection {
-    match sort_direction {
-        SortDirection::Asc => StoreSortDirection::Asc,
-        SortDirection::Desc => StoreSortDirection::Desc,
-    }
-}
-
 struct ThreadListFilters {
     project_id: StoreClearableField<String>,
     source_kinds: Option<Vec<ThreadSourceKind>>,
@@ -250,7 +243,7 @@ impl ThreadRequestProcessor {
                     page_size: remaining.min(THREAD_PAGE_MAX_LIMIT),
                     cursor: cursor_obj.clone(),
                     sort_key: store_sort_key,
-                    sort_direction: thread_store_sort_direction(store_sort_direction),
+                    sort_direction: store_sort_direction.into(),
                     allowed_sources: allowed_sources.clone(),
                     archived: archived.unwrap_or(false),
                     search_term: search_term.clone(),
@@ -417,7 +410,7 @@ impl ThreadRequestProcessor {
                 compute_source_filters(source_kinds)
             };
         let allowed_sources = allowed_sources_vec.as_slice();
-        let store_sort_direction = thread_store_sort_direction(sort_direction);
+        let store_sort_direction = StoreSortDirection::from(sort_direction);
 
         // Selective filters can discard every storage row. Preserve the exact
         // cursor rather than scanning the whole catalog to fill one RPC page.

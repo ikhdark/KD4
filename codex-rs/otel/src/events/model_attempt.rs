@@ -2,6 +2,7 @@
 
 use super::session_telemetry::SessionTelemetry;
 use super::emission::trace_event;
+use codex_protocol::timing::prompt_token_residual;
 
 const MODEL_ATTEMPT_TRANSPORT: &str = "responses_websocket";
 
@@ -222,18 +223,6 @@ pub struct ModelAttemptTelemetry {
     pub completed_us: u64,
 }
 
-fn signed_u64_difference(lhs: u64, rhs: u64) -> i64 {
-    i128::from(lhs)
-        .saturating_sub(i128::from(rhs))
-        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-}
-
-fn signed_i64_u64_difference(lhs: i64, rhs: u64) -> i64 {
-    i128::from(lhs)
-        .saturating_sub(i128::from(rhs))
-        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-}
-
 /// Accept only short normalized telemetry identifiers. URL/path delimiters and whitespace are
 /// deliberately excluded so endpoints and arbitrary configuration strings cannot enter this
 /// event through categorical fields.
@@ -375,12 +364,12 @@ impl SessionTelemetry {
             .fold(0_u64, |total, category| {
                 total.saturating_add(category.approx_tokens)
             });
-        let local_prompt_reconciliation_residual = signed_u64_difference(
+        let local_prompt_reconciliation_residual = prompt_token_residual(
             record.full_prompt_estimated_tokens,
             prompt_category_estimated_tokens,
         );
         let provider_prompt_reconciliation_residual = record.input_tokens.map(|input_tokens| {
-            signed_i64_u64_difference(input_tokens, prompt_category_estimated_tokens)
+            prompt_token_residual(input_tokens, prompt_category_estimated_tokens)
         });
         let provider = self
             .metadata

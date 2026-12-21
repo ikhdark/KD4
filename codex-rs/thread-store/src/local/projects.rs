@@ -5,7 +5,6 @@ use crate::DeletedProject;
 use crate::ListProjectsParams;
 use crate::MoveProjectParams;
 use crate::ProjectMoveOutcome;
-use crate::SortDirection;
 use crate::StoredProject;
 use crate::StoredProjectRoot;
 use crate::StoredProjectsPage;
@@ -25,10 +24,7 @@ pub(super) async fn list_projects(
             params.cursor.as_deref(),
             params.limit,
             params.sort_key,
-            match params.sort_direction {
-                SortDirection::Asc => codex_state::SortDirection::Asc,
-                SortDirection::Desc => codex_state::SortDirection::Desc,
-            },
+            params.sort_direction,
         )
         .await
         .map_err(|error| {

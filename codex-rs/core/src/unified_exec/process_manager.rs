@@ -106,6 +106,8 @@ struct FailureOutputContext {
     hook_command: String,
     hook_cwd: Option<PathUri>,
     tty: bool,
+    truncation_policy: codex_utils_output_truncation::TruncationPolicy,
+    max_output_tokens: Option<usize>,
     executor_cancelled: bool,
 }
 
@@ -116,6 +118,8 @@ impl FailureOutputContext {
             hook_command: request.hook_command.clone(),
             hook_cwd: Some(request.cwd.clone()),
             tty: request.tty,
+            truncation_policy: context.turn.model_info.truncation_policy.into(),
+            max_output_tokens: request.max_output_tokens,
             executor_cancelled: false,
         }
     }
@@ -486,6 +490,11 @@ impl UnifiedExecProcessManager {
         } else {
             None
         };
+        // A command's eligibility must not change when it yields. The receipt
+        // and End event still need a real exit 1 and exact terminal evidence.
+        let classified_search = request.attempt_key.is_search_no_match(Some(1))
+            || (!validation_process
+                && crate::tools::shell_output_summary::ends_with_native_search(&request.hook_command));
         let _initial_exec_command_guard = if process_started_alive {
             let initial_exec_command_active = Arc::new(AtomicBool::new(true));
             registration.set_initial_exec_command_active(Arc::clone(&initial_exec_command_active));
@@ -510,6 +519,7 @@ impl UnifiedExecProcessManager {
                     request.raw_output_artifact.clone(),
                     Arc::clone(&initial_exec_command_active),
                     registration,
+                    classified_search,
                     !request.tty && request.validation_launch,
                     validation_process.then_some(executor_started_at),
                     validation_owner,
@@ -601,29 +611,14 @@ impl UnifiedExecProcessManager {
         let mut completion_pending = false;
         let process_id = request.process_id;
         let (response_process_id, exit_code, process_exited) = if process_started_alive {
-            match self.refresh_process_state(process_id, &process).await {
-                ProcessStatus::Running {
-                    exit_code,
-                    process_id,
-                    ..
-                } => (Some(process_id), exit_code, false),
-                ProcessStatus::OutputPending {
-                    exit_code,
-                    process_id,
-                    ..
-                } => (Some(process_id), exit_code, true),
-                ProcessStatus::Exited { exit_code, .. } => (Some(process_id), exit_code, true),
-                ProcessStatus::Unknown => {
-                    return Err(UnifiedExecError::UnknownProcessId { process_id });
-                }
-            }
+            let (exit_code, exited) = self
+                .refresh_process_state(process_id, &process)
+                .await
+                .observed_exit()
+                .ok_or(UnifiedExecError::UnknownProcessId { process_id })?;
+            (Some(process_id), exit_code, exited)
         } else {
             let exit_code = process.exit_code();
-            let classified_search = request.attempt_key.is_search_no_match(exit_code)
-                || (!validation_process
-                    && crate::tools::shell_output_summary::ends_with_native_search(
-                        &request.hook_command,
-                    ));
             let startup = registration
                 .pending_startup_completion
                 .take()
@@ -690,12 +685,7 @@ impl UnifiedExecProcessManager {
                 .map(|_| process.session_capabilities(request.tty)),
             exit_code,
             process_exited,
-            search_no_match: request.attempt_key.is_search_no_match(exit_code)
-                || (exit_code == Some(1)
-                    && !validation_process
-                    && crate::tools::shell_output_summary::ends_with_native_search(
-                        &request.hook_command,
-                    )),
+            search_no_match: classified_search && exit_code == Some(1),
             original_token_count: Some(original_token_count),
             search_scope,
             hook_command: Some(request.hook_command.clone()),
@@ -764,20 +754,21 @@ impl UnifiedExecProcessManager {
 }
 
 enum ProcessStatus {
-    Running {
-        exit_code: Option<i32>,
-        call_id: String,
-        process_id: u32,
-    },
-    OutputPending {
-        exit_code: Option<i32>,
-        call_id: String,
-        process_id: u32,
-    },
-    Exited {
-        exit_code: Option<i32>,
-        entry: Box<ProcessEntry>,
-    },
+    Running(Option<i32>),
+    OutputPending(Option<i32>),
+    Exited(Option<i32>),
     Unknown,
+}
+
+impl ProcessStatus {
+    /// Output pending and fully drained both prove exit. Neither releases
+    /// the registered handle; acknowledgement owns that transition.
+    fn observed_exit(self) -> Option<(Option<i32>, bool)> {
+        match self {
+            Self::Running(code) => Some((code, false)),
+            Self::OutputPending(code) | Self::Exited(code) => Some((code, true)),
+            Self::Unknown => None,
+        }
+    }
 }
 

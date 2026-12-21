@@ -4,6 +4,7 @@ use crate::merge::merge_owned_toml_values;
 use crate::state::ConfigLayerStack;
 use crate::strict_config::ignored_config_toml_value_field;
 use crate::strict_config::unknown_feature_toml_value_field;
+use codex_features::MULTI_AGENT_V2_CONFIG_KEY;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use std::io;
 use std::path::Path;
@@ -66,15 +67,18 @@ fn apply_toml_override(root: &mut TomlValue, path: &str, value: TomlValue) -> st
                         && let Some(TomlValue::Table(existing)) = table.get_mut(segment)
                         && let TomlValue::Table(replacement) = &mut value
                         && matches!(
-                            (existing.get("multi_agent_v2"), replacement.get("multi_agent_v2")),
+                            (
+                                existing.get(MULTI_AGENT_V2_CONFIG_KEY),
+                                replacement.get(MULTI_AGENT_V2_CONFIG_KEY),
+                            ),
                             (Some(TomlValue::Table(_)), Some(TomlValue::Table(_)))
                         )
-                        && let Some(mut feature) = existing.remove("multi_agent_v2")
-                        && let Some(overlay) = replacement.remove("multi_agent_v2")
+                        && let Some(mut feature) = existing.remove(MULTI_AGENT_V2_CONFIG_KEY)
+                        && let Some(overlay) = replacement.remove(MULTI_AGENT_V2_CONFIG_KEY)
                     {
                         // Replacing the container still replaces unrelated feature keys.
                         merge_owned_toml_values(&mut feature, overlay);
-                        replacement.insert("multi_agent_v2".to_string(), feature);
+                        replacement.insert(MULTI_AGENT_V2_CONFIG_KEY.to_string(), feature);
                     }
                     if is_multi_agent_v2_feature_path(&segments)
                         && let Some(existing) = table.get_mut(segment)

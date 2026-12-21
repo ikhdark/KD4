@@ -12,7 +12,7 @@ use super::helper_function;
 use super::set_global;
 
 /// Bare call forms the model reaches for inside a cell. Each forwards to the
-/// `exec_command` nested tool when it is enabled; otherwise calling one throws
+/// native `exec_command` nested tool when it is enabled; otherwise calling one throws
 /// a TypeError that names the canonical `tools.<name>(...)` form and the
 /// enabled tool names, so a single bad guess never loses the whole round.
 const EXEC_COMMAND_ALIASES: &[&str] = &["exec", "exec_command", "execTool", "shell"];
@@ -23,7 +23,7 @@ pub(super) fn install_tool_aliases<'s>(
     global: v8::Local<'s, v8::Object>,
     enabled_tools: &EnabledToolCatalog,
 ) -> Result<(), String> {
-    let exec_command_index = enabled_tools.index_of(EXEC_COMMAND_GLOBAL_NAME);
+    let exec_command_index = enabled_tools.native_index(EXEC_COMMAND_GLOBAL_NAME);
     for alias in EXEC_COMMAND_ALIASES {
         // A real nested tool that happens to share an alias name keeps its own
         // identity on `tools`; only free names become forwarding aliases.
@@ -64,7 +64,7 @@ fn missing_exec_alias_callback(
     throw_type_error(
         scope,
         &format!(
-            "no `exec_command` nested tool is enabled in this cell, so `exec(...)` cannot run a command; call `await tools.<name>(...)` with one of: {listed}"
+            "no native `exec_command` nested tool is enabled in this cell, so `exec(...)` cannot run a command; call `await tools.<name>(...)` with one of: {listed}"
         ),
     );
 }
@@ -82,6 +82,30 @@ pub(super) fn build_all_tool_names_value<'s>(
         }
     }
     Ok(array.into())
+}
+
+// Private to built-in helpers. Keep the public resolver's aliases and
+// namespace conveniences out of implicit dispatch, even if scripts replace
+// globals. The returned callable still uses normal admission and routing.
+pub(super) fn resolve_native_tool_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    let name = args.get(0).to_rust_string_lossy(scope);
+    let operation = args.get(1).is_string().then(|| args.get(1).to_rust_string_lossy(scope));
+    let Some(index) = scope.get_slot::<RuntimeState>().and_then(|state| {
+        let catalog = &state.enabled_tools;
+        catalog.native_index(&name).filter(|&index| {
+            operation.as_deref().is_none_or(|op| catalog.supports_operation(index, op))
+        })
+    }) else {
+        return;
+    };
+    match tool_function(scope, index) {
+        Ok(function) => retval.set(function.into()),
+        Err(error) => throw_type_error(scope, &error),
+    }
 }
 
 pub(super) fn resolve_tool_callback(

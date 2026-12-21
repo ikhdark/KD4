@@ -20,7 +20,7 @@ const WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION: u16 = 3;
 const WEBSOCKET_HISTORY_HASH_DOMAIN: &[u8] = b"codex.websocket.history.v1";
 const WEBSOCKET_REQUEST_FINGERPRINT_DOMAIN: &[u8] = b"codex.websocket.request-properties.v2";
 
-fn omit_response_item_id_from_wire(item: &ResponseItem) -> bool {
+pub(crate) fn omit_response_item_id_from_wire(item: &ResponseItem) -> bool {
     item.id().is_some_and(|id| {
         !id.is_prefixed()
             || (id.len() > 64 && id.chars().take(65).count() > 64)

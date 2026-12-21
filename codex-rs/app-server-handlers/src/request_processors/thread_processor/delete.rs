@@ -21,6 +21,7 @@ use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
+use crate::request_processors::thread_access::parse_thread_id_for_request;
 
 impl ThreadRequestProcessor {
     #[expect(
@@ -38,8 +39,7 @@ impl ThreadRequestProcessor {
         self.background_tasks
             .spawn(
                 async move {
-                    let thread_id = ThreadId::from_string(&params.thread_id)
-                        .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+                    let thread_id = parse_thread_id_for_request(&params.thread_id)?;
                     processor
                         .thread_manager
                         .await_agent_subtree_removal_coverage()

@@ -25,10 +25,7 @@ use crate::OutboundProxyRoute;
 use crate::transport::TransportPreparationPhase;
 use crate::route_aware_redirect::MAX_REDIRECTS;
 use crate::route_aware_redirect::PreparedRedirect;
-use crate::route_aware_redirect::insert_referer;
-use crate::route_aware_redirect::is_redirect;
-use crate::route_aware_redirect::redirect_url;
-use crate::route_aware_redirect::remove_sensitive_headers;
+use crate::route_aware_redirect::apply_redirect_headers;
 
 mod cache;
 
@@ -109,6 +106,14 @@ pub enum RouteAwareRequestError {
 }
 
 impl RouteAwareRequestError {
+    pub(crate) fn from_proxy_resolution(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::TimedOut {
+            Self::Timeout
+        } else {
+            RouteAwareClientPoolError::Resolve(error).into()
+        }
+    }
+
     /// Bounded diagnostic category, never containing URLs, credentials, paths or resolver text.
     pub fn safe_category(&self) -> &'static str {
         match self {
@@ -390,7 +395,7 @@ impl RouteAwareClientPool {
     }
 
     pub(crate) fn configured_timeout(&self) -> Option<Duration> {
-        self.client_builder.configured_timeout()
+        self.client_builder.configured_timeout(None)
     }
 
     /// Creates a pool with the shared default HTTP transport settings.
@@ -596,7 +601,7 @@ impl RouteAwareClientPool {
         let timeout_deadline = request
             .timeout()
             .copied()
-            .or(self.client_builder.configured_timeout())
+            .or(self.configured_timeout())
             .and_then(|timeout| Instant::now().checked_add(timeout))
             .into_iter()
             .chain(absolute_deadline)
@@ -639,26 +644,9 @@ impl RouteAwareClientPool {
                 }
                 Err(error) => return Err(error),
             };
-            let status = response.status();
-            if !follows_redirects_manually || !is_redirect(status) {
-                client.log_response(&request_method, &request_url, &response);
-                return Ok(response);
-            }
-            let Some(next_url) = redirect_url(&response) else {
-                if follows_redirects_manually {
-                    client.log_response(&request_method, &request_url, &response);
-                }
-                return Ok(response);
-            };
-            let Some(redirect_state) = redirect_state else {
-                client.log_response(&request_method, &request_url, &response);
-                return Ok(response);
-            };
-            let Some(mut next_request) = redirect_state.into_request(status, next_url)
+            let Some(mut next_request) = redirect_state.and_then(|state| state.into_request(&response))
             else {
-                if follows_redirects_manually {
-                    client.log_response(&request_method, &request_url, &response);
-                }
+                client.log_response(&request_method, &request_url, &response);
                 return Ok(response);
             };
             let next_request_url = next_request.url().clone();
@@ -676,8 +664,7 @@ impl RouteAwareClientPool {
             if redirects >= MAX_REDIRECTS {
                 return Err(RouteAwareRequestError::TooManyRedirects);
             }
-            remove_sensitive_headers(next_request.headers_mut(), &current_url, &next_request_url);
-            insert_referer(next_request.headers_mut(), &current_url, &next_request_url);
+            apply_redirect_headers(next_request.headers_mut(), &current_url, &next_request_url);
             request = next_request;
             redirects += 1;
         }
@@ -696,13 +683,7 @@ impl RouteAwareClientPool {
                 self.http_client_factory
                     .resolve_proxy_route_with_deadline(request_url.to_string(), deadline)
                     .await
-                    .map_err(|error| {
-                        if error.kind() == io::ErrorKind::TimedOut {
-                            RouteAwareRequestError::Timeout
-                        } else {
-                            RouteAwareClientPoolError::Resolve(error).into()
-                        }
-                    })
+                    .map_err(RouteAwareRequestError::from_proxy_resolution)
             })
             .await;
         if let Ok(route) = &result {

@@ -94,43 +94,25 @@ fn declared_lineage_evidence_with_integrity(
     }))
 }
 
-pub(crate) fn successful_command_evidence(raw_output: &[u8], command: Option<&str>) -> Vec<String> {
-    // The executor owns the command string (also retained for live-process
-    // polls). Only a recognized validation producer may normalize diagnostic
-    // framing on success; ordinary reads still identify the exact source bytes.
-    if command.is_some_and(|command| {
-        matches!(
-            crate::validation::classify_validation_script(command),
-            crate::validation::ValidationClassification::Validation { .. }
-        )
-    }) {
-        validation_diagnostic_evidence(raw_output)
-    } else {
-        canonical_output_evidence(raw_output)
-    }
-}
-
-pub(crate) fn failed_command_evidence(raw_output: &[u8], command: Option<&str>) -> Vec<String> {
-    if command.is_some_and(|command| matches!(
-        crate::validation::classify_validation_script(command),
-        crate::validation::ValidationClassification::Validation { leaves, .. }
-            if leaves.iter().any(|leaf| leaf.operation == crate::validation::ValidationOperation::Test)
-    )) {
+pub(crate) fn command_evidence(
+    raw_output: &[u8],
+    command: Option<&str>,
+    outcome: codex_tools::ToolOutputOutcome,
+) -> Vec<String> {
+    // Only a recognized validation producer may normalize diagnostic framing.
+    // Ordinary reads, including their whitespace, identify the exact source.
+    let Some(crate::validation::ValidationClassification::Validation { leaves, .. }) =
+        command.map(crate::validation::classify_validation_script)
+    else {
+        return canonical_output_evidence(raw_output);
+    };
+    if outcome == codex_tools::ToolOutputOutcome::Failure
+        && leaves.iter().any(|leaf| leaf.operation == crate::validation::ValidationOperation::Test)
+    {
         return test_failure_evidence(raw_output)
             .unwrap_or_else(|| canonical_output_evidence(raw_output));
     }
-    // Unrecognized producers have no diagnostic-framing contract. Even for
-    // recognized validators, preserve the diagnostic owner and whitespace;
-    // normalize only well-known volatile framing, never generic prose facts.
-    if command.is_some_and(|command| {
-        matches!(
-            crate::validation::classify_validation_script(command),
-            crate::validation::ValidationClassification::Validation { .. }
-        )
-    }) {
-        return validation_diagnostic_evidence(raw_output);
-    }
-    canonical_output_evidence(raw_output)
+    validation_diagnostic_evidence(raw_output)
 }
 
 // Validation success does not make diagnostic owners or source whitespace

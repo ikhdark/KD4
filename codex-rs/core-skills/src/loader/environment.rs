@@ -51,15 +51,11 @@ pub struct EnvironmentSkillMetadata {
 
 impl EnvironmentSkillMetadata {
     pub fn allows_implicit_invocation(&self) -> bool {
-        self.policy
-            .as_ref()
-            .is_none_or(SkillPolicy::allows_implicit_invocation)
+        SkillPolicy::implicit_invocation_allowed(self.policy.as_ref())
     }
 
     fn matches_product_restriction(&self, restriction_product: Option<Product>) -> bool {
-        self.policy
-            .as_ref()
-            .is_none_or(|policy| policy.matches_product_restriction(restriction_product))
+        SkillPolicy::product_allowed(self.policy.as_ref(), restriction_product)
     }
 }
 

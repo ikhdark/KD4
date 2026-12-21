@@ -57,7 +57,7 @@ pub struct ApplyPatchHandler;
 fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, FileChange> {
     let mut changes = HashMap::new();
     for hunk in hunks {
-        let path = hunk_source_path(hunk).to_path_buf();
+        let path = hunk.source_path().to_path_buf();
         let change = match hunk {
             Hunk::AddFile { contents, .. } => FileChange::Add {
                 content: contents.clone(),
@@ -95,14 +95,6 @@ fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, Fil
         changes.insert(path, change);
     }
     changes
-}
-
-fn hunk_source_path(hunk: &Hunk) -> &Path {
-    match hunk {
-        Hunk::AddFile { path, .. } | Hunk::DeleteFile { path } | Hunk::UpdateFile { path, .. } => {
-            path
-        }
-    }
 }
 
 fn format_update_chunks_for_progress(chunks: &[codex_apply_patch::UpdateFileChunk]) -> String {
@@ -144,23 +136,6 @@ fn apply_patch_payload_command(payload: &ToolPayload) -> Option<String> {
         _ => None,
     }
 }
-
-fn validate_retained_retry_hunks(hunks: &[Hunk]) -> Result<(), String> {
-    if hunks.iter().any(Hunk::has_exact_anchor) {
-        return Err("codex-anchor-exact cannot be used in a retained retry; submit a fresh reconciled patch".into());
-    }
-    Ok(())
-}
-
-fn prepare_retained_retry(
-    retained: &retries::RetainedPatches,
-    patch: &str,
-) -> Result<retries::PreparedRetry, String> {
-    let retry = retained.prepare(patch)?;
-    validate_retained_retry_hunks(&retry.args.hunks)?;
-    Ok(retry)
-}
-
 
 /// Says whether each mismatched file still has the content of this session's
 /// latest read_file snapshot of it. Only exact snapshot hashes count: shell
@@ -345,15 +320,13 @@ impl ApplyPatchHandler {
         };
         let retry = if retries::is_retry(&patch_input) {
             Some(
-                prepare_retained_retry(
-                    &session
-                        .services
-                        .retained_patches
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    &patch_input,
-                )
-                .map_err(FunctionCallError::RespondToModel)?,
+                session
+                    .services
+                    .retained_patches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .prepare(&patch_input)
+                    .map_err(FunctionCallError::RespondToModel)?,
             )
         } else {
             None
@@ -382,11 +355,7 @@ impl ApplyPatchHandler {
         let files_requested = args
             .hunks
             .iter()
-            .map(|hunk| match hunk {
-                Hunk::AddFile { path, .. }
-                | Hunk::DeleteFile { path }
-                | Hunk::UpdateFile { path, .. } => path,
-            })
+            .map(Hunk::source_path)
             .collect::<BTreeSet<_>>()
             .len() as i64;
         let chunks_requested = args
@@ -611,15 +580,7 @@ impl ApplyPatchHandler {
                     // mismatches as a single one, so its retry receipt names
                     // the observed source too instead of leaving the model to
                     // re-read the file in a separate request.
-                    let mismatches: &[codex_apply_patch::PatchContextMismatch] = match parse_error.primary_error() {
-                        codex_apply_patch::ApplyPatchError::PatchContextMismatch(mismatch) => {
-                            std::slice::from_ref(mismatch)
-                        }
-                        codex_apply_patch::ApplyPatchError::MultiplePatchConflicts { mismatches, .. } => {
-                            mismatches
-                        }
-                        _ => &[],
-                    };
+                    let mismatches = parse_error.context_mismatches();
                     let mismatch = mismatches.first();
                     // A chained update sees an earlier hunk's in-memory result,
                     // not a filesystem revision. Keep that distinction on the
@@ -640,7 +601,7 @@ impl ApplyPatchHandler {
                     // fresh reconciled patch can recover from a stale guard.
                     let guard_mismatch = parse_error.is_revision_guard_mismatch();
                     let retry = (!guard_mismatch
-                        && !requested_hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor)).then(|| {
+                        && retries::validate_retry_hunks(&requested_hunks).is_ok()).then(|| {
                         session.services.retained_patches.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .retain(&retained_input, &turn_environment.environment_id,
@@ -755,15 +716,13 @@ impl CoreToolRuntime for ApplyPatchHandler {
         let mut command = apply_patch_payload_command(&invocation.payload)?;
         let (operation_id, patch) = operations::split(&command).ok()?;
         if retries::is_retry(&patch)
-            && let Ok(retry) = prepare_retained_retry(
-                &invocation
-                    .session
-                    .services
-                    .retained_patches
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                &patch,
-            )
+            && let Ok(retry) = invocation
+                .session
+                .services
+                .retained_patches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prepare(&patch)
         {
             command = operations::with_id(&retry.args.patch, operation_id.as_deref()).ok()?;
         }
@@ -792,8 +751,8 @@ impl CoreToolRuntime for ApplyPatchHandler {
             let updated_guards = {
                 let args = codex_apply_patch::parse_patch(&patch)
                     .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-                validate_retained_retry_hunks(&args.hunks)
-                    .map_err(FunctionCallError::RespondToModel)?;
+                retries::validate_retry_hunks(&args.hunks)
+                    .map_err(|reason| FunctionCallError::RespondToModel(reason.into()))?;
                 args.revision_guards
             };
             let mut retained = invocation
@@ -802,7 +761,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 .retained_patches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let retry = prepare_retained_retry(&retained, &original_patch)
+            let retry = retained.prepare(&original_patch)
                 .map_err(FunctionCallError::RespondToModel)?;
             // Hooks can add or reorder preconditions, but not remove any of
             // the path/revision pairs carried by the retained retry.

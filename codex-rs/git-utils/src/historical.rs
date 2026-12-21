@@ -4,32 +4,6 @@ use std::process::Command;
 use crate::operations::GitCommandControl;
 use crate::operations::run_git_output_with_input;
 
-/// Caller-selected working directories must not inherit repository routing.
-/// Explicit index overrides are applied only after these names are removed.
-pub(crate) const GIT_ROUTING_ENV: &[&str] = &[
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_GRAFT_FILE",
-    "GIT_ICASE_PATHSPECS",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_NAMESPACE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_SHALLOW_FILE",
-    "GIT_WORK_TREE",
-];
-
 /// Remove exactly one Git record delimiter, not whitespace in the pathname.
 pub(crate) fn strip_git_line_ending(value: &str) -> &str {
     let Some(line) = value.strip_suffix('\n') else {
@@ -118,6 +92,11 @@ pub(crate) fn valid_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Observation digests are always full SHA-256, independent of Git's object format.
+pub(crate) fn valid_sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 pub(crate) fn read_git(
     dir: &std::path::Path,
     args: &[&str],
@@ -187,12 +166,8 @@ pub(crate) fn read_git_command_with_input(
     input: Option<&[u8]>,
 ) -> Result<std::process::Output, String> {
     let mut command = Command::new(crate::git_executable());
-    for &name in GIT_ROUTING_ENV {
-        command.env_remove(name);
-    }
+    crate::operations::configure_git_read(&mut command, dir, index, config);
     command
-        .current_dir(dir)
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         // Disabling replace refs does not disable the legacy graft file.
         .env("GIT_GRAFT_FILE", crate::DISABLED_HOOKS_PATH)
@@ -200,17 +175,6 @@ pub(crate) fn read_git_command_with_input(
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["-c", "core.fsmonitor=false", "-c"])
         .arg(format!("core.hooksPath={}", crate::DISABLED_HOOKS_PATH));
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
-    }
-    if !config.is_empty() {
-        for (slot, (key, value)) in config.iter().enumerate() {
-            command
-                .env(format!("GIT_CONFIG_KEY_{slot}"), key)
-                .env(format!("GIT_CONFIG_VALUE_{slot}"), value);
-        }
-        command.env("GIT_CONFIG_COUNT", config.len().to_string());
-    }
     // No safe.directory override: a repository Git does not trust (e.g. a
     // C:\.git another user planted above cwd) is refused below. Every entry
     // point starts with rev-parse, which fails closed, whereas config,

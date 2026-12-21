@@ -26,7 +26,7 @@ fn literal_compilation_launch(
             .and_then(|(_, script)| codex_shell_command::validation::standalone_powershell_argv(script))?,
         "sh" | "bash" => codex_shell_command::bash::extract_bash_command(command)
             .and_then(|(_, script)| codex_shell_command::validation::standalone_argv(script))?,
-        "env" | "command" | "time" | "exec" | "rustup" => {
+        name if codex_shell_command::validation::is_execution_wrapper(name) => {
             let codex_shell_command::validation::ExecutionWrapper::Child(index) =
                 codex_shell_command::validation::decode_execution_wrapper(&binary, args) else { return None; };
             let wrapper = &args[..index];

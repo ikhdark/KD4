@@ -113,6 +113,10 @@ pub(crate) struct SamplingRequestBaselines {
     evidence_fingerprint: String,
 }
 
+fn dispatch_revision_key(mutation: u64, plan: u64, input: u64, tool_exposure: u64) -> String {
+    format!("mutation={mutation};plan={plan};input={input};tool_exposure={tool_exposure}")
+}
+
 impl SamplingRequestBaselines {
     pub(crate) fn set_attributed_mutation_revision(&mut self, revision: u64) {
         self.attributed_mutation_revision = revision;
@@ -136,8 +140,7 @@ impl SamplingRequestBaselines {
     }
 
     fn revision_key(&self) -> String {
-        format!(
-            "mutation={};plan={};input={};tool_exposure={}",
+        dispatch_revision_key(
             self.mutation_revision,
             self.plan_revision,
             self.input_revision,
@@ -656,8 +659,11 @@ impl SamplingRequestSignalCollector {
         crate::tools::registry::ToolSemanticCapabilities::default()
     }
 
-    fn validation_semantics(&self, tool_name: &ToolName, arguments: &Value) -> bool {
-        self.runtime_semantics(tool_name).native_command
+    fn validation_semantics(
+        semantics: crate::tools::registry::ToolSemanticCapabilities,
+        arguments: &Value,
+    ) -> bool {
+        semantics.native_command
             && validation_status_from_arguments(
                 &ToolName::plain(crate::tools::EXEC_COMMAND_TOOL_NAME),
                 arguments,

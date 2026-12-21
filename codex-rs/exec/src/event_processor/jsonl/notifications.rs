@@ -10,8 +10,6 @@ use crate::event_processor::CodexStatus;
 use crate::event_processor::authoritative_final_message;
 use crate::event_processor::bounded_progress_text;
 use crate::event_processor::final_message_candidate;
-use crate::exec_events::ErrorItem;
-use crate::exec_events::ItemCompletedEvent;
 use crate::exec_events::ItemStartedEvent;
 use crate::exec_events::ItemUpdatedEvent;
 use crate::exec_events::ThreadErrorEvent;
@@ -20,18 +18,20 @@ use crate::exec_events::ThreadItem as ExecThreadItem;
 use crate::exec_events::ThreadItemDetails;
 use crate::exec_events::TodoListItem;
 use crate::exec_events::TurnCompletedEvent;
-use crate::exec_events::TurnFailedEvent;
+use crate::exec_events::TurnFailureDisposition;
 use crate::exec_events::TurnStartedEvent;
+
+fn message_with_details(message: String, details: Option<String>) -> String {
+    match details {
+        Some(details) if !details.is_empty() => format!("{message} ({details})"),
+        _ => message,
+    }
+}
 
 impl EventProcessorWithJsonOutput {
     fn map_turn_error(error: codex_app_server_protocol::TurnError) -> ThreadErrorEvent {
         ThreadErrorEvent {
-            message: match error.additional_details {
-                Some(details) if !details.is_empty() => {
-                    format!("{} ({details})", error.message)
-                }
-                _ => error.message,
-            },
+            message: message_with_details(error.message, error.additional_details),
             ..Default::default()
         }
     }
@@ -44,18 +44,10 @@ impl EventProcessorWithJsonOutput {
         let mut events = Vec::new();
         let status = match notification {
             ServerNotification::ConfigWarning(notification) => {
-                let message = match notification.details {
-                    Some(details) if !details.is_empty() => {
-                        format!("{} ({details})", notification.summary)
-                    }
-                    _ => notification.summary,
-                };
-                events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                    item: ExecThreadItem {
-                        id: self.next_item_id(),
-                        details: ThreadItemDetails::Error(ErrorItem { message }),
-                    },
-                }));
+                events.push(self.warning_event(message_with_details(
+                    notification.summary,
+                    notification.details,
+                )));
                 CodexStatus::Running
             }
             ServerNotification::Warning(notification) => {
@@ -66,14 +58,7 @@ impl EventProcessorWithJsonOutput {
             ServerNotification::Error(notification) => {
                 let error = Self::map_turn_error(notification.error);
                 if notification.will_retry {
-                    events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                        item: ExecThreadItem {
-                            id: self.next_item_id(),
-                            details: ThreadItemDetails::Error(ErrorItem {
-                                message: error.message,
-                            }),
-                        },
-                    }));
+                    events.push(self.warning_event(error.message));
                 } else {
                     self.last_critical_error = Some(error.clone());
                     events.push(ThreadEvent::Error(error));
@@ -81,18 +66,10 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::DeprecationNotice(notification) => {
-                let message = match notification.details {
-                    Some(details) if !details.is_empty() => {
-                        format!("{} ({details})", notification.summary)
-                    }
-                    _ => notification.summary,
-                };
-                events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                    item: ExecThreadItem {
-                        id: self.next_item_id(),
-                        details: ThreadItemDetails::Error(ErrorItem { message }),
-                    },
-                }));
+                events.push(self.warning_event(message_with_details(
+                    notification.summary,
+                    notification.details,
+                )));
                 CodexStatus::Running
             }
             ServerNotification::HookStarted(_) | ServerNotification::HookCompleted(_) => {
@@ -171,17 +148,10 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::ModelRerouted(notification) => {
-                events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                    item: ExecThreadItem {
-                        id: self.next_item_id(),
-                        details: ThreadItemDetails::Error(ErrorItem {
-                            message: format!(
-                                "model rerouted: {} -> {} ({:?})",
-                                notification.from_model, notification.to_model, notification.reason
-                            ),
-                        }),
-                    },
-                }));
+                events.push(self.warning_event(format!(
+                    "model rerouted: {} -> {} ({:?})",
+                    notification.from_model, notification.to_model, notification.reason
+                )));
                 CodexStatus::Running
             }
             ServerNotification::ModelVerification(_) => CodexStatus::Running,
@@ -193,15 +163,8 @@ impl EventProcessorWithJsonOutput {
                 if self.terminal_emitted {
                     return CodexStatus::InitiateShutdown;
                 }
-                if let Some(running) = self.running_todo_list.take() {
-                    emit(self, ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                        item: ExecThreadItem {
-                            id: running.item_id,
-                            details: ThreadItemDetails::TodoList(TodoListItem {
-                                items: running.items,
-                            }),
-                        },
-                    }));
+                if let Some(completion) = self.take_todo_completion() {
+                    emit(self, completion);
                 }
                 if notification.turn.status != TurnStatus::InProgress {
                     self.terminal_emitted = true;
@@ -266,10 +229,7 @@ impl EventProcessorWithJsonOutput {
                     TurnStatus::Completed => {
                         self.emit_final_message_on_shutdown = true;
                         events.push(ThreadEvent::TurnCompleted(Box::new(TurnCompletedEvent {
-                            usage: self
-                                .last_total_token_usage
-                                .as_ref()
-                                .map(|_| self.usage_from_last_total()),
+                            usage: self.usage_from_last_total(),
                             surfaced_result: notification
                                 .surfaced_result
                                 .or(notification.turn.surfaced_result),
@@ -277,52 +237,22 @@ impl EventProcessorWithJsonOutput {
                         })));
                         CodexStatus::InitiateShutdown
                     }
-                    TurnStatus::Failed => {
-                        self.final_message = None;
-                        self.streamed_final_message = Default::default();
-                        self.emit_final_message_on_shutdown = false;
+                    status @ (TurnStatus::Failed | TurnStatus::Interrupted) => {
+                        let (disposition, fallback) = if status == TurnStatus::Failed {
+                            (TurnFailureDisposition::Failed, "turn failed")
+                        } else {
+                            (TurnFailureDisposition::Interrupted, "turn interrupted")
+                        };
                         let error = notification
                             .turn
                             .error
                             .map(Self::map_turn_error)
                             .or_else(|| self.last_critical_error.clone())
                             .unwrap_or_else(|| ThreadErrorEvent {
-                                message: "turn failed".to_string(),
+                                message: fallback.to_string(),
                                 ..Default::default()
                             });
-                        events.push(ThreadEvent::TurnFailed(Box::new(TurnFailedEvent {
-                            error,
-                            disposition: crate::exec_events::TurnFailureDisposition::Failed,
-                            usage: self
-                                .last_total_token_usage
-                                .as_ref()
-                                .map(|_| self.usage_from_last_total()),
-                            timing,
-                        })));
-                        CodexStatus::InitiateShutdown
-                    }
-                    TurnStatus::Interrupted => {
-                        self.final_message = None;
-                        self.streamed_final_message = Default::default();
-                        self.emit_final_message_on_shutdown = false;
-                        let error = notification
-                            .turn
-                            .error
-                            .map(Self::map_turn_error)
-                            .or_else(|| self.last_critical_error.clone())
-                            .unwrap_or_else(|| ThreadErrorEvent {
-                                message: "turn interrupted".to_string(),
-                                ..Default::default()
-                            });
-                        events.push(ThreadEvent::TurnFailed(Box::new(TurnFailedEvent {
-                            error,
-                            disposition: crate::exec_events::TurnFailureDisposition::Interrupted,
-                            usage: self
-                                .last_total_token_usage
-                                .as_ref()
-                                .map(|_| self.usage_from_last_total()),
-                            timing,
-                        })));
+                        events.push(self.failed_turn_event(error, disposition, timing));
                         CodexStatus::InitiateShutdown
                     }
                     TurnStatus::InProgress => CodexStatus::Running,
@@ -358,9 +288,7 @@ impl EventProcessorWithJsonOutput {
             ServerNotification::TurnStarted(_) => {
                 self.terminal_emitted = false;
                 self.last_critical_error = None;
-                self.streamed_final_message = Default::default();
-                self.final_message = None;
-                self.emit_final_message_on_shutdown = false;
+                self.clear_final_message();
                 self.raw_to_exec_item_id.clear();
                 self.settled_items.clear();
                 self.tracking_limit_reached = false;

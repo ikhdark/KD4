@@ -33,14 +33,9 @@ impl PatternToken {
 
     /// Validate a token used in executable position; blank argument tokens are valid.
     pub fn validate_program(&self) -> Result<()> {
-        if self
-            .alternatives()
+        self.alternatives()
             .iter()
-            .any(|value| value.trim().is_empty())
-        {
-            return Err(Error::InvalidPattern("token cannot be empty".to_string()));
-        }
-        Ok(())
+            .try_for_each(|name| validate_program_name(name))
     }
 
     fn matches(&self, token: &str) -> bool {
@@ -56,6 +51,13 @@ impl PatternToken {
             Self::Alts(alternatives) => alternatives,
         }
     }
+}
+
+pub(crate) fn validate_program_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(Error::InvalidPattern("token cannot be empty".to_string()));
+    }
+    Ok(())
 }
 
 /// Prefix matcher for commands with support for alternative match tokens.
@@ -76,19 +78,15 @@ impl PrefixPattern {
                 .all(|(pattern, arg)| pattern.matches(arg))
     }
 
+    fn matches_exact(&self, cmd: &[String]) -> bool {
+        cmd.split_first().is_some_and(|(program, args)| {
+            program == self.first.as_ref() && self.matches_args(args)
+        })
+    }
+
     pub fn matches_prefix(&self, cmd: &[String]) -> Option<Vec<String>> {
-        let pattern_length = self.rest.len() + 1;
-        if cmd.len() < pattern_length || cmd[0] != self.first.as_ref() {
-            return None;
-        }
-
-        for (pattern_token, cmd_token) in self.rest.iter().zip(&cmd[1..pattern_length]) {
-            if !pattern_token.matches(cmd_token) {
-                return None;
-            }
-        }
-
-        Some(cmd[..pattern_length].to_vec())
+        self.matches_exact(cmd)
+            .then(|| cmd[..=self.rest.len()].to_vec())
     }
 }
 
@@ -120,6 +118,10 @@ impl RuleMatch {
             Self::PrefixRuleMatch { decision, .. } => *decision,
             Self::HeuristicsRuleMatch { decision, .. } => *decision,
         }
+    }
+
+    pub(crate) fn most_restrictive_decision(matches: &[Self]) -> Option<Decision> {
+        matches.iter().map(Self::decision).max()
     }
 
     pub fn with_resolved_program(self, resolved_program: &AbsolutePathBuf) -> Self {
@@ -170,13 +172,8 @@ impl PrefixRule {
 
     pub fn matches(&self, cmd: &[String]) -> Option<RuleMatch> {
         self.pattern
-            .matches_prefix(cmd)
-            .map(|matched_prefix| RuleMatch::PrefixRuleMatch {
-                matched_prefix,
-                decision: self.decision,
-                resolved_program: None,
-                justification: self.justification.as_deref().map(str::to_owned),
-            })
+            .matches_exact(cmd)
+            .then(|| self.materialize_match(cmd, None))
     }
 }
 

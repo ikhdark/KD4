@@ -78,7 +78,6 @@ impl Client {
         mode: UsageCaptureMode,
     ) -> Result<(Option<http::StatusCode>, Option<serde_json::Value>, UsageCaptureDiagnostics), RequestError> {
         const MAX_QUERY_BYTES: usize = 1024 * 1024;
-        const MAX_HTTP_TIME: std::time::Duration = std::time::Duration::from_secs(15);
         let control = mode == UsageCaptureMode::ThreadUsageControl;
         let url = self.task_usage_url(threads)?;
         let url = if control {
@@ -122,8 +121,7 @@ impl Client {
                 .json(&super::thread_usage::ThreadUsageQueryRequest {
                     thread_ids: &[threads[0].thread_id.as_str()],
                 }),
-        }.redirect_filter(|_| false)
-            .timeout(self.request_timeout.unwrap_or(MAX_HTTP_TIME).min(MAX_HTTP_TIME));
+        };
         self.capture_usage_response(request, diagnostics, |body| {
             if control {
                 let requested = HashSet::from([threads[0].thread_id.as_str()]);
@@ -145,8 +143,7 @@ impl Client {
         &self,
     ) -> Result<(Option<http::StatusCode>, Option<serde_json::Value>, UsageCaptureDiagnostics), RequestError> {
         let url = self.plan_limit_history_url()?;
-        let request = self.request(Method::GET, url.as_str()).headers(self.headers()?)
-            .redirect_filter(|_| false).timeout(std::time::Duration::from_secs(15));
+        let request = self.request(Method::GET, url.as_str()).headers(self.headers()?);
         let diagnostics = UsageCaptureDiagnostics {
             endpoint: capture_endpoint(&url, "/usage/plan_limit_history"),
             request_id: None, transport: "get", observation_kind: "plan_limit_history",
@@ -165,7 +162,6 @@ impl Client {
         &self,
         probe: AccountUsageCapture<'_>,
     ) -> Result<(Option<http::StatusCode>, Option<Value>, UsageCaptureDiagnostics), RequestError> {
-        const MAX_HTTP_TIME: std::time::Duration = std::time::Duration::from_secs(15);
         let (url, route, observation_kind) = match probe {
             AccountUsageCapture::Daily { start_date, end_date } => {
                 if !valid_usage_date(start_date) || !valid_usage_date(end_date) || start_date > end_date {
@@ -216,9 +212,6 @@ impl Client {
                 (request, "get")
             }
         };
-        let request = request
-            .redirect_filter(|_| false)
-            .timeout(self.request_timeout.unwrap_or(MAX_HTTP_TIME).min(MAX_HTTP_TIME));
         let diagnostics = UsageCaptureDiagnostics {
             endpoint: capture_endpoint(&url, &format!("/{route}")),
             request_id: None,
@@ -249,8 +242,12 @@ impl Client {
         mut diagnostics: UsageCaptureDiagnostics,
         project: impl FnOnce(&str) -> Result<serde_json::Value, &'static str>,
     ) -> Result<(Option<http::StatusCode>, Option<serde_json::Value>, UsageCaptureDiagnostics), RequestError> {
+        const MAX_HTTP_TIME: std::time::Duration = std::time::Duration::from_secs(15);
         const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
         const MAX_ERROR_BYTES: usize = 16 * 1024;
+        let request = request
+            .redirect_filter(|_| false)
+            .timeout(self.request_timeout.unwrap_or(MAX_HTTP_TIME).min(MAX_HTTP_TIME));
         let Ok(response) = codex_http_client::with_dispatch_guard(
             self.auth_provider.dispatch_guard(), request.send(),
         ).await else {

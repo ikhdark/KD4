@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -127,8 +128,8 @@ async fn sqlite_integrity_detail(
 }
 
 fn rollout_stats_details(details: &mut Vec<String>, codex_home: &Path) {
-    let active = collect_rollout_stats(&codex_home.join("sessions"));
-    let archived = collect_rollout_stats(&codex_home.join("archived_sessions"));
+    let active = collect_rollout_stats(&codex_home.join(codex_rollout::SESSIONS_SUBDIR));
+    let archived = collect_rollout_stats(&codex_home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR));
     push_rollout_stats_detail(details, "active rollout files", active);
     push_rollout_stats_detail(details, "archived rollout files", archived);
 }
@@ -222,21 +223,23 @@ fn collect_rollout_stats_inner(
         };
         if metadata.is_dir() {
             collect_rollout_stats_inner(&path, stats, remaining, deadline, depth + 1);
-        } else if metadata.is_file() && is_rollout_file(&path) {
+        } else if metadata.is_file() && rollout_file_plain_path(&path).is_some() {
             stats.files += 1;
             stats.total_bytes = stats.total_bytes.saturating_add(metadata.len());
         }
     }
 }
 
-fn is_rollout_file(path: &Path) -> bool {
-    // Count compressed `.jsonl.zst` rollouts too; temporaries keep other extensions.
-    let path = codex_rollout::plain_rollout_path(path);
-    path.extension() == Some(OsStr::new("jsonl"))
-        && path
+/// Count `.jsonl` and `.jsonl.zst` rollouts, not temporary files with other extensions.
+/// Only the inventory check suppresses a compressed sibling while the plain file exists.
+pub(super) fn rollout_file_plain_path(path: &Path) -> Option<PathBuf> {
+    let plain = codex_rollout::plain_rollout_path(path);
+    (plain.extension() == Some(OsStr::new("jsonl"))
+        && plain
             .file_name()
             .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with("rollout-"))
+            .is_some_and(|name| name.starts_with("rollout-")))
+    .then_some(plain)
 }
 
 pub(super) fn fallback_state_check() -> DoctorCheck {

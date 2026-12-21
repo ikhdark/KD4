@@ -1,4 +1,3 @@
-use codex_protocol::ResponseItemId;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -7,12 +6,11 @@ use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 
 use super::CompactedUserMessage;
 
-pub(super) fn append_bounded_agent_messages_with_indices(
+pub(super) fn append_bounded_agent_messages(
+    indexed_items: &mut Vec<(usize, ResponseItem)>,
     items: &[ResponseItem],
     max_tokens: usize,
-) -> (Vec<ResponseItem>, Vec<usize>) {
-    let mut selected = Vec::new();
-    let mut selected_indices = Vec::new();
+) {
     let mut remaining = max_tokens;
     for (index, item) in items.iter().enumerate().rev() {
         let ResponseItem::AgentMessage {
@@ -59,23 +57,22 @@ pub(super) fn append_bounded_agent_messages_with_indices(
             }
         }
         if !bounded_content.is_empty() {
-            selected_indices.push(index);
-            selected.push(ResponseItem::AgentMessage {
-                id: id.clone(),
-                author: author.clone(),
-                recipient: recipient.clone(),
-                content: bounded_content,
-                internal_chat_message_metadata_passthrough:
-                    internal_chat_message_metadata_passthrough.clone(),
-            });
+            indexed_items.push((
+                index,
+                ResponseItem::AgentMessage {
+                    id: id.clone(),
+                    author: author.clone(),
+                    recipient: recipient.clone(),
+                    content: bounded_content,
+                    internal_chat_message_metadata_passthrough:
+                        internal_chat_message_metadata_passthrough.clone(),
+                },
+            ));
         }
         if remaining == 0 {
             break;
         }
     }
-    selected.reverse();
-    selected_indices.reverse();
-    (selected, selected_indices)
 }
 
 const USER_TEXT_ANCHOR_TOKENS: usize = 512;
@@ -152,12 +149,12 @@ impl UserMessageCosts {
 }
 
 pub(super) fn append_bounded_user_messages(
-    mut history: Vec<ResponseItem>,
+    indexed_items: &mut Vec<(usize, ResponseItem)>,
     user_messages: &[CompactedUserMessage<'_>],
     max_tokens: usize,
     max_images: usize,
     max_image_bytes: usize,
-) -> (Vec<ResponseItem>, usize, usize, Vec<usize>) {
+) -> (usize, usize) {
     let mut costs: Vec<_> = user_messages
         .iter()
         .map(|message| UserMessageCosts::from_parts(&message.content))
@@ -227,7 +224,6 @@ pub(super) fn append_bounded_user_messages(
         remaining -= extra;
     }
 
-    let mut selected_indices = Vec::new();
     for (index, message) in user_messages.iter().enumerate() {
         let cost = &costs[index];
         let mut groups = cost.images.iter().peekable();
@@ -275,19 +271,21 @@ pub(super) fn append_bounded_user_messages(
             }
         }
         if !content.is_empty() {
-            selected_indices.push(index);
-            history.push(ResponseItem::Message {
-                id: message.source_item_id.clone().map(ResponseItemId::from_server),
-                role: "user".to_string(),
-                content,
-                phase: None,
-                internal_chat_message_metadata_passthrough: message
-                    .internal_chat_message_metadata_passthrough.clone(),
-            });
+            indexed_items.push((
+                message.source_index,
+                ResponseItem::Message {
+                    id: message.source_item_id.cloned(),
+                    role: "user".to_string(),
+                    content,
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: message
+                        .internal_chat_message_metadata_passthrough.cloned(),
+                },
+            ));
         }
     }
 
-    (history, retained_image_count, omitted_image_count, selected_indices)
+    (retained_image_count, omitted_image_count)
 }
 
 fn has_compacted_image_binding(content: &[&ContentItem], index: usize) -> bool {

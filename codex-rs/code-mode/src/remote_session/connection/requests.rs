@@ -22,7 +22,6 @@ use super::SessionCleanup;
 use super::TERMINATE_TIMEOUT;
 use super::driver;
 use super::driver::DriverCommand;
-use super::mark_connection_dead;
 use super::within_host_budget;
 
 struct CallerCancellation {
@@ -46,8 +45,7 @@ impl Drop for AcceptedControlRequest<'_> {
             // The existing supervisor owns process cleanup. An accepted
             // destructive control must not outlive its observer on a reusable
             // host, even when an outer deadline cancels our inner timeout.
-            mark_connection_dead(&self.connection.alive, &self.connection.failure, reason);
-            self.connection.cancellation.cancel();
+            self.connection.lifecycle.retire(reason);
         }
     }
 }
@@ -134,7 +132,7 @@ impl Connection {
         // Record the exact claim before exposing StartedCell, without an
         // await that could let caller cancellation abandon the admitted cell.
         if !self.execute_claims.submit(delivered.request_id) {
-            return Err(self.failure_message());
+            return Err(self.lifecycle.failure_message());
         }
         cancellation.disarm();
         Ok(delivered.started)
@@ -181,7 +179,7 @@ impl Connection {
             DriverCommand::Terminate {
                 session,
                 cell_id,
-                interrupt_cause: interrupt_cause.filter(|_| self.interrupt_cause_supported),
+                interrupt_cause,
                 response_tx,
             },
             response_rx,
@@ -211,10 +209,7 @@ impl Connection {
         command: DriverCommand,
         response_rx: oneshot::Receiver<Result<T, String>>,
     ) -> Result<T, ControlRequestError> {
-        let destructive = matches!(
-            &command,
-            DriverCommand::Terminate { .. } | DriverCommand::ShutdownSession { .. }
-        );
+        let destructive = command.is_destructive_control();
         let mut accepted = AcceptedControlRequest {
             connection: self,
             operation,
@@ -242,8 +237,7 @@ impl Connection {
                 );
                 // The supervisor retains process custody. Do not leave an
                 // unacknowledged control operation on a reusable connection.
-                mark_connection_dead(&self.alive, &self.failure, reason.clone());
-                self.cancellation.cancel();
+                self.lifecycle.retire(reason.clone());
                 Err(ControlRequestError::Failed(reason))
             }
         }
@@ -251,27 +245,19 @@ impl Connection {
 
     async fn send(&self, command: DriverCommand) -> Result<(), String> {
         if !self.is_alive() {
-            return Err(self.failure_message());
+            return Err(self.lifecycle.failure_message());
         }
         self.command_tx
             .send(command)
             .await
-            .map_err(|_| self.failure_message())
+            .map_err(|_| self.lifecycle.failure_message())
     }
 
     async fn receive<T>(
         &self,
         response_rx: oneshot::Receiver<Result<T, String>>,
     ) -> Result<T, String> {
-        response_rx.await.map_err(|_| self.failure_message())?
-    }
-
-    fn failure_message(&self) -> String {
-        self.failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .unwrap_or_else(|| "code-mode host connection closed".to_string())
+        response_rx.await.map_err(|_| self.lifecycle.failure_message())?
     }
 }
 

@@ -13,6 +13,7 @@ use codex_app_server_protocol::WebSearchAction as AppServerWebSearchAction;
 use super::EventProcessorWithJsonOutput;
 use super::SettledItem;
 use crate::event_processor::EvidenceDigest;
+use crate::event_processor::can_track_output_item;
 use crate::event_processor::final_message_candidate;
 use crate::event_processor::item_is_in_progress;
 use crate::exec_events::AgentMessageItem;
@@ -312,7 +313,7 @@ impl EventProcessorWithJsonOutput {
     }
 
     fn can_track(&mut self, id: &str) -> bool {
-        if id.len() <= 512 && self.raw_to_exec_item_id.len() + self.settled_items.len() < 32_768 {
+        if can_track_output_item(id, self.raw_to_exec_item_id.len() + self.settled_items.len()) {
             true
         } else {
             self.tracking_limit_reached = true;

@@ -301,8 +301,9 @@ pub struct TokenCountEvent {
     pub usage_source: Option<String>,
     pub info: Option<TokenUsageInfo>,
     pub rate_limits: Option<RateLimitSnapshot>,
-    /// Exact provider receipt for a conversational sampling attempt. Aggregate,
-    /// compaction, quota and imported estimates do not identify such an attempt.
+    /// Exact provider receipt for one physical sampling or compaction attempt,
+    /// including failed attempts. Aggregates, quota and estimates alone do not
+    /// identify an attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sampling_attempt: Option<SamplingAttemptUsageReceipt>,

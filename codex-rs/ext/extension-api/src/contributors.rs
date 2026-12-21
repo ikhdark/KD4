@@ -47,6 +47,14 @@ pub use world_state::WorldStateSectionContribution;
 /// Boxed, sendable future returned by asynchronous extension contributors.
 pub type ExtensionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+// Like an async callback, keep inputs alive until the future is polled or dropped.
+fn empty_contribution<'a, T: Default + 'a>(inputs: impl Send + 'a) -> ExtensionFuture<'a, T> {
+    Box::pin(async move {
+        let _inputs = inputs;
+        T::default()
+    })
+}
+
 /// Extension contribution that resolves runtime MCP servers from host config.
 ///
 /// Contributors run in registration order. Later contributions for the same
@@ -91,12 +99,7 @@ pub trait ContextContributor: Send + Sync {
         session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
-        Box::pin(async move {
-            let _self = self;
-            let _session_store = session_store;
-            let _thread_store = thread_store;
-            Vec::new()
-        })
+        empty_contribution((self, session_store, thread_store))
     }
 
     /// Read-only preview used by pre-turn context accounting.
@@ -115,11 +118,7 @@ pub trait ContextContributor: Send + Sync {
         &'a self,
         input: TurnContextContributionInput<'a>,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-            Vec::new()
-        })
+        empty_contribution((self, input))
     }
 
     /// Stable World State section IDs owned by this contributor.
@@ -147,11 +146,7 @@ pub trait ContextContributor: Send + Sync {
         &'a self,
         input: WorldStateContributionInput<'a>,
     ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-            Vec::new()
-        })
+        empty_contribution((self, input))
     }
 }
 
@@ -167,18 +162,12 @@ pub trait ThreadLifecycleContributor<C: Sync>: Send + Sync {
     /// cooperatively and be cancellation safe: timeout or panic fails thread
     /// initialization. Keep external cleanup owned when this future is dropped.
     fn on_thread_start<'a>(&'a self, input: ThreadStartInput<'a, C>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-        })
+        empty_contribution((self, input))
     }
 
     /// Called after the host constructs a runtime from persisted history.
     fn on_thread_resume<'a>(&'a self, input: ThreadResumeInput<'a>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-        })
+        empty_contribution((self, input))
     }
 
     /// Called after the host has drained immediately pending thread work.
@@ -187,18 +176,12 @@ pub trait ThreadLifecycleContributor<C: Sync>: Send + Sync {
     /// submit follow-up input. The host remains responsible for deciding
     /// whether that input starts a turn, is queued, or is ignored.
     fn on_thread_idle<'a>(&'a self, input: ThreadIdleInput<'a>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-        })
+        empty_contribution((self, input))
     }
 
     /// Called before the host drops the thread runtime and thread-scoped store.
     fn on_thread_stop<'a>(&'a self, input: ThreadStopInput<'a>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-        })
+        empty_contribution((self, input))
     }
 }
 
@@ -218,43 +201,28 @@ pub trait TurnLifecycleContributor: Send + Sync {
         &'a self,
         input: TurnStopInput<'a>,
     ) -> ExtensionFuture<'a, Option<String>> {
-        Box::pin(async move {
-            let _ = input;
-            None
-        })
+        empty_contribution(input)
     }
 
     /// Called after turn-scoped extension stores are created, before the task
     /// for the turn starts running.
     fn on_turn_start<'a>(&'a self, input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-        })
+        empty_contribution((self, input))
     }
 
     /// Called before the host drops the completed turn runtime and turn store.
     fn on_turn_stop<'a>(&'a self, input: TurnStopInput<'a>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-        })
+        empty_contribution((self, input))
     }
 
     /// Called after the host aborts a running turn.
     fn on_turn_abort<'a>(&'a self, input: TurnAbortInput<'a>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-        })
+        empty_contribution((self, input))
     }
 
     /// Called when the host observes an error for a running turn.
     fn on_turn_error<'a>(&'a self, input: TurnErrorInput<'a>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _input = input;
-        })
+        empty_contribution((self, input))
     }
 }
 
@@ -308,10 +276,7 @@ pub trait TokenUsageContributor: Send + Sync {
         _turn_store: &'a ExtensionData,
         _token_usage: &'a TokenUsageInfo,
     ) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let _self = self;
-            let _inputs = (_session_store, _thread_store, _turn_store, _token_usage);
-        })
+        empty_contribution((self, _session_store, _thread_store, _turn_store, _token_usage))
     }
 }
 

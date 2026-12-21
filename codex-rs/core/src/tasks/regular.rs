@@ -13,8 +13,6 @@ use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::TurnStartedEvent;
 use tracing::Instrument;
 use tracing::trace_span;
 
@@ -53,13 +51,9 @@ impl SessionTask for RegularTask {
             let run_turn_span = trace_span!("run_turn");
             // Emit the turn lifecycle immediately. Startup prewarm ownership is claimed only at the
             // first model-send boundary, after ordinary turn preparation has completed.
-            let event = EventMsg::TurnStarted(TurnStartedEvent {
-                turn_id: ctx.sub_id.clone(),
-                trace_id: ctx.trace_id.clone(),
-                started_at: ctx.turn_timing_state.started_at_unix_secs().await,
-                model_context_window: ctx.model_context_window(),
-            });
-            sess.send_event(ctx.as_ref(), event).await;
+            let compaction = ctx.extension_data
+                .get_or_init(crate::compact::inline::InlineCompaction::default);
+            sess.emit_turn_started(&ctx).await;
             let mut next_input = input;
             let mut logical_generation_budget = LogicalGenerationBudget::default();
             // Re-entry handles late input in this same turn. Keep its sticky
@@ -118,10 +112,7 @@ impl SessionTask for RegularTask {
                                 .collect::<Vec<_>>();
                             if !stale.is_empty() {
                                 drop(publication);
-                                turn_result.accepted_final_message = None;
-                                turn_result.surfaced_result = None;
-                                turn_result.last_agent_message = None;
-                                turn_result.reconciled_final_epoch = None;
+                                turn_result.discard_unpublished_answer();
                                 ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
                                 let assessment = turn_result.completion_assessment.get_or_insert_with(Default::default);
                                 for id in stale {
@@ -212,13 +203,13 @@ impl SessionTask for RegularTask {
                             next_input = Vec::new();
                             continue;
                         }
-                        turn_result.accepted_final_message = None;
-                        turn_result.surfaced_result = None;
-                        turn_result.last_agent_message = None;
-                        turn_result.reconciled_final_epoch = None;
+                        turn_result.discard_unpublished_answer();
                     } else if turn_result.surfaced_result.is_some() {
                         ctx.turn_timing_state.record_surfaced_final_answer();
                     }
+                    // No further generation is owed. Compact the published final
+                    // in this same turn, without manufacturing a follow-up request.
+                    let compact_final = compaction.close();
                     // A native final is a local suffix, not part of the provider's
                     // completed response. The next request must still prove the exact
                     // preceding provider prefix before sending that suffix as a delta.
@@ -228,7 +219,18 @@ impl SessionTask for RegularTask {
                         && !cancellation_token.is_cancelled()
                         && ctx.terminal_error.lock().await.is_none()
                     {
-                        client_session.mark_accepted_websocket_ancestry();
+                        if compact_final {
+                            Box::pin(crate::compact::inline::compact_at_boundary(
+                                &sess,
+                                &ctx,
+                                &[],
+                                client_session,
+                                &cancellation_token,
+                            ))
+                            .await?;
+                        } else {
+                            client_session.mark_accepted_websocket_ancestry();
+                        }
                     }
                     return Ok(turn_result);
                 }
@@ -236,6 +238,17 @@ impl SessionTask for RegularTask {
                 next_input = Vec::new();
             }
         })
+    }
+}
+
+impl TurnTaskResult {
+    // Publication lost either its validation proof or its input epoch. Keep
+    // the assessment, stop cause and pending-input disposition for handoff.
+    fn discard_unpublished_answer(&mut self) {
+        self.accepted_final_message = None;
+        self.surfaced_result = None;
+        self.last_agent_message = None;
+        self.reconciled_final_epoch = None;
     }
 }
 

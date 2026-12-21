@@ -14,6 +14,7 @@ use codex_protocol::protocol::HookScope;
 use super::ClaimedHandler;
 use super::CommandShell;
 use super::ConfiguredHandler;
+use super::ScopedRunGate;
 use super::command_runner::CommandRunResult;
 use super::command_runner::run_command;
 
@@ -21,17 +22,46 @@ use super::command_runner::run_command;
 pub(crate) struct ParsedHandler<T> {
     pub completed: HookCompletedEvent,
     pub data: T,
-    pub completion_order: usize,
 }
 
-pub(crate) fn matching_handlers<'h, 'm>(
-    handlers: &'h [ConfiguredHandler],
+pub(crate) fn preview_handlers(
+    handlers: &[ConfiguredHandler],
+    gate: &ScopedRunGate<'_>,
     event_name: HookEventName,
-    matcher_input: Option<&'m str>,
-) -> impl Iterator<Item = &'h ConfiguredHandler> + use<'h, 'm> {
-    handlers
-        .iter()
-        .filter(move |handler| matches_handler(handler, event_name, matcher_input.as_slice()))
+    matcher_inputs: &[&str],
+) -> Vec<HookRunSummary> {
+    let matched = matching_handlers_for_matcher_inputs(handlers, event_name, matcher_inputs);
+    preview_selected(matched, gate).collect()
+}
+
+/// Apply the same admission rules to live matches and a plan's pinned selection.
+/// Preview never reserves a once-per run; execution must still claim it.
+pub(crate) fn preview_selected<'a>(
+    matched: impl Iterator<Item = &'a ConfiguredHandler>,
+    gate: &ScopedRunGate<'_>,
+) -> impl Iterator<Item = HookRunSummary> {
+    matched
+        .filter(move |handler| gate.admits(handler))
+        .map(running_summary)
+}
+
+pub(crate) fn claim_handlers<'a>(
+    handlers: &'a [ConfiguredHandler],
+    gate: &'a ScopedRunGate<'_>,
+    event_name: HookEventName,
+    matcher_inputs: &[&str],
+) -> Vec<ClaimedHandler<'a>> {
+    let matched = matching_handlers_for_matcher_inputs(handlers, event_name, matcher_inputs);
+    claim_selected(matched, gate)
+}
+
+pub(crate) fn claim_selected<'a>(
+    matched: impl Iterator<Item = &'a ConfiguredHandler>,
+    gate: &'a ScopedRunGate<'_>,
+) -> Vec<ClaimedHandler<'a>> {
+    matched
+        .filter_map(|handler| gate.claim(handler))
+        .collect()
 }
 
 /// Check each configured handler once even when multiple compatibility names
@@ -63,6 +93,10 @@ pub(crate) fn matches_handler(
 }
 
 pub(crate) fn running_summary(handler: &ConfiguredHandler) -> HookRunSummary {
+    run_summary(handler, chrono::Utc::now().timestamp())
+}
+
+fn run_summary(handler: &ConfiguredHandler, started_at: i64) -> HookRunSummary {
     HookRunSummary {
         id: handler.run_id(),
         event_name: handler.event_name,
@@ -74,7 +108,7 @@ pub(crate) fn running_summary(handler: &ConfiguredHandler) -> HookRunSummary {
         display_order: handler.display_order,
         status: HookRunStatus::Running,
         status_message: handler.status_message.clone(),
-        started_at: chrono::Utc::now().timestamp(),
+        started_at,
         completed_at: None,
         duration_ms: None,
         entries: Vec::new(),
@@ -116,37 +150,29 @@ pub(crate) async fn execute_handlers<T>(
     }
 
     let mut completed = Vec::new();
-    let mut completion_order = 0;
-    while let Some((configured_order, mut parsed)) = pending.next().await {
-        parsed.completion_order = completion_order;
-        completion_order += 1;
-        completed.push((configured_order, parsed));
+    while let Some(result) = pending.next().await {
+        completed.push(result);
     }
     completed.sort_by_key(|(configured_order, _)| *configured_order);
     completed.into_iter().map(|(_, parsed)| parsed).collect()
 }
 
-pub(crate) fn completed_summary(
+pub(crate) fn completed_event(
     handler: &ConfiguredHandler,
     run_result: &CommandRunResult,
+    turn_id: Option<String>,
     status: HookRunStatus,
     entries: Vec<codex_protocol::protocol::HookOutputEntry>,
-) -> HookRunSummary {
-    HookRunSummary {
-        id: handler.run_id(),
-        event_name: handler.event_name,
-        handler_type: if handler.mcp_tool.is_some() { HookHandlerType::McpTool } else { HookHandlerType::Command },
-        execution_mode: HookExecutionMode::Sync,
-        scope: scope_for_event(handler.event_name),
-        source_path: handler.source_path.clone(),
-        source: handler.source,
-        display_order: handler.display_order,
-        status,
-        status_message: handler.status_message.clone(),
-        started_at: run_result.started_at,
-        completed_at: Some(run_result.completed_at),
-        duration_ms: Some(run_result.duration_ms),
-        entries,
+) -> HookCompletedEvent {
+    HookCompletedEvent {
+        turn_id,
+        run: HookRunSummary {
+            status,
+            completed_at: Some(run_result.completed_at),
+            duration_ms: Some(run_result.duration_ms),
+            entries,
+            ..run_summary(handler, run_result.started_at)
+        },
     }
 }
 

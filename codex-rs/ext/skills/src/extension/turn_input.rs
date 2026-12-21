@@ -13,6 +13,7 @@ use super::SkillsExtension;
 use super::TURN_INPUT_CATALOG_SETTLEMENT_MARGIN;
 use super::current_local_sandbox;
 use super::executor_catalog_settlement_deadline;
+use super::executor_skill_query;
 use crate::catalog::SkillSourceKind;
 use crate::fragments::SkillInstructions;
 use crate::provider::SkillListQuery;
@@ -20,6 +21,7 @@ use crate::render::MAX_SELECTED_PROMPT_BYTES;
 use crate::render::PreparedSkillPrompt;
 use crate::render::main_prompt_fragment;
 use crate::render::minimum_selected_prompt_bytes;
+use crate::render::prompt_envelope_len;
 use crate::render::recovery_aware_budgets;
 use crate::selection::SkillMentions;
 use crate::state::ExecutorSkillPlanningReads;
@@ -77,20 +79,13 @@ where
                 Some(thread_state
                     .executor_catalog_snapshot(
                         &self.providers,
-                        SkillListQuery {
-                            continuation: None,
-                            turn_id: input.turn_id.clone(),
-                            bound_executor_roots: input.bound_selected_capability_roots.to_vec(),
-                            executor_roots: input.ready_selected_capability_roots.clone(),
-                            local_file_system_sandbox: input
-                                .local_environment
-                                .as_ref()
-                                .and_then(current_local_sandbox)
-                                .cloned(),
-                            host_snapshot: None,
-                            include_host_skills: false,
-                            include_bundled_skills: config.bundled_skills_enabled,
-                        },
+                        executor_skill_query(
+                            &input.turn_id,
+                            &input.bound_selected_capability_roots,
+                            &input.ready_selected_capability_roots,
+                            input.local_environment.as_ref(),
+                            config.bundled_skills_enabled,
+                        ),
                         settlement_deadline,
                     )
                     .await)
@@ -139,11 +134,7 @@ where
             // Charge the exact empty-fragment lower bound first. This cannot
             // rule out a short complete body merely because truncation would
             // need a larger recovery envelope.
-            let envelope_costs = selected_entries.iter().map(|entry| {
-                SkillInstructions::rendered_len_parts(
-                    &entry.name, entry.main_prompt.as_str(), &[], entry.source_scope,
-                )
-            }).collect::<Vec<_>>();
+            let envelope_costs = selected_entries.iter().map(prompt_envelope_len).collect::<Vec<_>>();
             let reserve_notice = unavailable.rendered_len() + 640;
             let needs_preflight_omission = envelope_costs.iter().copied()
                 .fold(0usize, usize::saturating_add) > MAX_SELECTED_PROMPT_BYTES;

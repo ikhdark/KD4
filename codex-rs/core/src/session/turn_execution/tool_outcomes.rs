@@ -16,6 +16,10 @@ use sha2::Sha256;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
 
+pub(super) fn is_validation_policy_refusal(signal: Option<&Value>) -> bool {
+    signal.is_some_and(|signal| signal["validation_policy_refusal"] == true)
+}
+
 impl SamplingToolOutcome {
     pub(super) fn from_signal(
         ordinal: u64,
@@ -23,20 +27,21 @@ impl SamplingToolOutcome {
         plan: Option<UpdatePlanArgs>,
         signal: Option<&Value>,
     ) -> Self {
-        let refused = signal.is_some_and(|signal| signal["validation_policy_refusal"] == true);
+        let refused = is_validation_policy_refusal(signal);
         let signal = signal.filter(|_| !refused);
-        let kind = if refused {
-            SamplingToolOutcomeKind::Skipped
+        let outcome_context = if refused {
+            ToolOutputOutcomeContext::new(ToolOutputOutcome::Skipped)
         } else {
-            sampling_tool_outcome_kind(outcome_context.outcome, signal)
+            outcome_context
         };
+        let kind = sampling_tool_outcome_kind(outcome_context.outcome, signal);
         Self {
             ordinal,
             kind,
             skip_disposition: outcome_context.skip_disposition,
             compilation_evidence_reused: signal
                 .is_some_and(crate::validation_task::is_compilation_evidence_reuse),
-            plan,
+            plan: plan.filter(|_| !refused),
             plan_status_revision: signal
                 .filter(|signal| {
                     signal["kind"] == "plan_update"

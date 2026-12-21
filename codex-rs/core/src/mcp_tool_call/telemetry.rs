@@ -101,7 +101,7 @@ pub(super) fn mcp_call_metric_outcome(
     result: &Result<CallToolResult, String>,
 ) -> McpCallMetricOutcome {
     match result {
-        Ok(result) if result.is_error.unwrap_or(false) => {
+        Ok(result) if !result.success() => {
             let error_code = result
                 .structured_content
                 .as_ref()

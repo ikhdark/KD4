@@ -154,18 +154,19 @@ impl WsIngressSender {
 impl WsIngressReceiver {
     async fn recv(&mut self) -> Option<StagedWsMessage> {
         let staged = self.rx.recv().await?;
-        self.queued_bytes
-            .fetch_sub(staged.payload_bytes, Ordering::AcqRel);
-        self.capacity_released.notify_waiters();
+        self.release_capacity(staged.payload_bytes);
         Some(staged)
     }
 
     fn try_recv(&mut self) -> Option<StagedWsMessage> {
         let staged = self.rx.try_recv().ok()?;
-        self.queued_bytes
-            .fetch_sub(staged.payload_bytes, Ordering::AcqRel);
-        self.capacity_released.notify_waiters();
+        self.release_capacity(staged.payload_bytes);
         Some(staged)
+    }
+
+    fn release_capacity(&self, payload_bytes: usize) {
+        self.queued_bytes.fetch_sub(payload_bytes, Ordering::AcqRel);
+        self.capacity_released.notify_waiters();
     }
 }
 

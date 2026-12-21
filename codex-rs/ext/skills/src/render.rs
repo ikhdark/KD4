@@ -32,11 +32,7 @@ pub(crate) fn available_skills_fragment(
     let mut omitted = 0usize;
     let mut skill_lines = Vec::new();
 
-    for entry in catalog
-        .entries
-        .iter()
-        .filter(|entry| entry.enabled && entry.prompt_visible)
-    {
+    for entry in catalog.prompt_entries() {
         let description = entry
             .short_description
             .as_deref()
@@ -70,22 +66,12 @@ pub(crate) fn available_skills_fragment(
         skill_lines.push(format!(
             "- {omitted} additional {skill_word} omitted from this bounded skills list."
         ));
-    }
-    if omitted > 0
-        && catalog.entries.iter().any(|entry| {
-            entry.enabled && entry.prompt_visible && entry.authority.kind == SkillSourceKind::Host
-        })
-    {
-        skill_lines.push("- For host skills, use the host skills catalog's intact skill: locators with read_file, or discover SKILL.md files under the configured skill roots with filesystem tools.".to_string());
-    }
-    if omitted > 0
-        && catalog.entries.iter().any(|entry| {
-            entry.enabled
-                && entry.prompt_visible
-                && entry.authority.kind == SkillSourceKind::Executor
-        })
-    {
-        skill_lines.push("- For selected capability-root skills, discover SKILL.md files under those roots using local filesystem tools and read them with read_file.".to_string());
+        if catalog.prompt_entries().any(|entry| entry.authority.kind == SkillSourceKind::Host) {
+            skill_lines.push("- For host skills, use the host skills catalog's intact skill: locators with read_file, or discover SKILL.md files under the configured skill roots with filesystem tools.".to_string());
+        }
+        if catalog.prompt_entries().any(|entry| entry.authority.kind == SkillSourceKind::Executor) {
+            skill_lines.push("- For selected capability-root skills, discover SKILL.md files under those roots using local filesystem tools and read them with read_file.".to_string());
+        }
     }
 
     Some(AvailableSkillsInstructions::from_skill_lines(skill_lines))
@@ -235,7 +221,7 @@ pub(crate) fn main_prompt_fragment(
     Some((fragment(recovered_contents), true))
 }
 
-fn prompt_envelope_len(entry: &SkillCatalogEntry) -> usize {
+pub(crate) fn prompt_envelope_len(entry: &SkillCatalogEntry) -> usize {
     SkillInstructions::rendered_len_parts(
         &entry.name,
         entry.main_prompt.as_str(),

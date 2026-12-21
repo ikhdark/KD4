@@ -118,6 +118,25 @@ macro_rules! encode_client_request_params {
 /// `response` types. Also generates a `export_client_responses()` function to
 /// export all response types to TypeScript.
 macro_rules! client_request_definitions {
+    (@schemas $all:ident, $selected:ident; $($ty:ty),*) => {
+        #[doc(hidden)]
+        pub fn $all() -> ::anyhow::Result<Vec<RawSchemaEntry>> {
+            $selected(|_| true)
+        }
+
+        #[doc(hidden)]
+        pub fn $selected(
+            mut include: impl FnMut(&'static str) -> bool,
+        ) -> ::anyhow::Result<Vec<RawSchemaEntry>> {
+            let mut schemas = Vec::new();
+            $(
+                if include(stringify!($ty)) {
+                    schemas.push(generate_raw_json_schema::<$ty>(stringify!($ty))?);
+                }
+            )*
+            Ok(schemas)
+        }
+    };
     (
         $(
             $(#[experimental($reason:expr)])?
@@ -160,31 +179,14 @@ macro_rules! client_request_definitions {
             /// Keep method membership separate from parameter decoding without
             /// interpreting serde's diagnostic text.
             pub fn decode_jsonrpc(request: JSONRPCRequest) -> Result<Self, ClientRequestDecodeError> {
-                match request.method.as_str() {
-                    $(
-                        $wire => Self::try_from(request).map_err(|source| {
-                            ClientRequestDecodeError::InvalidParams { method: $wire, source }
-                        }),
-                    )*
-                    _ => Err(ClientRequestDecodeError::UnknownMethod(request.method)),
-                }
+                let Some(method) = Self::canonical_method_name(&request.method) else {
+                    return Err(ClientRequestDecodeError::UnknownMethod(request.method));
+                };
+                Self::try_from(request)
+                    .map_err(|source| ClientRequestDecodeError::InvalidParams { method, source })
             }
 
-            pub fn id(&self) -> &RequestId {
-                match self {
-                    $(Self::$variant { request_id, .. } => request_id,)*
-                }
-            }
-
-            pub fn method_name(&self) -> &'static str {
-                match self {
-                    $(Self::$variant { .. } => $wire,)*
-                }
-            }
-
-            pub fn method(&self) -> String {
-                self.method_name().to_string()
-            }
+            rpc_accessors!($($variant => $wire),*);
 
             pub fn is_control(&self) -> bool {
                 client_request_is_control(self.method_name())
@@ -268,21 +270,7 @@ macro_rules! client_request_definitions {
         }
 
         impl ClientResponse {
-            pub fn id(&self) -> &RequestId {
-                match self {
-                    $(Self::$variant { request_id, .. } => request_id,)*
-                }
-            }
-
-            pub fn method_name(&self) -> &'static str {
-                match self {
-                    $(Self::$variant { .. } => $wire,)*
-                }
-            }
-
-            pub fn method(&self) -> String {
-                self.method_name().to_string()
-            }
+            rpc_accessors!($($variant => $wire),*);
 
             pub fn into_jsonrpc_parts(
                 self,
@@ -311,14 +299,8 @@ macro_rules! client_request_definitions {
                 (RequestId, crate::Result, Option<ClientResponsePayload>),
                 serde_json::Error,
             > {
-                match self {
-                    $(
-                        Self::$variant(response) => {
-                            let result = serde_json::to_value(&response)?;
-                            Ok((request_id, result, Some(Self::$variant(response))))
-                        }
-                    )*
-                }
+                let (id, result) = self.to_jsonrpc_parts(request_id)?;
+                Ok((id, result, Some(self)))
             }
 
             /// Project a wire reply without redacting the authoritative payload used for analytics.
@@ -414,51 +396,16 @@ macro_rules! client_request_definitions {
             )*
         ];
 
-        pub fn export_client_responses(
-            out_dir: &::std::path::Path,
-        ) -> ::std::result::Result<(), ::ts_rs::ExportError> {
-            let config = ::ts_rs::Config::from_env().with_out_dir(out_dir).with_large_int("number");
-            $(
-                <$response as ::ts_rs::TS>::export_all(&config)?;
-            )*
-            Ok(())
-        }
+        response_ts_export!(export_client_responses; $($response),*);
 
-        #[doc(hidden)]
-        pub fn export_client_response_schemas() -> ::anyhow::Result<Vec<RawSchemaEntry>> {
-            export_selected_client_response_schemas(|_| true)
-        }
-
-        #[doc(hidden)]
-        pub fn export_selected_client_response_schemas(
-            mut include: impl FnMut(&'static str) -> bool,
-        ) -> ::anyhow::Result<Vec<RawSchemaEntry>> {
-            let mut schemas = Vec::new();
-            $(
-                if include(stringify!($response)) {
-                    schemas.push(generate_raw_json_schema::<$response>(stringify!($response))?);
-                }
-            )*
-            Ok(schemas)
-        }
-
-        #[doc(hidden)]
-        pub fn export_client_param_schemas() -> ::anyhow::Result<Vec<RawSchemaEntry>> {
-            export_selected_client_param_schemas(|_| true)
-        }
-
-        #[doc(hidden)]
-        pub fn export_selected_client_param_schemas(
-            mut include: impl FnMut(&'static str) -> bool,
-        ) -> ::anyhow::Result<Vec<RawSchemaEntry>> {
-            let mut schemas = Vec::new();
-            $(
-                if include(stringify!($params)) {
-                    schemas.push(generate_raw_json_schema::<$params>(stringify!($params))?);
-                }
-            )*
-            Ok(schemas)
-        }
+        client_request_definitions!(@schemas
+            export_client_response_schemas, export_selected_client_response_schemas;
+            $($response),*
+        );
+        client_request_definitions!(@schemas
+            export_client_param_schemas, export_selected_client_param_schemas;
+            $($params),*
+        );
     };
 }
 

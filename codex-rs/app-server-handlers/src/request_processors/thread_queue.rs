@@ -27,19 +27,14 @@ use super::ThreadId;
 use super::ThreadManager;
 use super::ThreadRequestProcessor;
 use super::ThreadStateManager;
-use super::ThreadStore;
 use codex_thread_store::LocalThreadStore;
 use super::TurnRequestProcessor;
 use super::V2UserInput;
 use super::internal_error;
 use super::invalid_params;
 use super::invalid_request;
+use super::thread_access::parse_thread_id_for_request;
 use super::thread_list_state::WeakGateRegistry;
-
-fn parse_thread_id_for_request(thread_id: &str) -> Result<ThreadId, JSONRPCErrorError> {
-    ThreadId::from_string(thread_id)
-        .map_err(|err| invalid_request(format!("invalid thread id: {err}")))
-}
 
 use codex_app_server_protocol_types::QueuedSubmission;
 use codex_app_server_protocol_types::ThreadQueueListParams;

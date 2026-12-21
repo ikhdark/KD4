@@ -366,12 +366,7 @@ impl PatchManifest {
             }
             return;
         }
-        let mismatches = match error {
-            ApplyPatchError::PatchContextMismatch(mismatch) => std::slice::from_ref(mismatch),
-            ApplyPatchError::MultiplePatchConflicts { mismatches, .. } => mismatches,
-            _ => &[],
-        };
-        for mismatch in mismatches {
+        for mismatch in error.context_mismatches() {
             let Some(index) = mismatch.hunk_ordinal.checked_sub(1) else {
                 continue;
             };

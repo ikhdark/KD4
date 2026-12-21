@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use codex_protocol::protocol::HookCompletedEvent;
+use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookOutputEntry;
 use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
@@ -9,6 +10,9 @@ use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::formatted_truncate_text;
 
 use crate::engine::ClaimedHandler;
+use crate::engine::ConfiguredHandler;
+use crate::engine::ScopedRunGate;
+use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser::OutputParseError;
 
@@ -39,7 +43,36 @@ pub struct ContextInjectingHookOutcome {
     pub additional_contexts: Vec<String>,
 }
 
+pub(super) struct ContextInjectingHandlerData {
+    pub should_stop: bool,
+    pub stop_reason: Option<String>,
+    pub additional_contexts_for_model: Vec<String>,
+}
+
 impl ContextInjectingHookOutcome {
+    pub(super) fn from_results(
+        results: Vec<dispatcher::ParsedHandler<ContextInjectingHandlerData>>,
+    ) -> Self {
+        let should_stop = results.iter().any(|result| result.data.should_stop);
+        let stop_reason = results
+            .iter()
+            .find_map(|result| result.data.stop_reason.clone());
+
+        let mut additional_contexts = Vec::new();
+        Self {
+            hook_events: results
+                .into_iter()
+                .map(|result| {
+                    additional_contexts.extend(result.data.additional_contexts_for_model);
+                    result.completed
+                })
+                .collect(),
+            should_stop,
+            stop_reason,
+            additional_contexts,
+        }
+    }
+
     pub(crate) fn from_serialization_failure(hook_events: Vec<HookCompletedEvent>) -> Self {
         Self {
             hook_events,
@@ -84,7 +117,45 @@ pub(crate) fn trimmed_non_empty(text: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn exit_error_message(exit_code: Option<i32>, stderr: &str) -> String {
+/// Only a successful command may supply protocol stdout. Ordinary hooks
+/// report exit 2 like any other nonzero exit.
+pub(super) fn command_output(result: &CommandRunResult) -> Result<&str, String> {
+    match (result.error.as_deref(), result.exit_code) {
+        (Some(error), _) => Err(command_failure_message(error, &result.stderr)),
+        (None, Some(0)) => Ok(&result.stdout),
+        (None, code) => Err(exit_error_message(code, &result.stderr)),
+    }
+}
+
+pub(super) enum DecisionOutput<'a> {
+    Stdout(&'a str),
+    Block(Option<String>),
+    Unusable {
+        message: &'static str,
+        entry: HookOutputEntry,
+    },
+}
+
+/// Decision hooks fail closed on unusable output, even with a simultaneous
+/// command error. An ordinary command error takes precedence over exit 2.
+pub(super) fn decision_output(result: &CommandRunResult) -> Result<DecisionOutput<'_>, String> {
+    match (result.output_failure, result.error.as_deref(), result.exit_code) {
+        (Some(failure), _, _) => {
+            let message = failure.message();
+            Ok(DecisionOutput::Unusable {
+                message,
+                entry: HookOutputEntry {
+                    kind: HookOutputEntryKind::Error,
+                    text: command_failure_message(message, &result.stderr),
+                },
+            })
+        }
+        (None, None, Some(2)) => Ok(DecisionOutput::Block(trimmed_non_empty(&result.stderr))),
+        _ => command_output(result).map(DecisionOutput::Stdout),
+    }
+}
+
+fn exit_error_message(exit_code: Option<i32>, stderr: &str) -> String {
     let message = match exit_code {
         Some(exit_code) => format!("hook exited with code {exit_code}"),
         None => "hook exited without a status code".to_string(),
@@ -92,7 +163,7 @@ pub(crate) fn exit_error_message(exit_code: Option<i32>, stderr: &str) -> String
     command_failure_message(&message, stderr)
 }
 
-pub(crate) fn command_failure_message(message: &str, stderr: &str) -> String {
+fn command_failure_message(message: &str, stderr: &str) -> String {
     let stderr = stderr.trim();
     if stderr.is_empty() {
         bounded_error_message(message)
@@ -107,6 +178,44 @@ pub(crate) fn output_parse_error_message(event_name: &str, error: &OutputParseEr
 
 fn bounded_error_message(message: &str) -> String {
     formatted_truncate_text(message, TruncationPolicy::Tokens(1_024))
+}
+
+pub(super) fn record_failure(entries: &mut Vec<HookOutputEntry>, text: String) -> HookRunStatus {
+    entries.push(HookOutputEntry {
+        kind: HookOutputEntryKind::Error,
+        text,
+    });
+    HookRunStatus::Failed
+}
+
+pub(super) fn record_parse_failure(
+    entries: &mut Vec<HookOutputEntry>,
+    event: HookEventName,
+    error: &OutputParseError,
+) -> HookRunStatus {
+    record_failure(entries, output_parse_error_message(event.as_pascal_case_label(), error))
+}
+
+pub(super) fn append_system_message(entries: &mut Vec<HookOutputEntry>, message: Option<String>) {
+    if let Some(text) = message {
+        entries.push(HookOutputEntry {
+            kind: HookOutputEntryKind::Warning,
+            text,
+        });
+    }
+}
+
+pub(super) fn append_stop(
+    entries: &mut Vec<HookOutputEntry>,
+    reason: Option<String>,
+) -> Option<String> {
+    if let Some(text) = &reason {
+        entries.push(HookOutputEntry {
+            kind: HookOutputEntryKind::Stop,
+            text: text.clone(),
+        });
+    }
+    reason
 }
 
 pub(crate) fn append_additional_context(
@@ -165,7 +274,17 @@ pub(crate) fn hook_completed_for_tool_use(
     event
 }
 
-pub(crate) fn hook_run_for_tool_use(mut run: HookRunSummary, tool_use_id: &str) -> HookRunSummary {
+pub(super) fn preview_tool_handlers<'a>(
+    matched: impl Iterator<Item = &'a ConfiguredHandler>,
+    gate: &ScopedRunGate<'_>,
+    run_id_suffix: &str,
+) -> Vec<HookRunSummary> {
+    dispatcher::preview_selected(matched, gate)
+        .map(|run| hook_run_for_tool_use(run, run_id_suffix))
+        .collect()
+}
+
+fn hook_run_for_tool_use(mut run: HookRunSummary, tool_use_id: &str) -> HookRunSummary {
     run.id = format!("{}:{tool_use_id}", run.id);
     run
 }

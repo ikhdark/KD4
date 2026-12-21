@@ -152,9 +152,9 @@ pub(crate) async fn emit_exec_command_begin(
     interaction_input: Option<String>,
     process_id: Option<&str>,
 ) {
-    let item = exec_command_begin_item(
+    let item = TurnItem::CommandExecution(exec_command_begin_item(
         ctx, command, cwd, parsed_cmd, source, interaction_input, process_id,
-    );
+    ));
     ctx.session.emit_turn_item_started(ctx.turn, &item).await;
 }
 
@@ -441,7 +441,7 @@ impl ToolEmitter {
             unreachable!("only unified exec startup separates append from live delivery");
         };
         ctx.patch_environment = captured_environment.as_ref();
-        exec_command_begin_item(
+        TurnItem::CommandExecution(exec_command_begin_item(
             ctx,
             command,
             cwd,
@@ -449,7 +449,7 @@ impl ToolEmitter {
             *source,
             None,
             process_id.as_deref(),
-        )
+        ))
     }
 
     fn format_exec_output_for_model(
@@ -486,6 +486,26 @@ impl ToolEmitter {
         let execution_summary = match &out {
             Ok(output) => format!("Command completed with exit code {}.", output.exit_code),
             Err(_) => "The tool's execution outcome follows.".to_string(),
+        };
+        let refusal = |mut failure: Box<codex_protocol::tool_failure::ToolFailure>| {
+            let denied = failure.code == codex_protocol::tool_failure::ToolFailureCode::PermissionDenied;
+            let display = match (failure.message.as_str(), self) {
+                ("rejected by user", Self::UnifiedExec { .. }) =>
+                    "exec command rejected by user".to_string(),
+                ("rejected by user", Self::ApplyPatch { .. }) => "patch rejected by user".to_string(),
+                _ => std::mem::take(&mut failure.message),
+            };
+            failure.message = self.bound_error_message(display);
+            let before_execution = failure.execution_state
+                == codex_protocol::tool_failure::ToolExecutionState::NotStarted
+                && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None;
+            let event = ToolEventStage::Failure(ToolEventFailure::Refused {
+                message: failure.message.clone(),
+                permission_denied: denied,
+                before_execution,
+                applied_patch_delta,
+            });
+            (event, Err(FunctionCallError::Structured(failure)))
         };
         let (event, result) = match out {
             Ok(output) => {
@@ -551,54 +571,15 @@ impl ToolEmitter {
                 let result = Err(FunctionCallError::RespondToModel(bounded));
                 (event, result)
             }
-            Err(ToolError::ApprovalRefused(mut failure)) => {
-                let denied = failure.code == codex_protocol::tool_failure::ToolFailureCode::PermissionDenied;
-                let display = match (failure.message.as_str(), self) {
-                    ("rejected by user", Self::UnifiedExec { .. }) =>
-                        "exec command rejected by user".to_string(),
-                    ("rejected by user", Self::ApplyPatch { .. }) => "patch rejected by user".to_string(),
-                    _ => std::mem::take(&mut failure.message),
-                };
-                failure.message = self.bound_error_message(display);
-                let before_execution = failure.execution_state
-                    == codex_protocol::tool_failure::ToolExecutionState::NotStarted
-                    && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None;
-                let event = ToolEventStage::Failure(ToolEventFailure::Refused {
-                    message: failure.message.clone(),
-                    permission_denied: denied,
-                    before_execution,
-                    applied_patch_delta,
-                });
-                (event, Err(FunctionCallError::Structured(failure)))
-            }
-            Err(ToolError::Denied(msg)) => {
-                // Normalize common denial messages for exec tools so users see
-                // a clear, consistent phrase.
-                let normalized = if msg == "rejected by user" {
-                    match self {
-                        Self::UnifiedExec { .. } => {
-                            "exec command rejected by user".to_string()
-                        }
-                        Self::ApplyPatch { .. } => "patch rejected by user".to_string(),
-                    }
-                } else {
-                    msg
-                };
-                let bounded = self.bound_error_message(normalized);
-                let event = ToolEventStage::Failure(ToolEventFailure::Refused {
-                    message: bounded.clone(),
-                    permission_denied: true,
-                    before_execution: false,
-                    applied_patch_delta,
-                });
-                let result = Err(FunctionCallError::structured(
-                    codex_protocol::tool_failure::ToolFailure::new(
-                        codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
-                        bounded,
-                    ),
-                ));
-                (event, result)
-            }
+            Err(ToolError::ApprovalRefused(failure)) => refusal(failure),
+            // Execution-path denials have unknown effects, unlike a refusal
+            // certified by the approval owner before the attempt.
+            Err(ToolError::Denied(message)) => refusal(Box::new(
+                codex_protocol::tool_failure::ToolFailure::new(
+                    codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
+                    message,
+                ),
+            )),
         };
         if let Err(error) = self.emit(ctx, event).await {
             let outcome = match &result {

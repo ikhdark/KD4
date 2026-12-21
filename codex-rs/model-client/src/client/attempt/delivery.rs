@@ -288,7 +288,7 @@ impl ModelStreamDeliveryObserver {
         let first_token_process_us = self.summary.token_receipts.as_ref().and_then(|receipts| {
             if !receipts.complete || receipts.invalid || !self.summary.complete
                 || self.summary.saturated || receipts.token_count == 0
-                || (receipts.basis == "provider_output_text_logprobs" && !receipts.text_complete)
+                || (receipts.basis == ModelTokenReceipts::TEXT_LOGPROBS && !receipts.text_complete)
             {
                 return None;
             }

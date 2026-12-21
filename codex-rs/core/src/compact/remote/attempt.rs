@@ -133,6 +133,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         // results. Try exact consumed-output pins on a private projection only;
         // retention and installation still use the original source identities.
         let mut selected_for_pinning = 0;
+        let mut deferred_unread = false;
         if let Some(limit) = effective_window
             .filter(|limit| final_estimates.calibrated_tokens >= *limit)
         {
@@ -140,6 +141,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 .abs_diff(limit).saturating_add(1);
             // Pair estimates can differ from the formatted fallback views.
             // If the targeted batch misses, allow one all-eligible projection.
+            let mut candidate = history.clone();
             for target in [deficit, u64::MAX] {
                 if cancellation_token.is_cancelled() {
                     return Err(codex_protocol::error::CodexErr::TurnAborted);
@@ -155,12 +157,12 @@ pub(super) async fn run_remote_compact_v2_attempt(
                     crate::tool_history::PressureRetirementTrigger::ContextLimit,
                     serde_json::Value::Null,
                 );
-                let mut candidate = history.clone();
+                candidate = history.clone();
                 candidate.record_items(
                     std::iter::once(&checkpoint),
                     turn_context.model_info.truncation_policy.into(),
                 );
-                let trial = project(candidate);
+                let trial = project(candidate.clone());
                 let trial_estimates = prompt_token_estimates(sess, turn_context, &trial).await;
                 selected_for_pinning = ids.len();
                 prompt = trial;
@@ -168,6 +170,20 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 if final_estimates.calibrated_tokens < limit || saved < target {
                     break;
                 }
+            }
+            // Keep any pins already selected. Never feed this private view
+            // into retention, provenance or the durable history comparison.
+            if final_estimates.calibrated_tokens >= limit
+                && let Some(items) =
+                    crate::compact::history::defer_unread_compaction_items(candidate.raw_items())
+            {
+                if cancellation_token.is_cancelled() {
+                    return Err(codex_protocol::error::CodexErr::TurnAborted);
+                }
+                candidate.replace(items);
+                prompt = project(candidate);
+                final_estimates = prompt_token_estimates(sess, turn_context, &prompt).await;
+                deferred_unread = true;
             }
         }
         // Trimming is best effort, not a fit receipt. The final projected
@@ -191,6 +207,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 trim_considered,
                 rewritten_outputs,
                 selected_for_pinning,
+                deferred_unread,
                 estimated_deleted_tokens,
                 decision = if refused { "refused" } else if effective_window.is_some() { "fit" } else { "unchecked" },
             },
@@ -205,6 +222,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 "final_local_tokens": final_estimates.local_tokens,
                 "rewritten_outputs": rewritten_outputs,
                 "selected_for_pinning": selected_for_pinning,
+                "deferred_unread": deferred_unread,
             })).await;
             return Err(codex_protocol::error::CodexErr::ContextWindowExceeded);
         }

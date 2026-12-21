@@ -43,6 +43,13 @@ pub enum CommandInvocation {
     PowerShellScript(String),
 }
 
+fn command_argv(program: &str, args: &[String]) -> Vec<String> {
+    let mut command = Vec::with_capacity(args.len() + 1);
+    command.push(program.to_owned());
+    command.extend_from_slice(args);
+    command
+}
+
 impl CommandInvocation {
     pub fn from_parts(
         tool_name: &str,
@@ -135,7 +142,7 @@ impl CommandInvocation {
         let Self::Argv { program, args } = self else {
             return None;
         };
-        Some(std::iter::once(program).chain(args).cloned().collect())
+        Some(command_argv(program, args))
     }
 
     pub fn to_exec_args(
@@ -150,12 +157,7 @@ impl CommandInvocation {
             Self::PowerShellScript(script_body) => {
                 self.to_powershell_exec_args(shell, script_body, use_login_shell)
             }
-            Self::Argv { program, args } => {
-                let mut command = Vec::with_capacity(args.len() + 1);
-                command.push(program.clone());
-                command.extend(args.iter().cloned());
-                Ok(command)
-            }
+            Self::Argv { program, args } => Ok(command_argv(program, args)),
         }
     }
 
@@ -174,13 +176,9 @@ impl CommandInvocation {
 
     pub fn display_command(&self) -> String {
         match self {
-            Self::Script(script) => script.clone(),
-            Self::PowerShellScript(script_body) => script_body.clone(),
+            Self::Script(script) | Self::PowerShellScript(script) => script.clone(),
             Self::Argv { program, args } => {
-                let mut command = Vec::with_capacity(args.len() + 1);
-                command.push(program.clone());
-                command.extend(args.iter().cloned());
-                codex_shell_command::parse_command::shlex_join(&command)
+                codex_shell_command::parse_command::shlex_join(&command_argv(program, args))
             }
         }
     }
@@ -297,13 +295,7 @@ impl CommandInvocation {
     }
 
     pub fn to_direct_argv(&self) -> Option<Vec<String>> {
-        let Self::Argv { program, args } = self else {
-            return None;
-        };
-        let mut command = Vec::with_capacity(args.len() + 1);
-        command.push(program.clone());
-        command.extend(args.iter().cloned());
-        Some(command)
+        self.direct_argv()
     }
 
     pub fn is_powershell_script(&self) -> bool {
@@ -317,11 +309,8 @@ impl CommandInvocation {
         use_login_shell: bool,
     ) -> Result<Vec<String>, FunctionCallError> {
         let mut command = powershell_base_args(shell, use_login_shell);
-        command.extend(encoded_command_args(&format!(
-            "{}{}",
-            codex_shell_command::powershell::UTF8_OUTPUT_PREFIX,
-            script_body
-        )));
+        let script = codex_shell_command::powershell::script_with_utf8_output(script_body);
+        command.extend(encoded_command_args(&script));
         // CreateProcessW counts UTF-16 units including separators, executable
         // quoting and the terminating NUL. Flags and base64 need no quoting.
         if cfg!(windows)

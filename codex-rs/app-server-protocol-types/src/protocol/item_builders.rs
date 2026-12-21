@@ -369,6 +369,7 @@ impl From<CoreTurnItem> for ThreadItem {
             CoreTurnItem::ContextCompaction(compaction) => ThreadItem::ContextCompaction {
                 id: compaction.id,
                 status: compaction.status,
+                source: compaction.source,
                 tokens_before: compaction.tokens_before,
                 tokens_after: compaction.tokens_after,
                 omitted_image_count: compaction.omitted_image_count,

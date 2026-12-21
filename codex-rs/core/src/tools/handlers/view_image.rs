@@ -90,13 +90,6 @@ fn region_refusal(message: String, expected: String) -> FunctionCallError {
     FunctionCallError::structured(failure)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ViewImageDetail {
-    Low,
-    High,
-    Original,
-}
-
 impl ToolExecutor<ToolInvocation> for ViewImageHandler {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("view_image")
@@ -176,19 +169,10 @@ impl ViewImageHandler {
         let ViewImageArgs { path, detail, region } = parse_arguments(&arguments)?;
         // `high` is the explicit spelling of the default resized path.
         // Other string values remain invalid rather than being silently reinterpreted.
-        let detail = match detail.as_deref() {
-            None => None,
-            Some("low") => Some(ViewImageDetail::Low),
-            Some("high") => Some(ViewImageDetail::High),
-            Some("original") => Some(ViewImageDetail::Original),
-            Some(detail) => {
-                return Err(FunctionCallError::RespondToModel(format!(
-                    "view_image.detail only supports `low`, `high` or `original`; omit `detail` for default high resized behavior, got `{detail}`"
-                )));
-            }
-        };
-        let image_detail = match detail {
-            Some(ViewImageDetail::Original) => {
+        let image_detail = match detail.as_deref() {
+            None | Some("high") => DEFAULT_IMAGE_DETAIL,
+            Some("low") => ImageDetail::Low,
+            Some("original") => {
                 if !can_request_original_image_detail(&turn.model_info) {
                     return Err(FunctionCallError::RespondToModel(
                         "view_image.detail `original` is unavailable for the current model; use `low`, `high`, or omit `detail` for default high resized behavior".to_string(),
@@ -196,8 +180,11 @@ impl ViewImageHandler {
                 }
                 ImageDetail::Original
             }
-            Some(ViewImageDetail::Low) => ImageDetail::Low,
-            Some(ViewImageDetail::High) | None => DEFAULT_IMAGE_DETAIL,
+            Some(detail) => {
+                return Err(FunctionCallError::RespondToModel(format!(
+                    "view_image.detail only supports `low`, `high` or `original`; omit `detail` for default high resized behavior, got `{detail}`"
+                )));
+            }
         };
 
         let Some(turn_environment) = wait_for_tool_environment(

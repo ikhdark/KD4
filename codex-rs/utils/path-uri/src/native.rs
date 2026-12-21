@@ -9,11 +9,11 @@ use super::PathConvention;
 use super::PathUri;
 use super::PathUriParseError;
 use super::absolute_path_normalization::path_uri_from_segments;
-use super::decode_uri_path;
+use super::has_windows_drive_root;
 use super::is_posix_drive_like;
-use super::is_windows_drive_uri_segment;
 use super::is_windows_separator_byte;
 use super::is_windows_separator_char;
+use super::windows_drive_uri_letter;
 
 impl PathUri {
     /// Converts an absolute path on the current host to a `file:` URI.
@@ -136,18 +136,21 @@ impl PathUri {
     /// URIs created by [`Self::from_abs_path`]. Foreign conventions are rejected rather than being
     /// projected onto a syntactically valid but unrelated host path.
     pub fn to_abs_path(&self) -> io::Result<AbsolutePathBuf> {
+        let invalid_path = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                PathUriParseError::InvalidFileUriPath {
+                    path: self.to_string(),
+                },
+            )
+        };
         let opaque = self.decode_opaque_path();
         let convention = match &opaque {
             Some(path) => path.convention(),
             None => Some(self.ordinary_path_convention()),
         };
         if convention != Some(PathConvention::native()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                PathUriParseError::InvalidFileUriPath {
-                    path: self.to_string(),
-                },
-            ));
+            return Err(invalid_path());
         }
         if let Some(opaque) = opaque {
             #[cfg(unix)]
@@ -177,12 +180,7 @@ impl PathUri {
                 return Ok(path);
             }
 
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                PathUriParseError::InvalidFileUriPath {
-                    path: self.to_string(),
-                },
-            ));
+            return Err(invalid_path());
         }
 
         // The URL adapter accepts only some escaped drive spellings. Normalize the drive in a
@@ -194,13 +192,9 @@ impl PathUri {
                 .path_segments()
                 .and_then(|mut segments| segments.next())
             && drive.contains('%')
-            && is_windows_drive_uri_segment(drive)
+            && let Some(letter) = windows_drive_uri_letter(drive)
         {
-            let path = format!(
-                "/{}{}",
-                decode_uri_path(drive),
-                &self.0.path()[1 + drive.len()..]
-            );
+            let path = format!("/{}:{}", char::from(letter), &self.0.path()[1 + drive.len()..]);
             url.to_mut().set_path(&path);
         }
 
@@ -213,22 +207,8 @@ impl PathUri {
             }
             _ => url.to_file_path(),
         }
-        .map_err(|()| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                PathUriParseError::InvalidFileUriPath {
-                    path: self.to_string(),
-                },
-            )
-        })?;
-        AbsolutePathBuf::from_absolute_path_checked(path).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                PathUriParseError::InvalidFileUriPath {
-                    path: self.to_string(),
-                },
-            )
-        })
+        .map_err(|()| invalid_path())?;
+        AbsolutePathBuf::from_absolute_path_checked(path).map_err(|_| invalid_path())
     }
 }
 
@@ -250,28 +230,16 @@ fn parse_windows_path(path: &str) -> Option<PathUri> {
     let bytes = path.as_bytes();
     let uses_namespace = matches!(
         bytes,
-        [first, second, namespace @ (b'.' | b'?'), separator, ..]
+        [first, second, b'.' | b'?', separator, ..]
             if is_windows_separator_byte(*first)
                 && is_windows_separator_byte(*second)
                 && is_windows_separator_byte(*separator)
-                && matches!(*namespace, b'.' | b'?')
     );
     if uses_namespace {
-        #[cfg(windows)]
-        return Some(
-            AbsolutePathBuf::from_absolute_path_checked(path)
-                .map(|path| PathUri::from_abs_path(&path))
-                .unwrap_or_else(|_| windows_opaque_path_uri(path)),
-        );
-        #[cfg(not(windows))]
         return Some(windows_opaque_path_uri(path));
     }
 
-    if matches!(
-        bytes,
-        [drive, b':', separator, ..]
-            if drive.is_ascii_alphabetic() && is_windows_separator_byte(*separator)
-    ) {
+    if has_windows_drive_root(bytes) {
         if path.contains('\0') {
             return Some(windows_opaque_path_uri(path));
         }

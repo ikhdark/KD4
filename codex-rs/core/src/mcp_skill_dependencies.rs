@@ -132,7 +132,7 @@ pub(crate) async fn apply_mcp_dependency_effect(
     .await?;
     let inventory_matches = tokio::select! {
         _ = cancellation_token.cancelled() => {
-            return Err("MCP dependency installation was cancelled".to_string());
+            return Err(MCP_INSTALL_CANCELLED.to_string());
         }
         matches = inventory_contains_expected(sess, &effect.expected_inventory_keys) => matches,
     };
@@ -202,7 +202,7 @@ async fn install_planned_mcp_dependencies(
     // Reload after the locked merge so refresh sees the winning configuration.
     let refresh_config = tokio::select! {
         _ = cancellation_token.cancelled() => {
-            return Err("MCP dependency installation was cancelled".to_string());
+            return Err(MCP_INSTALL_CANCELLED.to_string());
         }
         result = config.reload_user_mcp_configuration() => result.map_err(|err| {
             format!("failed to reload MCP servers after installing dependencies: {err}")
@@ -210,7 +210,7 @@ async fn install_planned_mcp_dependencies(
     };
     tokio::select! {
         _ = cancellation_token.cancelled() => {
-            return Err("MCP dependency installation was cancelled".to_string());
+            return Err(MCP_INSTALL_CANCELLED.to_string());
         }
         () = sess.refresh_mcp_servers_now(
             turn_context,
@@ -399,17 +399,17 @@ fn format_missing_mcp_dependencies(missing: &HashMap<String, McpServerConfig>) -
     names.join(", ")
 }
 
-fn canonical_mcp_key(transport: &str, identifier: &str, fallback: &str) -> String {
-    let identifier = identifier.trim();
+fn canonical_stdio_key(command: &str, fallback: &str) -> String {
+    let identifier = command.trim();
     if identifier.is_empty() {
         fallback.to_string()
     } else {
-        format!("mcp__{transport}__{identifier}")
+        format!("mcp__stdio__{identifier}")
     }
 }
 
 fn canonical_mcp_server_key(name: &str, config: &McpServerConfig) -> String {
-    canonical_mcp_key("stdio", &config.command, name)
+    canonical_stdio_key(&config.command, name)
 }
 
 fn stdio_dependency_command(dependency: &SkillToolDependency) -> Result<&str, String> {
@@ -427,16 +427,8 @@ fn stdio_dependency_command(dependency: &SkillToolDependency) -> Result<&str, St
         .ok_or_else(|| "missing command for stdio dependency".to_string())
 }
 
-fn canonical_mcp_dependency_key(dependency: &SkillToolDependency) -> Result<String, String> {
-    let command = stdio_dependency_command(dependency)?;
-    Ok(canonical_mcp_key("stdio", command, &dependency.value))
-}
-
-fn mcp_dependency_to_server_config(
-    dependency: &SkillToolDependency,
-) -> Result<McpServerConfig, String> {
-    let command = stdio_dependency_command(dependency)?;
-    Ok(McpServerConfig {
+fn stdio_server_config(command: &str) -> McpServerConfig {
+    McpServerConfig {
         command: command.to_string(),
         args: Vec::new(),
         env: None,
@@ -452,7 +444,7 @@ fn mcp_dependency_to_server_config(
         enabled_tools: None,
         disabled_tools: None,
         tools: HashMap::new(),
-    })
+    }
 }
 
 struct DeclaredMcpDependency {
@@ -526,8 +518,8 @@ fn collect_missing_mcp_dependencies(
             if !tool.r#type.eq_ignore_ascii_case("mcp") {
                 continue;
             }
-            let dependency_key = match canonical_mcp_dependency_key(tool) {
-                Ok(key) => key,
+            let command = match stdio_dependency_command(tool) {
+                Ok(command) => command,
                 Err(err) => {
                     let dependency = tool.value.as_str();
                     let skill_name = skill.name.as_str();
@@ -537,6 +529,7 @@ fn collect_missing_mcp_dependencies(
                     continue;
                 }
             };
+            let dependency_key = canonical_stdio_key(command, &tool.value);
             if let Some(matching_servers) = installed_by_key.get(&dependency_key) {
                 // Canonical aliases already count as installed. An enabled matching alias
                 // still satisfies the dependency; otherwise explain the intentional disablement.
@@ -552,24 +545,12 @@ fn collect_missing_mcp_dependencies(
                 continue;
             }
 
-            let config = match mcp_dependency_to_server_config(tool) {
-                Ok(config) => config,
-                Err(err) => {
-                    let dependency = dependency_key.as_str();
-                    let skill_name = skill.name.as_str();
-                    warnings.push(format!(
-                        "Unable to auto-install MCP dependency {dependency} for skill {skill_name}: {err}"
-                    ));
-                    continue;
-                }
-            };
-
             let declarations = declared_by_name.entry(tool.value.clone()).or_default();
             let declaration =
                 declarations
                     .entry(dependency_key)
                     .or_insert_with(|| DeclaredMcpDependency {
-                        config,
+                        config: stdio_server_config(command),
                         skill_names: HashSet::new(),
                     });
             declaration.skill_names.insert(skill.name.clone());

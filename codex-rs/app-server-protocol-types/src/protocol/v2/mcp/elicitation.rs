@@ -672,31 +672,21 @@ impl JsonSchema for McpServerElicitationRequestResponse {
     }
 
     fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        use crate::protocol::serde_helpers::property_if_present;
+        use crate::protocol::serde_helpers::typed_schema;
         use schemars::schema::InstanceType;
         use schemars::schema::SchemaObject;
 
         let mut schema = McpServerElicitationResponseWire::json_schema(generator).into_object();
-        let mut not_accepted = SchemaObject::default();
-        not_accepted.object().properties.insert(
-            "action".into(),
-            SchemaObject {
-                enum_values: Some(vec!["decline".into(), "cancel".into()]),
-                ..Default::default()
-            }
-            .into(),
-        );
-        let mut no_content = SchemaObject::default();
-        no_content.object().properties.insert(
-            "content".into(),
-            SchemaObject {
-                instance_type: Some(InstanceType::Null.into()),
-                ..Default::default()
-            }
-            .into(),
-        );
+        let not_accepted = SchemaObject {
+            enum_values: Some(vec!["decline".into(), "cancel".into()]),
+            ..Default::default()
+        };
         let condition = schema.subschemas();
-        condition.if_schema = Some(Box::new(not_accepted.into()));
-        condition.then_schema = Some(Box::new(no_content.into()));
+        condition.if_schema = Some(Box::new(property_if_present("action", not_accepted).into()));
+        condition.then_schema = Some(Box::new(
+            property_if_present("content", typed_schema(InstanceType::Null)).into(),
+        ));
         schema.into()
     }
 }

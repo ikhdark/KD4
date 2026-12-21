@@ -438,10 +438,7 @@ impl ConfigEditsBuilder {
     }
 
     pub fn set_session_picker_view(mut self, mode: SessionPickerViewMode) -> Self {
-        self.edits.push(ConfigEdit::SetPath {
-            segments: vec!["tui".to_string(), "session_picker_view".to_string()],
-            value: value(mode.to_string()),
-        });
+        self.edits.push(session_picker_view_edit(mode));
         self
     }
 

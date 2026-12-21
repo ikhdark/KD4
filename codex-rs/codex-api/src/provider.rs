@@ -1,5 +1,4 @@
 use codex_client::Request;
-use codex_client::RequestCompression;
 use codex_client::RetryOn;
 use codex_client::RetryPolicy;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
@@ -88,13 +87,8 @@ impl Provider {
 
     pub fn build_request(&self, method: Method, path: &str) -> Request {
         Request {
-            method,
-            url: self.url_for_path(path),
             headers: self.headers.clone(),
-            body: None,
-            compression: RequestCompression::None,
-            timeout: None,
-            max_response_bytes: None,
+            ..Request::new(method, self.url_for_path(path))
         }
     }
 

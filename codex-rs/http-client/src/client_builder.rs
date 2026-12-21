@@ -14,14 +14,16 @@ use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
 use crate::client::RequestLogging;
 use crate::client::ResolvedHttpClient;
 use crate::custom_ca::CustomCaPolicy;
-use crate::custom_ca::validate_reqwest_client_with_custom_ca_policy;
+use crate::custom_ca::ReqwestClientKind;
+use crate::custom_ca::finish_reqwest_client;
+use crate::outbound_proxy::configure_builder_for_resolved_route;
 use crate::with_chatgpt_cloudflare_cookie_store;
 
-pub(crate) const MAX_IDLE_CONNECTIONS_PER_ORIGIN: usize = 8;
-pub(crate) const MAX_IDLE_ORIGINS_PER_CLIENT: usize = 64;
+const MAX_IDLE_CONNECTIONS_PER_ORIGIN: usize = 8;
+const MAX_IDLE_ORIGINS_PER_CLIENT: usize = 64;
 const MAX_CONNECTING: usize = 32;
 
-pub(crate) static CONNECT_BUDGET: LazyLock<Arc<tokio::sync::Semaphore>> =
+static CONNECT_BUDGET: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTING)));
 
 /// Configures the transport used by a [`crate::RouteAwareClientPool`].
@@ -65,8 +67,12 @@ impl HttpClientBuilder {
         self.follow_redirects
     }
 
-    pub(crate) fn configured_timeout(&self) -> Option<Duration> {
-        self.request_timeout.flatten()
+    pub(crate) fn requires_https(&self) -> bool {
+        self.https_only
+    }
+
+    pub(crate) fn configured_timeout(&self, default: Option<Duration>) -> Option<Duration> {
+        self.request_timeout.unwrap_or(default)
     }
 
     pub(crate) fn apply_default_headers(&self, headers: &mut HeaderMap) {
@@ -132,21 +138,54 @@ impl HttpClientBuilder {
         // carry only the headers that survived redirect transformations.
         self.default_headers = None;
         let request_logging = self.request_logging;
-        let custom_ca_policy = self.custom_ca_policy();
-        let builder = self.base_reqwest_builder();
-        let inner = http_client_factory.build_reqwest_client_for_resolved_route(
-            builder,
+        let inner = self.finish_for_resolved_route(
             route_class,
             route,
-            custom_ca_policy,
+            ReqwestClientKind::Async,
+            reqwest::ClientBuilder::build,
         )?;
         Ok(ResolvedHttpClient::from_parts(inner, request_logging))
+    }
+
+    pub(crate) fn build_blocking_for_resolved_route(
+        mut self,
+        route_class: ClientRouteClass,
+        route: &OutboundProxyRoute,
+    ) -> Result<reqwest::blocking::Client, BuildRouteAwareHttpClientError> {
+        // The blocking wait timeout belongs on the outer builder, not the
+        // async transport. Preserve both its default and an explicit None.
+        let timeout = self.request_timeout.take();
+        self.finish_for_resolved_route(route_class, route, ReqwestClientKind::Blocking, |builder| {
+            let mut blocking = reqwest::blocking::ClientBuilder::from(builder);
+            if let Some(timeout) = timeout {
+                blocking = blocking.timeout(timeout);
+            }
+            blocking.build()
+        })
+    }
+
+    fn finish_for_resolved_route<T>(
+        self,
+        route_class: ClientRouteClass,
+        route: &OutboundProxyRoute,
+        kind: ReqwestClientKind,
+        finish: impl FnOnce(reqwest::ClientBuilder) -> reqwest::Result<T>,
+    ) -> Result<T, BuildRouteAwareHttpClientError> {
+        let policy = self.custom_ca_policy();
+        let builder =
+            configure_builder_for_resolved_route(self.base_reqwest_builder(), route_class, route)?;
+        finish_reqwest_client(builder, policy, kind, finish).map_err(Into::into)
     }
 
     /// Validates transport and trust settings without creating a request client.
     pub fn validate_transport_configuration(self) -> Result<(), BuildCustomCaTransportError> {
         let policy = self.custom_ca_policy();
-        validate_reqwest_client_with_custom_ca_policy(self.base_reqwest_builder(), policy)
+        finish_reqwest_client(
+            self.base_reqwest_builder().no_proxy(),
+            policy,
+            ReqwestClientKind::Async,
+            reqwest::ClientBuilder::validate_configuration,
+        )
     }
 
     fn custom_ca_policy(&self) -> CustomCaPolicy {
@@ -159,7 +198,6 @@ impl HttpClientBuilder {
 
     fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
         let mut builder = reqwest::Client::builder()
-            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS_PER_ORIGIN)
             .pool_max_idle_origins(MAX_IDLE_ORIGINS_PER_CLIENT)

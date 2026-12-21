@@ -16,17 +16,16 @@ use codex_core_skills::config_rules::SkillConfigRules;
 use codex_core_skills::config_rules::resolve_disabled_skill_paths;
 use codex_core_skills::loader::SkillRoot;
 use codex_core_skills::loader::load_skills_from_roots;
-use codex_exec_server::LOCAL_FS;
 use codex_mcp::parse_plugin_mcp_config;
 use codex_plugin::AppDeclaration;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginHookSource;
 use codex_plugin::PluginId;
+use codex_plugin::PluginSkillRoot;
 use codex_plugin::app_connector_ids_from_declarations;
 use codex_plugin::find_plugin_manifest_path;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::protocol::Product;
-use codex_protocol::protocol::SkillScope;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -34,7 +33,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use tracing::warn;
 
 const DEFAULT_SKILLS_DIR_NAME: &str = "skills";
@@ -76,10 +74,7 @@ impl PluginSkillInventory {
     }
 
     pub(super) fn resolve(mut self, skill_config_rules: &SkillConfigRules) -> ResolvedPluginSkills {
-        codex_core_skills::config_rules::apply_skill_metadata_overrides(
-            &mut self.skills, skill_config_rules,
-        );
-        let disabled_skill_paths = resolve_disabled_skill_paths(&self.skills, skill_config_rules);
+        let disabled_skill_paths = skill_config_rules.apply_to(&mut self.skills);
         ResolvedPluginSkills {
             skills: self.skills,
             disabled_skill_paths,
@@ -177,14 +172,13 @@ pub(super) async fn load_plugin_skill_inventory_from_roots(
 ) -> PluginSkillInventory {
     let roots = roots
         .into_iter()
-        .map(|path| SkillRoot {
+        .map(|path| PluginSkillRoot {
             path,
-            scope: SkillScope::User,
-            file_system: Arc::clone(&LOCAL_FS),
-            plugin_id: Some(plugin_id.as_key()),
-            plugin_namespace: Some(manifest.name.clone()),
-            plugin_root: Some(plugin_root.clone()),
+            plugin_id: plugin_id.as_key(),
+            plugin_namespace: manifest.name.clone(),
+            plugin_root: plugin_root.clone(),
         })
+        .map(SkillRoot::from)
         .collect::<Vec<_>>();
     let outcome = load_skills_from_roots(roots, plugin_skill_snapshots).await;
     let had_errors = !outcome.errors.is_empty();

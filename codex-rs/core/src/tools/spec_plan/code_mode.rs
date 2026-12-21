@@ -26,7 +26,8 @@ fn build_code_mode_executors(
     let mut eager_nested_tool_definitions = Vec::new();
     let read_task_eager_only = scoped_read_only_assignment;
     let mut direct_only_tool_names = Vec::new();
-    let mut has_nested_apply_patch = false;
+    let mut has_native_exec_command = false;
+    let mut has_native_apply_patch = false;
     let mut has_nested_list_files = false;
     let mut has_nested_file_search = false;
     let mut lazy_builtin_tool_names = Vec::new();
@@ -54,14 +55,20 @@ fn build_code_mode_executors(
             executor.tool_name().clone(),
             executor.effective_contract_revision().to_owned(),
         );
-        has_nested_apply_patch |= executor.tool_name() == &ToolName::plain("apply_patch");
-        if executor.tool_name() == &ToolName::plain("inspect_files") {
-            let routes = executor.runtime().operation_routes();
-            has_nested_list_files |= routes.contains_key("list");
-            has_nested_file_search |= routes.get("search") == Some(&ToolName::plain("file_search"));
+        // An external tool can use a built-in name when the native runtime
+        // is absent. Its own contract must not advertise native capabilities.
+        let native_name = executor.native_name();
+        match native_name {
+            Some("exec_command") => has_native_exec_command = true,
+            Some("apply_patch") => has_native_apply_patch = true,
+            Some("inspect_files") => {
+                let routes = executor.runtime().operation_routes();
+                has_nested_list_files |= routes.contains_key("list");
+                has_nested_file_search |= routes.get("search") == Some(&ToolName::plain("file_search"));
+            }
+            _ => {}
         }
-        if executor.authorization_class() != TypedToolClass::DynamicExternal
-            && executor.tool_name().name == "read_file"
+        if native_name == Some("read_file")
             && let ToolSpec::Function(tool) = &mut spec
             && let Some(properties) = &mut tool.parameters.properties
         {
@@ -83,15 +90,10 @@ fn build_code_mode_executors(
             // plugin, extension, and other dynamic-external tools remain discoverable at runtime but
             // keep their schemas lazy to avoid rebuilding the prompt around
             // an external inventory that can change between turns.
-            if executor.authorization_class() != TypedToolClass::DynamicExternal
-                && matches!(
-                    executor.tool_name().name.as_str(),
-                    "exec_command"
-                        | "apply_patch"
-                        | "read_file"
-                        | "read_tool_output"
-                        | "update_plan"
-                )
+            if matches!(
+                native_name,
+                Some("exec_command" | "apply_patch" | "read_file" | "read_tool_output" | "update_plan")
+            )
                 && let Some(mut definition) = codex_tools::code_mode_tool_definition_for_spec(&spec)
             {
                 // Detailed result contracts are available through resolve_tool.
@@ -237,11 +239,9 @@ fn build_code_mode_executors(
                 } else {
                     eager_nested_tool_definitions.push(definition);
                 }
-            } else if executor.authorization_class() != TypedToolClass::DynamicExternal
-                && executor.tool_name().namespace.is_none()
-            {
+            } else if let Some(name) = native_name {
                 // Callable, but otherwise named nowhere the model can see.
-                lazy_builtin_tool_names.push(executor.tool_name().name.clone());
+                lazy_builtin_tool_names.push(name.to_owned());
             }
             code_mode_nested_tool_specs.push(spec);
         }
@@ -257,8 +257,8 @@ fn build_code_mode_executors(
             &eager_nested_tool_definitions,
         )]
     };
-    if !has_nested_apply_patch {
-        eager_nested_tool_descriptions.push("Nested apply_patch is unavailable in this session.".to_string());
+    if !has_native_apply_patch {
+        eager_nested_tool_descriptions.push("Native apply_patch is unavailable in this session.".to_string());
     }
     if has_nested_list_files && !read_task_eager_only {
         eager_nested_tool_descriptions.push(
@@ -292,12 +292,8 @@ fn build_code_mode_executors(
                 .join(", ")
         ));
     }
-    let has_nested_exec_command = code_mode_nested_tool_specs
-        .iter()
-        .chain(&deferred_code_mode_nested_tool_specs)
-        .any(|spec| matches!(spec, ToolSpec::Function(tool) if tool.name == "exec_command"));
     let mut code_mode_tool = create_code_mode_tool(
-        has_nested_exec_command,
+        has_native_exec_command,
         &direct_only_tool_names,
         &eager_nested_tool_descriptions,
     );

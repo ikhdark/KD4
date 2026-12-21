@@ -93,10 +93,7 @@ impl Prompt {
         input_start: usize,
     ) -> PromptCalibrationBasis {
         input.rewrite_items(|item| {
-            let strip_id = item.id().is_some_and(|id| {
-                !id.is_prefixed() || (id.len() > 64 && id.chars().take(65).count() > 64)
-            });
-            if !strip_id {
+            if !crate::client::omit_response_item_id_from_wire(item) {
                 return None;
             }
             let mut replacement = item.clone();
@@ -261,30 +258,20 @@ pub struct PromptCalibrationBasis {
 
 impl PromptCalibrationBasis {
     pub fn extends(&self, previous: &Self) -> bool {
-        let tools_match = self.tools == previous.tools;
-        let instructions_match = tools_match
-            && self.base_instructions == previous.base_instructions;
         // Equivalent schema syntax uses one basis, but a changed output
         // property order is provider-visible. Unknown wire state cannot match.
-        let schema_matches = tools_match
-            && instructions_match
-            && self.output_schema_wire.matches(&previous.output_schema_wire);
-        let strict_matches = self.strict == previous.strict;
-        let tool_choice_matches = self.tool_choice == previous.tool_choice;
-        let settings_match = tools_match
-            && instructions_match
-            && schema_matches
-            && strict_matches
-            && tool_choice_matches;
         let previous_len = previous.input.len() - previous.input_start;
-        let prefix_matches = settings_match
+        self.tools == previous.tools
+            && self.base_instructions == previous.base_instructions
+            && self.output_schema_wire.matches(&previous.output_schema_wire)
+            && self.strict == previous.strict
+            && self.tool_choice == previous.tool_choice
             && self.input.len() - self.input_start >= previous_len
             && previous
                 .input
                 .iter()
                 .skip(previous.input_start)
                 .zip(self.input.iter().skip(self.input_start))
-                .all(|(previous, current)| websocket_history_items_match(previous, current));
-        settings_match && prefix_matches
+                .all(|(previous, current)| websocket_history_items_match(previous, current))
     }
 }

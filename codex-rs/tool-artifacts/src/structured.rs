@@ -73,6 +73,12 @@ pub struct Filter {
     pub value: Option<Value>,
 }
 
+impl Filter {
+    pub(crate) fn has_valid_operand(&self) -> bool {
+        matches!(self.op, Operator::Exists | Operator::Missing) == self.value.is_none()
+    }
+}
+
 fn operand<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
@@ -471,6 +477,32 @@ fn result_entry(number: usize, key: &str, value: Value) -> Value {
     ].into_iter().collect())
 }
 
+// Validate only the arguments: command logs also use this when no row can
+// be read within the remaining budget.
+pub(crate) fn argument_error(selector: &ToolOutputSelector) -> Option<&'static str> {
+    let ToolOutputSelector::Structured {
+        format, fields, filters, start_row, end_row, max_rows, pointer, ..
+    } = selector else { unreachable!("structured selector owner"); };
+    (*start_row == 0
+        || end_row.is_some_and(|end| end < *start_row)
+        || !(1..=MAX_ROWS).contains(max_rows)
+        || fields.len() > 64
+        || filters.len() > 64
+        || !valid_pointer(pointer)
+        || fields.iter().any(|field| !valid_pointer(field))
+        || filters.iter().any(|filter| !valid_pointer(&filter.pointer) || !filter.has_valid_operand())
+        || (*format != Format::Json && !pointer.is_empty()))
+        .then_some("structured requires 1-based start_row <= end_row, max_rows 1..1000, at most 64 fields/filters, RFC 6901 pointers, and a value for every filter except exists/missing; pointer is JSON-only")
+}
+
+pub(crate) fn mark_page_too_large(result: &mut ToolOutputSelectorResult, message: impl Into<String>) {
+    result.status = ToolOutputSelectorStatus::SelectorTooLarge;
+    result.complete = false;
+    result.value = None;
+    result.continuation = None;
+    result.message = Some(message.into());
+}
+
 fn select_from<'a, R: BufRead>(
     selector: ToolOutputSelector,
     coverage_complete: bool,
@@ -491,27 +523,9 @@ fn select_from<'a, R: BufRead>(
     else {
         unreachable!("structured selector owner");
     };
-    let invalid = |message: String| {
-        let mut invalid =
-            ToolOutputSelectorResult::state(selector.clone(), ToolOutputSelectorStatus::Invalid);
-        invalid.message = Some(message);
-        invalid
-    };
-    if *start_row == 0
-        || end_row.is_some_and(|end| end < *start_row)
-        || !(1..=MAX_ROWS).contains(max_rows)
-        || fields.len() > 64
-        || filters.len() > 64
-        || !valid_pointer(pointer)
-        || fields.iter().any(|field| !valid_pointer(field))
-        || filters.iter().any(|filter| {
-            !valid_pointer(&filter.pointer)
-                || (matches!(filter.op, Operator::Exists | Operator::Missing)
-                    != filter.value.is_none())
-        })
-        || (*format != Format::Json && !pointer.is_empty())
-    {
-        return invalid("structured requires 1-based start_row <= end_row, max_rows 1..1000, at most 64 fields/filters, RFC 6901 pointers, and a value for every filter except exists/missing; pointer is JSON-only".into());
+    let invalid = |message: String| crate::invalid_selector_result(selector.clone(), message);
+    if let Some(message) = argument_error(&selector) {
+        return invalid(message.into());
     }
     let mut source = match make_source(*format, pointer, *start_row) {
         Ok(rows) => rows,
@@ -621,11 +635,7 @@ fn select_from<'a, R: BufRead>(
             // Like a page over max_bytes, it has no page value: nothing was
             // delivered, and rows_exhausted:false would promise a continuation.
             let mut result = page.result(&selector, coverage_complete, Some(number));
-            result.status = ToolOutputSelectorStatus::SelectorTooLarge;
-            result.complete = false;
-            result.value = None;
-            result.continuation = None;
-            result.message = Some(format!(
+            mark_page_too_large(&mut result, format!(
                 "projected row {number} cannot fit the remaining response budget; select fewer fields, request this selector without siblings, or use exact bytes/lines"
             ));
             return result;

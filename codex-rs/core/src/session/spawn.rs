@@ -208,8 +208,6 @@ impl Codex {
             dynamic_tools,
         };
 
-        // Generate a unique ID for the lifetime of this Codex session.
-        let session_source_clone = session_configuration.session_source.clone();
         let (agent_status_tx, agent_status_rx) = watch::channel(AgentStatus::PendingInit);
 
         let session = Box::pin(Session::new(
@@ -226,7 +224,7 @@ impl Codex {
             agent_status_tx.clone(),
             conversation_history,
             fork_origins,
-            session_source_clone,
+            initial_service_tier_warning,
             skills_service,
             plugins_manager,
             mcp_manager.clone(),
@@ -253,13 +251,6 @@ impl Codex {
                 .services
                 .agent_control
                 .set_root_service_tier(config.service_tier.clone());
-        }
-        if let Some(message) = initial_service_tier_warning {
-            let event = Event {
-                id: INITIAL_SUBMIT_ID.to_owned(),
-                msg: EventMsg::Warning(WarningEvent { message }),
-            };
-            session.send_event_raw(event).await;
         }
         let thread_id = session.thread_id;
 

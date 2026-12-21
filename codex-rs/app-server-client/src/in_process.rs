@@ -8,7 +8,10 @@ use super::AppServerInitializeResponse;
 use super::RequestResult;
 use super::SHUTDOWN_TIMEOUT;
 use super::TypedRequestError;
-use super::decode_typed_response;
+use super::command::CONTROL_REQUEST_CAPACITY;
+use super::command::ClientAction;
+use super::command::ClientCommand;
+use super::command::CommandSender;
 use super::initialize_params;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
@@ -143,45 +146,12 @@ impl InProcessClientStartArgs {
     }
 }
 
-/// Internal command sent from public facade methods to the worker task.
-///
-/// Each variant carries a oneshot sender so the caller can `await` the
-/// result without holding a mutable reference to the client.
-enum ClientCommand {
-    Request {
-        request: Box<ClientRequest>,
-        trace: Option<codex_protocol::protocol::W3cTraceContext>,
-        response_tx: oneshot::Sender<IoResult<RequestResult>>,
-    },
-    Notify {
-        notification: ClientNotification,
-        response_tx: oneshot::Sender<IoResult<()>>,
-    },
-    ResolveServerRequest {
-        request_id: RequestId,
-        result: JsonRpcResult,
-        response_tx: oneshot::Sender<IoResult<()>>,
-    },
-    RejectServerRequest {
-        request_id: RequestId,
-        error: JSONRPCErrorError,
-        response_tx: oneshot::Sender<IoResult<()>>,
-    },
-    Shutdown {
-        response_tx: oneshot::Sender<IoResult<()>>,
-    },
+struct InProcessRequest {
+    request: Box<ClientRequest>,
+    trace: Option<codex_protocol::protocol::W3cTraceContext>,
 }
 
-impl ClientCommand {
-    /// A request whose caller was cancelled before the worker dequeued it must
-    /// not run later and hold up newer work with a result nobody can receive.
-    fn is_abandoned_request(&self) -> bool {
-        matches!(
-            self,
-            Self::Request { response_tx, .. } if response_tx.is_closed()
-        )
-    }
-}
+type InProcessCommand = ClientCommand<InProcessRequest, IoResult<()>>;
 
 /// Async facade over the in-process app-server runtime.
 ///
@@ -196,7 +166,7 @@ impl ClientCommand {
 /// boundary.
 pub struct InProcessAppServerClient {
     observation_id: u64,
-    command_tx: mpsc::Sender<ClientCommand>,
+    command_tx: CommandSender<InProcessCommand>,
     event_rx: mpsc::Receiver<QueuedClientEvent>,
     initialize_response: AppServerInitializeResponse,
     worker_handle: tokio::task::JoinHandle<IoResult<()>>,
@@ -204,7 +174,7 @@ pub struct InProcessAppServerClient {
 
 #[derive(Clone)]
 pub struct InProcessAppServerRequestHandle {
-    command_tx: mpsc::Sender<ClientCommand>,
+    command_tx: CommandSender<InProcessCommand>,
 }
 
 impl InProcessAppServerClient {
@@ -223,7 +193,8 @@ impl InProcessAppServerClient {
             .map(AppServerInitializeResponse::from_json)
             .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "missing initialize response"))?;
         let request_sender = handle.sender();
-        let (command_tx, mut command_rx) = mpsc::channel::<ClientCommand>(channel_capacity);
+        let (command_tx, mut command_rx) =
+            CommandSender::<InProcessCommand>::channel("in-process", channel_capacity);
         let (event_tx, event_rx) = mpsc::channel::<QueuedClientEvent>(channel_capacity);
 
         let worker_handle = tokio::spawn(async move {
@@ -232,7 +203,7 @@ impl InProcessAppServerClient {
             let mut pending_delivery = std::collections::VecDeque::new();
             let mut forwarding = tokio::task::JoinSet::new();
             let ordinary_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(channel_capacity));
-            let control_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+            let control_slots = Arc::new(tokio::sync::Semaphore::new(CONTROL_REQUEST_CAPACITY));
             loop {
                 tokio::select! {
                     // A retained request handle cannot keep an input-capable
@@ -256,8 +227,11 @@ impl InProcessAppServerClient {
                     command = command_rx.recv() => {
                         match command {
                             Some(command) if command.is_abandoned_request() => {}
-                            Some(ClientCommand::Request { request, trace, response_tx }) => {
-                                let control = codex_app_server_protocol_types::client_request_is_control(request.method_name());
+                            Some(ClientCommand::Request {
+                                request: InProcessRequest { request, trace },
+                                response_tx,
+                            }) => {
+                                let control = request.is_control();
                                 let slot = std::sync::Arc::clone(if control { &control_slots } else { &ordinary_slots }).try_acquire_owned();
                                 let Ok(slot) = slot else {
                                     let _ = response_tx.send(Ok(Err(codex_app_server_protocol_types::overloaded_error(
@@ -276,29 +250,17 @@ impl InProcessAppServerClient {
                                     let _ = response_tx.send(result);
                                 });
                             }
-                            Some(ClientCommand::Notify {
-                                notification,
-                                response_tx,
-                            }) => {
-                                let result = request_sender.notify(notification);
+                            Some(ClientCommand::Action { action, response_tx }) => {
+                                let result = match action {
+                                    ClientAction::Notify(notification) => request_sender.notify(notification),
+                                    ClientAction::Resolve { request_id, result } => {
+                                        request_sender.respond_to_server_request(request_id, result)
+                                    }
+                                    ClientAction::Reject { request_id, error } => {
+                                        request_sender.fail_server_request(request_id, error)
+                                    }
+                                };
                                 let _ = response_tx.send(result);
-                            }
-                            Some(ClientCommand::ResolveServerRequest {
-                                request_id,
-                                result,
-                                response_tx,
-                            }) => {
-                                let send_result =
-                                    request_sender.respond_to_server_request(request_id, result);
-                                let _ = response_tx.send(send_result);
-                            }
-                            Some(ClientCommand::RejectServerRequest {
-                                request_id,
-                                error,
-                                response_tx,
-                            }) => {
-                                let send_result = request_sender.fail_server_request(request_id, error);
-                                let _ = response_tx.send(send_result);
                             }
                             Some(ClientCommand::Shutdown { response_tx }) => {
                                 shutdown_ack = Some(response_tx);
@@ -400,25 +362,7 @@ impl InProcessAppServerClient {
 
     /// Sends a typed client notification.
     pub async fn notify(&self, notification: ClientNotification) -> IoResult<()> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.command_tx
-            .send(ClientCommand::Notify {
-                notification,
-                response_tx,
-            })
-            .await
-            .map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "in-process app-server worker channel is closed",
-                )
-            })?;
-        response_rx.await.map_err(|_| {
-            IoError::new(
-                ErrorKind::BrokenPipe,
-                "in-process app-server notify channel is closed",
-            )
-        })?
+        self.command_tx.action(ClientAction::Notify(notification)).await
     }
 
     /// Resolves a pending server request.
@@ -430,26 +374,9 @@ impl InProcessAppServerClient {
         request_id: RequestId,
         result: JsonRpcResult,
     ) -> IoResult<()> {
-        let (response_tx, response_rx) = oneshot::channel();
         self.command_tx
-            .send(ClientCommand::ResolveServerRequest {
-                request_id,
-                result,
-                response_tx,
-            })
+            .action(ClientAction::Resolve { request_id, result })
             .await
-            .map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "in-process app-server worker channel is closed",
-                )
-            })?;
-        response_rx.await.map_err(|_| {
-            IoError::new(
-                ErrorKind::BrokenPipe,
-                "in-process app-server resolve channel is closed",
-            )
-        })?
     }
 
     /// Rejects a pending server request with JSON-RPC error payload.
@@ -458,26 +385,9 @@ impl InProcessAppServerClient {
         request_id: RequestId,
         error: JSONRPCErrorError,
     ) -> IoResult<()> {
-        let (response_tx, response_rx) = oneshot::channel();
         self.command_tx
-            .send(ClientCommand::RejectServerRequest {
-                request_id,
-                error,
-                response_tx,
-            })
+            .action(ClientAction::Reject { request_id, error })
             .await
-            .map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "in-process app-server worker channel is closed",
-                )
-            })?;
-        response_rx.await.map_err(|_| {
-            IoError::new(
-                ErrorKind::BrokenPipe,
-                "in-process app-server reject channel is closed",
-            )
-        })?
     }
 
     /// Returns the next in-process event, or `None` when worker exits.
@@ -545,11 +455,7 @@ impl InProcessAppServerClient {
         let (response_tx, response_rx) = oneshot::channel();
         // Only the public observer has a deadline. This retained owner keeps
         // shutdown intent alive even while command admission is blocked.
-        if command_tx
-            .send(ClientCommand::Shutdown { response_tx })
-            .await
-            .is_ok()
-        {
+        if command_tx.send_shutdown(response_tx).await {
             let _ = response_rx.await;
         }
         drop(command_tx);
@@ -565,33 +471,18 @@ impl InProcessAppServerClient {
 
 impl InProcessAppServerRequestHandle {
     pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
-        let (response_tx, response_rx) = oneshot::channel();
         self.command_tx
-            .send(ClientCommand::Request {
+            .request(InProcessRequest {
                 request: Box::new(request),
                 trace: codex_otel::current_span_w3c_trace_context(),
-                response_tx,
             })
             .await
-            .map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "in-process app-server worker channel is closed",
-                )
-            })?;
-        response_rx.await.map_err(|_| {
-            IoError::new(
-                ErrorKind::BrokenPipe,
-                "in-process app-server request channel is closed",
-            )
-        })?
     }
 
     pub async fn request_typed<T>(&self, request: ClientRequest) -> Result<T, TypedRequestError>
     where
         T: DeserializeOwned,
     {
-        let method = request.method_name().to_string();
-        decode_typed_response(method, self.request(request).await)
+        crate::request_typed(request, |request| self.request(request)).await
     }
 }

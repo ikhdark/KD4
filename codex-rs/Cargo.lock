@@ -735,6 +735,7 @@ dependencies = [
  "chrono",
  "codex-exec-server",
  "codex-file-system",
+ "codex-protocol",
  "codex-state",
  "codex-utils-absolute-path",
  "codex-utils-path-uri",
@@ -1221,6 +1222,7 @@ dependencies = [
  "codex-plugin",
  "codex-utils-cli",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -2297,9 +2299,7 @@ dependencies = [
 name = "codex-response-debug-context"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
  "codex-api",
- "serde_json",
 ]
 
 [[package]]

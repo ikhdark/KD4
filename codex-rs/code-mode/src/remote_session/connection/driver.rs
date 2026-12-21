@@ -5,8 +5,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use codex_code_mode_protocol::CellId;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
@@ -19,7 +17,6 @@ use tokio::sync::Notify;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 pub(in crate::remote_session) use self::cleanup::SessionCleanup;
 pub(super) use self::cell_ids::remote_cell_id;
@@ -29,7 +26,9 @@ pub(super) use self::messages::DriverEvent;
 pub(in crate::remote_session) use self::messages::RemoteSession;
 use self::request_tracker::RequestTracker;
 use self::session_registry::SessionRegistry;
+use super::ConnectionLifecycle;
 use super::backend_stall;
+use super::transport::NegotiatedCapabilities;
 
 mod cell_ids;
 mod cleanup;
@@ -44,12 +43,6 @@ struct ClientToolCatalog {
     revision: u64,
     tools: Arc<[codex_code_mode_protocol::ToolDefinition]>,
     confirmed: bool,
-}
-
-pub(super) struct DriverLifecycle {
-    pub(super) alive: Arc<AtomicBool>,
-    pub(super) failure: Arc<std::sync::Mutex<Option<String>>>,
-    pub(super) cancellation: CancellationToken,
 }
 
 /// Execute-result claims in caller submission order. Only IDs backed by a
@@ -165,15 +158,7 @@ impl DriverOutgoingFrame {
 }
 
 pub(super) struct ConnectionDriver {
-    pub(super) tool_catalog_references: bool,
-    pub(super) named_state_snapshots: bool,
-    pub(super) receipt_recovery: bool,
-    pub(super) timeout_pause: bool,
-    pub(super) nested_parent_join: bool,
-    catalogs: std::collections::HashMap<
-        codex_code_mode_protocol::host::SessionId,
-        ClientToolCatalog,
-    >,
+    capabilities: NegotiatedCapabilities,
     command_rx: mpsc::Receiver<DriverCommand>,
     event_rx: mpsc::Receiver<DriverEvent>,
     event_tx: mpsc::Sender<DriverEvent>,
@@ -183,9 +168,7 @@ pub(super) struct ConnectionDriver {
     requests: RequestTracker,
     sessions: SessionRegistry,
     delegates: DelegateRuntime,
-    alive: Arc<AtomicBool>,
-    failure: Arc<std::sync::Mutex<Option<String>>>,
-    cancellation: CancellationToken,
+    lifecycle: Arc<ConnectionLifecycle>,
     failed: bool,
     // Last scheduler observation for backend-stall accounting while a control
     // deadline is armed (charged per deadline in `RequestTracker`); see
@@ -211,17 +194,13 @@ impl ConnectionDriver {
         event_rx: mpsc::Receiver<DriverEvent>,
         event_tx: mpsc::Sender<DriverEvent>,
         outgoing_tx: mpsc::Sender<DriverOutgoingFrame>,
-        lifecycle: DriverLifecycle,
+        lifecycle: Arc<ConnectionLifecycle>,
+        capabilities: NegotiatedCapabilities,
     ) -> (Self, Arc<ExecuteClaims>) {
         let execute_claims = Arc::new(ExecuteClaims::default());
         (
             Self {
-                tool_catalog_references: false,
-                named_state_snapshots: false,
-                receipt_recovery: false,
-                timeout_pause: false,
-                nested_parent_join: false,
-                catalogs: std::collections::HashMap::new(),
+                capabilities,
                 command_rx,
                 event_rx,
                 event_tx: event_tx.clone(),
@@ -231,9 +210,7 @@ impl ConnectionDriver {
                 requests: RequestTracker::new(Arc::clone(&execute_claims)),
                 sessions: SessionRegistry::new(),
                 delegates: DelegateRuntime::new(event_tx),
-                alive: lifecycle.alive,
-                failure: lifecycle.failure,
-                cancellation: lifecycle.cancellation,
+                lifecycle,
                 failed: false,
                 stall_observed: tokio::time::Instant::now(),
             },
@@ -259,7 +236,7 @@ impl ConnectionDriver {
         loop {
             let deadline = self.requests.next_control_deadline();
             let probing = stall_probe.is_some();
-            let abandoned_control_at = if self.alive.load(Ordering::Acquire)
+            let abandoned_control_at = if self.lifecycle.is_alive()
                 && self.requests.control_count() < MAX_CONTROL_REQUESTS
             {
                 self.requests.next_abandoned_control()
@@ -268,7 +245,7 @@ impl ConnectionDriver {
             };
             let ready = tokio::select! {
                 biased;
-                _ = self.cancellation.cancelled() => {
+                _ = self.lifecycle.cancellation.cancelled() => {
                     self.fail("code-mode host connection closed".to_string());
                     return;
                 }
@@ -361,7 +338,7 @@ impl ConnectionDriver {
                     }
                 }
                 Ready::AbandonedControl(permit) => {
-                    if self.alive.load(Ordering::Acquire) && !self.send_abandoned_control(permit) {
+                    if self.lifecycle.is_alive() && !self.send_abandoned_control(permit) {
                         return;
                     }
                 }
@@ -414,7 +391,7 @@ impl ConnectionDriver {
     }
 
     fn admission_error(&self, control: bool) -> Option<String> {
-        if !self.alive.load(Ordering::Acquire) {
+        if !self.lifecycle.is_alive() {
             return Some("code-mode host connection is retiring".into());
         }
         // Even if a V1 host uses a single shared operation limit, ordinary
@@ -452,11 +429,11 @@ impl ConnectionDriver {
             return;
         }
         self.failed = true;
-        let reason = super::mark_connection_dead(&self.alive, &self.failure, reason);
+        let reason = self.lifecycle.mark_dead(reason);
         self.requests.fail_all(&reason);
         let failed_sessions = self.sessions.drain();
         self.delegates.fail_all(failed_sessions);
-        self.cancellation.cancel();
+        self.lifecycle.cancellation.cancel();
     }
 }
 

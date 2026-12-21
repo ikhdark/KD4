@@ -96,7 +96,17 @@ impl Default for ThreadRegistryLeases {
 }
 
 impl ThreadRegistryLeases {
-    pub(super) fn entry(self: &Arc<Self>, thread_id: ThreadId) -> Arc<ThreadRegistryLeaseEntry> {
+    async fn acquire(self: &Arc<Self>, thread_id: ThreadId) -> ThreadRegistryLease {
+        // Retain the entry while waiting as well as while holding the lock.
+        let entry = self.entry(thread_id);
+        let guard = Arc::clone(&entry.lock).lock_owned().await;
+        ThreadRegistryLease {
+            _guard: guard,
+            entry,
+        }
+    }
+
+    fn entry(self: &Arc<Self>, thread_id: ThreadId) -> Arc<ThreadRegistryLeaseEntry> {
         let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
         for _ in 0..THREAD_REGISTRY_RECLAIM_BATCH {
             let Ok(expired_id) = map.deferred_removals.try_recv() else {
@@ -184,12 +194,20 @@ impl ThreadManagerState {
         &self,
         thread_id: ThreadId,
     ) -> ThreadRegistryLease {
-        // The entry stays alive while waiting as well as while holding the lock.
-        let entry = self.thread_registry_leases.entry(thread_id);
-        let guard = Arc::clone(&entry.lock).lock_owned().await;
-        ThreadRegistryLease {
-            _guard: guard,
-            entry,
+        self.thread_registry_leases.acquire(thread_id).await
+    }
+
+    /// Serialize reconstruction through publication without holding the
+    /// separate registry lease during setup or descendant recovery.
+    pub(super) async fn acquire_resume_lease(
+        &self,
+        history: &InitialHistory,
+    ) -> Option<ThreadRegistryLease> {
+        match history {
+            InitialHistory::Resumed(resumed) => {
+                Some(self.resume_leases.acquire(resumed.conversation_id).await)
+            }
+            InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
         }
     }
 

@@ -3,12 +3,10 @@
 use super::AnalyticsDropSite;
 use super::AnalyticsReducer;
 use super::MAX_PENDING_ANALYTICS_ITEMS;
-use super::MissingAnalyticsContext;
 use super::PendingTurnStartState;
 use super::PendingTurnSteerState;
 use super::REDUCER_TARGET;
 use super::RequestState;
-use super::warn_missing_analytics_context;
 use crate::dispatch::DispatchEvents;
 use crate::events::CodexTurnSteerEventParams;
 use crate::events::CodexTurnSteerEventRequest;
@@ -233,12 +231,7 @@ impl AnalyticsReducer {
             return;
         };
         let drop_site = AnalyticsDropSite::turn_steer(&pending_request.thread_id);
-        let Some(thread_state) = self.threads.get(drop_site.thread_id) else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
-            return;
-        };
-        let Some(thread_metadata) = thread_state.metadata.as_ref() else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
+        let Some((thread_state, thread_metadata)) = self.thread_metadata_or_warn(drop_site) else {
             return;
         };
         out.push(TrackEventRequest::TurnSteer(CodexTurnSteerEventRequest {

@@ -15,6 +15,13 @@ use codex_core::config::Config;
 use codex_file_system::BoundOutput;
 use codex_protocol::protocol::SessionConfiguredEvent;
 
+pub(crate) const MAX_ITEM_ID_BYTES: usize = 512;
+
+// The renderers track displayed identities; recovery has a separate evidence budget.
+fn can_track_output_item(id: &str, tracked: usize) -> bool {
+    id.len() <= MAX_ITEM_ID_BYTES && tracked < 32_768
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexStatus {
     Running,
@@ -192,7 +199,7 @@ pub(crate) fn final_message_candidate(item: &ThreadItem) -> Option<(&str, u8)> {
     }
 }
 
-/// A compact, collision-resistant identity for exact plan revisions and emitted
+/// A compact, collision-resistant identity for untracked JSONL item IDs and emitted
 /// records. Stream serialized bytes into the digest instead of retaining bodies.
 #[derive(Default)]
 pub(crate) struct EvidenceDigest(sha2::Sha256);

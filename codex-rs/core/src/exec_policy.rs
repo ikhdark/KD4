@@ -6,9 +6,7 @@ pub use loading::format_exec_policy_error_with_source;
 pub use loading::load_exec_policy;
 
 use amendments::approval_prefix_is_broad;
-use amendments::derive_requested_execpolicy_amendment_from_prefix_rule;
-use amendments::try_derive_execpolicy_amendment_for_allow_rules;
-use amendments::try_derive_execpolicy_amendment_for_prompt_rules;
+use amendments::derive_heuristic_amendment;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -23,10 +21,8 @@ use codex_config::ConfigLayerStackOrdering;
 use codex_execpolicy::AmendError;
 use codex_execpolicy::Decision;
 use codex_execpolicy::Error as ExecPolicyRuleError;
-use codex_execpolicy::Evaluation;
 use codex_execpolicy::MatchOptions;
 use codex_execpolicy::Policy;
-use codex_execpolicy::RuleMatch;
 use codex_execpolicy::blocking_append_allow_prefix_rule;
 use codex_protocol::approvals::ExecPolicyAmendment;
 use codex_protocol::config_types::WindowsSandboxLevel;
@@ -44,16 +40,11 @@ use tracing::instrument;
 
 use crate::config::Config;
 use crate::sandboxing::SandboxPermissions;
+use crate::tools::sandboxing::ApprovalPrompt;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use shlex::try_join as shlex_try_join;
 
-const PROMPT_CONFLICT_REASON: &str =
-    "approval required by policy, but AskForApproval is set to Never";
-const REJECT_SANDBOX_APPROVAL_REASON: &str =
-    "approval required by policy, but AskForApproval::Granular.sandbox_approval is false";
-const REJECT_RULES_APPROVAL_REASON: &str =
-    "approval required by policy rule, but AskForApproval::Granular.rules is false";
 const RULES_DIR_NAME: &str = "rules";
 const RULE_EXTENSION: &str = "rules";
 const DEFAULT_POLICY_FILE: &str = "default.rules";
@@ -84,10 +75,16 @@ pub(crate) enum ExecPolicyCommandOrigin {
 pub(crate) struct UnmatchedCommandContext<'a> {
     pub(crate) approval_policy: AskForApproval,
     pub(crate) permission_profile: &'a PermissionProfile,
-    pub(crate) windows_sandbox_level: WindowsSandboxLevel,
+    managed_without_backend: bool,
     pub(crate) sandbox_permissions: SandboxPermissions,
     pub(crate) command_origin: ExecPolicyCommandOrigin,
     pub(crate) execution_context: Option<(&'a Path, &'a HashMap<String, String>)>,
+}
+
+impl UnmatchedCommandContext<'_> {
+    fn needs_readonly_heuristics(self) -> bool {
+        self.approval_policy == AskForApproval::UnlessTrusted || self.managed_without_backend
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -118,43 +115,6 @@ fn exec_policy_config_folders(config_stack: &ConfigLayerStack) -> Vec<AbsolutePa
         })
         .filter_map(codex_config::ConfigLayerEntry::config_folder)
         .collect()
-}
-
-fn is_policy_match(rule_match: &RuleMatch) -> bool {
-    match rule_match {
-        RuleMatch::PrefixRuleMatch { .. } => true,
-        RuleMatch::HeuristicsRuleMatch { .. } => false,
-    }
-}
-
-/// Returns a rejection reason when `approval_policy` disallows surfacing the
-/// current prompt to the user.
-///
-/// `prompt_is_rule` distinguishes policy-rule prompts from sandbox/escalation
-/// prompts so granular `rules` and `sandbox_approval` settings are honored
-/// independently. When both are present, policy-rule prompts take precedence.
-pub(crate) fn prompt_is_rejected_by_policy(
-    approval_policy: AskForApproval,
-    prompt_is_rule: bool,
-) -> Option<&'static str> {
-    match approval_policy {
-        AskForApproval::Never => Some(PROMPT_CONFLICT_REASON),
-        AskForApproval::OnRequest => None,
-        AskForApproval::UnlessTrusted => None,
-        AskForApproval::Granular(granular_config) => {
-            if prompt_is_rule {
-                if !granular_config.allows_rules_approval() {
-                    Some(REJECT_RULES_APPROVAL_REASON)
-                } else {
-                    None
-                }
-            } else if !granular_config.allows_sandbox_approval() {
-                Some(REJECT_SANDBOX_APPROVAL_REASON)
-            } else {
-                None
-            }
-        }
-    }
 }
 
 #[derive(Debug, Error)]
@@ -324,35 +284,26 @@ impl ExecPolicyManager {
                 command_origin: ExecPolicyCommandOrigin::DirectArgv,
             }
         };
-        let readonly_heuristics_needed = approval_policy == AskForApproval::UnlessTrusted
-            || (windows_sandbox_level == WindowsSandboxLevel::Disabled
-                && profile_has_managed_filesystem_restrictions(&permission_profile));
-        let execution_context = execution_context.filter(|(cwd, env)| {
-            if !readonly_heuristics_needed {
-                return true;
-            }
-            if command_origin == ExecPolicyCommandOrigin::PowerShell {
-                return policy_command.first().is_some_and(|shell| {
+        let mut unmatched = UnmatchedCommandContext {
+            approval_policy,
+            permission_profile: &permission_profile,
+            // A managed filesystem policy without an enforcing backend is not protection.
+            managed_without_backend: windows_sandbox_level == WindowsSandboxLevel::Disabled
+                && profile_has_managed_filesystem_restrictions(&permission_profile),
+            sandbox_permissions,
+            command_origin,
+            execution_context,
+        };
+        if unmatched.needs_readonly_heuristics() && command_origin == ExecPolicyCommandOrigin::PowerShell {
+            unmatched.execution_context = execution_context.filter(|(cwd, env)| {
+                policy_command.first().is_some_and(|shell| {
                     codex_shell_command::powershell::is_trusted_powershell_executable_in_state(
                         shell, cwd, env,
                     )
-                });
-            }
-            true
-        });
-        let exec_policy_fallback = |cmd: &[String]| {
-            render_decision_for_unmatched_command(
-                cmd,
-                UnmatchedCommandContext {
-                    approval_policy,
-                    permission_profile: &permission_profile,
-                    windows_sandbox_level,
-                    sandbox_permissions,
-                    command_origin,
-                    execution_context,
-                },
-            )
-        };
+                })
+            });
+        }
+        let exec_policy_fallback = |cmd: &[String]| render_decision_for_unmatched_command(cmd, unmatched);
         let match_options = MatchOptions {
             resolve_host_executables: true,
         };
@@ -362,70 +313,58 @@ impl ExecPolicyManager {
             &match_options,
         );
 
-        let requested_amendment = derive_requested_execpolicy_amendment_from_prefix_rule(
-            prefix_rule.as_ref(),
-            &evaluation.matched_rules,
-            exec_policy.as_ref(),
-            &commands,
-            &exec_policy_fallback,
-            &match_options,
-        );
-
-        // A dangerous command may be approved for this invocation, but it must
-        // not seed a reusable allow rule. Check every segment, not just the one
-        // that supplied the candidate prefix.
-        let can_reuse_approval = |amendment: &ExecPolicyAmendment| {
-            !approval_prefix_is_broad(&amendment.command)
-                && !commands
-                    .iter()
-                    .any(|command| policy_command_might_be_dangerous(command, command_origin))
+        let policy_rule = evaluation.decisive_prefix();
+        let proposed_amendment = || {
+            // A rule driving the decision cannot be overridden by a new allow.
+            // For mixed allows, retain the existing no-amendment behavior.
+            if policy_rule.is_some() {
+                return None;
+            }
+            derive_heuristic_amendment(
+                &evaluation,
+                prefix_rule.as_deref(),
+                exec_policy.as_ref(),
+                &commands,
+                &exec_policy_fallback,
+                &match_options,
+            )
+            .filter(|amendment| {
+                // A dangerous segment anywhere in the command prevents reuse.
+                !approval_prefix_is_broad(&amendment.command)
+                    && !commands
+                        .iter()
+                        .any(|command| policy_command_might_be_dangerous(command, command_origin))
+            })
         };
 
         match evaluation.decision {
             Decision::Forbidden => ExecApprovalRequirement::Forbidden {
-                reason: derive_forbidden_reason(policy_command, &evaluation),
+                reason: derive_forbidden_reason(policy_command, policy_rule),
                 source: "exec_policy",
             },
             Decision::Prompt => {
-                let prompt_is_rule = evaluation.matched_rules.iter().any(|rule_match| {
-                    is_policy_match(rule_match) && rule_match.decision() == Decision::Prompt
-                });
-                match prompt_is_rejected_by_policy(approval_policy, prompt_is_rule) {
+                // A policy prompt takes precedence over simultaneous heuristic prompts.
+                let prompt = if policy_rule.is_some() {
+                    ApprovalPrompt::Rule
+                } else {
+                    ApprovalPrompt::Sandbox
+                };
+                match prompt.rejection_reason(approval_policy) {
                     Some(reason) => ExecApprovalRequirement::Forbidden {
                         reason: reason.to_string(),
                         source: "approval_policy",
                     },
                     None => ExecApprovalRequirement::NeedsApproval {
-                        reason: derive_prompt_reason(policy_command, &evaluation),
-                        proposed_execpolicy_amendment: requested_amendment
-                            .or_else(|| {
-                                try_derive_execpolicy_amendment_for_prompt_rules(
-                                    &evaluation.matched_rules,
-                                )
-                            })
-                            .filter(can_reuse_approval),
+                        reason: policy_rule.map(|(_, justification)| {
+                            derive_prompt_reason(policy_command, justification)
+                        }),
+                        proposed_execpolicy_amendment: proposed_amendment(),
                     },
                 }
             }
             Decision::Allow => ExecApprovalRequirement::Skip {
-                // Bypass sandbox only when every parsed command segment is
-                // explicitly allowed by execpolicy.
-                bypass_sandbox: commands.iter().all(|command| {
-                    exec_policy
-                        .matches_for_command_with_options(
-                            command,
-                            /*heuristics_fallback*/ None,
-                            &match_options,
-                        )
-                        .iter()
-                        .any(|rule_match| {
-                            is_policy_match(rule_match) && rule_match.decision() == Decision::Allow
-                        })
-                }),
-                proposed_execpolicy_amendment: try_derive_execpolicy_amendment_for_allow_rules(
-                    &evaluation.matched_rules,
-                )
-                .filter(can_reuse_approval),
+                bypass_sandbox: evaluation.is_explicitly_allowed(),
+                proposed_execpolicy_amendment: proposed_amendment(),
             },
         }
     }
@@ -461,16 +400,12 @@ impl ExecPolicyManager {
             let match_options = MatchOptions {
                 resolve_host_executables: true,
             };
-            let existing_evaluation = current_policy.check_multiple_with_options(
-                [&prefix],
+            let existing_evaluation = current_policy.check_with_options(
+                &prefix,
                 &|_| Decision::Forbidden,
                 &match_options,
             );
-            let already_allowed = existing_evaluation.decision == Decision::Allow
-                && existing_evaluation.matched_rules.iter().any(|rule_match| {
-                    is_policy_match(rule_match) && rule_match.decision() == Decision::Allow
-                });
-            let updated_policy = if already_allowed {
+            let updated_policy = if existing_evaluation.is_explicitly_allowed() {
                 None
             } else {
                 let mut updated = current_policy.as_ref().clone();
@@ -516,22 +451,13 @@ pub(crate) fn render_decision_for_unmatched_command(
     let UnmatchedCommandContext {
         approval_policy,
         permission_profile,
-        windows_sandbox_level,
+        managed_without_backend,
         sandbox_permissions,
         command_origin,
         execution_context,
     } = context;
     let file_system_sandbox_policy = permission_profile.file_system_sandbox_policy();
-    // When the Windows sandbox backend is disabled, managed filesystem
-    // restrictions are only a policy shape; there is no platform sandbox to
-    // enforce the boundary. Keep that legacy case conservative while still
-    // relying on the real Windows sandbox when it is enabled.
-    let windows_managed_fs_restrictions_without_sandbox_backend = windows_sandbox_level
-        == WindowsSandboxLevel::Disabled
-        && profile_has_managed_filesystem_restrictions(permission_profile);
-
-    if (approval_policy == AskForApproval::UnlessTrusted
-        || windows_managed_fs_restrictions_without_sandbox_backend)
+    if context.needs_readonly_heuristics()
         && execution_context.is_some_and(|(cwd, env)| match command_origin {
             ExecPolicyCommandOrigin::Generic => is_known_safe_command_in_state(command, cwd, env),
             ExecPolicyCommandOrigin::DirectArgv => is_known_safe_direct_argv_in_state(command, cwd, env),
@@ -549,9 +475,7 @@ pub(crate) fn render_decision_for_unmatched_command(
     // We prefer to prompt the user rather than outright forbid the command,
     // but if the user has explicitly disabled prompts, we must
     // forbid the command.
-    if policy_command_might_be_dangerous(command, command_origin)
-        || windows_managed_fs_restrictions_without_sandbox_backend
-    {
+    if policy_command_might_be_dangerous(command, command_origin) || managed_without_backend {
         return match approval_policy {
             AskForApproval::Never => {
                 let sandbox_is_explicitly_disabled = matches!(
@@ -582,18 +506,13 @@ pub(crate) fn render_decision_for_unmatched_command(
             // returned false, so we must prompt.
             Decision::Prompt
         }
-        AskForApproval::OnRequest => {
+        // Granular controls whether the resulting prompt may be shown, not classification.
+        AskForApproval::OnRequest | AskForApproval::Granular(_) => {
             match file_system_sandbox_policy.kind {
                 FileSystemSandboxKind::Unrestricted | FileSystemSandboxKind::ExternalSandbox => {
-                    // The user has indicated we should "just run" commands
-                    // in their unrestricted environment, so we do so since the
-                    // command has not been flagged as dangerous.
                     Decision::Allow
                 }
                 FileSystemSandboxKind::Restricted => {
-                    // In restricted sandboxes, do not prompt for non-escalated,
-                    // non-dangerous commands; let the sandbox enforce
-                    // restrictions without a user prompt.
                     if sandbox_permissions.requests_sandbox_override() {
                         Decision::Prompt
                     } else {
@@ -602,20 +521,6 @@ pub(crate) fn render_decision_for_unmatched_command(
                 }
             }
         }
-        AskForApproval::Granular(_) => match file_system_sandbox_policy.kind {
-            FileSystemSandboxKind::Unrestricted | FileSystemSandboxKind::ExternalSandbox => {
-                // Mirror on-request behavior for unmatched commands; prompt-vs-reject is handled
-                // by `prompt_is_rejected_by_policy`.
-                Decision::Allow
-            }
-            FileSystemSandboxKind::Restricted => {
-                if sandbox_permissions.requests_sandbox_override() {
-                    Decision::Prompt
-                } else {
-                    Decision::Allow
-                }
-            }
-        },
     }
 }
 
@@ -652,32 +557,11 @@ fn commands_for_exec_policy(command: &[String]) -> ExecPolicyCommands {
     }
 }
 
-/// Only return a reason when a policy rule drove the prompt decision.
-fn derive_prompt_reason(command_args: &[String], evaluation: &Evaluation) -> Option<String> {
+fn derive_prompt_reason(command_args: &[String], justification: Option<&str>) -> String {
     let command = render_shlex_command(command_args);
-
-    let most_specific_prompt = evaluation
-        .matched_rules
-        .iter()
-        .filter_map(|rule_match| match rule_match {
-            RuleMatch::PrefixRuleMatch {
-                matched_prefix,
-                decision: Decision::Prompt,
-                justification,
-                ..
-            } => Some((matched_prefix.len(), justification.as_deref())),
-            _ => None,
-        })
-        .max_by_key(|(matched_prefix_len, _)| *matched_prefix_len);
-
-    match most_specific_prompt {
-        Some((_matched_prefix_len, Some(justification))) => {
-            Some(format!("`{command}` requires approval: {justification}"))
-        }
-        Some((_matched_prefix_len, None)) => {
-            Some(format!("`{command}` requires approval by policy"))
-        }
-        None => None,
+    match justification {
+        Some(justification) => format!("`{command}` requires approval: {justification}"),
+        None => format!("`{command}` requires approval by policy"),
     }
 }
 
@@ -689,25 +573,13 @@ fn render_shlex_command(args: &[String]) -> String {
 /// Derive a string explaining why the command was forbidden. If `justification`
 /// is set by the user, this can contain instructions with recommended
 /// alternatives, for example.
-fn derive_forbidden_reason(command_args: &[String], evaluation: &Evaluation) -> String {
+fn derive_forbidden_reason(
+    command_args: &[String],
+    policy_rule: Option<(&[String], Option<&str>)>,
+) -> String {
     let command = render_shlex_command(command_args);
-
-    let most_specific_forbidden = evaluation
-        .matched_rules
-        .iter()
-        .filter_map(|rule_match| match rule_match {
-            RuleMatch::PrefixRuleMatch {
-                matched_prefix,
-                decision: Decision::Forbidden,
-                justification,
-                ..
-            } => Some((matched_prefix, justification.as_deref())),
-            _ => None,
-        })
-        .max_by_key(|(matched_prefix, _)| matched_prefix.len());
-
-    match most_specific_forbidden {
-        Some((_matched_prefix, Some(justification))) => {
+    match policy_rule {
+        Some((_, Some(justification))) => {
             format!("`{command}` rejected: {justification}")
         }
         Some((matched_prefix, None)) => {

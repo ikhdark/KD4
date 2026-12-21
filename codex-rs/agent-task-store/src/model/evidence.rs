@@ -2,6 +2,8 @@
 
 use chrono::DateTime;
 use chrono::Utc;
+use codex_protocol::validation::has_nonblank_executable;
+use codex_protocol::validation::is_normalized_repository_relative_scope;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -10,7 +12,20 @@ use crate::AttemptId;
 /// Canonical execution identity shared by assignment admission and producers.
 pub fn required_command_argv(requirement: &str) -> Option<Vec<String>> {
     serde_json::from_str::<Vec<String>>(requirement).ok().or_else(|| shlex::split(requirement))
-        .filter(|argv| argv.first().is_some_and(|program| !program.trim().is_empty()))
+        .filter(|argv| has_nonblank_executable(argv))
+}
+
+/// A source inspection must identify a file, never the repository root.
+pub(crate) fn inspection_path(requirement: &str) -> Option<&str> {
+    requirement
+        .strip_prefix("inspect:")
+        .filter(|path| *path != "." && is_normalized_repository_relative_scope(path))
+}
+
+/// New assignments and plan proof bindings exclude colons even in nested names.
+/// Historical inspection results retain their original path rules.
+pub fn is_inspection_requirement(requirement: &str) -> bool {
+    inspection_path(requirement).is_some_and(|path| !path.contains(':'))
 }
 
 /// Settled native command observation. Only the execution owner can bind
@@ -33,9 +48,11 @@ pub(crate) type NativeInputFingerprints = std::collections::BTreeMap<
 
 impl NativeCommandResult {
     pub fn is_success(&self, call_id: &str) -> bool {
-        self.kind == "native_command_execution_v1" && self.call_id == call_id
-            && !call_id.trim().is_empty() && self.status == crate::ValidationCallStatus::Succeeded
-            && self.argv.first().is_some_and(|arg| !arg.trim().is_empty())
+        self.kind == "native_command_execution_v1"
+            && self.call_id == call_id
+            && !call_id.trim().is_empty()
+            && self.status.is_success()
+            && has_nonblank_executable(&self.argv)
     }
 
     /// The native execution owner currently binds only this closed Node syntax workload.

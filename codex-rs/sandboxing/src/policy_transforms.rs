@@ -33,50 +33,58 @@ pub fn normalize_additional_permissions(
     let network = additional_permissions
         .network
         .filter(|network| !network.is_empty());
-    let file_system = match additional_permissions.file_system {
-        Some(file_system) => {
-            let mut entries = Vec::with_capacity(file_system.entries.len());
-            let glob_scan_max_depth = file_system.glob_scan_max_depth;
-            let mut seen_native = HashSet::new();
-            let mut seen_normalized = HashSet::new();
-            for mut entry in file_system.entries {
-                if matches!(&entry.path, FileSystemPath::GlobPattern { .. })
-                    && entry.access != FileSystemAccessMode::Deny
+    let mut seen_native = HashSet::new();
+    let file_system =
+        normalize_file_system_permissions(additional_permissions.file_system, |mut entry| {
+            if let FileSystemPath::Path { path } = &mut entry.path {
+                // Resolve one spelling at most once during this normalization.
+                // Different spellings can still produce the same normalized entry.
+                let key = (path.as_path().as_os_str().to_owned(), entry.access);
+                if !seen_native.insert(key) {
+                    return None;
+                }
+                if let Some(normalized) = canonicalize_preserving_symlinks(path.as_path())
+                    .ok()
+                    .and_then(|path| AbsolutePathBuf::from_absolute_path(path).ok())
                 {
-                    return Err(
-                        "glob file system permissions only support deny-read entries".to_string(),
-                    );
-                }
-                if let FileSystemPath::Path { path } = &mut entry.path {
-                    // Resolve one spelling at most once during this normalization.
-                    // Different spellings can still produce the same normalized entry.
-                    let key = (path.as_path().as_os_str().to_owned(), entry.access);
-                    if !seen_native.insert(key) {
-                        continue;
-                    }
-                    if let Some(normalized) = canonicalize_preserving_symlinks(path.as_path())
-                        .ok()
-                        .and_then(|path| AbsolutePathBuf::from_absolute_path(path).ok())
-                    {
-                        *path = normalized;
-                    }
-                }
-                if seen_normalized.insert(entry.clone()) {
-                    entries.push(entry);
+                    *path = normalized;
                 }
             }
-            let file_system = FileSystemPermissions {
-                entries,
-                glob_scan_max_depth,
-            };
-            (!file_system.is_empty()).then_some(file_system)
-        }
-        None => None,
-    };
+            Some(entry)
+        })?;
     Ok(AdditionalPermissionProfile {
         network,
         file_system,
     })
+}
+
+fn normalize_file_system_permissions<PathType: Clone + Eq + Hash>(
+    file_system: Option<FileSystemPermissions<PathType>>,
+    mut normalize: impl FnMut(
+        FileSystemSandboxEntry<PathType>,
+    ) -> Option<FileSystemSandboxEntry<PathType>>,
+) -> Result<Option<FileSystemPermissions<PathType>>, String> {
+    let Some(file_system) = file_system else {
+        return Ok(None);
+    };
+    let mut entries = Vec::with_capacity(file_system.entries.len());
+    let mut seen = HashSet::new();
+    for entry in file_system.entries {
+        if matches!(&entry.path, FileSystemPath::GlobPattern { .. })
+            && entry.access != FileSystemAccessMode::Deny
+        {
+            return Err("glob file system permissions only support deny-read entries".to_string());
+        }
+        if let Some(entry) = normalize(entry)
+            && seen.insert(entry.clone())
+        {
+            entries.push(entry);
+        }
+    }
+    Ok((!entries.is_empty()).then_some(FileSystemPermissions {
+        entries,
+        glob_scan_max_depth: file_system.glob_scan_max_depth,
+    }))
 }
 
 pub fn merge_permission_profiles(
@@ -100,17 +108,30 @@ pub fn merge_permission_profiles(
     }
 }
 
+fn grants_network_access(permissions: Option<&NetworkPermissions>) -> bool {
+    permissions.is_some_and(|network| network.enabled == Some(true))
+}
+
 fn merge_network_permissions(
     base: Option<&NetworkPermissions>,
     permissions: Option<&NetworkPermissions>,
 ) -> Option<NetworkPermissions> {
-    match (base, permissions) {
-        (Some(NetworkPermissions { enabled: Some(true) }), _)
-        | (_, Some(NetworkPermissions { enabled: Some(true) })) => {
-            Some(NetworkPermissions { enabled: Some(true) })
-        }
-        _ => None,
-    }
+    (grants_network_access(base) || grants_network_access(permissions)).then_some(
+        NetworkPermissions {
+            enabled: Some(true),
+        },
+    )
+}
+
+fn intersect_network_permissions(
+    requested: Option<&NetworkPermissions>,
+    granted: Option<&NetworkPermissions>,
+) -> Option<NetworkPermissions> {
+    (grants_network_access(requested) && grants_network_access(granted)).then_some(
+        NetworkPermissions {
+            enabled: Some(true),
+        },
+    )
 }
 
 fn merge_file_system_permissions<PathType: Clone + Eq + Hash>(
@@ -120,13 +141,7 @@ fn merge_file_system_permissions<PathType: Clone + Eq + Hash>(
     match (base, permissions) {
         (Some(base), Some(permissions)) => Some(FileSystemPermissions {
             entries: merge_permission_entries(&base.entries, &permissions.entries),
-            glob_scan_max_depth: merge_glob_scan_max_depth(
-                &base.entries,
-                base.glob_scan_max_depth.map(usize::from),
-                &permissions.entries,
-                permissions.glob_scan_max_depth.map(usize::from),
-            )
-            .and_then(NonZeroUsize::new),
+            glob_scan_max_depth: merged_permission_depth(base, permissions),
         })
         .filter(|file_system| !file_system.is_empty()),
         (Some(base), None) => Some(base.clone()),
@@ -143,12 +158,12 @@ pub fn intersect_permission_profiles(
     let file_system = requested
         .file_system
         .zip(granted.file_system.filter(|grant| !grant.entries.is_empty()))
-        .map(|(requested_file_system, granted_file_system)| {
+        .and_then(|(requested_file_system, granted_file_system)| {
             let requested_policy =
                 FileSystemSandboxPolicy::restricted(requested_file_system.entries.clone());
             let requested_access = requested_policy.prepare_access_with_cwd(cwd);
             let requested_read_deny_matcher = ReadDenyMatcher::new(&requested_policy, cwd);
-            let mut accepted_entries = Vec::new();
+            let mut entries = Vec::new();
             let mut seen = HashSet::new();
             for entry in granted_file_system.entries.iter().filter(|entry| {
                 granted_file_system_entry_within_request(
@@ -161,11 +176,11 @@ pub fn intersect_permission_profiles(
             }) {
                 let entry = materialize_cwd_dependent_entry(entry, cwd);
                 if seen.insert(entry.clone()) {
-                    accepted_entries.push(entry);
+                    entries.push(entry);
                 }
             }
-            let mut entries = accepted_entries.clone();
-            let write_paths = accepted_entries.iter()
+            let write_paths = entries
+                .iter()
                 .filter(|entry| entry.access == FileSystemAccessMode::Write)
                 .filter_map(|entry| resolve_permission_path(&entry.path, cwd))
                 .map(|path| {
@@ -173,73 +188,50 @@ pub fn intersect_permission_profiles(
                     (path, canonical)
                 })
                 .collect::<Vec<_>>();
-            for entry in requested_file_system
-                .entries
-                .iter()
-                .chain(granted_file_system.entries.iter())
-                .filter(|entry| entry.access == FileSystemAccessMode::Read)
-            {
-                let Some(read_path) = resolve_permission_path(&entry.path, cwd) else {
-                    continue;
+            let read_narrows_write = |path: &FileSystemPath| {
+                let Some(read_path) = resolve_permission_path(path, cwd) else {
+                    return false;
                 };
                 let canonical_read = canonical_permission_path(read_path.as_path());
-                if write_paths.iter().any(|(write_path, canonical_write)| {
-                    let lexical = &read_path != write_path && read_path.starts_with(write_path.as_path());
-                    let canonical = canonical_read.as_ref().zip(canonical_write.as_ref())
+                write_paths.iter().any(|(write_path, canonical_write)| {
+                    let lexical =
+                        &read_path != write_path && read_path.starts_with(write_path.as_path());
+                    let canonical = canonical_read
+                        .as_ref()
+                        .zip(canonical_write.as_ref())
                         .is_some_and(|(read, write)| read != write && read.starts_with(write));
                     lexical || canonical
-                }) {
-                    let entry = materialize_cwd_dependent_entry(entry, cwd);
-                    if seen.insert(entry.clone()) {
-                        entries.push(entry);
-                    }
-                }
-            }
-
-            let requested_retained_deny_entries = retain_constraining_deny_entries(
-                &requested_file_system.entries,
-                &accepted_entries,
-                cwd,
-                &mut entries,
-                &mut seen,
-            );
-            let granted_retained_deny_entries = retain_constraining_deny_entries(
-                &granted_file_system.entries,
-                &accepted_entries,
-                cwd,
-                &mut entries,
-                &mut seen,
-            );
-            FileSystemPermissions {
-                glob_scan_max_depth: merge_glob_scan_max_depth(
-                    &requested_retained_deny_entries,
-                    requested_file_system.glob_scan_max_depth.map(usize::from),
-                    &granted_retained_deny_entries,
-                    granted_file_system.glob_scan_max_depth.map(usize::from),
-                )
-                .and_then(NonZeroUsize::new),
+                })
+            };
+            finish_file_system_grant(
+                &requested_file_system,
+                &granted_file_system,
                 entries,
-            }
-        })
-        .filter(|file_system| !file_system.is_empty());
-    let network = match (requested.network, granted.network) {
-        (
-            Some(NetworkPermissions {
-                enabled: Some(true),
-            }),
-            Some(NetworkPermissions {
-                enabled: Some(true),
-            }),
-        ) => Some(NetworkPermissions {
-            enabled: Some(true),
-        }),
-        _ => None,
-    };
+                seen,
+                read_narrows_write,
+                |entry| Some(materialize_cwd_dependent_entry(entry, cwd)),
+            )
+        });
+    let network =
+        intersect_network_permissions(requested.network.as_ref(), granted.network.as_ref());
 
     AdditionalPermissionProfile {
         network,
         file_system,
     }
+}
+
+fn merged_permission_depth<PathType>(
+    left: &FileSystemPermissions<PathType>,
+    right: &FileSystemPermissions<PathType>,
+) -> Option<NonZeroUsize> {
+    merge_glob_scan_max_depth(
+        &left.entries,
+        left.glob_scan_max_depth.map(usize::from),
+        &right.entries,
+        right.glob_scan_max_depth.map(usize::from),
+    )
+    .and_then(NonZeroUsize::new)
 }
 
 fn merge_glob_scan_max_depth<PathType>(
@@ -313,30 +305,36 @@ fn granted_file_system_entry_within_request(
     })
 }
 
-fn retain_constraining_deny_entries(
-    source_entries: &[FileSystemSandboxEntry],
-    accepted_entries: &[FileSystemSandboxEntry],
-    cwd: &Path,
-    output_entries: &mut Vec<FileSystemSandboxEntry>,
-    seen: &mut HashSet<FileSystemSandboxEntry>,
-) -> Vec<FileSystemSandboxEntry> {
-    let mut retained_entries = Vec::new();
-    if !accepted_entries.iter().any(|entry| entry.access.can_read()) {
-        return retained_entries;
+// The backend admits grants and resolves paths. Both backends then retain
+// read-only descendants of accepted writes, followed by every deny from either
+// side: lexical non-overlap cannot establish safety under aliases or globs.
+fn finish_file_system_grant<PathType: Clone + Eq + Hash>(
+    requested: &FileSystemPermissions<PathType>,
+    granted: &FileSystemPermissions<PathType>,
+    mut entries: Vec<FileSystemSandboxEntry<PathType>>,
+    mut seen: HashSet<FileSystemSandboxEntry<PathType>>,
+    read_narrows_write: impl Fn(&FileSystemPath<PathType>) -> bool,
+    materialize: impl Fn(&FileSystemSandboxEntry<PathType>) -> Option<FileSystemSandboxEntry<PathType>>,
+) -> Option<FileSystemPermissions<PathType>> {
+    if entries.is_empty() {
+        return None;
     }
-    // Lexical prefixes cannot prove disjointness under aliases or escaped
-    // globs. Keep the restrictions with any accepted grant.
-    for entry in source_entries
-        .iter()
-        .filter(|entry| entry.access == FileSystemAccessMode::Deny)
-    {
-        let entry = materialize_cwd_dependent_entry(entry, cwd);
+    let sources = || requested.entries.iter().chain(&granted.entries);
+    let reads = sources().filter(|entry| {
+        entry.access == FileSystemAccessMode::Read && read_narrows_write(&entry.path)
+    });
+    let denies = sources().filter(|entry| entry.access == FileSystemAccessMode::Deny);
+    for entry in reads.chain(denies) {
+        // Never return a partial grant if a target constraint cannot be resolved.
+        let entry = materialize(entry)?;
         if seen.insert(entry.clone()) {
-            output_entries.push(entry.clone());
+            entries.push(entry);
         }
-        retained_entries.push(entry);
     }
-    retained_entries
+    Some(FileSystemPermissions {
+        entries,
+        glob_scan_max_depth: merged_permission_depth(requested, granted),
+    })
 }
 
 /// Resolve existing aliases along the path without requiring the final leaf
@@ -483,28 +481,12 @@ pub fn effective_file_system_sandbox_policy(
     }
 }
 
-fn merge_network_access(
-    base_network_access: bool,
-    additional_permissions: &AdditionalPermissionProfile,
-) -> bool {
-    base_network_access
-        || additional_permissions
-            .network
-            .as_ref()
-            .and_then(|network| network.enabled)
-            .unwrap_or(false)
-}
-
 pub fn effective_network_sandbox_policy(
     network_policy: NetworkSandboxPolicy,
     additional_permissions: Option<&AdditionalPermissionProfile>,
 ) -> NetworkSandboxPolicy {
-    if additional_permissions
-        .is_some_and(|permissions| merge_network_access(network_policy.is_enabled(), permissions))
-    {
+    if grants_network_access(additional_permissions.and_then(|profile| profile.network.as_ref())) {
         NetworkSandboxPolicy::Enabled
-    } else if additional_permissions.is_some() {
-        NetworkSandboxPolicy::Restricted
     } else {
         network_policy
     }

@@ -35,14 +35,14 @@ use activity::read_wake_events;
 use activity::wait_for_activity;
 use activity::wait_until_deadline;
 use authority::COMPLETION_MAIL_GRACE;
+use authority::CompletionMail;
 use authority::HydratedAssignments;
 use authority::authoritative_wait_signal;
 use authority::authoritative_wait_states;
 use authority::hydrate_assignments;
 use authority::hydrate_wait_owner_assignments;
 use authority::is_admission_only;
-use authority::is_delivered_completion_only;
-use authority::is_undelivered_completion_only;
+use authority::is_completion_only;
 use authority::wait_owner_is_settled;
 pub(crate) use authority::inspect_authoritative_wait_snapshot;
 use receivers::WaitReceivers;
@@ -50,8 +50,7 @@ use receivers::annotate_wait_receivers;
 use result::SELECTED_WAIT_MESSAGE;
 use result::SETTLED_OWNER_MESSAGE;
 pub(crate) use result::WaitAgentResult;
-use result::admission_fold_note;
-use result::completion_fold_note;
+use result::decode_previous_delivery;
 use result::durable_receipt_pointer;
 use result::input_only_result;
 use result::nudge_sentence;
@@ -342,12 +341,7 @@ impl Handler {
                 ($cursor:expr) => {{
                     let mut result = input_only_result(&turn, WaitOutcome::TimedOut, $cursor, wait_started);
                     result.previous_delivery = previous_delivery_at_start.clone();
-                    if folded_admission_events > 0 {
-                        result.message.push_str(&admission_fold_note(folded_admission_events));
-                    }
-                    if folded_completion_events > 0 {
-                        result.message.push_str(&completion_fold_note(folded_completion_events));
-                    }
+                    result.append_fold_notes(folded_admission_events, folded_completion_events);
                     return Ok(result);
                 }};
             }
@@ -409,7 +403,7 @@ impl Handler {
                 // durable task state; cancellation and caller deadlines still apply.
                 let (outcome, _) = tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("wait_agent cancelled".to_string())),
+                    _ = cancellation_token.cancelled() => return Err(wait_cancelled()),
                     result = wait_for_activity(&mut input, deadline, None, None, None, parsed_cursor) => {
                         result.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
                     }
@@ -498,9 +492,7 @@ impl Handler {
                         root_session_id.to_string(), consuming_agent_path.clone(),
                     ), parsed_cursor).map_err(acquisition_error)?;
                     let (cursor, previous_delivery) = prepared.commit().await.map_err(acquisition_error)?;
-                    previous_delivery_at_start = previous_delivery
-                        .map(|value| serde_json::from_str(&value)).transpose()
-                        .map_err(|error| FunctionCallError::RespondToModel(format!("wait_agent prior delivery is invalid: {error}")))?;
+                    previous_delivery_at_start = decode_previous_delivery(previous_delivery)?;
                     delivery_checkpoint!(cursor);
                     cursor
                 }
@@ -554,9 +546,7 @@ impl Handler {
                     _ = cancellation_token.cancelled() => {
                         turn.turn_timing_state
                             .record_internally_drained_waits(drained_event_pages);
-                        return Err(FunctionCallError::RespondToModel(
-                            "wait_agent cancelled".to_string(),
-                        ));
+                        return Err(wait_cancelled());
                     }
                     result = wait => {
                         delivery_checkpoint!(cursor);
@@ -603,7 +593,7 @@ impl Handler {
                             biased;
                             _ = cancellation_token.cancelled() => {
                                 turn.turn_timing_state.record_internally_drained_waits(drained_event_pages);
-                                return Err(FunctionCallError::RespondToModel("wait_agent cancelled".to_string()));
+                                return Err(wait_cancelled());
                             }
                             _ = wait_until_deadline(deadline) => timed_out!(cursor),
                             completed = maintenance => completed,
@@ -675,9 +665,7 @@ impl Handler {
                 };
 
                 if cancellation_token.is_cancelled() {
-                    return Err(FunctionCallError::RespondToModel(
-                        "wait_agent cancelled".to_string(),
-                    ));
+                    return Err(wait_cancelled());
                 }
                 let first_page = wake_read;
                 let first_assignment_ids = wake_assignment_ids(&first_page);
@@ -691,6 +679,12 @@ impl Handler {
                     .map_err(FunctionCallError::RespondToModel)?;
                 let mut drain_outcome = outcome;
                 let mut fail_open = false;
+                let cancel_drain = |drain: &WakeEventDrain| {
+                    turn.turn_timing_state.record_internally_drained_waits(
+                        u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),
+                    );
+                    wait_cancelled()
+                };
 
                 while drain.should_continue() {
                     let Some(next_cursor) = drain.cursor() else {
@@ -726,22 +720,10 @@ impl Handler {
                             drain_outcome = activity;
                             break;
                         }
-                        BacklogPageRead::Cancelled => {
-                            turn.turn_timing_state.record_internally_drained_waits(
-                                u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),
-                            );
-                            return Err(FunctionCallError::RespondToModel(
-                                "wait_agent cancelled".to_string(),
-                            ));
-                        }
+                        BacklogPageRead::Cancelled => return Err(cancel_drain(&drain)),
                     };
                     if cancellation_token.is_cancelled() {
-                        turn.turn_timing_state.record_internally_drained_waits(
-                            u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),
-                        );
-                        return Err(FunctionCallError::RespondToModel(
-                            "wait_agent cancelled".to_string(),
-                        ));
+                        return Err(cancel_drain(&drain));
                     }
                     if let Some(activity) = pending_input!(cursor)
                     {
@@ -763,12 +745,7 @@ impl Handler {
                         }
                     };
                     if cancellation_token.is_cancelled() {
-                        turn.turn_timing_state.record_internally_drained_waits(
-                            u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),
-                        );
-                        return Err(FunctionCallError::RespondToModel(
-                            "wait_agent cancelled".to_string(),
-                        ));
+                        return Err(cancel_drain(&drain));
                     }
                     if let Some(activity) = pending_input!(cursor)
                     {
@@ -792,12 +769,7 @@ impl Handler {
 
                 if !fail_open && drain_outcome == WaitOutcome::DurableActivity {
                     if cancellation_token.is_cancelled() {
-                        turn.turn_timing_state.record_internally_drained_waits(
-                            u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),
-                        );
-                        return Err(FunctionCallError::RespondToModel(
-                            "wait_agent cancelled".to_string(),
-                        ));
+                        return Err(cancel_drain(&drain));
                     }
                     if let Some(activity) = pending_input!(cursor)
                     {
@@ -908,7 +880,10 @@ impl Handler {
                 // new. Fold them the same way.
                 if drain_outcome == WaitOutcome::DurableActivity
                     && hydrated_assignments.failures.is_empty()
-                    && before_delivery!(is_delivered_completion_only(store, &wake_read, &hydrated_assignments, &consuming_agent_path), cursor)
+                    && before_delivery!(is_completion_only(
+                        store, &wake_read, &hydrated_assignments, &consuming_agent_path,
+                        CompletionMail::Delivered,
+                    ), cursor)
                 {
                     for event in &wake_read.updated_agents {
                         if let Some(task) = hydrated_assignments.tasks.get(&event.assignment_id) {
@@ -942,16 +917,17 @@ impl Handler {
                 // these events for that fold. Otherwise return them unchanged.
                 if drain_outcome == WaitOutcome::DurableActivity
                     && hydrated_assignments.failures.is_empty()
-                    && before_delivery!(is_undelivered_completion_only(store, &wake_read, &hydrated_assignments, &consuming_agent_path), cursor)
+                    && before_delivery!(is_completion_only(
+                        store, &wake_read, &hydrated_assignments, &consuming_agent_path,
+                        CompletionMail::InFlight,
+                    ), cursor)
                 {
                     tokio::select! {
                         biased;
                         _ = cancellation_token.cancelled() => {
                             turn.turn_timing_state
                                 .record_internally_drained_waits(drained_event_pages);
-                            return Err(FunctionCallError::RespondToModel(
-                                "wait_agent cancelled".to_string(),
-                            ));
+                            return Err(wait_cancelled());
                         }
                         outcome = input.next() => {
                             turn.turn_timing_state
@@ -1083,16 +1059,7 @@ impl Handler {
             {
                 result.message = SETTLED_OWNER_MESSAGE.to_string();
             }
-            if folded_admission_events > 0 {
-                result
-                    .message
-                    .push_str(&admission_fold_note(folded_admission_events));
-            }
-            if folded_completion_events > 0 {
-                result
-                    .message
-                    .push_str(&completion_fold_note(folded_completion_events));
-            }
+            result.append_fold_notes(folded_admission_events, folded_completion_events);
             result.authoritative_wait_signal = unresolved_descendants.is_empty().then(|| authoritative_wait_signal(
                 root_session_id.as_deref(),
                 &consuming_agent_path,
@@ -1148,9 +1115,13 @@ impl Handler {
             if !explicit_cursor
                 && let (Some(store), Some(root)) = (store.as_ref(), root_session_id.as_deref())
             {
-                result.previous_delivery = before_delivery!(store.automatic_wake_delivery(root.to_string(), consuming_agent_path.clone()), cursor).map_err(|error| task_store_context_error("wait_agent", "wait_agent could not recover its prior delivery", error))?
-                    .map(|value| serde_json::from_str(&value)).transpose()
-                    .map_err(|error| FunctionCallError::RespondToModel(format!("wait_agent prior delivery is invalid: {error}")))?;
+                let previous_delivery = before_delivery!(
+                    store.automatic_wake_delivery(root.to_string(), consuming_agent_path.clone()),
+                    cursor
+                ).map_err(|error| task_store_context_error(
+                    "wait_agent", "wait_agent could not recover its prior delivery", error,
+                ))?;
+                result.previous_delivery = decode_previous_delivery(previous_delivery)?;
                 if let Some(next) = result.cursor.as_deref().map(WakeEventId::parse).transpose()
                     .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
                     && Some(next) != cursor

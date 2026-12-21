@@ -438,15 +438,26 @@ impl WriteStdinHandler {
                 break response;
             }
         };
+        // A passive poll remains visible while the process has a live handle.
+        // Attempted input stays visible even on exit, but a recovery-only
+        // receipt must not echo an interaction that was never dispatched.
+        let interaction = |call_id: &str, live_id: Option<u32>| {
+            ((!input_operation || input_dispatched)
+                && (!args.chars.is_empty() || live_id.is_some()))
+            .then(|| TerminalInteractionEvent {
+                call_id: call_id.to_owned(),
+                process_id: live_id.unwrap_or(args.session_id).to_string(),
+                stdin: args.chars.clone(),
+            })
+        };
+        let quiet_on_success = args.quiet_on_success && args.chars.is_empty() && !args.terminate;
         use crate::unified_exec::UnifiedExecError;
         let response = match (failure_bound, response) {
             (Some(bound), Err(UnifiedExecError::ProcessFailedWithOutput { mut output, .. })) => {
                 // The manager returned the original observation, possibly
                 // after acknowledging bytes. Its registered watcher owns
                 // terminal ledger and cumulative artifact publication.
-                output.max_output_tokens = args.max_output_tokens;
-                output.truncation_policy = turn.model_info.truncation_policy.into();
-                output.quiet_on_success = args.quiet_on_success && args.chars.is_empty() && !args.terminate;
+                output.quiet_on_success = quiet_on_success;
                 if wait_for_output {
                     output.wall_time = passive_wait_started.elapsed();
                 }
@@ -468,13 +479,8 @@ impl WriteStdinHandler {
                     });
                 }
                 super::retain_nested_failure_output(&mut output, &session, &turn, &call_id, false);
-                if (!input_operation || input_dispatched)
-                    && (!args.chars.is_empty() || output.process_id.is_some())
-                    && !publish_failure_interaction(&session, &turn, bound, TerminalInteractionEvent {
-                        call_id: output.event_call_id.clone(),
-                        process_id: output.process_id.unwrap_or(args.session_id).to_string(),
-                        stdin: args.chars.clone(),
-                    }).await
+                if let Some(event) = interaction(&output.event_call_id, output.process_id)
+                    && !publish_failure_interaction(&session, &turn, bound, event).await
                 {
                     super::append_failure_notice(&mut output, unconfirmed_interaction_publication().into());
                 }
@@ -483,14 +489,8 @@ impl WriteStdinHandler {
             (Some(bound), Err(UnifiedExecError::ToolHistoryPersistence {
                 mut message, output, event_call_id, ..
             })) => {
-                if input_dispatched
-                    && !args.chars.is_empty()
-                    && let Some(call_id) = event_call_id
-                    && !publish_failure_interaction(&session, &turn, bound, TerminalInteractionEvent {
-                        call_id,
-                        process_id: args.session_id.to_string(),
-                        stdin: args.chars.clone(),
-                    }).await
+                if let Some(event) = event_call_id.as_deref().and_then(|id| interaction(id, None))
+                    && !publish_failure_interaction(&session, &turn, bound, event).await
                 {
                     message.push('\n');
                     message.push_str(unconfirmed_interaction_publication());
@@ -502,23 +502,10 @@ impl WriteStdinHandler {
             }
             (_, response) => response,
         };
-        if let Err(crate::unified_exec::UnifiedExecError::ToolHistoryPersistence {
-            event_call_id: Some(call_id),
-            ..
-        }) = &response
-            && input_dispatched
-            && !args.chars.is_empty()
+        if let Err(UnifiedExecError::ToolHistoryPersistence { event_call_id: Some(id), .. }) = &response
+            && let Some(event) = interaction(id, None)
         {
-            session
-                .send_event(
-                    turn.as_ref(),
-                    EventMsg::TerminalInteraction(TerminalInteractionEvent {
-                        call_id: call_id.clone(),
-                        process_id: args.session_id.to_string(),
-                        stdin: args.chars.clone(),
-                    }),
-                )
-                .await;
+            session.send_event(turn.as_ref(), EventMsg::TerminalInteraction(event)).await;
         }
         let mut unreadable_history = None;
         let response = match response {
@@ -538,14 +525,7 @@ impl WriteStdinHandler {
                 }
                 Err(crate::unified_exec::UnifiedExecError::UnknownProcessId { process_id })
             }
-            Err(crate::unified_exec::UnifiedExecError::ProcessFailedWithOutput {
-                mut output,
-                ..
-            }) => {
-                output.max_output_tokens = args.max_output_tokens;
-                output.truncation_policy = turn.model_info.truncation_policy.into();
-                Ok(*output)
-            }
+            Err(UnifiedExecError::ProcessFailedWithOutput { output, .. }) => Ok(*output),
             other => other,
         };
         let mut response = match response {
@@ -566,7 +546,10 @@ impl WriteStdinHandler {
                     .await,
                 ));
             }
-            Err(err @ crate::unified_exec::UnifiedExecError::StdinClosed) => {
+            Err(err @ (UnifiedExecError::StdinClosed
+                | UnifiedExecError::StdinInputTooLarge { .. }
+                | UnifiedExecError::StdinProcessExited { .. }
+                | UnifiedExecError::StdinModeRefused { .. })) => {
                 return Err(stdin_failure(
                     &session,
                     ToolFailureCode::InvalidInput,
@@ -611,6 +594,13 @@ impl WriteStdinHandler {
         {
             attach_missing_rg_path_advisory(&mut response, &cwd, &turn)
                 .await;
+            attach_hidden_rg_directory_advisory(
+                &mut response,
+                &cwd,
+                &turn,
+                &session.services.git_workspace,
+            )
+            .await;
         }
 
         if let Some(running) = session
@@ -621,15 +611,6 @@ impl WriteStdinHandler {
             && response.session_capabilities.as_ref()
                 .is_some_and(|capabilities| capabilities.incarnation == running.incarnation)
         {
-            if let Some(cwd) = running.key.local_cwd() {
-                attach_hidden_rg_directory_advisory(
-                    &mut response,
-                    &cwd,
-                    &turn,
-                    &session.services.git_workspace,
-                )
-                .await;
-            }
             let artifact = response
                 .raw_output_artifact
                 .clone()
@@ -654,26 +635,12 @@ impl WriteStdinHandler {
             }
         }
 
-        // A passive poll remains visible while the process has a live handle.
-        // An attempted input stays visible even if the child exits, but a
-        // recovery-only receipt must not echo an interaction that never ran.
-        if (!input_operation || input_dispatched)
-            && (!args.chars.is_empty() || response.process_id.is_some())
-        {
-            let process_id = response.process_id.unwrap_or(args.session_id);
-            let interaction = TerminalInteractionEvent {
-                call_id: response.event_call_id.clone(),
-                process_id: process_id.to_string(),
-                stdin: args.chars.clone(),
-            };
-            session
-                .send_event(turn.as_ref(), EventMsg::TerminalInteraction(interaction))
-                .await;
+        if let Some(event) = interaction(&response.event_call_id, response.process_id) {
+            session.send_event(turn.as_ref(), EventMsg::TerminalInteraction(event)).await;
         }
 
         // Presentation is per receipt, not a change to the process or its streams.
-        response.quiet_on_success =
-            args.quiet_on_success && args.chars.is_empty() && !args.terminate;
+        response.quiet_on_success = quiet_on_success;
         response
             .prepare_recovery_artifact(
                 turn.config.codex_home.as_path(),
@@ -752,7 +719,7 @@ impl CoreToolRuntime for WriteStdinHandler {
     }
 
     fn post_tool_use_hook_name(&self, invocation: &ToolInvocation) -> Option<HookToolName> {
-        matches!(&invocation.payload, ToolPayload::Function { .. }).then(HookToolName::exec_command)
+        super::unified_exec_hook_name(&invocation.payload)
     }
 
     fn post_tool_use_payload(
@@ -760,9 +727,9 @@ impl CoreToolRuntime for WriteStdinHandler {
         invocation: &ToolInvocation,
         result: &dyn crate::tools::context::ToolOutput,
     ) -> Option<PostToolUsePayload> {
-        // A `write_stdin` poll can observe final completion for the original
-        // `exec_command`; emit that command's matching Bash PostToolUse.
-        post_unified_exec_tool_use_payload(invocation, result)
+        // A poll can complete the launch. Its transport arguments are never
+        // command input; only the original process result can supply that.
+        post_unified_exec_tool_use_payload(invocation, result, None)
     }
 }
 

@@ -33,6 +33,7 @@ use crate::request_processors::V2UserInput;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::resolve_request_cwd;
+use crate::request_processors::thread_access::set_app_server_client_info;
 use crate::thread_state::DirectTurnStartRegistration;
 use crate::thread_state::PendingDirectTurnStart;
 use indexmap::IndexMap;
@@ -413,11 +414,12 @@ impl TurnRequestProcessor {
         }
         let (app_server_client_name, app_server_client_version) = app_server_client_info;
         let received_at = std::time::Instant::now();
-        let (thread_id, thread) = self.load_thread(&params.thread_id).await.inspect_err(|_| {
-            self.track_error_response(&request_id, /*error_type*/ None);
-        })?;
-        self.ensure_direct_input_allowed(&request_id, thread.as_ref())
-            .await?;
+        let (thread_id, thread) = self
+            .load_direct_input_thread(&params.thread_id)
+            .await
+            .inspect_err(|_| {
+                self.track_error_response(&request_id, /*error_type*/ None);
+            })?;
         if let Err(error) = Self::validate_v2_input_limit(&params.input) {
             self.track_error_response(
                 &request_id,
@@ -635,7 +637,7 @@ impl TurnRequestProcessor {
                         request_identity.as_deref(),
                         pending_direct.as_deref(),
                         || async {
-                            Self::set_app_server_client_info(
+                            set_app_server_client_info(
                                 thread.as_ref(),
                                 app_server_client_name,
                                 app_server_client_version,
@@ -699,7 +701,7 @@ impl TurnRequestProcessor {
                                 .unwrap_or(u64::MAX),
                         ),
                     );
-                    let request_trace_context = processor.request_trace_context(&request_id).await;
+                    let request_trace_context = processor.outgoing.request_trace_context(&request_id).await;
                     // From this point core may own input even if its acknowledgement
                     // is lost. Never let panic cleanup release an uncertain execution.
                     preparation.disarm();

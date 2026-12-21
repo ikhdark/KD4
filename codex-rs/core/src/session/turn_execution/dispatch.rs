@@ -23,7 +23,28 @@ use super::action_identity::tool_name_matches;
 use super::tool_outcomes::response_evidence_identity;
 
 impl SamplingRequestSignalState {
-    pub(super) fn register_wait_action(
+    pub(super) fn register_tool_action(
+        &mut self,
+        ordinal: u64,
+        tool_name: &ToolName,
+        arguments: &Value,
+        semantics: crate::tools::registry::ToolSemanticCapabilities,
+        validation: bool,
+    ) {
+        self.register_wait_action(ordinal, tool_name, arguments);
+        self.saw_artifact_read |= tool_name_matches(tool_name, "read_tool_output");
+        self.saw_validation |= validation;
+        self.saw_mutation |= semantics.mutation;
+        self.saw_coordination |= semantics.coordination;
+        if semantics.native_command || tool_name_matches(tool_name, "write_stdin") {
+            self.record_validation_check(ordinal, tool_name, arguments);
+        }
+        if validation {
+            self.validation_ordinals.insert(ordinal);
+        }
+    }
+
+    fn register_wait_action(
         &mut self,
         ordinal: u64,
         tool_name: &ToolName,
@@ -57,15 +78,13 @@ impl SamplingRequestSignalCollector {
         failure_reuse: crate::tools::registry::TerminalFailureReuse,
     ) -> SamplingToolCallRegistration {
         let ordinal = self.next_ordinal.fetch_add(1, Ordering::Relaxed);
-        let live_process_poll = tool_name_matches(tool_name, "write_stdin");
         let direct_code_mode_exec = crate::tools::code_mode::is_exec_tool_name(tool_name);
         let canonical = canonical_tool_action(payload);
         let action_identity = deterministic_action_identity(tool_name, &canonical);
         let structured_action =
             structured_action_identity_from_canonical(tool_name, payload, &canonical);
-        let validation = self.validation_semantics(tool_name, &canonical.value);
         let semantics = self.runtime_semantics(tool_name);
-        let mutation = semantics.mutation;
+        let validation = Self::validation_semantics(semantics, &canonical.value);
 
         let (blocked_wait_guard, suppressed_failure) = self
             .dispatch_ledger
@@ -114,7 +133,7 @@ impl SamplingRequestSignalCollector {
         state.registered_count = state.registered_count.saturating_add(1);
         state.register_call_ordinal(current_call_id, ordinal);
 
-        state.register_wait_action(ordinal, tool_name, &canonical.value);
+        state.register_tool_action(ordinal, tool_name, &canonical.value, semantics, validation);
         if semantics.coordination && tool_name_matches(tool_name, "wait_agent") {
             state.dependency_wait_ordinals.insert(ordinal);
             state.wait_call_count = state.wait_call_count.saturating_add(1);
@@ -130,16 +149,6 @@ impl SamplingRequestSignalCollector {
             state
                 .code_mode_cell_owners
                 .insert(cell_id.to_string(), ordinal);
-        }
-        state.saw_artifact_read |= tool_name_matches(tool_name, "read_tool_output");
-        state.saw_validation |= validation;
-        state.saw_mutation |= mutation;
-        state.saw_coordination |= semantics.coordination;
-        if semantics.native_command || live_process_poll {
-            state.record_validation_check(ordinal, tool_name, &canonical.value);
-        }
-        if validation {
-            state.validation_ordinals.insert(ordinal);
         }
         if let Some(structured_action) = structured_action {
             state.structured_actions.insert(ordinal, structured_action);

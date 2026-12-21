@@ -214,6 +214,7 @@ fn default_pytest_cache(
     cwd: &Path,
     check_deadline: &impl Fn() -> Result<(), String>,
 ) -> Result<Option<PathBuf>, String> {
+    const MAX_CONFIG_BYTES: u64 = 64 * 1024;
     let mut root = cwd;
     'ancestors: for ancestor in cwd.ancestors() {
         for name in ["pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"] {
@@ -224,10 +225,9 @@ fn default_pytest_cache(
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return Ok(None),
             };
-            if name != "pytest.ini" || !metadata.is_file() || metadata.len() > 64 * 1024 {
+            if name != "pytest.ini" || !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
                 return Ok(None);
             }
-            const MAX_CONFIG_BYTES: u64 = 64 * 1024;
             check_deadline()?;
             let Ok(file) = File::open(&path) else {
                 return Ok(None);

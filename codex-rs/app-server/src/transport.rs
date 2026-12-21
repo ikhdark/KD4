@@ -8,6 +8,7 @@ use codex_app_server_protocol_types::ExperimentalApi;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::JSONRPCRequest;
+use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -66,7 +67,6 @@ pub(crate) struct ConnectionRequestIngress {
 const CONNECTION_REQUEST_CAPACITY: usize = 64;
 const CONNECTION_CONTROL_CAPACITY: usize = 8;
 const CONNECTION_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-const CONNECTION_CONTROL_BYTES: usize = 64 * 1024;
 
 impl ConnectionRequestIngress {
     pub(crate) fn channel() -> (Self, mpsc::Receiver<QueuedConnectionRequest>) {
@@ -76,7 +76,7 @@ impl ConnectionRequestIngress {
             sender,
             bytes: Arc::new(tokio::sync::Semaphore::new(CONNECTION_REQUEST_BYTES)),
             control_bytes: Arc::new(tokio::sync::Semaphore::new(
-                CONNECTION_CONTROL_CAPACITY * CONNECTION_CONTROL_BYTES,
+                CONNECTION_CONTROL_CAPACITY * MAX_CONTROL_REQUEST_BYTES,
             )),
         }, receiver)
     }
@@ -95,20 +95,24 @@ impl ConnectionRequestIngress {
         };
         let control_bytes = codex_app_server_protocol_types::client_request_is_control(&request.method)
             .then(|| codex_app_server_transport::serialized_request_bytes_up_to(
-                &request, CONNECTION_CONTROL_BYTES,
+                &request, MAX_CONTROL_REQUEST_BYTES,
             ));
-        let control = control_bytes.is_some_and(|bytes| bytes <= CONNECTION_CONTROL_BYTES);
+        let control = control_bytes.is_some_and(|bytes| bytes <= MAX_CONTROL_REQUEST_BYTES);
         if !control && self.sender.capacity() < CONNECTION_CONTROL_CAPACITY {
             return Err(mpsc::error::TrySendError::Full(request));
         }
         let (bytes, budget) = if control {
-            (control_bytes.unwrap_or(CONNECTION_CONTROL_BYTES), &self.control_bytes)
+            (control_bytes.unwrap_or(MAX_CONTROL_REQUEST_BYTES), &self.control_bytes)
         } else {
             (codex_app_server_transport::serialized_request_bytes_up_to(
                 &request, CONNECTION_REQUEST_BYTES,
             ), &self.bytes)
         };
-        let limit = if control { CONNECTION_CONTROL_BYTES } else { CONNECTION_REQUEST_BYTES };
+        let limit = if control {
+            MAX_CONTROL_REQUEST_BYTES
+        } else {
+            CONNECTION_REQUEST_BYTES
+        };
         if bytes > limit {
             return Err(mpsc::error::TrySendError::Full(request));
         }

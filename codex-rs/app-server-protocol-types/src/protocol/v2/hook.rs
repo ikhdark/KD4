@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use super::shared::v2_enum_from_core;
+use crate::protocol::serde_helpers::constant_schema;
+use crate::protocol::serde_helpers::required_property;
 use codex_protocol::protocol::HookEventName as CoreHookEventName;
 use codex_protocol::protocol::HookExecutionMode as CoreHookExecutionMode;
 use codex_protocol::protocol::HookHandlerType as CoreHookHandlerType;
@@ -295,7 +297,7 @@ fn hook_started_run_schema(generator: &mut SchemaGenerator) -> Schema {
     empty_entries.array().max_items = Some(0);
     let null = generator.subschema_for::<()>();
     schema.object().properties.extend([
-        ("status".to_owned(), hook_string_constant("running")),
+        ("status".to_owned(), constant_schema("running")),
         ("entries".to_owned(), empty_entries.into()),
         ("completedAt".to_owned(), null.clone()),
         ("durationMs".to_owned(), null),
@@ -556,29 +558,10 @@ impl JsonSchema for HookCompletedNotification {
 }
 
 fn require_turn_id_for_turn_scope(generator: &mut SchemaGenerator, schema: &mut SchemaObject) {
-    let condition = hook_required_property(
-        "run",
-        hook_required_property("scope", hook_string_constant("turn")),
-    );
+    let condition = required_property("run", required_property("scope", constant_schema("turn")));
     let mut turn_id = generator.subschema_for::<String>().into_object();
     turn_id.string().min_length = Some(1);
     let subschemas = schema.subschemas();
-    subschemas.if_schema = Some(Box::new(condition));
-    subschemas.then_schema = Some(Box::new(hook_required_property("turnId", turn_id.into())));
-}
-
-fn hook_string_constant(value: &str) -> Schema {
-    SchemaObject {
-        const_value: Some(serde_json::Value::String(value.to_owned())),
-        ..Default::default()
-    }
-    .into()
-}
-
-fn hook_required_property(name: &str, predicate: Schema) -> Schema {
-    let mut schema = SchemaObject::default();
-    let object = schema.object();
-    object.required.insert(name.to_owned());
-    object.properties.insert(name.to_owned(), predicate);
-    schema.into()
+    subschemas.if_schema = Some(Box::new(condition.into()));
+    subschemas.then_schema = Some(Box::new(required_property("turnId", turn_id).into()));
 }

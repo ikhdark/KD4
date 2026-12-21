@@ -25,13 +25,13 @@
       throw new TypeError(`${name} expects only these options: ${allowed.join(", ")}`);
     return options;
   };
-  const apply = body => tools.apply_patch("*** Begin Patch\n" + body + "*** End Patch");
+  const apply = body => capability("apply_patch")("*** Begin Patch\n" + body + "*** End Patch");
   const exactTextAdd = (path, content) => {
     if (!content.isWellFormed()) throw new TypeError("expected well-formed UTF-8 text");
     return "*** Add File: " + path + "\n@@ codex-text " + JSON.stringify(content) + "\n";
   };
 
-  const checksum = (path, if_sha256) => tools.inspect_files({
+  const checksum = (path, if_sha256) => capability("inspect_files")({
     operation: "checksum", arguments: {path, ...(if_sha256 === undefined ? {} : {if_sha256})},
   });
   const acquirePatchSources = async paths => {

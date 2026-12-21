@@ -90,9 +90,8 @@ impl SamplingRequestSignalCollector {
         outcome.nested_in_code_mode = true;
         outcome.scoped_artifact_recovery = scoped_artifact_recovery;
         outcome.code_mode_cell_id = Some(cell_id.to_string());
-        let validation = self.validation_semantics(tool_name, &canonical.value);
         let semantics = self.runtime_semantics(tool_name);
-        let mutation = semantics.mutation;
+        let validation = Self::validation_semantics(semantics, &canonical.value);
         let evidence_identity = outcome
             .observation_identity()
             .or_else(|| value_evidence_identity(result));
@@ -115,33 +114,14 @@ impl SamplingRequestSignalCollector {
         if let Some(call_id) = call_id {
             state.register_call_ordinal(call_id, ordinal);
         }
-        state.register_wait_action(ordinal, tool_name, &canonical.value);
+        state.register_tool_action(ordinal, tool_name, &canonical.value, semantics, validation);
         if semantics.coordination && tool_name_matches(tool_name, "wait_agent") {
             state.dependency_wait_ordinals.insert(ordinal);
         }
-
-        state.saw_artifact_read |= tool_name_matches(tool_name, "read_tool_output");
-        state.saw_canonical_artifact_requirement |= canonical_artifact_required;
-        state.saw_validation |= validation;
-        state.saw_mutation |= mutation;
-        state.saw_coordination |= semantics.coordination;
-        if semantics.native_command || tool_name_matches(tool_name, "write_stdin") {
-            state.record_validation_check(ordinal, tool_name, &canonical.value);
-        }
-        state.observe_command_validation(ordinal, signal);
-        if validation {
-            state.validation_ordinals.insert(ordinal);
-        }
         state.accumulate_code_mode_source_dependencies(cell_id, source_dependencies);
-        if outcome.is_failure_evidence() && signal.is_none() {
-            // A carrier/handler error is not an observed process exit.
-        }
-        state.outcomes.push(outcome);
+        state.record_response_outcome(outcome, signal, evidence_identity);
         if let Some(structured_action) = structured_action {
             state.structured_actions.insert(ordinal, structured_action);
-        }
-        if let Some(evidence_identity) = evidence_identity {
-            state.evidence_items.insert(ordinal, evidence_identity);
         }
         if !is_wait_tool(tool_name) {
             return;
@@ -208,11 +188,11 @@ impl SamplingRequestSignalCollector {
         outcome.failure_repeats_unchanged_attempt = repeated;
         outcome.nested_in_code_mode = true;
         outcome.code_mode_cell_id = Some(cell_id.to_string());
+        let semantics = self.runtime_semantics(tool_name);
         let validation = canonical
             .as_ref()
-            .map(|canonical| self.validation_semantics(tool_name, &canonical.value))
+            .map(|canonical| Self::validation_semantics(semantics, &canonical.value))
             .unwrap_or_default();
-        let semantics = self.runtime_semantics(tool_name);
         let mutation = payload.is_some() && semantics.mutation;
         let coordination = payload.is_some() && semantics.coordination;
         let mut state = self

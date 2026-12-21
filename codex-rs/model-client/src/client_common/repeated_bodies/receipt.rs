@@ -119,13 +119,10 @@ impl<'a> IncludedContent<'a> {
     /// Reference only an earlier literal packed display, never its hidden raw bytes.
     pub(super) fn project_packed_evidence(&mut self, text: &str, location: &Value) -> Option<String> {
         let (display, tokens) = packed_evidence_display(text)?;
-        if let Some(owner) = self.packed_evidence.get(&display) {
-            let repeated = json!({"already_in_context":reference(owner, &display)}).to_string();
-            if model_token_count(&repeated).saturating_add(8) <= tokens {
-                return Some(repeated);
-            }
-        } else {
-            self.packed_evidence.insert(display.clone(), location.clone());
+        if let Some(repeated) = self.repeated_display_reference(&display, location)
+            && model_token_count(&repeated).saturating_add(8) <= tokens
+        {
+            return Some(repeated);
         }
         Some(display)
     }

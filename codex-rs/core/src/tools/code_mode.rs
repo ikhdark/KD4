@@ -106,7 +106,6 @@ pub(crate) struct CodeModeService {
     dispatch_broker: Arc<CodeModeDispatchBroker>,
     packet_admission: Mutex<CodeModePacketAdmission>,
     receipt_capacity: Arc<tokio::sync::Semaphore>,
-    cell_parent_call_ids: Mutex<HashMap<String, String>>,
     shutting_down: AtomicBool,
 }
 
@@ -151,7 +150,8 @@ struct CodeModePacketMetrics {
     receipt_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     archive_tail: Option<PacketRetentionTail>,
     archive_pending: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    terminal_parent_call_id: Option<String>,
+    // Stays with the receipt across yields, sealing and later observation.
+    parent_call_id: Option<String>,
     edit_draft: Option<String>,
     retention_tail: Option<PacketRetentionTail>,
     turn_id: Option<String>,

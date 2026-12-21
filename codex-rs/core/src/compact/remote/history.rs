@@ -53,51 +53,24 @@ pub(crate) async fn process_compacted_history_with_retained_input(
     let artifact_pin_payload = sess
         .compaction_artifact_pins(&tool_history, &reference_items)
         .await?;
-    let compacted_history =
-        append_remote_compaction_artifact_pins(retained_input, artifact_pin_payload);
+    if let Some(text) = artifact_pin_payload {
+        retained_input.push(crate::compact::compaction_context_message(text));
+    }
     Ok((
-        insert_compaction_initial_context(compacted_history, initial_context),
+        insert_compaction_initial_context(retained_input, initial_context),
         world_state_baseline,
         fragment_digests,
     ))
 }
 
-fn append_remote_compaction_artifact_pins(
-    mut history: Vec<ResponseItem>,
-    artifact_pin_payload: Option<String>,
-) -> Vec<ResponseItem> {
-    if let Some(text) = artifact_pin_payload {
-        let mut item = crate::compact::compaction_context_message(text);
-        crate::stable_context::mark_trusted_stable_context_item(&mut item);
-        history.push(item);
-    }
-    history
-}
-
-fn item_has_recoverable_artifact_reference(item: &ResponseItem) -> bool {
-    response_item_has_valid_tool_history_receipt(item)
-}
-
-fn remote_tool_search_receipt_group(
-    items: &[ResponseItem],
-    group: &[usize],
-    complete: bool,
-) -> Option<(usize, ResponseItem, ResponseItem)> {
-    let call = group.iter().find_map(|index| match &items[*index] {
-        call @ ResponseItem::ToolSearchCall { .. } => Some(call),
-        _ => None,
-    })?;
-    let (output_index, output) = group.iter().find_map(|index| match &items[*index] {
-        output @ ResponseItem::ToolSearchOutput { .. } => Some((*index, output)),
-        _ => None,
-    })?;
+fn remote_tool_search_receipt(
+    call: &ResponseItem,
+    output: &ResponseItem,
+) -> Option<ResponseItem> {
     let ResponseItem::ToolSearchCall {
-        id: call_item_id,
         call_id: Some(call_id),
-        status: call_status,
-        execution: call_execution,
         arguments,
-        internal_chat_message_metadata_passthrough: call_metadata,
+        ..
     } = call
     else {
         return None;
@@ -172,13 +145,9 @@ fn remote_tool_search_receipt_group(
     let mut upper = ordered_tool_identities.len();
     let mut retained = upper;
     let mut best = None;
+    // A fit-only rewrite cannot attest that the complete result set was delivered.
+    let complete = false;
     let receipt = loop {
-        let complete = complete
-            && prior_receipt
-                .as_ref()
-                .is_none_or(|receipt| receipt.complete)
-            && status == "completed"
-            && prior_omitted_result_count.unwrap_or(0) == 0;
         let omitted_identity_count = total_identity_count.saturating_sub(retained);
         let receipt_id = remote_tool_search_receipt_id(
             call_id,
@@ -229,15 +198,7 @@ fn remote_tool_search_receipt_group(
         retained = lower + (upper - lower) / 2;
     };
     let receipt_value = serde_json::to_value(&receipt).ok()?;
-    let bounded_call = ResponseItem::ToolSearchCall {
-        id: call_item_id.clone(),
-        call_id: Some(call_id.clone()),
-        status: call_status.clone(),
-        execution: call_execution.clone(),
-        arguments: receipt_arguments,
-        internal_chat_message_metadata_passthrough: call_metadata.clone(),
-    };
-    let receipt_output = ResponseItem::ToolSearchOutput {
+    Some(ResponseItem::ToolSearchOutput {
         id: output_item_id.clone(),
         call_id: Some(call_id.clone()),
         status: status.clone(),
@@ -248,8 +209,7 @@ fn remote_tool_search_receipt_group(
         })],
         omitted_result_count: receipt.omitted_result_count,
         internal_chat_message_metadata_passthrough: output_metadata.clone(),
-    };
-    Some((output_index, bounded_call, receipt_output))
+    })
 }
 
 fn parse_remote_tool_search_receipt(
@@ -352,7 +312,7 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
         } else {
             raw_item
         };
-        if item_has_recoverable_artifact_reference(current_model_item)
+        if response_item_has_valid_tool_history_receipt(current_model_item)
             || matches!(
                 current_model_item,
                 ResponseItem::ToolSearchOutput { tools, .. }
@@ -361,8 +321,11 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
         {
             continue;
         }
+        let Some(call_index) = receipt_index[index] else {
+            continue;
+        };
         let Some(rewritten_item) =
-            rewritten_output_for_context_window(history.raw_items(), &receipt_index, index)
+            remote_tool_search_receipt(&history.raw_items()[call_index], raw_item)
         else {
             continue;
         };
@@ -397,23 +360,4 @@ pub(crate) fn trim_function_call_history_to_fit_context_window_for_prompt(
         }
     });
     (rewritten_outputs, estimated_deleted_tokens)
-}
-
-fn rewritten_output_for_context_window(
-    items: &[ResponseItem],
-    receipt_index: &[Option<usize>],
-    index: usize,
-) -> Option<ResponseItem> {
-    let item = items.get(index)?;
-    Some(match item {
-        ResponseItem::ToolSearchOutput {
-            call_id: Some(_), ..
-        } => {
-            let call_index = receipt_index.get(index).copied().flatten()?;
-            let (_, _, output) =
-                remote_tool_search_receipt_group(items, &[call_index, index], false)?;
-            output
-        }
-        _ => return None,
-    })
 }

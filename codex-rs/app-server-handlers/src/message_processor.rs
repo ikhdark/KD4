@@ -52,6 +52,7 @@ use codex_app_server_protocol_types::JSONRPCError;
 use codex_app_server_protocol_types::JSONRPCNotification;
 use codex_app_server_protocol_types::JSONRPCResponse;
 use codex_arg0::Arg0DispatchPaths;
+use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
 use codex_builtin_extensions::BuiltinExtensionDependencies;
 use codex_chatgpt::workspace_settings;
 use codex_core::ThreadManager;
@@ -70,7 +71,6 @@ use tracing::Instrument;
 use crate::models_refresh_worker::ModelsRefreshWorker;
 
 const LOGGED_NOTIFICATION_METHOD_BYTES: usize = 128;
-const MAX_CONTROL_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_ORDINARY_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, PartialEq, Eq)]
 struct NotificationLogMetadata {

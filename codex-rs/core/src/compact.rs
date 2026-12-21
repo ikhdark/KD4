@@ -2,6 +2,7 @@
 
 mod analytics;
 mod history;
+pub(crate) mod inline;
 pub(crate) mod provenance;
 mod recovery;
 pub(crate) mod remote;

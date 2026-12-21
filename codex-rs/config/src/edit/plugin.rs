@@ -9,10 +9,10 @@ use codex_file_system::write_atomically;
 use tokio::task;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
-use toml_edit::Table as TomlTable;
 use toml_edit::value;
 
 use crate::CONFIG_TOML_FILE;
+use super::new_implicit_table;
 use super::read_or_create_config_document;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,12 +253,6 @@ fn invalid_plugin_table() -> std::io::Error {
         std::io::ErrorKind::InvalidData,
         "plugins and plugin entries must be tables or inline tables",
     )
-}
-
-fn new_implicit_table() -> TomlTable {
-    let mut table = TomlTable::new();
-    table.set_implicit(true);
-    table
 }
 
 fn preserve_decor(existing: &TomlItem, replacement: &mut TomlItem) {

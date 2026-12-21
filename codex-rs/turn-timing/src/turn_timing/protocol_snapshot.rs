@@ -12,6 +12,7 @@ use codex_protocol::protocol::TurnTimingMilestones;
 use codex_protocol::protocol::TurnTimingModelRequest;
 use codex_protocol::protocol::TurnTimingPreFirstModelOutput;
 use codex_protocol::protocol::TurnTimingUnions;
+use codex_protocol::timing::prompt_token_residual;
 
 pub(super) mod generation_diagnostics;
 
@@ -22,7 +23,7 @@ use generation_diagnostics::{
 };
 use super::{
     ClientCriticalPhaseTiming, ModelRequestTiming, ModelRequestTimingFields, TurnTimingSnapshot,
-    dependency, duration_from_nanos, public_ms, public_ns, signed_difference,
+    dependency, duration_from_nanos, public_ms, public_ns,
 };
 
 impl TurnTimingSnapshot {
@@ -492,7 +493,7 @@ impl ModelRequestTiming {
                     })
                 {
                     categories.provider_input_tokens = Some(usage.input_tokens);
-                    categories.provider_reconciliation_residual = Some(signed_difference(
+                    categories.provider_reconciliation_residual = Some(prompt_token_residual(
                         usage.input_tokens,
                         categories.logical_total,
                     ));

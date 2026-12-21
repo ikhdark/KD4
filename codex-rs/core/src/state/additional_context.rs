@@ -55,10 +55,7 @@ impl AdditionalContextStore {
     pub(crate) fn recovery_sources(
         values: &IndexMap<String, AdditionalContextEntry>,
     ) -> Vec<String> {
-        if plan_snapshot(values, false).1.is_empty() {
-            return Vec::new();
-        }
-        plan_snapshot(values, true).1.into_iter().cloned().collect()
+        plan_recoverable_snapshot(values).1.into_iter().cloned().collect()
     }
 
     pub(crate) fn insert_recovery_notice(
@@ -89,10 +86,7 @@ impl AdditionalContextStore {
     ) -> Result<(), String> {
         let mut bytes = 2usize;
         let mut count = 0usize;
-        for (key, entry) in values
-            .iter()
-            .filter(|(_, entry)| entry.kind == AdditionalContextKind::Application)
-        {
+        for (key, entry) in application_entries(values) {
             count += 1;
             // Raw content is a lower bound on its escaped wire size.
             let entry_bytes = if entry.value.len() > ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET {
@@ -277,6 +271,19 @@ fn application_entries(
         .filter(|(_, entry)| entry.kind == AdditionalContextKind::Application)
 }
 
+// Ingress accounting and source retention must reserve the same directory.
+// Reserving capacity can change which sources fit, but cannot make the full snapshot fit.
+fn plan_recoverable_snapshot(
+    values: &IndexMap<String, AdditionalContextEntry>,
+) -> (IndexMap<&str, ResponseInputItem>, Vec<&String>) {
+    let plan = plan_snapshot(values, false);
+    if plan.1.is_empty() {
+        return plan;
+    }
+    drop(plan);
+    plan_snapshot(values, true)
+}
+
 fn plan_snapshot(
     values: &IndexMap<String, AdditionalContextEntry>,
     reserve_notice: bool,
@@ -320,12 +327,8 @@ pub fn additional_context_rendered_bytes(
     values: &IndexMap<String, AdditionalContextEntry>,
 ) -> Result<usize, String> {
     AdditionalContextStore::validate_application_context(values)?;
-    let (selected, omitted) = plan_snapshot(values, false);
-    let (selected, reserve) = if omitted.is_empty() {
-        (selected, 0)
-    } else {
-        (plan_snapshot(values, true).0, CONTROL_BYTES)
-    };
+    let (selected, omitted) = plan_recoverable_snapshot(values);
+    let reserve = if omitted.is_empty() { 0 } else { CONTROL_BYTES };
     Ok(selected.values().filter_map(input_text)
         .fold(reserve, |bytes, text| bytes.saturating_add(text.len())))
 }

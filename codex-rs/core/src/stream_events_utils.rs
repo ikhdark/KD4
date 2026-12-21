@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use codex_extension_api::ExtensionData;
 use codex_protocol::ResponseItemId;
+use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::ImageGenerationItem;
 use codex_protocol::items::TurnItem;
 use tokio_util::sync::CancellationToken;
@@ -179,6 +181,25 @@ pub(crate) struct FinalizedAssistantOutput {
     pub(crate) text: String,
 }
 
+fn assistant_message_text(message: &AgentMessageItem) -> String {
+    message
+        .content
+        .iter()
+        .map(|part| match part {
+            AgentMessageContent::Text { text } => text.as_str(),
+        })
+        .collect()
+}
+
+fn defers_mailbox_delivery(phase: Option<&MessagePhase>, has_text: impl FnOnce() -> bool) -> bool {
+    match phase {
+        Some(MessagePhase::FinalAnswer) => true,
+        Some(MessagePhase::Commentary | MessagePhase::PartialAnswer) => false,
+        // Providers without explicit phases close delivery only for nonblank text.
+        None => has_text(),
+    }
+}
+
 pub(crate) async fn finalize_non_tool_response_item(
     sess: &Session,
     contributor_policy: TurnItemContributorPolicy<'_>,
@@ -188,13 +209,7 @@ pub(crate) async fn finalize_non_tool_response_item(
     let mut assistant_output = None;
     let (last_agent_message, defers_mailbox_delivery_to_next_turn) = match &turn_item {
         TurnItem::AgentMessage(agent_message) => {
-            let combined = agent_message
-                .content
-                .iter()
-                .map(|entry| match entry {
-                    codex_protocol::items::AgentMessageContent::Text { text } => text.as_str(),
-                })
-                .collect::<String>();
+            let combined = assistant_message_text(agent_message);
             assistant_output = Some(FinalizedAssistantOutput {
                 item_id: agent_message.id.clone(),
                 phase: agent_message.phase.clone(),
@@ -206,8 +221,7 @@ pub(crate) async fn finalize_non_tool_response_item(
                 Some(combined)
             };
             let defers_mailbox_delivery_to_next_turn =
-                matches!(agent_message.phase, Some(MessagePhase::FinalAnswer))
-                    || (agent_message.phase.is_none() && last_agent_message.is_some());
+                defers_mailbox_delivery(agent_message.phase.as_ref(), || last_agent_message.is_some());
             (last_agent_message, defers_mailbox_delivery_to_next_turn)
         }
         _ => (None, false),
@@ -607,13 +621,7 @@ pub(crate) async fn emit_finalized_assistant_text_replay(
     let TurnItem::AgentMessage(agent_message) = turn_item else {
         return;
     };
-    let text = agent_message
-        .content
-        .iter()
-        .map(|content| match content {
-            codex_protocol::items::AgentMessageContent::Text { text } => text.as_str(),
-        })
-        .collect::<String>();
+    let text = assistant_message_text(agent_message);
     if text.is_empty() {
         return;
     }
@@ -640,15 +648,8 @@ pub(crate) async fn finalize_turn_item(
         apply_turn_item_contributors(sess, turn_store, turn_item).await;
     }
     if let TurnItem::AgentMessage(agent_message) = &mut *turn_item {
-        let combined = agent_message
-            .content
-            .iter()
-            .map(|entry| match entry {
-                codex_protocol::items::AgentMessageContent::Text { text } => text.as_str(),
-            })
-            .collect::<String>();
-        agent_message.content =
-            vec![codex_protocol::items::AgentMessageContent::Text { text: combined }];
+        let combined = assistant_message_text(agent_message);
+        agent_message.content = vec![AgentMessageContent::Text { text: combined }];
     }
 }
 
@@ -662,10 +663,7 @@ fn completed_item_defers_mailbox_delivery_to_next_turn(item: &ResponseItem) -> b
             if role != "assistant" {
                 return false;
             }
-            // An explicit final closes mailbox delivery even without visible text.
-            // Untagged providers retain the nonempty-text fallback.
-            matches!(phase, Some(MessagePhase::FinalAnswer))
-                || (phase.is_none() && last_assistant_message_from_item(item).is_some())
+            defers_mailbox_delivery(phase.as_ref(), || last_assistant_message_from_item(item).is_some())
         }
         _ => false,
     }

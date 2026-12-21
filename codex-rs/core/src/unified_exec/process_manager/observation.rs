@@ -109,38 +109,34 @@ impl UnifiedExecProcessManager {
                 last_output_at = Some(Instant::now());
             }
 
-            if !output_arrived {
-                exit_signal_received |= cancellation_token.is_cancelled();
-                if exit_signal_received && output_was_closed {
-                    break ToolLifecycleWakeReason::Completed;
-                }
-                let effective_deadline = if exit_signal_received {
-                    deadline
-                } else {
-                    early_yield_deadline
-                        .map(|early_deadline| early_deadline.min(deadline))
-                        .unwrap_or(deadline)
-                };
-                let remaining = effective_deadline.saturating_duration_since(Instant::now());
-                if remaining == Duration::ZERO {
-                    if effective_deadline >= deadline
-                        && !exit_signal_received
-                        && let Some(step) = Self::cold_start_extension(
-                            cold_start_allowance,
-                            last_output_at,
-                            deadline,
-                            hard_deadline,
-                        )
-                    {
-                        deadline += step;
-                        cold_start_allowance -= step;
-                        continue;
-                    }
-                    break if effective_deadline < deadline {
-                        ToolLifecycleWakeReason::Completed
-                    } else {
-                        ToolLifecycleWakeReason::Timeout
-                    };
+            if meaningful_output_arrived {
+                let quiet_deadline = Instant::now() + quiet_period.unwrap_or_default();
+                // A quiet period may outlast the requested deadline within a
+                // cold start's allowance; the deadline itself extends to meet it.
+                early_yield_deadline =
+                    Some(quiet_deadline.min(deadline + cold_start_allowance));
+            }
+
+            exit_signal_received |= cancellation_token.is_cancelled();
+            if exit_signal_received && output_arrived {
+                // Pipe closure can lag process exit on Windows. Give each
+                // post-exit output burst one quiet period, rather than falling
+                // back to the caller's full initial yield deadline.
+                post_exit_deadline = None;
+            } else if exit_signal_received && output_was_closed {
+                break ToolLifecycleWakeReason::Completed;
+            }
+            let effective_deadline = if exit_signal_received {
+                deadline
+            } else {
+                early_yield_deadline
+                    .map(|early_deadline| early_deadline.min(deadline))
+                    .unwrap_or(deadline)
+            };
+            let remaining = effective_deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                if output_arrived {
+                    continue;
                 }
 
                 if exit_signal_received {
@@ -232,71 +228,31 @@ impl UnifiedExecProcessManager {
                         sequence: 0,
                     });
                 }
-                if wake_reason == ToolLifecycleWakeReason::Timeout {
-                    if effective_deadline >= deadline
-                        && !exit_signal_received
-                        && let Some(step) = Self::cold_start_extension(
-                            cold_start_allowance,
-                            last_output_at,
-                            deadline,
-                            hard_deadline,
-                        )
-                    {
-                        deadline += step;
-                        cold_start_allowance -= step;
-                        continue;
-                    }
-                    break if effective_deadline < deadline {
-                        ToolLifecycleWakeReason::Completed
-                    } else {
-                        wake_reason
-                    };
-                }
-                continue;
-            }
-
-            if meaningful_output_arrived {
-                let quiet_deadline = Instant::now() + quiet_period.unwrap_or_default();
-                // A quiet period may outlast the requested deadline within a
-                // cold start's allowance; the deadline itself extends to meet it.
-                early_yield_deadline =
-                    Some(quiet_deadline.min(deadline + cold_start_allowance));
-            }
-
-            exit_signal_received |= cancellation_token.is_cancelled();
-            if exit_signal_received && output_arrived {
-                // Pipe closure can lag process exit on Windows. Give each
-                // post-exit output burst one quiet period, rather than falling
-                // back to the caller's full initial yield deadline.
-                post_exit_deadline = None;
-            }
-            let effective_deadline = if exit_signal_received {
-                deadline
-            } else {
-                early_yield_deadline
-                    .map(|early_deadline| early_deadline.min(deadline))
-                    .unwrap_or(deadline)
-            };
-            if Instant::now() >= effective_deadline {
-                if effective_deadline >= deadline
-                    && !exit_signal_received
-                    && let Some(step) = Self::cold_start_extension(
-                        cold_start_allowance,
-                        last_output_at,
-                        deadline,
-                        hard_deadline,
-                    )
-                {
-                    deadline += step;
-                    cold_start_allowance -= step;
+                if wake_reason != ToolLifecycleWakeReason::Timeout {
                     continue;
                 }
-                break if effective_deadline < deadline {
-                    ToolLifecycleWakeReason::Completed
-                } else {
-                    ToolLifecycleWakeReason::Timeout
-                };
             }
+
+            // A timed wait, an already expired window and a last output burst
+            // all use the same quiet-yield and Windows cold-start decision.
+            if effective_deadline >= deadline
+                && !exit_signal_received
+                && let Some(step) = Self::cold_start_extension(
+                    cold_start_allowance,
+                    last_output_at,
+                    deadline,
+                    hard_deadline,
+                )
+            {
+                deadline += step;
+                cold_start_allowance -= step;
+                continue;
+            }
+            break if effective_deadline < deadline {
+                ToolLifecycleWakeReason::Completed
+            } else {
+                ToolLifecycleWakeReason::Timeout
+            };
         };
 
         let finalization_deadline = deadline + cold_start_allowance + OUTPUT_FINALIZATION_RESERVE;

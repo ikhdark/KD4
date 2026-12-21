@@ -55,16 +55,10 @@ pub fn config_warning_from_error(
     summary: impl Into<String>,
     err: &std::io::Error,
 ) -> ConfigWarningNotification {
-    let (path, range) = match config_error_location(err) {
-        Some((path, range)) => (Some(path), Some(range)),
-        None => (None, None),
-    };
-    ConfigWarningNotification {
-        summary: summary.into(),
-        details: Some(err.to_string()),
-        path,
-        range,
-    }
+    let location = config_error_location(err)
+        .map(|(path, range)| (Some(path), Some(range)))
+        .unwrap_or_default();
+    error_warning(summary, err, location)
 }
 
 fn config_error_location(err: &std::io::Error) -> Option<(String, AppTextRange)> {
@@ -95,9 +89,20 @@ pub fn exec_policy_warning_location(err: &ExecPolicyError) -> (Option<String>, O
 }
 
 pub fn exec_policy_config_warning(err: &ExecPolicyError) -> ConfigWarningNotification {
-    let (path, range) = exec_policy_warning_location(err);
+    error_warning(
+        "Error parsing rules; custom rules not applied.",
+        err,
+        exec_policy_warning_location(err),
+    )
+}
+
+fn error_warning(
+    summary: impl Into<String>,
+    err: &impl std::fmt::Display,
+    (path, range): (Option<String>, Option<AppTextRange>),
+) -> ConfigWarningNotification {
     ConfigWarningNotification {
-        summary: "Error parsing rules; custom rules not applied.".to_string(),
+        summary: summary.into(),
         details: Some(err.to_string()),
         path,
         range,

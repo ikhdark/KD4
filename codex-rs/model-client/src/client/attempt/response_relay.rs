@@ -24,9 +24,7 @@ use tracing::Instrument;
 use super::ModelAttemptState;
 use super::ModelStreamDeliveryObserver;
 use super::finish_failed_model_attempt;
-use super::finish_failed_model_attempt_with_usage;
-use super::finish_model_attempt_with_usage;
-use super::resolve_model_attempt;
+use super::finish_with_deferred_diagnostics;
 use crate::client::CacheComparisonCompletion;
 use crate::client::CacheReceipt;
 use crate::client::LastResponse;
@@ -242,30 +240,6 @@ where
                     delivery.summary.downstream_backpressured = true;
                 }
                 match event.event() {
-                    Ok(ResponseEvent::OutputItemDone(item)) => {
-                        if let Some(sender) = tx_last_response.as_ref() {
-                            if sender.is_closed() {
-                                tx_last_response = None;
-                                items_added = Vec::new();
-                            } else {
-                                items_added.push(item.clone());
-                            }
-                        }
-                        if measure_selected_tools {
-                            selected_tools.record(item);
-                        }
-                        if tx_event
-                            .send_charged(event.map_err(map_api_error))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if records_visible_output && let Some(clock) = attempt_clock.as_ref() {
-                            clock.mark_first_visible_output();
-                            first_visible_output_recorded = true;
-                        }
-                    }
                     Ok(ResponseEvent::Completed {
                         response_id,
                         token_usage,
@@ -274,8 +248,8 @@ where
                         let response_id = response_id.clone();
                         let token_usage = token_usage.clone();
                         feedback_tags!(last_model_response_id = &response_id);
-                        if let Some(attempt) = attempt.as_ref() {
-                            attempt.clock().mark_completed();
+                        if let Some(clock) = attempt_clock.as_ref() {
+                            clock.mark_completed();
                         }
                         if let Some(attempt) = attempt.as_mut() {
                             // Provider truth must exist before optional trace IO or
@@ -311,7 +285,7 @@ where
                                     "completed provider response was not delivered"
                                 );
                             }
-                            finish_model_attempt_with_usage(
+                            finish_with_deferred_diagnostics(
                                 &mut attempt,
                                 selected_tools,
                                 Some(response_id),
@@ -322,34 +296,32 @@ where
                         }
                         drop(tx_event);
                         drop(api_stream);
-                        if let Some(attempt) = attempt.as_mut() {
-                            attempt.finish_essential(
-                                ModelAttemptOutcome::Success,
-                                Some(&response_id),
-                                token_usage.as_ref(),
-                                &selected_tools,
-                            );
-                        }
-                        let mut resolved_attempt = resolve_model_attempt(&mut attempt).await;
-                        if let Some(attempt) = resolved_attempt.as_mut() {
-                            attempt.provider_completed = true;
-                            attempt.mark_fresh_response_id_established(&response_id);
-                            attempt
-                                .observe_terminal_usage(Some(&response_id), token_usage.as_ref());
+                        if let Some(attempt) = attempt.take() {
                             attempt.finish(
                                 ModelAttemptOutcome::Success,
-                                token_usage.as_ref().and_then(TokenUsage::known_input),
-                                token_usage
-                                    .as_ref()
-                                    .and_then(TokenUsage::known_cached_input),
-                                &selected_tools,
-                            );
+                                Some(response_id),
+                                token_usage,
+                                selected_tools,
+                            ).await;
                         }
                         // Completion is terminal. Dropping the upstream stream here
                         // releases it without recording a second, failed terminal state.
                         return;
                     }
-                    Ok(_) => {
+                    Ok(response_event) => {
+                        if let ResponseEvent::OutputItemDone(item) = response_event {
+                            if let Some(sender) = tx_last_response.as_ref() {
+                                if sender.is_closed() {
+                                    tx_last_response = None;
+                                    items_added = Vec::new();
+                                } else {
+                                    items_added.push(item.clone());
+                                }
+                            }
+                            if measure_selected_tools {
+                                selected_tools.record(item);
+                            }
+                        }
                         if tx_event.send_charged(event.map_err(map_api_error)).await.is_err() {
                             return;
                         }
@@ -361,8 +333,8 @@ where
                     Err(_) => {
                         delivery.publish(false);
                         let Err(err) = event.into_event() else { unreachable!() };
-                        if let Some(attempt) = attempt.as_ref() {
-                            attempt.clock().mark_completed();
+                        if let Some(clock) = attempt_clock.as_ref() {
+                            clock.mark_completed();
                         }
                         let response_debug_context =
                             extract_response_debug_context_from_api_error(&err);
@@ -380,21 +352,12 @@ where
                         {
                             error.refused_before_acceptance = true;
                         }
-                        if let Some(attempt) = attempt.as_mut() {
-                            attempt.finish_essential(
-                                ModelAttemptOutcome::Failed,
-                                mapped.terminal_response_id(),
-                                mapped.terminal_usage().and_then(Option::as_ref),
-                                &selected_tools,
-                            );
-                        }
-                        let terminal_usage = mapped.terminal_usage().and_then(Clone::clone);
-                        let response_id = mapped.terminal_response_id().map(str::to_owned);
-                        finish_failed_model_attempt_with_usage(
+                        finish_with_deferred_diagnostics(
                             &mut attempt,
                             selected_tools,
-                            response_id,
-                            terminal_usage,
+                            mapped.terminal_response_id().map(str::to_owned),
+                            mapped.terminal_usage().and_then(Clone::clone),
+                            ModelAttemptOutcome::Failed,
                         );
                         if tx_event.send(Err(mapped)).await.is_err() {
                             return;
@@ -404,8 +367,8 @@ where
                     }
                 }
             }
-            if let Some(attempt) = attempt.as_ref() {
-                attempt.clock().mark_completed();
+            if let Some(clock) = attempt_clock.as_ref() {
+                clock.mark_completed();
             }
             delivery.publish(false);
             let mapped = map_api_error(ApiError::Stream(

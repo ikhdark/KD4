@@ -12,10 +12,37 @@ use super::DeterministicCycleKind;
 use super::SamplingRequestBaselines;
 use super::SamplingRequestSettledState;
 use super::SamplingRequestSignalCollector;
+use super::SamplingRequestSignalState;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
 use super::StructuredActionClass;
 use super::tool_outcomes::serialized_evidence_identity;
+
+impl SamplingRequestSignalState {
+    /// Count nested actions in place of their direct exec wrappers.
+    pub(super) fn effective_call_count(&self) -> usize {
+        self.registered_count
+            .saturating_sub(self.direct_code_mode_exec_count)
+            .saturating_add(self.code_mode_nested_tool_count)
+    }
+
+    pub(super) fn is_wait_only(&self) -> bool {
+        let calls = self.effective_call_count();
+        calls > 0 && self.wait_call_count == calls
+    }
+
+    pub(super) fn observed_successful_process_monitor(&self) -> bool {
+        // One owner's new output is progress even in a mixed batch or
+        // alongside a quiet poll. Yielded cells carry the same native signal.
+        // This is not a terminal verdict on this or any sibling operation.
+        self.outcomes.iter().any(|outcome| {
+            outcome.process_observation_progress
+                && (outcome.kind == SamplingToolOutcomeKind::Yielded
+                    || (outcome.kind == SamplingToolOutcomeKind::Success
+                        && self.process_monitor_ordinals.contains(&outcome.ordinal)))
+        })
+    }
+}
 
 impl SamplingRequestSignalCollector {
     pub(super) fn deterministic_cycle(&self) -> Option<DeterministicCycle> {
@@ -207,34 +234,11 @@ impl SamplingRequestSignalCollector {
     }
 
     pub(crate) fn is_wait_only(&self) -> bool {
-        let state = self
-            .state
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let calls = state
-            .registered_count
-            .saturating_sub(state.direct_code_mode_exec_count)
-            .saturating_add(state.code_mode_nested_tool_count);
-        calls > 0 && state.wait_call_count == calls
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_wait_only()
     }
-
-
-    pub(crate) fn observed_successful_process_monitor(&self) -> bool {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // One owner's new output is progress even in a mixed batch or
-        // alongside a quiet poll. Yielded cells carry the same native signal.
-        // This is not a terminal verdict on this or any sibling operation.
-        state.outcomes.iter().any(|outcome| {
-            outcome.process_observation_progress
-                && (outcome.kind == SamplingToolOutcomeKind::Yielded
-                    || (outcome.kind == SamplingToolOutcomeKind::Success
-                        && state.process_monitor_ordinals.contains(&outcome.ordinal)))
-        })
-    }
-
 
     pub(super) fn generation_purpose(
         &self,
@@ -280,13 +284,7 @@ impl SamplingRequestSignalCollector {
             })
         } else if state.saw_coordination {
             Some(TurnTimingGenerationPurpose::Coordination)
-        } else if state.wait_call_count > 0
-            && state.wait_call_count
-                == state
-                    .registered_count
-                    .saturating_sub(state.direct_code_mode_exec_count)
-                    .saturating_add(state.code_mode_nested_tool_count)
-        {
+        } else if state.is_wait_only() {
             Some(TurnTimingGenerationPurpose::Wait)
         } else if observed_new_failure {
             Some(TurnTimingGenerationPurpose::FailureDiagnosis)

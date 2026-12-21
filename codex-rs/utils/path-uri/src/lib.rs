@@ -152,12 +152,15 @@ impl PathUri {
         }
     }
 
+    fn first_segment_drive_letter(&self) -> Option<u8> {
+        self.0
+            .path_segments()?
+            .find(|segment| !segment.is_empty())
+            .and_then(windows_drive_uri_letter)
+    }
+
     fn ordinary_path_convention(&self) -> PathConvention {
-        if self.0.host_str().is_some()
-            || self.0.path_segments()
-                .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))
-                .is_some_and(is_windows_drive_uri_segment)
-        {
+        if self.0.host_str().is_some() || self.first_segment_drive_letter().is_some() {
             PathConvention::Windows
         } else {
             PathConvention::Posix
@@ -280,13 +283,9 @@ impl PathUri {
         let path = if convention == PathConvention::Windows
             && matches!(path_bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
         {
-            let same_drive = self.0.path_segments()
-                .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))
-                .is_some_and(|segment| {
-                    let segment = urlencoding::decode_binary(segment.as_bytes());
-                    matches!(segment.as_ref(), [drive, b':']
-                        if drive.eq_ignore_ascii_case(&path_bytes[0]))
-                });
+            let same_drive = self
+                .first_segment_drive_letter()
+                .is_some_and(|drive| drive.eq_ignore_ascii_case(&path_bytes[0]));
             if !same_drive {
                 return Err(PathUriParseError::InvalidFileUriPath {
                     path: path.to_string(),
@@ -491,9 +490,19 @@ fn decode_bad_path_uri(url: &Url) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn is_windows_drive_uri_segment(segment: &str) -> bool {
-    let decoded = urlencoding::decode_binary(segment.as_bytes());
-    matches!(decoded.as_ref(), [drive, b':'] if drive.is_ascii_alphabetic())
+fn windows_drive_uri_letter(segment: &str) -> Option<u8> {
+    match urlencoding::decode_binary(segment.as_bytes()).as_ref() {
+        [drive, b':'] if drive.is_ascii_alphabetic() => Some(*drive),
+        _ => None,
+    }
+}
+
+fn has_windows_drive_root(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        [drive, b':', separator, ..]
+            if drive.is_ascii_alphabetic() && is_windows_separator_byte(*separator)
+    )
 }
 
 enum OpaquePath {
@@ -709,7 +718,7 @@ impl PathConvention {
     pub fn path_segments(self, path: &str) -> impl DoubleEndedIterator<Item = &str> {
         path.split(move |character| match self {
             Self::Posix => character == '/',
-            Self::Windows => matches!(character, '/' | '\\'),
+            Self::Windows => is_windows_separator_char(character),
         })
     }
 }

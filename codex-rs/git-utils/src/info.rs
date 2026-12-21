@@ -211,7 +211,7 @@ pub async fn collect_git_info_assume_git_repo(cwd: &Path) -> GitInfo {
     }
 
     if git_info.commit_hash.is_none()
-        && let Some(branch) = unborn_branch_name(cwd).await
+        && let Some(branch) = unborn_branch_name(cwd, crate::historical::strip_git_line_ending).await
     {
         git_info.branch = Some(branch);
     }
@@ -227,13 +227,15 @@ pub async fn collect_git_info_assume_git_repo(cwd: &Path) -> GitInfo {
     git_info
 }
 
-async fn unborn_branch_name(cwd: &Path) -> Option<String> {
+// A quiet lookup alone cannot prove absence. Confirm that HEAD names a
+// branch whose ref really does not exist, using the caller's record framing.
+async fn unborn_branch_name(cwd: &Path, parse: fn(&str) -> &str) -> Option<String> {
     let output = run_git_command_with_timeout(&["symbolic-ref", "--quiet", "HEAD"], cwd).await?;
     if !output.status.success() {
         return None;
     }
     let reference = String::from_utf8(output.stdout).ok()?;
-    let reference = crate::historical::strip_git_line_ending(&reference);
+    let reference = parse(&reference);
     let branch = reference.strip_prefix("refs/heads/")?;
     let existence = run_git_command_with_timeout(
         &["show-ref", "--verify", "--quiet", reference], cwd,
@@ -277,30 +279,18 @@ pub async fn get_head_commit_hash_result(cwd: &Path) -> std::io::Result<Option<G
         .await
         .ok_or_else(|| std::io::Error::other("Git HEAD query failed or timed out"))?;
     if !output.status.success() {
-        if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
-            // A quiet lookup alone cannot prove absence. Confirm that HEAD
-            // names a branch whose ref really does not exist.
-            if let Some(symbolic) =
-                run_git_command_with_timeout(&["symbolic-ref", "--quiet", "HEAD"], cwd).await
-                && symbolic.status.success()
-                && let Ok(reference) = std::str::from_utf8(&symbolic.stdout)
-                && reference.trim().starts_with("refs/heads/")
-                && let Some(missing) = run_git_command_with_timeout(
-                    &["show-ref", "--verify", "--quiet", reference.trim()],
-                    cwd,
-                )
-                .await
-                && missing.status.code() == Some(1)
-                && missing.stderr.is_empty()
-            {
-                return Ok(None);
-            }
+        if output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && output.stderr.is_empty()
+            && unborn_branch_name(cwd, str::trim).await.is_some()
+        {
+            return Ok(None);
         }
         return Err(std::io::Error::other("Git HEAD query failed"));
     }
     let stdout = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
     let hash = stdout.trim();
-    if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !crate::historical::valid_oid(hash) {
         return Err(std::io::Error::other("invalid Git HEAD hash"));
     }
     Ok(Some(GitSha::new(hash)))

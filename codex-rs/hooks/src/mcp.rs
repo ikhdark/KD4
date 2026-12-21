@@ -16,6 +16,7 @@ use crate::engine::command_runner::CommandOutputFailure;
 use crate::engine::command_runner::CommandRunResult;
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
+const EXPANDED_JSON_LIMIT_MESSAGE: &str = "MCP hook input exceeds the 1 MiB expanded JSON limit";
 // Bound inspected substitutions, not unrelated event fields. JSON may
 // spell even a one-byte character as a six-byte Unicode escape.
 const MAX_REFERENCED_FIELD_BYTES: usize = 6 * MAX_INPUT_BYTES;
@@ -191,7 +192,7 @@ impl<'a> SharedMcpEvent<'a> {
         let bytes = raw.get().len();
         ensure!(
             bytes <= MAX_REFERENCED_FIELD_BYTES,
-            "MCP hook input exceeds the 1 MiB expanded JSON limit"
+            EXPANDED_JSON_LIMIT_MESSAGE
         );
         budget.check_deadline()?;
         let value = Arc::new(serde_json::from_str(raw.get())?);
@@ -243,7 +244,7 @@ impl InputBudget {
         self.bytes_left = self
             .bytes_left
             .checked_sub(bytes)
-            .context("MCP hook input exceeds the 1 MiB expanded JSON limit")?;
+            .context(EXPANDED_JSON_LIMIT_MESSAGE)?;
         Ok(())
     }
 
@@ -408,7 +409,7 @@ impl InputBudget {
 fn append_fragment(result: &mut String, text: &str, limit: usize) -> Result<()> {
     ensure!(
         text.len() <= limit - result.len(),
-        "MCP hook input exceeds the 1 MiB expanded JSON limit"
+        EXPANDED_JSON_LIMIT_MESSAGE
     );
     result.push_str(text);
     Ok(())

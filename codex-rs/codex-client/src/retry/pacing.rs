@@ -46,32 +46,16 @@ pub fn paced_retry_deadline(
         .unwrap_or(server_floor)
 }
 
-pub(super) fn saturating_deadline(now: Instant, delay: Duration) -> Instant {
-    if let Some(deadline) = now.checked_add(delay) {
-        return deadline;
-    }
-
-    // Slow path for inputs near the platform's Instant representation limit.
-    let mut valid = 0;
-    let mut invalid = delay.as_nanos();
-    let mut latest = now;
-    while invalid - valid > 1 {
-        let midpoint = valid + (invalid - valid) / 2;
-        if let Some(deadline) = now.checked_add(duration_from_nanos(midpoint)) {
-            latest = deadline;
-            valid = midpoint;
-        } else {
-            invalid = midpoint;
-        }
-    }
-    latest
+fn saturating_deadline(now: Instant, delay: Duration) -> Instant {
+    // Local pacing may saturate; an unrepresentable provider floor is rejected by the caller.
+    codex_http_client::RetryAfter::from_delay_at(delay, now).deadline()
 }
 
 fn duration_from_nanos(nanos: u128) -> Duration {
-    Duration::new(
-        (nanos / 1_000_000_000) as u64,
-        (nanos % 1_000_000_000) as u32,
-    )
+    match u64::try_from(nanos / 1_000_000_000) {
+        Ok(seconds) => Duration::new(seconds, (nanos % 1_000_000_000) as u32),
+        Err(_) => Duration::MAX,
+    }
 }
 
 fn exponential_backoff(base: Duration, retry_number: u64) -> Duration {
@@ -83,8 +67,5 @@ fn exponential_backoff(base: Duration, retry_number: u64) -> Duration {
         .checked_pow(exponent)
         .and_then(|factor| base.as_nanos().checked_mul(factor))
         .unwrap_or(u128::MAX);
-    match u64::try_from(nanos / 1_000_000_000) {
-        Ok(seconds) => Duration::new(seconds, (nanos % 1_000_000_000) as u32),
-        Err(_) => Duration::MAX,
-    }
+    duration_from_nanos(nanos)
 }

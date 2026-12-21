@@ -38,6 +38,10 @@ pub(crate) struct AgentAttemptResult {
     acceptance: &'static str,
 }
 
+fn receipt_matches_binding(receipt: &AgentReceipt, binding: &AgentTaskBinding) -> bool {
+    receipt.assignment_id == binding.assignment_id && receipt.attempt_id == binding.attempt_id
+}
+
 impl AgentAttemptResult {
     pub(crate) fn new(attempt: Attempt, receipt: Option<AgentReceipt>) -> Self {
         Self { attempt, receipt, acceptance: "not_evaluated" }
@@ -47,8 +51,7 @@ impl AgentAttemptResult {
         let receipt = self.receipt.as_ref()?;
         if self.attempt.assignment_id != binding.assignment_id
             || self.attempt.attempt_id != binding.attempt_id
-            || receipt.assignment_id != binding.assignment_id
-            || receipt.attempt_id != binding.attempt_id
+            || !receipt_matches_binding(receipt, binding)
             || self.attempt.sealed_at != Some(receipt.sealed_at)
         {
             return None;
@@ -100,12 +103,11 @@ impl AgentControl {
         let store = coordinator.store().ok_or_else(|| {
             StoreError::InvalidAssignment("completion wait task store is unavailable".into())
         })?;
-        let prefix = format!("{caller}/");
         let selected = children.iter().copied().collect::<HashSet<_>>();
         let mut bindings = HashMap::with_capacity(selected.len());
         for binding in coordinator.bindings_for_threads(&selected) {
             if binding.root_session_id == root
-                && binding.agent_path.starts_with(&prefix)
+                && super::is_strict_descendant(&binding.agent_path, caller.as_str())
                 && let Some(id) = binding.thread_id.as_deref().and_then(|id| ThreadId::try_from(id).ok())
             {
                 bindings.entry(id).or_insert(binding);
@@ -239,9 +241,8 @@ impl AgentControl {
                     });
                     // Keep exact recovery even when all evidence fits. The
                     // producer's claims are not current acceptance or proof.
+                    let receipt = receipt.filter(|receipt| receipt_matches_binding(receipt, binding));
                     if let Some(receipt) = receipt.as_ref()
-                        && receipt.assignment_id == binding.assignment_id
-                        && receipt.attempt_id == binding.attempt_id
                         && receipt_budget > 0
                     {
                         let mut space = &mut receipt_bytes[..receipt_budget];
@@ -261,8 +262,6 @@ impl AgentControl {
                         && result.pending.len() > 1
                         && outcome.get("receipt").is_none()
                         && let Some(receipt) = receipt
-                        && receipt.assignment_id == binding.assignment_id
-                        && receipt.attempt_id == binding.attempt_id
                     {
                         on_omitted_receipt(receipt);
                     }

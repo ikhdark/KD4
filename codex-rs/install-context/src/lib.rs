@@ -67,6 +67,11 @@ pub enum InstallMethod {
     Other,
 }
 
+enum PackageDirectory {
+    Resources,
+    Path,
+}
+
 impl InstallContext {
     pub fn from_exe(current_exe: Option<&Path>, method_override: Option<InstallMethod>) -> Self {
         let codex_home = codex_utils_home_dir::find_codex_home().ok();
@@ -110,27 +115,42 @@ impl InstallContext {
     }
 
     pub fn bundled_resource(&self, file_name: impl AsRef<Path>) -> Option<AbsolutePathBuf> {
-        if let Some(package_layout) = &self.package_layout
-            && let Some(resources_dir) = &package_layout.resources_dir
-        {
-            let resource = resources_dir.join(file_name.as_ref());
-            if resource.is_file() {
-                return Some(resource);
-            }
-        }
+        self.bundled_file(PackageDirectory::Resources, file_name)
+    }
 
-        if let InstallMethod::Standalone {
-            resources_dir: Some(resources_dir),
-            ..
-        } = &self.method
-        {
-            let resource = resources_dir.join(file_name);
-            if resource.is_file() {
-                return Some(resource);
-            }
-        }
+    fn bundled_file(
+        &self,
+        package_dir: PackageDirectory,
+        file_name: impl AsRef<Path>,
+    ) -> Option<AbsolutePathBuf> {
+        self.bundled_directories(package_dir)
+            .map(|(_, dir)| dir.join(file_name.as_ref()))
+            .find(|path| path.is_file())
+    }
 
-        None
+    // Share package-before-legacy precedence, not the caller's trust checks.
+    // Each directory travels with the installation root that owns it.
+    fn bundled_directories(
+        &self,
+        package_dir: PackageDirectory,
+    ) -> impl Iterator<Item = (&AbsolutePathBuf, &AbsolutePathBuf)> {
+        let package = self.package_layout.as_ref().and_then(|layout| {
+            let dir = match package_dir {
+                PackageDirectory::Resources => layout.resources_dir.as_ref(),
+                PackageDirectory::Path => layout.path_dir.as_ref(),
+            }?;
+            Some((&layout.package_dir, dir))
+        });
+        let legacy = match &self.method {
+            InstallMethod::Standalone {
+                release_dir,
+                resources_dir,
+            } => resources_dir.as_ref().map(|dir| (release_dir, dir)),
+            InstallMethod::Npm | InstallMethod::Bun | InstallMethod::Pnpm | InstallMethod::Other => {
+                None
+            }
+        };
+        package.into_iter().chain(legacy)
     }
 }
 

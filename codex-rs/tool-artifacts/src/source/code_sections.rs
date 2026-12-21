@@ -60,6 +60,11 @@ pub(crate) struct CodeItem {
     pub end: usize,
 }
 
+impl CodeItem {
+    pub(super) fn is_import(&self) -> bool {
+        matches!(self.kind, "use" | "import")
+    }
+}
 
 const JAVASCRIPT: &str = "JavaScript";
 

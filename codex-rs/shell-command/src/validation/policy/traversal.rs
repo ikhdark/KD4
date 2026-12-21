@@ -22,7 +22,7 @@ use crate::validation::ValidationOperation;
 use crate::validation::arguments::NodeExecChild;
 use crate::validation::arguments::cargo_subcommand_index;
 use crate::validation::arguments::just_option_value_count;
-use crate::validation::arguments::node_command_index;
+use crate::validation::arguments::node_exec_arguments;
 use crate::validation::arguments::node_exec_child;
 use crate::validation::arguments::node_project_option_takes_value;
 use crate::validation::arguments::pytest_args;
@@ -35,6 +35,7 @@ use crate::validation::arguments::unittest_info_only;
 use crate::validation::classify_argv_with_runners;
 use crate::validation::decode_execution_wrapper;
 use crate::validation::is_build_or_discovery;
+use crate::validation::is_execution_wrapper;
 use crate::validation::is_python_launcher;
 use crate::validation::just_lane_child;
 use crate::validation::normalized_program_name;
@@ -144,7 +145,7 @@ fn policy_argv_inner(
         return Policy::Opaque;
     }
     let binary = normalized_program_name(program);
-    if matches!(binary.as_str(), "env" | "command" | "time" | "exec" | "rustup") {
+    if is_execution_wrapper(&binary) {
         return match decode_execution_wrapper(&binary, args) {
             ExecutionWrapper::Child(index) => {
                 policy_argv(&args[index], &args[index + 1..], runners, depth + 1, leaves)
@@ -191,8 +192,7 @@ fn policy_argv_inner(
             _ => None,
         }
     {
-        let policy = policy_script(script, &[], true, depth + 1, leaves);
-        return if policy.full_dot_five_refusal().is_some() { policy } else { Policy::Opaque };
+        return policy_script(script, &[], true, depth + 1, leaves).refusal_only();
     }
     if matches!(binary.as_str(), "set-content" | "sc" | "add-content" | "ac" | "new-item" | "ni")
         && powershell_writes_test_source(args)
@@ -218,11 +218,8 @@ fn policy_argv_inner(
         }
         return Policy::Opaque;
     }
-    if matches!(binary.as_str(), "npm" | "pnpm" | "yarn")
-        && let Some(index) = node_command_index(&binary, args)
-        && args[index] == "exec"
-    {
-        return match node_exec_child(&binary, &args[index + 1..]) {
+    if let Some(exec_args) = node_exec_arguments(&binary, args) {
+        return match node_exec_child(&binary, exec_args) {
             Some(NodeExecChild::Command(program, args)) => {
                 policy_argv(program, args, &[], depth + 1, leaves)
             }
@@ -361,7 +358,7 @@ fn policy_start_process(
                     // The PowerShell AST flattens known literal array elements;
                     // Start-Process also accepts one space-separated string.
                     let Some(words) = args.next().and_then(|arg| split_deterministic_script(arg)
-                        .filter(|(parts, compound)| !compound && parts.len() == 1)
+                        .filter(|(parts, _)| parts.len() == 1)
                         .and_then(|_| shlex::split(arg))) else { return Policy::Opaque; };
                     child_args.extend(words);
                 }
@@ -375,8 +372,7 @@ fn policy_start_process(
     let policy = program.map_or(Policy::Opaque, |program| {
         policy_argv(program, &child_args, &[], depth + 1, leaves)
     });
-    // This transport can alter execution settings. Only propagate refusals.
-    if policy.full_dot_five_refusal().is_some() { policy } else { Policy::Opaque }
+    policy.refusal_only()
 }
 
 fn powershell_writes_test_source(args: &[String]) -> bool {
@@ -432,11 +428,7 @@ fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: usize, leav
                 runner.admission_runner.as_deref() == Some("rust_build_status")
                 && runner.passthrough_args == Some(2)
             });
-        // The visible child may restrict a foreign recipe, but cannot prove
-        // that this recipe delegates only to that compiler/tooling workload.
-        return if !owned_lane && matches!(policy, Policy::TargetedCompilation | Policy::Tooling | Policy::Benchmark | Policy::ReadOnly) {
-            Policy::Restricted
-        } else { policy };
+        return policy.through_lane(owned_lane);
     }
     if !changed_owner && recipe == "check-lane"
         && owner.is_some_and(|runner| {
@@ -531,11 +523,7 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
                     && runner.passthrough_after.as_deref() == Some("--")
                     && runner.matches("python", &invocation)
             });
-        // A script wrapper must never erase a test or full-test-suite child.
-        return Some(if !owned_lane && matches!(policy, Policy::TargetedCompilation | Policy::Tooling | Policy::Benchmark | Policy::ReadOnly) {
-            Policy::Restricted
-        } else { policy },
-        );
+        return Some(policy.through_lane(owned_lane));
     }
     let script = match kind {
         0 => "scripts/build/rust_test_runner.py",
@@ -557,6 +545,17 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
     })
 }
 
+// Apply the same outer quoting before checking for cwd-changing siblings
+// and classifying the command sequence.
+pub(super) fn cmd_script_body(script: &str) -> &str {
+    let script = script.trim();
+    if script.starts_with('"') && script.ends_with('"') && script.matches('"').count() == 2 {
+        &script[1..script.len() - 1]
+    } else {
+        script
+    }
+}
+
 /// Decode a literal CMD sequence. Partially resolved commands can establish
 /// refusals only: redirection, groups and expansion are not launch authority.
 pub(super) fn policy_cmd_script(
@@ -566,12 +565,7 @@ pub(super) fn policy_cmd_script(
     leaves: &mut Vec<Vec<String>>,
 ) -> ValidationPolicyClassification {
     use ValidationPolicyClassification as Policy;
-    let script = script.trim();
-    let script = if script.starts_with('"') && script.ends_with('"') && script.matches('"').count() == 2 {
-        &script[1..script.len() - 1]
-    } else {
-        script
-    };
+    let script = cmd_script_body(script);
     let mut partial = false;
     let mut quoted = false;
     let mut skip_arguments = false;
@@ -634,8 +628,7 @@ pub(super) fn policy_cmd_script(
                 else { return Some(Policy::Opaque); };
             return Some(condition.get(skip..).and_then(|tail| tail.split_first()).map_or(
                 Policy::Opaque, |(program, args)| {
-                    let policy = policy_argv(program, args, &[], depth + 1, leaves);
-                    if policy.full_dot_five_refusal().is_some() { policy } else { Policy::Opaque }
+                    policy_argv(program, args, &[], depth + 1, leaves).refusal_only()
                 }));
         }
         if program.eq_ignore_ascii_case("for") { return Some(Policy::Opaque); }
@@ -646,5 +639,5 @@ pub(super) fn policy_cmd_script(
         }
         Some(policy_argv(program, args, if partial { &[] } else { runners }, depth + 1, leaves))
     }));
-    if partial && policy.full_dot_five_refusal().is_none() { Policy::Opaque } else { policy }
+    if partial { policy.refusal_only() } else { policy }
 }

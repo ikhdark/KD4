@@ -12,13 +12,6 @@ impl TurnDiffTracker {
         agent_id: Option<&str>,
         workspace_bridges: &[crate::tools::handlers::workspace::Bridge],
     ) {
-        for original in delta.changes() {
-            let change = delta.endpoint_change(original);
-            self.observed_patch_paths.insert(change.path.clone());
-            if let AppliedPatchFileChange::Update { move_path: Some(path), .. } = &change.change {
-                self.observed_patch_paths.insert(path.clone());
-            }
-        }
         self.retain_owned_operation(environment_id, delta, call_id, agent_id);
         if !delta.is_empty() {
             self.observed_patch_mutation = true;
@@ -49,8 +42,6 @@ impl TurnDiffTracker {
         let mut changed = HashSet::new();
         for original in delta.changes() {
             let change = delta.endpoint_change(original);
-            let spelling = TrackedPath::new(environment_id, &original.path);
-            let endpoint = TrackedPath::new(environment_id, &change.path);
             // Check against previously observed endpoints before registering
             // this operation, including known absence after add/delete cycles.
             let continuous = self.patch_preimages_match(environment_id, &change);
@@ -64,45 +55,49 @@ impl TurnDiffTracker {
                     && proof[0]["observed_sha256"].as_str()==Some(post.as_str()))
                     .map(|(_,_,_,owners)|owners.clone())
             } else { None };
-            self.native_patch_paths
-                .insert(endpoint.clone(), change.path_uri().to_abs_path().ok());
-            if let AppliedPatchFileChange::Update {
-                move_path: Some(path),
-                ..
-            } = &change.change
+            // A move has two independently resolved endpoints. Bind the requested
+            // spelling and the receipt mode for each, including its destination.
+            let mut register = |spelling: &Path, path: &Path, native: Option<AbsolutePathBuf>| {
+                let spelling = TrackedPath::new(environment_id, spelling);
+                let endpoint = TrackedPath::new(environment_id, path);
+                self.native_patch_paths.insert(endpoint.clone(), native);
+                if let Some(previous) = self.endpoint_by_spelling.insert(spelling.clone(), endpoint.clone())
+                    && previous != endpoint
+                {
+                    let mut previous_partners = HashSet::new();
+                    self.collect_diff_partners(&previous, &mut previous_partners);
+                    changed.extend(previous_partners.iter().cloned());
+                    self.unavailable_paths.extend(previous_partners);
+                    self.unavailable_paths.insert(endpoint.clone());
+                    self.record_invalidation_cause(serde_json::json!({
+                        "tool": "apply_patch", "mutation_class": "patch_endpoint_retargeted",
+                        "environment_id": environment_id, "call_id": call_id,
+                        "paths": [self.display_path(&previous), self.display_path(&endpoint)],
+                    }));
+                    self.unattributed_paths.extend([previous, endpoint.clone()]);
+                }
+                if let Some(mode) = self.patch_modes.remove(&spelling) {
+                    self.patch_modes.insert(endpoint.clone(), mode);
+                }
+                endpoint
+            };
+            let mut paths = vec![register(
+                &original.path,
+                &change.path,
+                change.path_uri().to_abs_path().ok(),
+            )];
+            if let (
+                AppliedPatchFileChange::Update { move_path: Some(spelling), .. },
+                AppliedPatchFileChange::Update { move_path: Some(path), .. },
+            ) = (&original.change, &change.change)
             {
-                self.native_patch_paths.insert(
-                    TrackedPath::new(environment_id, path),
+                paths.push(register(
+                    spelling,
+                    path,
                     change.move_path_uri().and_then(|uri| uri.to_abs_path().ok()),
-                );
-            }
-            if let Some(previous) = self.endpoint_by_spelling.insert(spelling.clone(), endpoint.clone())
-                && previous != endpoint
-            {
-                let mut previous_partners = HashSet::new();
-                self.collect_diff_partners(&previous, &mut previous_partners);
-                changed.extend(previous_partners.iter().cloned());
-                self.unavailable_paths.extend(previous_partners);
-                self.unavailable_paths.insert(endpoint.clone());
-                self.record_invalidation_cause(serde_json::json!({
-                    "tool": "apply_patch", "mutation_class": "patch_endpoint_retargeted",
-                    "environment_id": environment_id, "call_id": call_id,
-                    "paths": [self.display_path(&previous), self.display_path(&endpoint)],
-                }));
-                self.unattributed_paths.extend([previous, endpoint.clone()]);
-            }
-            if let Some(mode) = self.patch_modes.remove(&spelling) {
-                self.patch_modes.insert(endpoint, mode);
+                ));
             }
             let change = &change;
-            let mut paths = vec![TrackedPath::new(environment_id, &change.path)];
-            if let AppliedPatchFileChange::Update {
-                move_path: Some(path),
-                ..
-            } = &change.change
-            {
-                paths.push(TrackedPath::new(environment_id, path));
-            }
             // An earlier recorded effect that made these paths unavailable left
             // stale expected content and recorded its own attribution (declared
             // command paths stay owned). Do not relabel them as another writer's.

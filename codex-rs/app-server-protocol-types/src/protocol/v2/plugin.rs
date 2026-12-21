@@ -231,21 +231,17 @@ pub struct PluginReadResponse {
 fn plugin_target_params_schema(
     generator: &mut schemars::r#gen::SchemaGenerator,
 ) -> schemars::schema::Schema {
+    use crate::protocol::serde_helpers::property_if_present;
+    use crate::protocol::serde_helpers::required_property;
+    use crate::protocol::serde_helpers::typed_schema;
     use schemars::schema::InstanceType;
-    use schemars::schema::SchemaObject;
 
-    let mut schema = SchemaObject {
-        instance_type: Some(InstanceType::Object.into()),
-        ..Default::default()
-    };
+    let mut schema = required_property("pluginName", String::json_schema(generator));
+    schema.instance_type = Some(InstanceType::Object.into());
     schema.metadata().description = Some(
         "Select exactly one marketplace. The unused selector may be omitted or null.".to_string(),
     );
     let fields = schema.object();
-    fields.required.insert("pluginName".to_string());
-    fields
-        .properties
-        .insert("pluginName".to_string(), String::json_schema(generator));
     fields.properties.insert(
         "marketplacePath".to_string(),
         Option::<AbsolutePathBuf>::json_schema(generator),
@@ -254,28 +250,16 @@ fn plugin_target_params_schema(
         "remoteMarketplaceName".to_string(),
         Option::<String>::json_schema(generator),
     );
-    let selector = |name: &str, kind: InstanceType, required: bool| -> schemars::schema::Schema {
-        let mut selector = SchemaObject::default();
-        let fields = selector.object();
-        if required {
-            fields.required.insert(name.to_string());
-        }
-        fields.properties.insert(
-            name.to_string(),
-            SchemaObject {
-                instance_type: Some(kind.into()),
-                ..Default::default()
-            }
-            .into(),
-        );
-        selector.into()
-    };
     // Like skills/config/write, preserve the ordinary top-level object shape
     // for generated clients, and use a conditional rule for selector exclusivity.
     let rules = schema.subschemas();
-    rules.if_schema = Some(Box::new(selector("marketplacePath", InstanceType::String, true)));
-    rules.then_schema = Some(Box::new(selector("remoteMarketplaceName", InstanceType::Null, false)));
-    let mut remote = selector("remoteMarketplaceName", InstanceType::String, true).into_object();
+    rules.if_schema = Some(Box::new(
+        required_property("marketplacePath", typed_schema(InstanceType::String)).into(),
+    ));
+    rules.then_schema = Some(Box::new(
+        property_if_present("remoteMarketplaceName", typed_schema(InstanceType::Null)).into(),
+    ));
+    let mut remote = required_property("remoteMarketplaceName", typed_schema(InstanceType::String));
     let mut id = String::json_schema(generator).into_object();
     id.string().pattern = Some(r"^[A-Za-z0-9_~-]+$".to_owned());
     remote.object().properties.insert("pluginName".into(), id.into());

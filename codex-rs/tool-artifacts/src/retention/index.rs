@@ -25,14 +25,6 @@ pub(crate) enum RetentionModeKind {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetentionDeltaDisposition {
-    ApplyIndexed,
-    IgnoreScanOnly,
-    RejectCurrent,
-    RejectStale,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct ArtifactRetentionRecord {
     pub(crate) path: PathBuf,
@@ -44,9 +36,7 @@ pub(crate) struct ArtifactRetentionRecord {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ThreadRetentionIndex {
-    artifacts: usize,
     pub(crate) unprotected_paths: BTreeSet<PathBuf>,
-    bytes: u64,
     pub(crate) unprotected_bytes: u64,
     pub(crate) unprotected: usize,
 }
@@ -64,7 +54,6 @@ pub(crate) struct RetentionIndex {
     pub(crate) records: BTreeMap<PathBuf, ArtifactRetentionRecord>,
     pub(crate) threads: BTreeMap<PathBuf, ThreadRetentionIndex>,
     pub(crate) global_order: BTreeSet<(SystemTime, PathBuf)>,
-    pub(crate) total_bytes: u64,
     pub(crate) unprotected_bytes: u64,
     pub(crate) unprotected: usize,
     pub(crate) near_limit_threads: usize,
@@ -89,12 +78,12 @@ impl RetentionIndex {
             .threads
             .get(&record.thread_directory)
             .map_or(Some(record.bytes), |thread| {
-                thread.bytes.checked_add(record.bytes)
+                thread.unprotected_bytes.checked_add(record.bytes)
             })
         else {
             return false;
         };
-        let Some(total_bytes) = self.total_bytes.checked_add(record.bytes) else {
+        let Some(total_bytes) = self.unprotected_bytes.checked_add(record.bytes) else {
             return false;
         };
         let thread = self
@@ -102,21 +91,13 @@ impl RetentionIndex {
             .entry(record.thread_directory.clone())
             .or_default();
         let was_near = thread.is_near_limit();
-        thread.artifacts = thread.artifacts.saturating_add(1);
-        thread.bytes = thread_bytes;
-        if !record.protected {
-            thread.unprotected_paths.insert(record.path.clone());
-            thread.unprotected_bytes += record.bytes;
-            thread.unprotected = thread.unprotected.saturating_add(1);
-            self.unprotected = self.unprotected.saturating_add(1);
-            // Bounded by the checked total_bytes above.
-            self.unprotected_bytes += record.bytes;
-        }
+        thread.unprotected_paths.insert(record.path.clone());
+        thread.unprotected_bytes = thread_bytes;
+        thread.unprotected = thread.unprotected.saturating_add(1);
+        self.unprotected = self.unprotected.saturating_add(1);
+        self.unprotected_bytes = total_bytes;
         self.near_limit_threads += usize::from(!was_near && thread.is_near_limit());
-        self.total_bytes = total_bytes;
-        if !record.protected {
-            self.global_order.insert((record.modified, record.path.clone()));
-        }
+        self.global_order.insert((record.modified, record.path.clone()));
         self.records.insert(record.path.clone(), record);
         true
     }
@@ -125,22 +106,15 @@ impl RetentionIndex {
         let record = self.records.remove(path)?;
         self.global_order
             .remove(&(record.modified, record.path.clone()));
-        self.total_bytes = self.total_bytes.saturating_sub(record.bytes);
-        if !record.protected {
-            self.unprotected = self.unprotected.saturating_sub(1);
-            self.unprotected_bytes = self.unprotected_bytes.saturating_sub(record.bytes);
-        }
+        self.unprotected = self.unprotected.saturating_sub(1);
+        self.unprotected_bytes = self.unprotected_bytes.saturating_sub(record.bytes);
         let remove_thread = if let Some(thread) = self.threads.get_mut(&record.thread_directory) {
             let was_near = thread.is_near_limit();
-            thread.artifacts = thread.artifacts.saturating_sub(1);
             thread.unprotected_paths.remove(path);
-            thread.bytes = thread.bytes.saturating_sub(record.bytes);
-            if !record.protected {
-                thread.unprotected_bytes = thread.unprotected_bytes.saturating_sub(record.bytes);
-                thread.unprotected = thread.unprotected.saturating_sub(1);
-            }
+            thread.unprotected_bytes = thread.unprotected_bytes.saturating_sub(record.bytes);
+            thread.unprotected = thread.unprotected.saturating_sub(1);
             self.near_limit_threads -= usize::from(was_near && !thread.is_near_limit());
-            thread.artifacts == 0
+            thread.unprotected == 0
         } else {
             false
         };
@@ -352,15 +326,7 @@ pub(crate) fn transition_current_root_to_dirty(registry: &mut RetentionRegistry,
         RetentionRootMode::Reconciling { invalidated } => {
             *invalidated = true;
         }
-        RetentionRootMode::ScanOnly { .. } => {
-            let Some(generation) = next_index_generation() else {
-                indexing_disabled().store(true, Ordering::Release);
-                return;
-            };
-            state.generation = generation;
-            state.mode = RetentionRootMode::Dirty;
-        }
-        RetentionRootMode::Indexed(_) => {
+        RetentionRootMode::ScanOnly { .. } | RetentionRootMode::Indexed(_) => {
             let Some(generation) = next_index_generation() else {
                 indexing_disabled().store(true, Ordering::Release);
                 return;
@@ -371,22 +337,28 @@ pub(crate) fn transition_current_root_to_dirty(registry: &mut RetentionRegistry,
     }
 }
 
-pub(crate) fn retention_delta_disposition(
-    token: &RetentionIndexToken,
-    state: &RetentionRootState,
-) -> RetentionDeltaDisposition {
-    if token.generation != Some(state.generation) {
-        return RetentionDeltaDisposition::RejectStale;
-    }
-    match (token.starting_mode, root_mode_kind(&state.mode)) {
-        (RetentionModeKind::Indexed, RetentionModeKind::Indexed) => {
-            RetentionDeltaDisposition::ApplyIndexed
+/// A scan-only delta needs no index update. Every other mismatch, including a
+/// replaced or missing root, invalidates the current generation. Keep the check
+/// and mutation under one lock; callers must finish filesystem work first.
+fn publish_index_delta(token: &RetentionIndexToken, apply: impl FnOnce(&mut RetentionIndex) -> bool) {
+    let Some(generation) = token.generation else {
+        return;
+    };
+    let mut registry = lock_retention_registry();
+    if let Some(state) = registry.roots.get_mut(&token.root)
+        && state.generation == generation
+    {
+        match (token.starting_mode, &mut state.mode) {
+            (RetentionModeKind::Indexed, RetentionRootMode::Indexed(index)) => {
+                if apply(index) {
+                    return;
+                }
+            }
+            (RetentionModeKind::ScanOnly, RetentionRootMode::ScanOnly { .. }) => return,
+            _ => {}
         }
-        (RetentionModeKind::ScanOnly, RetentionModeKind::ScanOnly) => {
-            RetentionDeltaDisposition::IgnoreScanOnly
-        }
-        _ => RetentionDeltaDisposition::RejectCurrent,
     }
+    transition_current_root_to_dirty(&mut registry, &token.root);
 }
 
 pub(crate) fn reject_stale_delta(token: &RetentionIndexToken) {
@@ -415,93 +387,51 @@ pub(crate) fn note_completed_protection_reconciliation(root: &Path, installed_mo
     }
 }
 
+pub(super) fn publish_observed_record(token: &RetentionIndexToken, record: ArtifactRetentionRecord) {
+    // A read repairs the index but does not advance mutation or rescan counters.
+    publish_index_delta(token, |index| index.insert(record));
+}
+
 pub(crate) fn publish_known_record(token: &RetentionIndexToken, record: ArtifactRetentionRecord) {
-    let Some(generation) = token.generation else {
-        return;
-    };
-    let mut registry = lock_retention_registry();
-    let Some(state) = registry.roots.get_mut(&token.root) else {
-        transition_current_root_to_dirty(&mut registry, &token.root);
-        return;
-    };
-    debug_assert_eq!(token.generation, Some(generation));
-    let disposition = retention_delta_disposition(token, state);
-    if disposition == RetentionDeltaDisposition::RejectStale {
-        transition_current_root_to_dirty(&mut registry, &token.root);
-        return;
-    }
-    match disposition {
-        RetentionDeltaDisposition::ApplyIndexed => {}
-        RetentionDeltaDisposition::IgnoreScanOnly => return,
-        RetentionDeltaDisposition::RejectCurrent => {
-            transition_current_root_to_dirty(&mut registry, &token.root);
-            return;
+    publish_index_delta(token, |index| {
+        if !index.insert(record) {
+            return false;
         }
-        RetentionDeltaDisposition::RejectStale => unreachable!("handled above"),
-    }
-    let invariant_failed = match &mut state.mode {
-        RetentionRootMode::Indexed(index) => {
-            if index.insert(record) {
-                index.note_logical_mutation();
-                if index.is_near_limit() && !index.near_limit_reconciled {
-                    index.near_limit_pending = true;
-                }
-                false
-            } else {
-                true
-            }
+        index.note_logical_mutation();
+        if index.is_near_limit() && !index.near_limit_reconciled {
+            index.near_limit_pending = true;
         }
-        RetentionRootMode::Dirty | RetentionRootMode::ScanOnly { .. } => false,
-        RetentionRootMode::Reconciling { invalidated } => {
-            *invalidated = true;
-            false
-        }
-    };
-    if invariant_failed {
-        transition_current_root_to_dirty(&mut registry, &token.root);
+        true
+    });
+}
+
+pub(crate) fn publish_known_path(
+    token: &RetentionIndexToken,
+    path: &Path,
+    observation: std::io::Result<Option<ArtifactRetentionRecord>>,
+) {
+    match observation {
+        Ok(Some(record)) => publish_known_record(token, record),
+        Ok(None) => publish_known_remove(token, path, false),
+        Err(_) => reject_stale_delta(token),
     }
 }
 
 pub(crate) fn publish_known_remove(token: &RetentionIndexToken, path: &Path, eviction: bool) {
-    let Some(generation) = token.generation else {
+    if token.generation.is_none() {
         return;
-    };
+    }
     let path = normalized_retention_path(path);
-    let mut registry = lock_retention_registry();
-    let Some(state) = registry.roots.get_mut(&token.root) else {
-        transition_current_root_to_dirty(&mut registry, &token.root);
-        return;
-    };
-    debug_assert_eq!(token.generation, Some(generation));
-    let disposition = retention_delta_disposition(token, state);
-    if disposition == RetentionDeltaDisposition::RejectStale {
-        transition_current_root_to_dirty(&mut registry, &token.root);
-        return;
-    }
-    match disposition {
-        RetentionDeltaDisposition::ApplyIndexed => {}
-        RetentionDeltaDisposition::IgnoreScanOnly => return,
-        RetentionDeltaDisposition::RejectCurrent => {
-            transition_current_root_to_dirty(&mut registry, &token.root);
-            return;
+    publish_index_delta(token, |index| {
+        index.remove(&path);
+        if !eviction {
+            index.note_logical_mutation();
         }
-        RetentionDeltaDisposition::RejectStale => unreachable!("handled above"),
-    }
-    match &mut state.mode {
-        RetentionRootMode::Indexed(index) => {
-            index.remove(&path);
-            if !eviction {
-                index.note_logical_mutation();
-            }
-            if !index.is_near_limit() {
-                index.near_limit_reconciled = false;
-            }
+        if !index.is_near_limit() {
+            index.near_limit_reconciled = false;
         }
-        RetentionRootMode::Dirty | RetentionRootMode::ScanOnly { .. } => {}
-        RetentionRootMode::Reconciling { invalidated } => {
-            *invalidated = true;
-        }
-    }
+        true
+    });
 }
 
 pub(crate) fn invalidate_root_after_ambiguous_failure(root: &Path) {

@@ -1,22 +1,19 @@
-use super::config_errors::ConfigLoadResultExt;
 use super::AppsReadParams;
 use super::AppsReadResponse;
 use super::Arc;
 use super::AuthManager;
 use super::ClientResponsePayload;
-use super::Config;
 use super::ConfigManager;
 use super::HashMap;
 use super::HashSet;
 use super::JSONRPCErrorError;
-use super::PathBuf;
 use super::Result;
-use super::ThreadId;
 use super::ThreadManager;
 use super::connectors;
 use super::internal_error;
 use super::invalid_params;
-use super::invalid_request;
+use super::load_catalog_config;
+use super::load_latest_config;
 use super::workspace_codex_plugins_enabled;
 use super::workspace_settings;
 use crate::app_info::connector_metadata_to_api;
@@ -50,23 +47,12 @@ impl AppsRequestProcessor {
         &self,
         params: AppsInstalledParams,
     ) -> Result<AppsInstalledResponse, JSONRPCErrorError> {
-        let config = match params.thread_id {
-            Some(thread_id) => {
-                let thread_id = ThreadId::from_string(&thread_id)
-                    .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-                let thread = self
-                    .thread_manager
-                    .get_thread(thread_id)
-                    .await
-                    .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
-                let thread_config = thread.config().await;
-                self.config_manager
-                    .load_latest_config_for_thread(thread_config.as_ref())
-                    .await
-                    .map_config_load_error()?
-            }
-            None => self.load_latest_config(/*fallback_cwd*/ None).await?,
-        };
+        let (config, _) = load_catalog_config(
+            &self.config_manager,
+            &self.thread_manager,
+            params.thread_id.as_deref(),
+        )
+        .await?;
         let auth = self.auth_manager.auth().await;
         if auth.is_none()
             || !workspace_codex_plugins_enabled(
@@ -115,7 +101,7 @@ impl AppsRequestProcessor {
             ));
         }
 
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         let auth = self.auth_manager.auth().await;
         if auth.is_none()
             || !workspace_codex_plugins_enabled(
@@ -167,15 +153,5 @@ impl AppsRequestProcessor {
             }
             .into(),
         ))
-    }
-
-    async fn load_latest_config(
-        &self,
-        fallback_cwd: Option<PathBuf>,
-    ) -> Result<Config, JSONRPCErrorError> {
-        self.config_manager
-            .load_latest_config(fallback_cwd)
-            .await
-            .map_config_load_error()
     }
 }

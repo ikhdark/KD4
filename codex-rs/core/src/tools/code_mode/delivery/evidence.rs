@@ -1,5 +1,4 @@
 use codex_code_mode::CellId;
-use codex_tools::ToolName;
 use serde_json::Value as JsonValue;
 use sha2::Digest;
 use sha2::Sha256;
@@ -13,7 +12,7 @@ impl CodeModeService {
     pub(in crate::tools::code_mode) fn record_delivery_evidence(
         &self,
         cell_id: &CellId,
-        tool_name: &ToolName,
+        native_name: Option<&str>,
         (artifact_required, artifact): (bool, Option<(String, String, u64)>),
         signal: Option<&JsonValue>,
         value: &JsonValue,
@@ -74,7 +73,7 @@ impl CodeModeService {
         } else {
             None
         };
-        if !recovery_only && value["complete"] == false
+        if !recovery_only && native_name.is_some() && value["complete"] == false
             && let (Some(id), Some(sha256), Some(bytes), Some(results)) = (
                 value["artifact_id"].as_str(),
                 value["canonical_sha256"].as_str(),
@@ -90,7 +89,7 @@ impl CodeModeService {
             // A selector error makes the whole read incomplete without hiding
             // the selections that were delivered. Only unfinished results owe
             // recovery; finished ones already delivered their exact ranges.
-            let omissions = (tool_name == &ToolName::plain("read_tool_output"))
+            let omissions = (native_name == Some("read_tool_output"))
                 .then(|| recoverable_command_log_byte_omissions(value))
                 .flatten();
             let omission_bounds_known = omissions.is_some();
@@ -101,7 +100,7 @@ impl CodeModeService {
                 match (result["complete"] == true, range(result)) {
                     (true, delivered) => delivered_ranges.extend(delivered),
                     (false, Some((start, end)))
-                        if tool_name == &ToolName::plain("read_tool_output")
+                        if native_name == Some("read_tool_output")
                             && value["historical_authenticity"] == "unverified"
                             && value["retained_artifact_complete"] == true
                             && result["status"] == "ok"

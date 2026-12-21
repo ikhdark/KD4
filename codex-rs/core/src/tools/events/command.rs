@@ -26,8 +26,8 @@ pub(super) fn exec_command_begin_item(
     source: ExecCommandSource,
     interaction_input: Option<String>,
     process_id: Option<&str>,
-) -> TurnItem {
-    TurnItem::CommandExecution(CommandExecutionItem {
+) -> CommandExecutionItem {
+    CommandExecutionItem {
         environment: ctx
             .patch_environment
             .map(super::super::super::session::turn_context::TurnEnvironment::provenance),
@@ -52,7 +52,7 @@ pub(super) fn exec_command_begin_item(
         exit_code: None,
         duration: None,
         formatted_output: None,
-    })
+    }
 }
 
 pub(super) struct ExecCommandInput<'a> {
@@ -230,23 +230,7 @@ async fn emit_exec_end(
         }
     }
     let item = TurnItem::CommandExecution(CommandExecutionItem {
-        environment: ctx
-            .patch_environment
-            .map(super::super::super::session::turn_context::TurnEnvironment::provenance),
-        id: ctx.call_id.to_string(),
-        process_id: exec_input.process_id.map(str::to_owned),
         output_metadata: ctx.output_metadata.cloned(),
-        parent_call_id: ctx.parent_call_id.map(str::to_owned),
-        parent_cell_id: ctx.parent_cell_id.map(str::to_owned),
-        runtime_tool_call_id: ctx.runtime_tool_call_id.map(str::to_owned),
-        execution_id: ctx.execution_id.map(str::to_owned).or_else(|| {
-            active_tool_dispatch_timing().map(|timing| timing.execution_id().0.clone())
-        }),
-        command: exec_input.command.to_vec(),
-        cwd: exec_input.cwd.clone(),
-        parsed_cmd: exec_input.parsed_cmd.to_vec(),
-        source: exec_input.source,
-        interaction_input: exec_input.interaction_input.map(str::to_owned),
         status: exec_result.status.into(),
         stdout: Some(exec_result.stdout),
         stderr: Some(exec_result.stderr),
@@ -254,6 +238,15 @@ async fn emit_exec_end(
         exit_code: exec_result.exit_code,
         duration: Some(exec_result.duration),
         formatted_output: Some(exec_result.formatted_output),
+        ..exec_command_begin_item(
+            ctx,
+            exec_input.command,
+            exec_input.cwd,
+            exec_input.parsed_cmd,
+            exec_input.source,
+            exec_input.interaction_input.map(str::to_owned),
+            exec_input.process_id,
+        )
     });
     if let Some(record_append) = ctx.record_background_append {
         ctx.session

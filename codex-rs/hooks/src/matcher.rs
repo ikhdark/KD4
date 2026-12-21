@@ -43,7 +43,8 @@ pub(crate) struct HookMatcher {
 
 impl HookMatcher {
     pub(crate) fn new(pattern: &str) -> Result<Self, regex::Error> {
-        let regex = if is_match_all_matcher(pattern) || is_exact_matcher(pattern) {
+        let match_all = is_match_all_matcher(pattern);
+        let regex = if match_all || is_exact_matcher(pattern) {
             None
         } else {
             Some(regex::Regex::new(pattern)?)
@@ -51,7 +52,7 @@ impl HookMatcher {
         Ok(Self {
             pattern: pattern.to_owned(),
             regex,
-            match_all: is_match_all_matcher(pattern),
+            match_all,
         })
     }
 

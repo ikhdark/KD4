@@ -207,7 +207,7 @@ impl HostPeer {
                 id,
                 PendingDelegate {
                     response_tx,
-                    cancellation: cancellation.clone(),
+                    cancellation,
                     dispatched: false,
                     cell_key: cell_key.clone(),
                     _permit: permit,
@@ -215,7 +215,9 @@ impl HostPeer {
             );
         let mut pending = PendingDelegateRequest::new(Arc::clone(self), id);
         let (dispatched_tx, dispatched_rx) = oneshot::channel();
-        if let Err(err) = self.route_cell_message(
+        // The guard owns every non-response exit, including task drop. Only
+        // a dispatched request owes the client a cancellation frame.
+        self.route_cell_message(
             cell_key,
             CellMessage::Delegate {
                 id,
@@ -223,38 +225,19 @@ impl HostPeer {
                 dispatched_tx,
             },
             Some(&cancellation_token),
-        ) {
-            self.pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&id);
-            pending.disarm();
-            return Err(err);
-        }
+        )?;
 
-        let dispatched = tokio::select! {
+        tokio::select! {
             _ = cancellation_token.cancelled() => {
-                self.cancel_pending(id, cancellation.cause());
-                pending.disarm();
                 return Err("code mode delegate request cancelled".to_string());
             }
             dispatched = dispatched_rx => dispatched.map_err(|_| {
                 "code-mode cell route closed before dispatching delegate request".to_string()
             })?,
             _ = self.disconnected.cancelled() => {
-                self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-                pending.disarm();
                 return Err("code-mode client connection closed".to_string());
             }
-        };
-        if let Err(err) = dispatched {
-            self.pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&id);
-            pending.disarm();
-            return Err(err);
-        }
+        }?;
 
         tokio::select! {
             response = response_rx => {
@@ -264,13 +247,9 @@ impl HostPeer {
                 })?
             }
             _ = cancellation_token.cancelled() => {
-                self.cancel_pending(id, cancellation.cause());
-                pending.disarm();
                 Err("code mode delegate request cancelled".to_string())
             }
             _ = self.disconnected.cancelled() => {
-                self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-                pending.disarm();
                 Err("code-mode client connection closed".to_string())
             }
         }
@@ -348,7 +327,7 @@ impl HostPeer {
         }
         drop(routes);
         let peer = Arc::clone(self);
-        self.spawn_critical("cell forwarding", async move {
+        let task = tokio::spawn(async move {
             drive_cell(
                 peer,
                 key,
@@ -363,6 +342,7 @@ impl HostPeer {
             )
             .await;
         });
+        self.supervise_critical("cell forwarding", task);
         initial_response_sent_rx
     }
 
@@ -552,23 +532,11 @@ impl HostPeer {
         Some(pending)
     }
 
-    fn cancel_pending(
-        &self,
-        id: DelegateRequestId,
-        cause: Option<codex_code_mode_protocol::CancellationCause>,
+    pub(super) fn supervise_critical(
+        self: &Arc<Self>,
+        task_name: &'static str,
+        task: tokio::task::JoinHandle<()>,
     ) {
-        if let Some(pending) = self.remove_pending(id)
-            && pending.dispatched
-        {
-            self.send_mandatory_control(HostToClient::CancelDelegateRequest { id, cause }, pending._permit);
-        }
-    }
-
-    pub(super) fn spawn_critical<F>(self: &Arc<Self>, task_name: &'static str, future: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let task = tokio::spawn(future);
         let peer = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(err) = task.await {

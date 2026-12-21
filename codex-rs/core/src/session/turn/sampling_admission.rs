@@ -10,6 +10,7 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::NextSampleBlockReason;
 use codex_protocol::protocol::SamplingBoundaryItem;
+use codex_protocol::protocol::SamplingGenerationId;
 use codex_protocol::protocol::ToolLifecycleTimerWait;
 use codex_protocol::protocol::ToolLifecycleWakeReason;
 use codex_protocol::protocol::ToolManifestItem;
@@ -58,51 +59,64 @@ pub(super) async fn precheck(
             .cloned()
             .ok_or(CodexErr::TurnAborted)?
     };
-    let admission = terminal.sampling_admission();
-    if matches!(admission, SamplingAdmission::Closed) {
-        return Err(CodexErr::TurnAborted);
-    }
-    if let SamplingAdmission::Fenced(expected_generation) = admission {
-        turn_context
-            .turn_timing_state
-            .record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
-        let wait_started_at_ms = turn_context.turn_timing_state.monotonic_offset_ms();
-        let _sampling_waiter =
-            SamplingGateWaiterGuard::new(Arc::clone(&turn_context.turn_timing_state));
-        let wake = turn_context.turn_timing_state.observe_wait(
-            "sampling", "sampling:interrupt-resolution",
-            codex_protocol::timing::TurnTimingBlockingCategory::DependencyWait,
-            terminal.wait_for_interrupt_resolution(&expected_generation),
-        ).await;
-        let wait_finished_at_ms = turn_context.turn_timing_state.monotonic_offset_ms();
-        record_sampling_timer_reconciliation(
-            &turn_context.turn_timing_state,
-            ToolLifecycleTimerWait {
-                wait_kind: "sampling_interrupt_resolution".to_string(),
-                requested_timeout_ms: None,
-                effective_timeout_ms: Some(
-                    wait_finished_at_ms.saturating_sub(wait_started_at_ms),
-                ),
-                deadline_at_ms: None,
-                wake_reason: if wake != TerminalWakeResult::Stale {
-                    ToolLifecycleWakeReason::Completed
-                } else {
-                    ToolLifecycleWakeReason::Retry
-                },
-                sequence: 0,
-            },
-            active_without_pending_passes,
-            "sampling interrupt resolution",
-        )
-        .await;
-        if wake == TerminalWakeResult::PersistenceFailed {
-            return Err(CodexErr::Fatal(
-                "interrupted request_user_input output was not durably persisted".to_string(),
-            ));
-        }
-        return Err(CodexErr::TurnAborted);
-    }
-    Ok(terminal)
+    let expected_generation = match terminal.sampling_admission() {
+        SamplingAdmission::Allowed(()) => return Ok(terminal),
+        SamplingAdmission::Closed => return Err(CodexErr::TurnAborted),
+        SamplingAdmission::Fenced(generation) => generation,
+    };
+    let timing = &turn_context.turn_timing_state;
+    timing.record_next_sample_block_reason_async(NextSampleBlockReason::WaitingForGate).await;
+    let wait_started_at_ms = timing.monotonic_offset_ms();
+    let _sampling_waiter = SamplingGateWaiterGuard::new(Arc::clone(timing));
+    Err(fenced_sampling_error(
+        &terminal,
+        &expected_generation,
+        timing,
+        wait_started_at_ms,
+        active_without_pending_passes,
+        "sampling_interrupt_resolution",
+        "sampling interrupt resolution",
+    ).await)
+}
+
+// The caller owns the waiter guard and elapsed-time origin; dispatch includes
+// gate acquisition while precheck measures interrupt resolution alone.
+async fn fenced_sampling_error(
+    terminal: &TurnTerminalCoordinator,
+    expected_generation: &SamplingGenerationId,
+    timing: &TurnTimingState,
+    wait_started_at_ms: u64,
+    active_without_pending_passes: &mut u8,
+    wait_kind: &'static str,
+    event: &'static str,
+) -> CodexErr {
+    let wake = timing.observe_wait(
+        "sampling", "sampling:interrupt-resolution",
+        codex_protocol::timing::TurnTimingBlockingCategory::DependencyWait,
+        terminal.wait_for_interrupt_resolution(expected_generation),
+    ).await;
+    let elapsed = timing.monotonic_offset_ms().saturating_sub(wait_started_at_ms);
+    let (wake_reason, error) = match wake {
+        TerminalWakeResult::Stale => (ToolLifecycleWakeReason::Retry, CodexErr::TurnAborted),
+        TerminalWakeResult::Applied => (ToolLifecycleWakeReason::Completed, CodexErr::TurnAborted),
+        TerminalWakeResult::PersistenceFailed => (
+            ToolLifecycleWakeReason::Completed,
+            CodexErr::Fatal("interrupted request_user_input output was not durably persisted".to_string()),
+        ),
+    };
+    record_sampling_timer_reconciliation(
+        timing,
+        ToolLifecycleTimerWait {
+            wait_kind: wait_kind.to_string(),
+            effective_timeout_ms: Some(elapsed),
+            wake_reason,
+            ..Default::default()
+        },
+        active_without_pending_passes,
+        event,
+    )
+    .await;
+    error
 }
 
 /// The stream commits a staged baseline only for the request and physical
@@ -159,40 +173,15 @@ pub(super) async fn prepare_callback(
                 SamplingAdmission::Allowed(admission) => admission,
                 SamplingAdmission::Closed => return Err(CodexErr::TurnAborted),
                 SamplingAdmission::Fenced(expected_generation) => {
-                    let wake = turn_timing_state.observe_wait(
-                        "sampling", "sampling:interrupt-resolution",
-                        codex_protocol::timing::TurnTimingBlockingCategory::DependencyWait,
-                        terminal.wait_for_interrupt_resolution(&expected_generation),
-                    ).await;
-                    let wait_finished_at_ms = turn_timing_state.monotonic_offset_ms();
-                    record_sampling_timer_reconciliation(
+                    return Err(fenced_sampling_error(
+                        &terminal,
+                        &expected_generation,
                         &turn_timing_state,
-                        ToolLifecycleTimerWait {
-                            wait_kind: "sampling_gate_acquisition_and_resolution".to_string(),
-                            requested_timeout_ms: None,
-                            effective_timeout_ms: Some(
-                                wait_finished_at_ms.saturating_sub(wait_started_at_ms),
-                            ),
-                            deadline_at_ms: None,
-                            wake_reason: if wake != TerminalWakeResult::Stale {
-                                ToolLifecycleWakeReason::Completed
-                            } else {
-                                ToolLifecycleWakeReason::Retry
-                            },
-                            sequence: 0,
-                        },
+                        wait_started_at_ms,
                         &mut active_without_pending_passes,
+                        "sampling_gate_acquisition_and_resolution",
                         "sampling gate fenced",
-                    )
-                    .await;
-                    return if wake == TerminalWakeResult::PersistenceFailed {
-                        Err(CodexErr::Fatal(
-                            "interrupted request_user_input output was not durably persisted"
-                                .to_string(),
-                        ))
-                    } else {
-                        Err(CodexErr::TurnAborted)
-                    };
+                    ).await);
                 }
             };
             drop(sampling_waiter);

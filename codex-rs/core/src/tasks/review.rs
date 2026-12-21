@@ -22,7 +22,6 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ReviewOutputEvent;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TurnAbortReason;
-use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::review_format::render_review_output_text;
 use futures::future::BoxFuture;
 use serde::Deserialize;
@@ -215,13 +214,7 @@ impl SessionTask for ReviewTask {
     ) -> BoxFuture<'static, SessionTaskResult> {
         Box::pin(async move {
             let sess = Arc::clone(&session);
-            let start_event = EventMsg::TurnStarted(TurnStartedEvent {
-                turn_id: ctx.sub_id.clone(),
-                trace_id: ctx.trace_id.clone(),
-                started_at: ctx.turn_timing_state.started_at_unix_secs().await,
-                model_context_window: ctx.model_context_window(),
-            });
-            sess.send_event(ctx.as_ref(), start_event).await;
+            sess.emit_turn_started(&ctx).await;
 
             let item = TurnItem::EnteredReviewMode(self.entered_review_mode.clone());
             sess.emit_turn_item_started(ctx.as_ref(), &item).await;

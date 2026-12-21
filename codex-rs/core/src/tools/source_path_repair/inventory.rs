@@ -20,7 +20,7 @@ use filesystem::inventory;
 use filesystem::open_ordinary_file;
 use filesystem::pruned;
 use filesystem::read;
-use filesystem::reparse;
+pub(super) use filesystem::reparse;
 pub(super) use filesystem::is_historical;
 use references::Patterns;
 
@@ -328,28 +328,14 @@ pub(super) fn endpoint_hash(root: &Path, path: &str) -> Option<Hash> {
         return diagnostic_hash(root, path);
     }
     let (file, before) = open_ordinary_file(root, path, LARGE_JS_IMAGE_LIMIT).ok()?;
-    let mut reader = (&file).take(LARGE_JS_IMAGE_LIMIT as u64 + 1);
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    let mut count = 0;
-    loop {
-        let read = reader.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        count += read as u64;
-        digest.update(&buffer[..read]);
-    }
-    let after = file.metadata().ok()?;
+    let digest = stable_open_file_hash(&file, &before, LARGE_JS_IMAGE_LIMIT as u64)?;
+    // An endpoint must still be the same ordinary path, not just a stable handle.
     let current = guarded_metadata(root, path).ok()?;
     (current.is_file()
         && !reparse(&current)
-        && count == before.len()
-        && count == after.len()
-        && count == current.len()
-        && before.modified().ok()? == after.modified().ok()?
+        && before.len() == current.len()
         && before.modified().ok()? == current.modified().ok()?)
-        .then(|| digest.finalize().into())
+        .then_some(digest)
 }
 
 pub(super) fn diagnostic_program_hash(path: &Path) -> Option<Hash> {
@@ -358,9 +344,14 @@ pub(super) fn diagnostic_program_hash(path: &Path) -> Option<Hash> {
     if !before.is_file() || reparse(&before) || before.len() > MAX {
         return None;
     }
-    let file = fs::File::open(path).ok()?;
+    stable_open_file_hash(&fs::File::open(path).ok()?, &before, MAX)
+}
+
+// Both callers bound the preimage before opening. Read one byte past the
+// limit to reject growth, then compare against the opened file as well.
+fn stable_open_file_hash(file: &fs::File, before: &fs::Metadata, limit: u64) -> Option<Hash> {
+    let mut reader = file.take(limit + 1);
     let mut digest = Sha256::new();
-    let mut reader = (&file).take(MAX + 1);
     let mut buffer = [0; 64 * 1024];
     let mut count = 0;
     loop {

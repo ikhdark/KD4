@@ -20,6 +20,8 @@ pub(crate) enum UnifiedExecError {
     /// native spawn was attempted.
     #[error("unified exec cancelled before launch; the command was not started")]
     CancelledBeforeLaunch,
+    #[error("unified exec process limit ({limit}) reached; all slots are active, reserved, or awaiting output recovery; command was not started")]
+    ProcessCapacity { limit: usize },
     #[error("Unified exec process failed: {message}")]
     ProcessFailed { message: String },
     #[error("Unified exec process failed: {message}")]
@@ -42,6 +44,10 @@ pub(crate) enum UnifiedExecError {
         "Process session_id {process_id} is not live. This does not establish whether the command completed; inspect recorded output and uncertain effects before rerunning it."
     )]
     UnknownProcessId { process_id: u32 },
+    #[error("process {process_id} has exited; input was not delivered")]
+    StdinProcessExited { process_id: u32 },
+    #[error("{message}")]
+    StdinModeRefused { message: &'static str },
     #[error("stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted")]
     StdinInputTooLarge { actual: usize, limit: usize },
     #[error(

@@ -27,20 +27,37 @@ use http::header::WWW_AUTHENTICATE;
 
 pub(super) const MAX_REDIRECTS: usize = 10;
 
-pub(super) fn is_redirect(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
-    )
+pub(super) struct Redirect {
+    pub(super) url: reqwest::Url,
+    /// A replacement method discards the body, even for HEAD on a 303.
+    pub(super) bodyless_method: Option<Method>,
 }
 
-pub(super) fn redirect_url(response: &reqwest::Response) -> Option<reqwest::Url> {
-    let location = response.headers().get(LOCATION)?.to_str().ok()?;
-    response.url().join(location).ok()
+impl Redirect {
+    pub(super) fn from_response(
+        status: StatusCode,
+        headers: &HeaderMap,
+        current: &reqwest::Url,
+        method: &Method,
+    ) -> Option<Self> {
+        let bodyless_method = match status {
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND if *method == Method::POST => {
+                Some(Method::GET)
+            }
+            StatusCode::SEE_OTHER if *method == Method::HEAD => Some(Method::HEAD),
+            StatusCode::SEE_OTHER => Some(Method::GET),
+            StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT => None,
+            _ => return None,
+        };
+        let location = headers.get(LOCATION)?.to_str().ok()?;
+        Some(Self {
+            url: current.join(location).ok()?,
+            bodyless_method,
+        })
+    }
 }
 
 /// One request-local replay snapshot. Non-replayable streaming bodies retain
@@ -68,88 +85,43 @@ impl PreparedRedirect {
         }
     }
 
-    pub(super) fn into_request(
-        self,
-        status: StatusCode,
-        next_url: reqwest::Url,
-    ) -> Option<reqwest::Request> {
-        match self {
-            Self::Replay(mut replay) => {
-                let (method, drop_body) = redirected_method(status, replay.method().clone())?;
-                if drop_body {
-                    Some(bodyless_redirect(
-                        method,
-                        std::mem::take(replay.headers_mut()),
-                        replay.version(),
-                        replay.timeout().copied(),
-                        next_url,
-                    ))
-                } else {
-                    *replay.url_mut() = next_url;
-                    Some(replay)
-                }
-            }
-            Self::Streaming {
-                method,
-                headers,
-                version,
-                timeout,
-            } => {
-                redirect_request(status, method, headers, version, timeout, None, next_url)
-            }
-        }
+    pub(super) fn into_request(self, response: &reqwest::Response) -> Option<reqwest::Request> {
+        let method = match &self {
+            Self::Replay(replay) => replay.method(),
+            Self::Streaming { method, .. } => method,
+        };
+        let redirect = Redirect::from_response(
+            response.status(),
+            response.headers(),
+            response.url(),
+            method,
+        )?;
+        let Some(method) = redirect.bodyless_method else {
+            // A streaming body cannot be replayed on a method-preserving hop.
+            let Self::Replay(mut replay) = self else {
+                return None;
+            };
+            *replay.url_mut() = redirect.url;
+            return Some(replay);
+        };
+        let (mut headers, version, timeout) = match self {
+            Self::Replay(mut replay) => (
+                std::mem::take(replay.headers_mut()),
+                replay.version(),
+                replay.timeout().copied(),
+            ),
+            Self::Streaming { headers, version, timeout, .. } => (headers, version, timeout),
+        };
+        remove_body_headers(&mut headers);
+        let mut request = reqwest::Request::new(method, redirect.url);
+        *request.headers_mut() = headers;
+        *request.version_mut() = version;
+        *request.timeout_mut() = timeout;
+        Some(request)
     }
 }
 
-pub(super) fn redirect_request(
-    status: StatusCode,
-    method: Method,
-    headers: HeaderMap,
-    version: http::Version,
-    timeout: Option<Duration>,
-    replay: Option<reqwest::Request>,
-    next_url: reqwest::Url,
-) -> Option<reqwest::Request> {
-    let (method, drop_body) = redirected_method(status, method)?;
-    if drop_body {
-        Some(bodyless_redirect(method, headers, version, timeout, next_url))
-    } else {
-        replay.map(|mut request| {
-            *request.url_mut() = next_url;
-            request
-        })
-    }
-}
-
-fn redirected_method(status: StatusCode, mut method: Method) -> Option<(Method, bool)> {
-    let drop_body = match status {
-        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND if method == Method::POST => {
-            method = Method::GET;
-            true
-        }
-        StatusCode::SEE_OTHER => {
-            if method != Method::HEAD {
-                method = Method::GET;
-            }
-            true
-        }
-        StatusCode::MOVED_PERMANENTLY
-        | StatusCode::FOUND
-        | StatusCode::TEMPORARY_REDIRECT
-        | StatusCode::PERMANENT_REDIRECT => false,
-        _ => return None,
-    };
-
-    Some((method, drop_body))
-}
-
-fn bodyless_redirect(
-    method: Method,
-    mut headers: HeaderMap,
-    version: http::Version,
-    timeout: Option<Duration>,
-    next_url: reqwest::Url,
-) -> reqwest::Request {
+pub(super) fn remove_body_headers(headers: &mut HeaderMap) {
     for header in [
         CONTENT_TYPE,
         CONTENT_LENGTH,
@@ -158,19 +130,15 @@ fn bodyless_redirect(
     ] {
         headers.remove(header);
     }
-    let mut request = reqwest::Request::new(method, next_url);
-    *request.headers_mut() = headers;
-    *request.version_mut() = version;
-    *request.timeout_mut() = timeout;
-    request
 }
 
-pub(super) fn remove_sensitive_headers(
+pub(super) fn apply_redirect_headers(
     headers: &mut HeaderMap,
     previous: &reqwest::Url,
     next: &reqwest::Url,
 ) {
-    if !same_origin(previous, next) {
+    let cross_origin = !same_origin(previous, next);
+    if cross_origin {
         // Let the transport derive the authority from the redirect destination.
         headers.remove(HOST);
         for header in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE] {
@@ -189,13 +157,7 @@ pub(super) fn remove_sensitive_headers(
             headers.remove(name);
         }
     }
-}
 
-pub(super) fn insert_referer(
-    headers: &mut HeaderMap,
-    previous: &reqwest::Url,
-    next: &reqwest::Url,
-) {
     headers.remove(REFERER);
     if next.scheme() == "http" && previous.scheme() == "https" {
         return;
@@ -205,7 +167,7 @@ pub(super) fn insert_referer(
     let _ = referer.set_username("");
     let _ = referer.set_password(None);
     referer.set_fragment(None);
-    if !same_origin(previous, next) {
+    if cross_origin {
         referer.set_path("/");
         referer.set_query(None);
     }

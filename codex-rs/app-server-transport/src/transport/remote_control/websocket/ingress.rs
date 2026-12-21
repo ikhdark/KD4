@@ -6,7 +6,7 @@ use crate::transport::remote_control::client_tracker::OpeningReservations;
 use crate::transport::remote_control::client_tracker::PendingClientOpen;
 use crate::transport::remote_control::client_tracker::Stopped;
 use crate::transport::remote_control::protocol::ClientEnvelope;
-use crate::transport::remote_control::protocol::ClientEvent;
+use crate::transport::remote_control::protocol::ClientStreamChange;
 use crate::transport::remote_control::protocol::ClientId;
 use crate::transport::remote_control::protocol::StreamId;
 use crate::transport::remote_control::client_tracker::ClientTracker;
@@ -41,16 +41,6 @@ fn ingress_keys_conflict(left: &IngressKey, right: &IngressKey) -> bool {
     left.0 == right.0 && (left.1.is_none() || right.1.is_none() || left.1 == right.1)
 }
 
-fn ingress_generation_boundary(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::ClientClosed | ClientEvent::ReassemblyRejected) || ingress_is_initialize(event)
-}
-
-pub(super) fn ingress_is_initialize(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::ClientMessage {
-            message: codex_app_server_protocol_types::JSONRPCMessage::Request(request),
-        } if request.method == "initialize")
-}
-
 type IngressCommit = futures::future::BoxFuture<'static, (IngressKey, bool)>;
 type IngressOpen = futures::future::BoxFuture<'static, (
     IngressKey, Box<PendingClientOpen>, IngressReceipts, Result<(), Stopped>,
@@ -80,7 +70,6 @@ async fn retire_ingress_stream(
     reason: &'static str,
 ) {
     let mut state = state.lock().await;
-    state.client_segment_reassembler.invalidate_stream(&key.0, &key.1);
     state.invalidate_client_message_stream(&key.0, &key.1);
     tracker.close_client(key, reason);
 }
@@ -154,20 +143,22 @@ pub(super) async fn run_client_ingress(
         // Ordinary forwards use the transport's nonwaiting admission; a
         // blocked lifecycle send or cursor commit must not sit in their way.
         if let Some(index) = queued.iter().enumerate().position(|(index, (key, (envelope, _, _, _, _)))| {
+            let change = envelope.event.stream_change();
             !opening.iter().any(|other| ingress_keys_conflict(key, other))
                 && !tracker.cleanup_pending(&key.0, key.1.as_ref())
                 && !tracker.stopped_writers().iter().any(|(client, stream)| {
                     &key.0 == client && key.1.as_ref().is_none_or(|current| current == stream)
                 })
-                && (!ingress_is_initialize(&envelope.event) || tracker.can_start_initialize())
-                && (!ingress_generation_boundary(&envelope.event)
+                && (change != Some(ClientStreamChange::Initialize) || tracker.can_start_initialize())
+                && (change.is_none()
                     || !uncommitted.keys().any(|other| ingress_keys_conflict(key, other)))
                 && !queued.iter().take(index).any(|(other, _)| ingress_keys_conflict(key, other))
         })
             && let Some((key, (envelope, initialize_cursor, message_bytes, completed, committed))) = queued.remove(index)
         {
-            let closing_route = matches!(&envelope.event, ClientEvent::ClientClosed | ClientEvent::ReassemblyRejected);
-            let boundary = ingress_generation_boundary(&envelope.event);
+            let change = envelope.event.stream_change();
+            let closing_route = change == Some(ClientStreamChange::Close);
+            let boundary = change.is_some();
             let mut locked = if boundary || envelope.cursor.is_some() {
                 Some(state.lock().await)
             } else {
@@ -182,7 +173,6 @@ pub(super) async fn run_client_ingress(
                 // retire identities bound by this serialized ingress owner.
                 state.client_segment_reassembler.replay.retire_route(&key.0, stream);
                 if key.1.is_none() && let Some(stream) = stream {
-                    state.client_segment_reassembler.invalidate_stream(&key.0, stream);
                     state.invalidate_client_message_stream(&key.0, stream);
                 }
             }
@@ -282,7 +272,6 @@ pub(super) async fn run_client_ingress(
                     if uncommitted.keys().any(|other| ingress_keys_conflict(&key, other)) {
                         continue;
                     }
-                    state.client_segment_reassembler.invalidate_stream(&client, &stream);
                     state.invalidate_client_message_stream(&client, &stream);
                     state.client_segment_reassembler.replay.retire_route(&client, Some(&stream));
                     tracker.close_client(&(client, stream), "idle_expired");

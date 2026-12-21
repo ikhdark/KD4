@@ -587,14 +587,10 @@ impl PermissionProfile {
         file_system_sandbox_policy: &FileSystemSandboxPolicy,
         network_sandbox_policy: NetworkSandboxPolicy,
     ) -> Self {
-        let enforcement = match file_system_sandbox_policy.kind {
-            FileSystemSandboxKind::Restricted | FileSystemSandboxKind::Unrestricted => {
-                SandboxEnforcement::Managed
-            }
-            FileSystemSandboxKind::ExternalSandbox => SandboxEnforcement::External,
-        };
+        // The shared conversion recognizes external filesystems regardless of
+        // enforcement. Local policies are managed unless explicitly disabled.
         Self::from_runtime_permissions_with_enforcement(
-            enforcement,
+            SandboxEnforcement::Managed,
             file_system_sandbox_policy,
             network_sandbox_policy,
         )
@@ -731,16 +727,11 @@ struct LegacyPermissionProfile<PathType = AbsolutePathBuf> {
 
 impl<PathType> From<LegacyPermissionProfile<PathType>> for PermissionProfile<PathType> {
     fn from(value: LegacyPermissionProfile<PathType>) -> Self {
-        let file_system = value.file_system.map_or_else(
-            || ManagedFileSystemPermissions::Restricted {
-                entries: Vec::new(),
-                glob_scan_max_depth: None,
-            },
-            |permissions| ManagedFileSystemPermissions::Restricted {
-                entries: permissions.entries,
-                glob_scan_max_depth: permissions.glob_scan_max_depth,
-            },
-        );
+        let permissions = value.file_system.unwrap_or_default();
+        let file_system = ManagedFileSystemPermissions::Restricted {
+            entries: permissions.entries,
+            glob_scan_max_depth: permissions.glob_scan_max_depth,
+        };
         let network_sandbox_policy = if value
             .network
             .as_ref()

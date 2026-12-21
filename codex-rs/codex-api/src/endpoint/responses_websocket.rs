@@ -301,6 +301,35 @@ impl ResponsesWebsocketClient {
         telemetry: Option<Arc<dyn WebsocketTelemetry>>,
         setup_deadline: Option<Instant>,
     ) -> Result<ResponsesWebsocketConnection, ApiError> {
+        let connected = self
+            .handshake(
+                http_client_factory,
+                extra_headers,
+                default_headers,
+                turn_state,
+                setup_deadline,
+            )
+            .await
+            .map_err(|failure| *failure.error)?;
+        let mut connection = ResponsesWebsocketConnection::new(
+            connected.stream,
+            self.provider.stream_idle_timeout,
+            connected.metadata,
+            telemetry,
+        );
+        connection.dispatch_auth = Some(self.auth.clone());
+        Ok(connection)
+    }
+
+    /// A diagnostic probe and a live connection must authenticate and dial identically.
+    async fn handshake(
+        &self,
+        http_client_factory: &HttpClientFactory,
+        extra_headers: HeaderMap,
+        default_headers: HeaderMap,
+        turn_state: Option<Arc<OnceLock<String>>>,
+        setup_deadline: Option<Instant>,
+    ) -> Result<ConnectedWebsocket, ResponsesWebsocketProbeError> {
         let ws_url = self
             .provider
             .websocket_url_for_path("responses")
@@ -314,28 +343,14 @@ impl ResponsesWebsocketClient {
             merge_request_headers(&self.provider.headers, extra_headers, default_headers);
         self.auth
             .try_add_auth_headers(&mut headers)
-            .map_err(TransportError::from)?;
+            .map_err(TransportError::from)
+            .map_err(ApiError::from)?;
 
-        let connected = codex_http_client::with_dispatch_guard(
+        codex_http_client::with_dispatch_guard(
             self.auth.dispatch_guard(),
-            connect_websocket(
-                ws_url,
-                headers,
-                http_client_factory,
-                turn_state.clone(),
-                setup_deadline,
-            ),
+            connect_websocket(ws_url, headers, http_client_factory, turn_state, setup_deadline),
         )
         .await
-        .map_err(|failure| *failure.error)?;
-        let mut connection = ResponsesWebsocketConnection::new(
-            connected.stream,
-            self.provider.stream_idle_timeout,
-            connected.metadata,
-            telemetry,
-        );
-        connection.dispatch_auth = Some(self.auth.clone());
-        Ok(connection)
     }
 }
 
@@ -346,17 +361,12 @@ fn merge_request_headers(
 ) -> HeaderMap {
     let mut headers = provider_headers.clone();
     headers.extend(extra_headers);
-    for name in default_headers.keys() {
-        if !headers.contains_key(name) {
-            for value in default_headers.get_all(name) {
-                headers.append(name, value.clone());
-            }
-        }
-    }
+    codex_http_client::apply_default_headers(&mut headers, &default_headers);
     headers
 }
 
 struct ConnectedWebsocket {
+    url: Url,
     stream: WsStream,
     response: tokio_tungstenite::tungstenite::handshake::client::Response,
     metadata: ResponsesStreamMetadata,
@@ -446,6 +456,7 @@ async fn connect_websocket(
         .iter()
         .any(|value| value.to_str().is_ok_and(|value| value.contains("permessage-deflate")));
     Ok(ConnectedWebsocket {
+        url,
         stream: WsStream::new(stream, compressed),
         response,
         metadata,

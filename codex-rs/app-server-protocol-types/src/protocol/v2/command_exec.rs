@@ -1,7 +1,6 @@
 use codex_experimental_api_macros::ExperimentalApi;
 use schemars::JsonSchema;
 use schemars::r#gen::SchemaGenerator;
-use schemars::schema::InstanceType;
 use schemars::schema::Schema;
 use schemars::schema::SchemaObject;
 use serde::Deserialize;
@@ -13,6 +12,10 @@ use ts_rs::TS;
 
 use super::PtyTerminalSize;
 use super::base64_schema::ExactOutputBase64;
+use crate::protocol::serde_helpers::constant_schema;
+use crate::protocol::serde_helpers::negated_schema;
+use crate::protocol::serde_helpers::non_null_property;
+use crate::protocol::serde_helpers::required_property;
 
 /// PTY size in character cells for `command/exec` PTY sessions.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -147,28 +150,7 @@ impl JsonSchema for CommandExecParams {
         let mut schema = CommandExecParamsSchema::json_schema(generator).into_object();
         // Serde gives omitted flags the value false and maps both missing and
         // null option fields to None. Test presence and the value separately.
-        let enabled = |name| {
-            command_exec_property(
-                name,
-                SchemaObject {
-                    const_value: Some(serde_json::Value::Bool(true)),
-                    ..Default::default()
-                }
-                .into(),
-            )
-        };
-        let supplied = |name| {
-            command_exec_property(
-                name,
-                negated_schema(
-                    SchemaObject {
-                        instance_type: Some(InstanceType::Null.into()),
-                        ..Default::default()
-                    }
-                    .into(),
-                ),
-            )
-        };
+        let enabled = |name| required_property(name, constant_schema(true)).into();
         let mut requires_process_id = SchemaObject::default();
         requires_process_id.subschemas().any_of = Some(
             ["tty", "streamStdin", "streamStdoutStderr", "disableTimeout"]
@@ -178,16 +160,16 @@ impl JsonSchema for CommandExecParams {
         );
         schema.subschemas().all_of = Some(
             [
-                (requires_process_id.into(), supplied("processId")),
+                (requires_process_id.into(), non_null_property("processId")),
                 (
                     enabled("disableTimeout"),
-                    negated_schema(supplied("timeoutMs")),
+                    negated_schema(non_null_property("timeoutMs")),
                 ),
                 (
                     enabled("disableOutputCap"),
-                    negated_schema(supplied("outputBytesCap")),
+                    negated_schema(non_null_property("outputBytesCap")),
                 ),
-                (supplied("size"), enabled("tty")),
+                (non_null_property("size"), enabled("tty")),
             ]
             .into_iter()
             .map(|(condition, requirement)| {
@@ -201,20 +183,6 @@ impl JsonSchema for CommandExecParams {
         );
         schema.into()
     }
-}
-
-fn command_exec_property(name: &str, predicate: Schema) -> Schema {
-    let mut schema = SchemaObject::default();
-    let object = schema.object();
-    object.required.insert(name.to_owned());
-    object.properties.insert(name.to_owned(), predicate);
-    schema.into()
-}
-
-fn negated_schema(schema: Schema) -> Schema {
-    let mut negated = SchemaObject::default();
-    negated.subschemas().not = Some(Box::new(schema));
-    negated.into()
 }
 
 /// Per-stream capture facts, independent of the root process exit status.

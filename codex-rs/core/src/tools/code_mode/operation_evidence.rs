@@ -114,6 +114,7 @@ pub(super) struct CallIdentity<'a> {
     pub(super) parent_call_id: Option<&'a str>,
     pub(super) runtime_tool_call_id: &'a str,
     pub(super) tool_name: &'a ToolName,
+    pub(super) native_name: Option<&'a str>,
 }
 
 pub(super) fn publish(
@@ -160,7 +161,7 @@ pub(super) fn publish_rejection(
 ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
     let payload = payload.map_or_else(
         || match tool_kind {
-            CodeModeToolKind::Function if identity.tool_name == &ToolName::plain(codex_tools::TOOL_SEARCH_TOOL_NAME) =>
+            CodeModeToolKind::Function if identity.native_name == Some(codex_tools::TOOL_SEARCH_TOOL_NAME) =>
                 serde_json::json!({"type": "tool_search", "arguments": null}),
             CodeModeToolKind::Function => serde_json::json!({"type": "function", "arguments": null}),
             CodeModeToolKind::Freeform => serde_json::json!({"type": "custom", "input": null}),
@@ -186,20 +187,20 @@ fn publish_envelope(
     exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
 ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
-    let CallIdentity { exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name } = identity;
+    let CallIdentity { exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name, native_name } = identity;
     let arguments = serde_json::json!({
         "call_id": call_id, "parent_call_id": parent_call_id,
         "parent_cell_id": cell_id.as_str(),
         "runtime_tool_call_id": runtime_tool_call_id,
         "tool_name": tool_name.to_string(),
     });
-    let tool_is_launch = tool_name.namespace.is_none() && matches!(tool_name.name.as_str(), "exec_command" | "cargo_workspace");
-    let read = tool_name.namespace.is_none() && tool_name.name == "read_file";
+    let tool_is_launch = matches!(native_name, Some("exec_command" | "cargo_workspace"));
+    let read = native_name == Some("read_file");
     // These receipts are also native lifecycle boundaries, rather than only
     // passive export evidence. Keep the plan before direct delivery and a
     // yielded command's launch receipt before the next callback can retire it.
     let ordered = (tool_is_launch && result["session_id"].is_number())
-        || *tool_name == ToolName::plain("update_plan");
+        || native_name == Some("update_plan");
     let session = Arc::clone(&exec.session);
     let turn = Arc::clone(&exec.turn);
     let call_id = call_id.to_string();

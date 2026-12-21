@@ -98,6 +98,33 @@ pub(super) fn spawn_notification<H: CellHost>(
     });
 }
 
+// The first recorded cause decides the failure, even when a timeout races
+// cancellation. Only a late owner receipt establishes completed execution.
+fn deadline_failure(
+    cause: Option<CancellationCause>,
+    tool_name: &str,
+    timeout: std::time::Duration,
+    completed: bool,
+) -> String {
+    let mut failure = match cause {
+        Some(CancellationCause::NestedDeadline) => ToolFailure::new(
+            ToolFailureCode::TimedOut,
+            format!("nested tool `{tool_name}` exceeded its {}ms timeout", timeout.as_millis()),
+        ),
+        other => ToolFailure::new(
+            ToolFailureCode::Cancelled,
+            other.map(|cause| cause.describe()).unwrap_or_else(|| "nested tool cancelled".into()),
+        ),
+    };
+    if completed {
+        if failure.code == ToolFailureCode::TimedOut {
+            failure.message.push_str("; completed evidence is in error.results.completed.value; do not replay its effects");
+        }
+        failure = failure.with_completed_execution();
+    }
+    failure.model_message()
+}
+
 pub(super) fn spawn_tool<H: CellHost>(
     tasks: &mut JoinSet<()>,
     host: Arc<H>,
@@ -154,17 +181,7 @@ pub(super) fn spawn_tool<H: CellHost>(
                     // Record before signalling: an observer woken by the
                     // cancellation must already be able to read why.
                     timeout_cancellation.cancel_with(CancellationCause::NestedDeadline);
-                    let message = if timeout_cancellation.cause() == Some(CancellationCause::NestedDeadline) {
-                        format!("nested tool `{timeout_tool_name}` exceeded its {}ms timeout", timeout.as_millis())
-                    } else {
-                        timeout_cancellation.cause().map(|cause| cause.describe()).unwrap_or_else(|| "nested tool cancelled".into())
-                    };
-                    let code = if timeout_cancellation.cause() == Some(CancellationCause::NestedDeadline) {
-                        ToolFailureCode::TimedOut
-                    } else {
-                        ToolFailureCode::Cancelled
-                    };
-                    Err(ToolFailure::new(code, message).model_message())
+                    Err(deadline_failure(timeout_cancellation.cause(), &timeout_tool_name, timeout, false))
                 }
             }
         })
@@ -196,15 +213,7 @@ pub(super) fn spawn_tool<H: CellHost>(
                 RuntimeCommand::ToolResponseAfterDeadline {
                     id: id.clone(),
                     result,
-                    error_text: ToolFailure::new(if receipt_cancellation.cause() == Some(CancellationCause::NestedDeadline) {
-                        ToolFailureCode::TimedOut
-                    } else {
-                        ToolFailureCode::Cancelled
-                    }, if receipt_cancellation.cause() == Some(CancellationCause::NestedDeadline) {
-                        format!("nested tool `{tool_name}` exceeded its {}ms timeout; completed evidence is in error.results.completed.value; do not replay its effects", timeout.as_millis())
-                    } else {
-                        receipt_cancellation.cause().map(|cause| cause.describe()).unwrap_or_else(|| "nested tool cancelled".into())
-                    }).with_completed_execution().model_message(),
+                    error_text: deadline_failure(receipt_cancellation.cause(), &tool_name, timeout, true),
                 },
                 None,
             ),

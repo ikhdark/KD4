@@ -5,16 +5,13 @@ use codex_experimental_api_macros::ExperimentalApi;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use schemars::r#gen::SchemaGenerator;
-use schemars::schema::InstanceType;
-use schemars::schema::ObjectValidation;
 use schemars::schema::Schema;
-use schemars::schema::SchemaObject;
-use schemars::schema::SubschemaValidation;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
 use super::SortDirection;
+use crate::protocol::serde_helpers::non_null_property;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -97,36 +94,11 @@ impl JsonSchema for ProjectListParams {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let mut schema = ProjectListParamsSchema::json_schema(generator).into_object();
-        let present_and_non_null = |name: &str| -> Schema {
-            SchemaObject {
-                object: Some(Box::new(ObjectValidation {
-                    required: [name.to_owned()].into(),
-                    properties: [(name.to_owned(), non_null_schema())].into(),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }
-            .into()
-        };
-        schema.subschemas().if_schema = Some(Box::new(present_and_non_null("sortDirection")));
-        schema.subschemas().then_schema = Some(Box::new(present_and_non_null("sortKey")));
+        let rules = schema.subschemas();
+        rules.if_schema = Some(Box::new(non_null_property("sortDirection")));
+        rules.then_schema = Some(Box::new(non_null_property("sortKey")));
         schema.into()
     }
-}
-
-fn non_null_schema() -> Schema {
-    let null = SchemaObject {
-        instance_type: Some(InstanceType::Null.into()),
-        ..Default::default()
-    };
-    SchemaObject {
-        subschemas: Some(Box::new(SubschemaValidation {
-            not: Some(Box::new(null.into())),
-            ..Default::default()
-        })),
-        ..Default::default()
-    }
-    .into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

@@ -17,6 +17,7 @@ use codex_code_mode_protocol::host::HostResponse;
 use codex_code_mode_protocol::host::MAX_CONTROL_REQUESTS;
 use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
 use codex_code_mode_protocol::host::MAX_OPEN_SESSIONS;
+use codex_code_mode_protocol::host::REQUEST_CAPACITY;
 use codex_code_mode_protocol::host::RequestId;
 use codex_code_mode_protocol::host::SESSION_OPEN_CAPACITY;
 use codex_code_mode_protocol::host::SessionId;
@@ -97,7 +98,7 @@ impl HostState {
             let error = if matches!(request, HostRequest::ShutdownSession { .. }) {
                 codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING.to_string()
             } else {
-                "code-mode host has too many in-flight requests".to_string()
+                REQUEST_CAPACITY.to_string()
             };
             self.respond(request_id, Err(error));
             self.finish_request(request_id);
@@ -126,7 +127,7 @@ impl HostState {
                 state.finish_request(request_id);
             }),
         };
-        self.supervise_request_task(request_task);
+        self.peer.supervise_critical("request", request_task);
         Ok(())
     }
 
@@ -249,15 +250,6 @@ impl HostState {
                 self.peer.respond_data(request_id, Err(err)).await;
             }
         }
-    }
-
-    fn supervise_request_task(&self, task: tokio::task::JoinHandle<()>) {
-        let peer = Arc::clone(&self.peer);
-        tokio::spawn(async move {
-            if let Err(err) = task.await {
-                peer.fail(format!("code-mode request task failed: {err}"));
-            }
-        });
     }
 
     async fn handle_request(

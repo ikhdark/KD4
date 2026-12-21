@@ -94,54 +94,64 @@ pub struct ResolvedProviderAuth {
 }
 
 struct AuthManagerAuthProvider {
-    auth_manager: Arc<AuthManager>,
-    // Startup auth is only the account-scoped identity anchor. Request
-    // headers always come from the current AuthManager snapshot below.
-    expected_scope: ProviderAccountScope,
-    expected_epoch: u64,
+    guard: Arc<ManagedDispatchGuard>,
     last_request_auth_revision: AtomicU64,
 }
 
+/// Scope includes the FedRAMP route, which can change without a policy epoch
+/// change. Check it both when projecting headers and at transport admission.
 struct ManagedDispatchGuard {
     manager: Arc<AuthManager>,
     epoch: u64,
+    expected_scope: ProviderAccountScope,
+}
+
+impl ManagedDispatchGuard {
+    fn check_scope(&self, epoch: u64, auth: Option<&CodexAuth>) -> Result<(), String> {
+        if epoch != self.epoch || ProviderAccountScope::from_auth(auth) != self.expected_scope {
+            return Err("authentication account scope changed or lifecycle invalidated; rebuild request state".into());
+        }
+        Ok(())
+    }
+
+    fn with_auth<T>(&self, apply: impl FnOnce(&CodexAuth, u64) -> T) -> Result<T, String> {
+        self.manager
+            .with_usable_auth(self.epoch, |auth, revision, _| {
+                self.check_scope(self.epoch, Some(auth))?;
+                Ok(apply(auth, revision))
+            })
+            .map_err(|error| error.to_string())?
+    }
 }
 
 impl codex_http_client::RequestDispatchGuard for ManagedDispatchGuard {
     fn admit(&self, dispatch: &mut dyn FnMut()) -> Result<(), String> {
-        self.manager
-            .with_usable_auth(self.epoch, |_, _, _| dispatch())
-            .map_err(|error| error.to_string())
+        self.with_auth(|_, _| dispatch())
     }
 }
 
 impl AuthManagerAuthProvider {
-    fn current_scope_auth(&self) -> Result<(u64, Option<CodexAuth>), AuthError> {
-        self.auth_manager.check_auth_load()
-            .map_err(|err| AuthError::Build(err.to_string()))?;
-        let (epoch, auth) = self.auth_manager.policy_auth_snapshot()
-            .map_err(|err| AuthError::Build(err.to_string()))?;
-        if epoch != self.expected_epoch
-            || ProviderAccountScope::from_auth(auth.as_ref()) != self.expected_scope
-        {
-            return Err(AuthError::Build("authentication account scope changed or lifecycle invalidated; rebuild request state".into()));
-        }
-        Ok((epoch, auth))
+    fn bind(manager: Arc<AuthManager>, auth: Option<&CodexAuth>, epoch: u64) -> SharedAuthProvider {
+        Arc::new(Self {
+            guard: Arc::new(ManagedDispatchGuard {
+                manager,
+                epoch,
+                expected_scope: ProviderAccountScope::from_auth(auth),
+            }),
+            last_request_auth_revision: AtomicU64::new(u64::MAX),
+        })
     }
 
     fn with_projection<T>(
         &self,
         apply: impl FnOnce(&dyn AuthProvider, u64) -> Result<T, AuthError>,
     ) -> Result<T, AuthError> {
-        self.auth_manager
-            .with_usable_auth(self.expected_epoch, |auth, revision, _| {
-                if ProviderAccountScope::from_auth(Some(auth)) != self.expected_scope {
-                    return Err(AuthError::Build("authentication account scope changed or lifecycle invalidated; rebuild request state".into()));
-                }
+        self.guard
+            .with_auth(|auth, revision| {
                 let projection = auth_provider_from_auth(auth);
                 apply(projection.as_ref(), revision)
             })
-            .map_err(|err| AuthError::Build(err.to_string()))?
+            .map_err(AuthError::Build)?
     }
 }
 
@@ -158,7 +168,9 @@ impl AuthProvider for AuthManagerAuthProvider {
     }
 
     fn validate_auth_scope(&self) -> Result<(), AuthError> {
-        self.current_scope_auth().map(drop)
+        let (epoch, auth) = self.guard.manager.checked_policy_auth_snapshot()
+            .map_err(|err| AuthError::Build(err.to_string()))?;
+        self.guard.check_scope(epoch, auth.as_ref()).map_err(AuthError::Build)
     }
 
     fn auth_recovery_revision(&self) -> Option<u64> {
@@ -166,10 +178,7 @@ impl AuthProvider for AuthManagerAuthProvider {
     }
 
     fn dispatch_guard(&self) -> Option<Arc<dyn codex_http_client::RequestDispatchGuard>> {
-        Some(Arc::new(ManagedDispatchGuard {
-            manager: Arc::clone(&self.auth_manager),
-            epoch: self.expected_epoch,
-        }))
+        Some(self.guard.clone())
     }
 
     fn add_auth_headers(&self, headers: &mut HeaderMap) {
@@ -230,77 +239,46 @@ pub fn unauthenticated_auth_provider() -> SharedAuthProvider {
     Arc::new(UnauthenticatedAuthProvider)
 }
 
-pub(crate) fn missing_codex_auth() -> CodexErr {
+fn missing_codex_auth() -> CodexErr {
     std::io::Error::new(
         std::io::ErrorKind::NotConnected,
         "ChatGPT sign-in is required for Codex Responses",
     ).into()
 }
 
-/// Read a current account snapshot and verify that a concurrent account switch
-/// did not leave the request holding credentials for the previous lifecycle.
-pub(crate) async fn load_unscoped_provider_auth(
-    manager: &Arc<AuthManager>,
-) -> codex_protocol::error::Result<(Option<CodexAuth>, u64)> {
+/// Resolve inference, auxiliary and catalog requests from the same account
+/// snapshot. A first login can complete during auth loading, but an existing
+/// identity must never be silently rebound to a different lifecycle.
+pub(crate) async fn resolve_provider_auth(
+    manager: Option<&Arc<AuthManager>>,
+) -> codex_protocol::error::Result<(CodexAuth, ResolvedProviderAuth)> {
+    let manager = manager.ok_or_else(missing_codex_auth)?;
     let (initial_epoch, initial_auth) = manager.policy_auth_snapshot()?;
     let auth = manager.auth().await;
-    manager.check_auth_load()?;
-    let (epoch, current_auth) = manager.policy_auth_snapshot()?;
+    let (epoch, current_auth) = manager.checked_policy_auth_snapshot()?;
+    let changed = || {
+        CodexErr::UnsupportedOperation(
+            "authentication changed while preparing request; rebuild request state".into(),
+        )
+    };
     if (initial_auth.is_some() && initial_epoch != epoch)
         || ProviderAccountScope::from_auth(auth.as_ref())
             != ProviderAccountScope::from_auth(current_auth.as_ref())
     {
-        return Err(CodexErr::UnsupportedOperation(
-            "authentication changed while preparing request; rebuild request state".into(),
-        ));
+        return Err(changed());
     }
-    Ok((auth, epoch))
-}
-
-/// Resolve auxiliary/catalog credentials once, without task identity bootstrap.
-pub(crate) async fn resolve_unscoped_provider_auth(
-    manager: Option<&Arc<AuthManager>>,
-) -> codex_protocol::error::Result<(Option<CodexAuth>, SharedAuthProvider)> {
-    let manager = manager.ok_or_else(missing_codex_auth)?;
-    let (auth, epoch) = load_unscoped_provider_auth(manager).await?;
     let auth = auth.ok_or_else(missing_codex_auth)?;
-    let resolved = resolve_provider_auth_for_account(manager, &auth, epoch)?;
-    Ok((Some(auth), resolved))
-}
-
-pub(crate) fn resolve_provider_auth_for_scope(
-    manager: &Arc<AuthManager>,
-    auth: &CodexAuth,
-    expected_epoch: u64,
-) -> codex_protocol::error::Result<ResolvedProviderAuth> {
-    Ok(ResolvedProviderAuth {
-        auth: Arc::new(AuthManagerAuthProvider {
-            auth_manager: Arc::clone(manager),
-            expected_scope: ProviderAccountScope::from_auth(Some(auth)),
-            expected_epoch,
-            last_request_auth_revision: AtomicU64::new(u64::MAX),
-        }),
-        policy_epoch: Some(expected_epoch),
-    })
-}
-/// Auxiliary APIs keep account/lifecycle fencing until dispatch.
-pub(crate) fn resolve_provider_auth_for_account(
-    manager: &Arc<AuthManager>,
-    auth: &CodexAuth,
-    expected_epoch: u64,
-) -> codex_protocol::error::Result<SharedAuthProvider> {
-    manager.check_auth_load()?;
-    if manager.policy_auth_snapshot()?.0 != expected_epoch {
-        return Err(CodexErr::UnsupportedOperation(
-            "authentication changed while preparing request; rebuild request state".into(),
-        ));
+    let provider = AuthManagerAuthProvider::bind(Arc::clone(manager), Some(&auth), epoch);
+    if manager.checked_policy_auth_snapshot()?.0 != epoch {
+        return Err(changed());
     }
-    Ok(Arc::new(AuthManagerAuthProvider {
-        auth_manager: Arc::clone(manager),
-        expected_scope: ProviderAccountScope::from_auth(Some(auth)),
-        expected_epoch,
-        last_request_auth_revision: AtomicU64::new(u64::MAX),
-    }))
+    Ok((
+        auth,
+        ResolvedProviderAuth {
+            auth: provider,
+            policy_epoch: Some(epoch),
+        },
+    ))
 }
 
 /// Builds request-header auth for a first-party Codex auth snapshot.
@@ -330,11 +308,6 @@ pub fn auth_scope_from_auth_manager(
         .policy_auth_snapshot()
         .map(|(epoch, _)| epoch)
         .unwrap_or(u64::MAX);
-    Arc::new(AuthManagerAuthProvider {
-        auth_manager,
-        expected_scope: ProviderAccountScope::from_auth(expected_auth),
-        expected_epoch,
-        last_request_auth_revision: AtomicU64::new(u64::MAX),
-    })
+    AuthManagerAuthProvider::bind(auth_manager, expected_auth, expected_epoch)
 }
 

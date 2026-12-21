@@ -770,6 +770,13 @@
       ],
       "type": "object"
     },
+    "ContextCompactionSource": {
+      "enum": [
+        "manual",
+        "automatic"
+      ],
+      "type": "string"
+    },
     "ContextCompactionStatus": {
       "enum": [
         "inProgress",
@@ -4285,6 +4292,16 @@
               "type": [
                 "integer",
                 "null"
+              ]
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ContextCompactionSource"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "status": {

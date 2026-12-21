@@ -7,7 +7,6 @@ pub(crate) use self::subscriptions::ConnectionCapabilities;
 pub(crate) use self::subscriptions::OutOfBandElicitationLeaseKey;
 pub(crate) use self::subscriptions::ResumeSubscriptionFence;
 pub(crate) use self::turn_index::clone_turn_with_items_view;
-pub(crate) use self::turn_index::turn_summary_item_indices;
 pub(crate) use self::turn_start::DirectTurnStartCancellation;
 pub(crate) use self::turn_start::DirectTurnStartRegistration;
 pub(crate) use self::turn_start::InFlightTaskReference;

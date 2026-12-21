@@ -34,6 +34,9 @@ use crate::AppServerInitializeResponse;
 use crate::RequestResult;
 use crate::SHUTDOWN_TIMEOUT;
 use crate::TypedRequestError;
+use crate::command::ClientAction;
+use crate::command::ClientCommand;
+use crate::command::CommandSender;
 use codex_app_server_protocol_types::ClientNotification;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::InitializeParams;
@@ -42,6 +45,7 @@ use codex_app_server_protocol_types::JSONRPCNotification;
 use codex_app_server_protocol_types::JSONRPCRequest;
 use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::Result as JsonRpcResult;
+use codex_app_server_protocol_types::ServerRequest;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncRead;
@@ -86,45 +90,10 @@ impl RemoteAppServerConnectArgs {
     }
 }
 
-type RemoteResponseSender = oneshot::Sender<IoResult<RequestResult>>;
-
-enum RemoteClientCommand {
-    Request {
-        request: Box<JSONRPCRequest>,
-        response_tx: RemoteResponseSender,
-    },
-    Notify {
-        notification: ClientNotification,
-        response_tx: oneshot::Sender<IoResult<()>>,
-    },
-    ResolveServerRequest {
-        request_id: RequestId,
-        result: JsonRpcResult,
-        response_tx: oneshot::Sender<IoResult<()>>,
-    },
-    RejectServerRequest {
-        request_id: RequestId,
-        error: JSONRPCErrorError,
-        response_tx: oneshot::Sender<IoResult<()>>,
-    },
-    Shutdown {
-        completed_tx: oneshot::Sender<()>,
-    },
-}
-
-impl RemoteClientCommand {
-    /// Drop requests cancelled while waiting in the bounded command channel so
-    /// stale work cannot delay newer requests or reach the remote app-server.
-    fn is_abandoned_request(&self) -> bool {
-        matches!(
-            self,
-            Self::Request { response_tx, .. } if response_tx.is_closed()
-        )
-    }
-}
+type RemoteClientCommand = ClientCommand<Box<JSONRPCRequest>, ()>;
 
 pub struct RemoteAppServerClient {
-    command_tx: mpsc::Sender<RemoteClientCommand>,
+    command_tx: CommandSender<RemoteClientCommand>,
     event_rx: mpsc::Receiver<BudgetedRemoteEvent>,
     pending_events: PendingRemoteEvents,
     initialize_response: AppServerInitializeResponse,
@@ -134,7 +103,7 @@ pub struct RemoteAppServerClient {
 
 #[derive(Clone)]
 pub struct RemoteAppServerRequestHandle {
-    command_tx: mpsc::Sender<RemoteClientCommand>,
+    command_tx: CommandSender<RemoteClientCommand>,
 }
 
 impl RemoteAppServerClient {
@@ -221,7 +190,8 @@ impl RemoteAppServerClient {
         )
         .await?;
 
-        let (command_tx, command_rx) = mpsc::channel::<RemoteClientCommand>(channel_capacity);
+        let (command_tx, command_rx) =
+            CommandSender::<RemoteClientCommand>::channel("remote", channel_capacity);
         let (event_tx, event_rx) = mpsc::channel::<BudgetedRemoteEvent>(channel_capacity);
         let event_budget = pending_events.budget.clone();
         let force_shutdown = tokio_util::sync::CancellationToken::new();
@@ -264,25 +234,7 @@ impl RemoteAppServerClient {
     }
 
     pub async fn notify(&self, notification: ClientNotification) -> IoResult<()> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.command_tx
-            .send(RemoteClientCommand::Notify {
-                notification,
-                response_tx,
-            })
-            .await
-            .map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "remote app-server worker channel is closed",
-                )
-            })?;
-        response_rx.await.map_err(|_| {
-            IoError::new(
-                ErrorKind::BrokenPipe,
-                "remote app-server notify channel is closed",
-            )
-        })?
+        self.command_tx.action(ClientAction::Notify(notification)).await
     }
 
     pub async fn resolve_server_request(
@@ -290,26 +242,9 @@ impl RemoteAppServerClient {
         request_id: RequestId,
         result: JsonRpcResult,
     ) -> IoResult<()> {
-        let (response_tx, response_rx) = oneshot::channel();
         self.command_tx
-            .send(RemoteClientCommand::ResolveServerRequest {
-                request_id,
-                result,
-                response_tx,
-            })
+            .action(ClientAction::Resolve { request_id, result })
             .await
-            .map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "remote app-server worker channel is closed",
-                )
-            })?;
-        response_rx.await.map_err(|_| {
-            IoError::new(
-                ErrorKind::BrokenPipe,
-                "remote app-server resolve channel is closed",
-            )
-        })?
     }
 
     pub async fn reject_server_request(
@@ -317,26 +252,9 @@ impl RemoteAppServerClient {
         request_id: RequestId,
         error: JSONRPCErrorError,
     ) -> IoResult<()> {
-        let (response_tx, response_rx) = oneshot::channel();
         self.command_tx
-            .send(RemoteClientCommand::RejectServerRequest {
-                request_id,
-                error,
-                response_tx,
-            })
+            .action(ClientAction::Reject { request_id, error })
             .await
-            .map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "remote app-server worker channel is closed",
-                )
-            })?;
-        response_rx.await.map_err(|_| {
-            IoError::new(
-                ErrorKind::BrokenPipe,
-                "remote app-server reject channel is closed",
-            )
-        })?
     }
 
     pub async fn next_event(&mut self) -> Option<AppServerEvent> {
@@ -358,7 +276,7 @@ impl RemoteAppServerClient {
         let mut event_rx = Some(event_rx);
         let (completed_tx, completed_rx) = oneshot::channel();
         let result = timeout(SHUTDOWN_TIMEOUT, async {
-            let completion = if command_tx.send(RemoteClientCommand::Shutdown { completed_tx }).await.is_ok() {
+            let completion = if command_tx.send_shutdown(completed_tx).await {
                 completed_rx.await.map_err(|_| IoError::new(ErrorKind::BrokenPipe, "remote close receipt dropped"))
             } else {
                 Err(IoError::new(ErrorKind::BrokenPipe, "remote shutdown command channel closed"))
@@ -388,34 +306,30 @@ impl RemoteAppServerRequestHandle {
     }
 
     pub async fn request_json_rpc(&self, request: JSONRPCRequest) -> IoResult<RequestResult> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.command_tx
-            .send(RemoteClientCommand::Request {
-                request: Box::new(request),
-                response_tx,
-            })
-            .await
-            .map_err(|_| {
-                IoError::new(
-                    ErrorKind::BrokenPipe,
-                    "remote app-server worker channel is closed",
-                )
-            })?;
-        response_rx.await.map_err(|_| {
-            IoError::new(
-                ErrorKind::BrokenPipe,
-                "remote app-server request channel is closed",
-            )
-        })?
+        self.command_tx.request(Box::new(request)).await
     }
 
     pub async fn request_typed<T>(&self, request: ClientRequest) -> Result<T, TypedRequestError>
     where
         T: DeserializeOwned,
     {
-        let method = request.method_name().to_string();
-        crate::decode_typed_response(method, self.request(request).await)
+        crate::request_typed(request, |request| self.request(request)).await
     }
+}
+
+fn invalid_server_request(method: &str, error: &serde_json::Error) -> JSONRPCErrorError {
+    let (code, message) = if ServerRequest::is_known_method(method) {
+        (
+            INVALID_PARAMS_ERROR_CODE,
+            format!("invalid parameters for remote app-server request `{method}`: {error}"),
+        )
+    } else {
+        (
+            METHOD_NOT_FOUND_ERROR_CODE,
+            format!("unsupported remote app-server request `{method}`"),
+        )
+    };
+    JSONRPCErrorError { code, message, data: None }
 }
 
 fn jsonrpc_request_from_client_request(request: ClientRequest) -> IoResult<JSONRPCRequest> {

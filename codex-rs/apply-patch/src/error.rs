@@ -65,6 +65,15 @@ impl ApplyPatchError {
         }
     }
 
+    /// Ordered mismatch evidence, independent of endpoint rejection attribution.
+    pub fn context_mismatches(&self) -> &[PatchContextMismatch] {
+        match self.primary_error() {
+            Self::PatchContextMismatch(mismatch) => std::slice::from_ref(mismatch),
+            Self::MultiplePatchConflicts { mismatches, .. } => mismatches,
+            _ => &[],
+        }
+    }
+
     /// A retry of the retained patch cannot succeed without reconciling its source revision.
     pub fn is_revision_guard_mismatch(&self) -> bool {
         match self.primary_error() {

@@ -6,6 +6,7 @@ use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::host::SessionId;
 use codex_code_mode_protocol::host::WireCellId;
 
+use super::ClientToolCatalog;
 use super::cell_ids::public_cell_id;
 use super::cleanup::SessionCleanup;
 use super::messages::RemoteSession;
@@ -22,7 +23,7 @@ pub(super) struct DelegateTarget {
     pub(super) delegate: Arc<dyn CodeModeSessionDelegate>,
 }
 
-pub(super) struct FailedSession {
+pub(super) struct RetiredSession {
     pub(super) cleanup: SessionCleanup,
     pub(super) cells: Vec<CellOwner>,
 }
@@ -40,9 +41,27 @@ struct SessionRecord {
     cells: HashMap<WireCellId, CellId>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+impl SessionRecord {
+    fn retire(self) -> RetiredSession {
+        let cells = self
+            .cells
+            .into_values()
+            .map(|cell_id| CellOwner {
+                session_id: self.remote.id.clone(),
+                cell_id,
+                delegate: Arc::clone(&self.delegate),
+            })
+            .collect();
+        RetiredSession {
+            cleanup: self.cleanup,
+            cells,
+        }
+    }
+}
+
 enum SessionPhase {
-    Ready,
+    // The first close revokes the catalog, even if the host reports pending.
+    Ready(Option<ClientToolCatalog>),
     Closing,
 }
 
@@ -73,27 +92,13 @@ impl SessionRegistry {
                 remote: session,
                 delegate,
                 cleanup,
-                phase: SessionPhase::Ready,
+                phase: SessionPhase::Ready(None),
                 cells: HashMap::new(),
             },
         );
     }
 
-    pub(super) fn require_ready(&self, session: &RemoteSession) -> Result<(), String> {
-        let record = self
-            .records
-            .get(&session.id)
-            .ok_or_else(|| format!("unknown code-mode session {}", session.id))?;
-        if record.remote != *session {
-            return Err("stale code-mode session generation".to_string());
-        }
-        if record.phase != SessionPhase::Ready {
-            return Err("code-mode session is shutting down".to_string());
-        }
-        Ok(())
-    }
-
-    pub(super) fn begin_shutdown(&mut self, session: &RemoteSession) -> Result<(), String> {
+    fn current(&mut self, session: &RemoteSession) -> Result<&mut SessionRecord, String> {
         let record = self
             .records
             .get_mut(&session.id)
@@ -101,35 +106,50 @@ impl SessionRegistry {
         if record.remote != *session {
             return Err("stale code-mode session generation".to_string());
         }
-        // A pending close may be observed again for this exact generation.
-        // Closing still fences execution; it is not permission to reopen it.
-        record.phase = SessionPhase::Closing;
-        Ok(())
+        Ok(record)
     }
 
-    pub(super) fn begin_abandoned_shutdown(&mut self, session_id: &SessionId) -> Option<bool> {
-        let record = self.records.get_mut(session_id)?;
-        if record.phase == SessionPhase::Closing {
-            return Some(false);
+    pub(super) fn require_ready(
+        &mut self,
+        session: &RemoteSession,
+    ) -> Result<&mut Option<ClientToolCatalog>, String> {
+        match &mut self.current(session)?.phase {
+            SessionPhase::Ready(catalog) => Ok(catalog),
+            SessionPhase::Closing => Err("code-mode session is shutting down".to_string()),
         }
+    }
+
+    /// Returns whether this is the first close. The caller may re-observe a
+    /// pending close, but an abandoned open schedules cleanup only once.
+    pub(super) fn begin_shutdown(&mut self, session: &RemoteSession) -> Result<bool, String> {
+        let record = self.current(session)?;
+        let first = matches!(record.phase, SessionPhase::Ready(_));
         record.phase = SessionPhase::Closing;
-        Some(true)
+        Ok(first)
     }
 
     pub(super) fn is_closing(&self, session_id: &SessionId) -> Option<bool> {
         self.records
             .get(session_id)
-            .map(|record| record.phase == SessionPhase::Closing)
+            .map(|record| matches!(record.phase, SessionPhase::Closing))
     }
 
     pub(super) fn admit_cell(
         &mut self,
         session: &RemoteSession,
         cell_id: WireCellId,
+        catalog_registration: Option<u64>,
     ) -> Result<CellId, CellAdmissionError> {
         let Some(record) = self.records.get_mut(&session.id) else {
             return Err(CellAdmissionError::MissingSession);
         };
+        // An earlier registration can be acknowledged after replacement or
+        // close. Admit the started cell, but never revive its old catalog.
+        if let SessionPhase::Ready(Some(catalog)) = &mut record.phase
+            && catalog_registration == Some(catalog.revision)
+        {
+            catalog.confirmed = true;
+        }
         if record.cells.contains_key(&cell_id) {
             return Err(CellAdmissionError::DuplicateCell);
         }
@@ -182,42 +202,14 @@ impl SessionRegistry {
         })
     }
 
-    pub(super) fn remove_session(
-        &mut self,
-        session_id: &SessionId,
-    ) -> Option<(SessionCleanup, Vec<CellOwner>)> {
-        let session = self.records.remove(session_id)?;
-        let owners = session
-            .cells
-            .into_values()
-            .map(|cell_id| CellOwner {
-                session_id: session_id.clone(),
-                cell_id,
-                delegate: Arc::clone(&session.delegate),
-            })
-            .collect();
-        Some((session.cleanup, owners))
+    pub(super) fn remove_session(&mut self, session_id: &SessionId) -> Option<RetiredSession> {
+        self.records.remove(session_id).map(SessionRecord::retire)
     }
 
-    pub(super) fn drain(&mut self) -> Vec<FailedSession> {
-        let sessions = std::mem::take(&mut self.records);
-        sessions
-            .into_iter()
-            .map(|(session_id, session)| {
-                let cells = session
-                    .cells
-                    .into_values()
-                    .map(|cell_id| CellOwner {
-                        session_id: session_id.clone(),
-                        cell_id,
-                        delegate: Arc::clone(&session.delegate),
-                    })
-                    .collect();
-                FailedSession {
-                    cleanup: session.cleanup,
-                    cells,
-                }
-            })
+    pub(super) fn drain(&mut self) -> Vec<RetiredSession> {
+        std::mem::take(&mut self.records)
+            .into_values()
+            .map(SessionRecord::retire)
             .collect()
     }
 }

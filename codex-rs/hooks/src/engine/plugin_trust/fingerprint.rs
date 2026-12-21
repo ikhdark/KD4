@@ -38,14 +38,7 @@ fn walk_bundle(
     destination: Option<&Path>,
     cancelled: &dyn Fn() -> bool,
 ) -> io::Result<Option<String>> {
-    let check_cancelled = || {
-        if cancelled() {
-            Err(io::Error::from(io::ErrorKind::Interrupted))
-        } else {
-            Ok(())
-        }
-    };
-    check_cancelled()?;
+    super::ensure_active(cancelled)?;
     let root = root.as_path();
     if !fs::symlink_metadata(root)?.is_dir() {
         return Err(io::Error::other("plugin root is not a directory"));
@@ -58,7 +51,7 @@ fn walk_bundle(
     });
     let mut buffer = [0_u8; 64 * 1024];
     while let Some(path) = pending.pop() {
-        check_cancelled()?;
+        super::ensure_active(cancelled)?;
         let relative_path = path.strip_prefix(root).map_err(io::Error::other)?;
         if relative_path
             .file_name()
@@ -100,13 +93,13 @@ fn walk_bundle(
             }
             let mut entries = Vec::new();
             for entry in fs::read_dir(&path)? {
-                check_cancelled()?;
+                super::ensure_active(cancelled)?;
                 entries.push(entry?);
             }
             entries.sort_by_key(fs::DirEntry::file_name);
             pending.extend(entries.iter().rev().map(fs::DirEntry::path));
         } else if metadata.is_file() {
-            check_cancelled()?;
+            super::ensure_active(cancelled)?;
             let mut open_source = fs::OpenOptions::new();
             open_source.read(true);
             #[cfg(windows)]
@@ -141,7 +134,7 @@ fn walk_bundle(
             let mut file = source.take(length.saturating_add(1));
             let mut bytes_read = 0_u64;
             loop {
-                check_cancelled()?;
+                super::ensure_active(cancelled)?;
                 let count = file.read(&mut buffer)?;
                 if count == 0 {
                     break;
@@ -164,7 +157,7 @@ fn walk_bundle(
             )));
         }
     }
-    check_cancelled()?;
+    super::ensure_active(cancelled)?;
     Ok(hash.map(|hash| format!("sha256:{}", lower_hex(&hash.finalize()))))
 }
 

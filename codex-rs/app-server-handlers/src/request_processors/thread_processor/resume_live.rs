@@ -17,6 +17,7 @@ use crate::request_processors::ThreadStatus;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::shutdown_idle_thread_for_resume;
+use crate::request_processors::thread_access::set_app_server_client_info;
 use crate::request_processors::warn;
 
 fn collect_resume_override_mismatches(
@@ -288,7 +289,7 @@ impl ThreadRequestProcessor {
                 thread_state.clone(),
             )
             .await?;
-            Self::set_app_server_client_info(
+            set_app_server_client_info(
                 existing_thread.as_ref(),
                 app_server_client_name,
                 app_server_client_version,

@@ -532,14 +532,7 @@ pub(super) async fn admit_prepared_prompt(
         }
         let requires_compaction = terminal_read_projection || (prompt.tool_calls_disabled
             && turn.extension_data.get::<ProviderReadOffers>().is_some_and(|offers| {
-                [
-                    &prompt.input,
-                    &prompt.stable_context_fallback_input,
-                    &prompt.tool_history_fallback_input,
-                    &prompt.stable_context_tool_history_fallback_input,
-                ]
-                .into_iter()
-                .any(|input| offers.applies_to(input))
+                provider_inputs(prompt).into_iter().any(|input| offers.applies_to(input))
             }));
         turn.extension_data.insert(AdmissionRefusedProjection {
             // Keep the crossing that refused dispatch, including an upward

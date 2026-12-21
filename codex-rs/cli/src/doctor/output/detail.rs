@@ -243,48 +243,7 @@ fn install_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<
         ),
     });
 
-    let path_entries = numbered_values(parsed, "PATH codex #");
-    if !path_entries.is_empty() {
-        let total = path_entries.len();
-        let shown = if options.show_all {
-            total
-        } else {
-            total.min(3)
-        };
-        out.push(HumanDetail::Row {
-            label: format!("PATH entries ({total})"),
-            value: path_entries[0].clone(),
-            expected: expected(
-                parsed,
-                &parsed
-                    .iter()
-                    .filter(|detail| {
-                        detail.label == "PATH codex entries"
-                            || detail.label.starts_with("PATH codex #")
-                    })
-                    .map(|detail| detail.label.as_str())
-                    .collect::<Vec<_>>(),
-            ),
-        });
-        out.extend(
-            path_entries
-                .iter()
-                .skip(1)
-                .take(shown.saturating_sub(1))
-                .cloned()
-                .map(HumanDetail::Continuation),
-        );
-        if shown < total {
-            out.push(HumanDetail::Continuation(
-                (if options.ascii {
-                    "... (full list with --all)"
-                } else {
-                    "… (full list with --all)"
-                })
-                .to_string(),
-            ));
-        }
-    }
+    push_path_entries(&mut out, parsed, options, "PATH codex entries", "PATH codex #");
 
     push_remaining(
         &mut out,
@@ -314,7 +273,36 @@ fn git_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<Huma
     push_row_if_present(&mut out, parsed, "git branch", "branch");
     push_row_if_present(&mut out, parsed, "core.fsmonitor", "core.fsmonitor");
 
-    let path_entries = numbered_values(parsed, "PATH git #");
+    push_path_entries(&mut out, parsed, options, "PATH git entries", "PATH git #");
+
+    push_remaining(
+        &mut out,
+        parsed,
+        &[
+            "selected git",
+            "PATH git entries",
+            "git version",
+            "git exec path",
+            "git build options",
+            "repo detected",
+            "repo root",
+            ".git entry",
+            "git branch",
+            "core.fsmonitor",
+        ],
+        &["PATH git #"],
+    );
+    out
+}
+
+fn push_path_entries(
+    out: &mut Vec<HumanDetail>,
+    parsed: &[ParsedDetail],
+    options: HumanOutputOptions,
+    count_label: &str,
+    prefix: &str,
+) {
+    let path_entries = numbered_values(parsed, prefix);
     if !path_entries.is_empty() {
         let total = path_entries.len();
         let shown = if options.show_all {
@@ -330,7 +318,7 @@ fn git_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<Huma
                 &parsed
                     .iter()
                     .filter(|detail| {
-                        detail.label == "PATH git entries" || detail.label.starts_with("PATH git #")
+                        detail.label == count_label || detail.label.starts_with(prefix)
                     })
                     .map(|detail| detail.label.as_str())
                     .collect::<Vec<_>>(),
@@ -355,25 +343,6 @@ fn git_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<Huma
             ));
         }
     }
-
-    push_remaining(
-        &mut out,
-        parsed,
-        &[
-            "selected git",
-            "PATH git entries",
-            "git version",
-            "git exec path",
-            "git build options",
-            "repo detected",
-            "repo root",
-            ".git entry",
-            "git branch",
-            "core.fsmonitor",
-        ],
-        &["PATH git #"],
-    );
-    out
 }
 
 fn title_details(parsed: &[ParsedDetail]) -> Vec<HumanDetail> {

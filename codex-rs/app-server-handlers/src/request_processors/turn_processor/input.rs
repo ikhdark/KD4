@@ -1,4 +1,3 @@
-use super::DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR;
 use super::TurnRequestProcessor;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -172,16 +171,7 @@ impl TurnRequestProcessor {
         &self,
         params: ThreadInjectItemsParams,
     ) -> Result<ThreadInjectItemsResponse, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
-
-        if !thread
-            .config_snapshot()
-            .await
-            .session_source
-            .accepts_direct_user_input()
-        {
-            return Err(invalid_request(DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR));
-        }
+        let (_, thread) = self.load_direct_input_thread(&params.thread_id).await?;
 
         let mut items = params
             .items

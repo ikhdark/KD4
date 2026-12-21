@@ -43,6 +43,7 @@ use launch::await_spawn_or_cancel;
 use launch::await_spawn_read_only;
 use launch::emit_admission_overlap_metrics;
 use launch::emit_admission_rejection_metric;
+use launch::spawn_cancelled;
 use launch::wait_for_live_spawn_dependency;
 
 use capsule::TYPED_DEPENDENCY_RECEIPTS;
@@ -161,9 +162,7 @@ async fn spawn_agent_with_coverage(
         )
     })?;
     if cancellation_token.is_cancelled() {
-        return Err(FunctionCallError::RespondToModel(
-            "spawn_agent cancelled".to_string(),
-        ));
+        return Err(spawn_cancelled());
     }
     let admission_cwd = primary.native_cwd().clone();
     let admission_cwd = if let Some(cwd) = args.cwd.as_deref() {
@@ -373,9 +372,7 @@ async fn spawn_agent_with_coverage(
         let relevant_handles = args.assignment.relevant_handles.clone();
         let draft = args.assignment.into_draft(root_session_id, assignment_kind, independent_review);
         if cancellation_token.is_cancelled() {
-            return Err(FunctionCallError::RespondToModel(
-                "spawn_agent cancelled".to_string(),
-            ));
+            return Err(spawn_cancelled());
         }
         consumed_typed_spawn = match session
             .services
@@ -577,7 +574,14 @@ async fn spawn_agent_with_coverage(
                 .filter(|binding| binding.attempt_id == attempt_id)
                 .and_then(|binding| binding.thread_id)
                 .and_then(|id| ThreadId::from_string(&id).ok());
-            coverage.child_started = child_thread_id.is_some();
+            // A bound thread is not proof of initial input. Capacity and
+            // validation can refuse before submission, and initial UserInput
+            // has no mailbox ACK to lose: a closed intake did not accept it.
+            // Cancellation can race post-submission metadata; cleanup/owner
+            // failures likewise cannot prove refusal for a bound child.
+            coverage.child_started = child_thread_id.is_some() && !matches!(&error,
+                CodexErr::AgentLimitReached { .. } | CodexErr::InvalidRequest(_)
+                | CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied);
             let telemetry = turn.session_telemetry.clone();
             let failure_reason = error.to_string();
             let cleanup = async move {

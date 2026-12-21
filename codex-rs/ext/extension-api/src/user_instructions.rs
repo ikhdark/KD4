@@ -1,7 +1,6 @@
-use std::future::Future;
-use std::pin::Pin;
-
 use codex_utils_absolute_path::AbsolutePathBuf;
+
+use crate::ExtensionFuture;
 
 /// User instructions supplied by the host.
 ///
@@ -28,8 +27,7 @@ pub struct LoadedUserInstructions {
 }
 
 /// Future returned by a [`UserInstructionsProvider`].
-pub type LoadUserInstructionsFuture<'a> =
-    Pin<Box<dyn Future<Output = LoadedUserInstructions> + Send + 'a>>;
+pub type LoadUserInstructionsFuture<'a> = ExtensionFuture<'a, LoadedUserInstructions>;
 
 /// Loads the user instructions that apply when a root thread runtime starts.
 ///

@@ -15,14 +15,10 @@ impl SessionCleanup {
         }
     }
 
-    pub(super) fn fail(&self, cells: Vec<CellOwner>) {
+    pub(super) fn finish(&self, cells: Vec<CellOwner>) {
         for owner in cells {
             notify_cell_closed(&owner.delegate, &owner.cell_id);
         }
-        self.finish();
-    }
-
-    pub(super) fn finish(&self) {
         self.complete.cancel();
     }
 

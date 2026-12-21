@@ -154,6 +154,13 @@ pub(super) async fn read_environment_file(
         return ranges::read_ranges(invocation, args, fs.as_ref(), &path, &sandbox,
             &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
     }
+    let decode = async |bytes| {
+        if args.selectors.is_some() {
+            encoding::decode_for_selection(bytes, MAX_FILE_BYTES).await
+        } else {
+            encoding::decode(bytes, MAX_FILE_BYTES).await
+        }
+    };
     let coordinator = invocation.session.services.agent_control.task_coordinator();
     if let Some(binding) = coordinator.binding_for_turn(turn)
         && binding.thread_id.as_deref() == Some(invocation.session.thread_id.to_string().as_str())
@@ -197,12 +204,7 @@ pub(super) async fn read_environment_file(
                 && !invocation.cancellation_token.is_cancelled()
                 && resolve().await.ok().flatten().as_ref() == Some(&route)
             {
-                let decoded = if args.selectors.is_some() {
-                    encoding::decode_for_selection(bytes, MAX_FILE_BYTES).await
-                } else {
-                    encoding::decode(bytes, MAX_FILE_BYTES).await
-                };
-                if let Ok(encoding::DecodedFile::Text(contents, encoding)) = decoded {
+                if let Ok(encoding::DecodedFile::Text(contents, encoding)) = decode(bytes).await {
                     *decoded_source = encoding;
                     *module_resolution = Some(route);
                     return Ok(EnvironmentFileRead::Snapshot((
@@ -233,13 +235,8 @@ pub(super) async fn read_environment_file(
     } else {
         fs.read_file_bounded(&path, MAX_FILE_BYTES, Some(&sandbox)).await
     };
-    // This owner only read the filesystem. A settled I/O failure must not
-    // become an uncertain-effect retry barrier in the operation journal.
-    let read_error = |message: String| FunctionCallError::structured(
-        codex_protocol::tool_failure::ToolFailure::no_effects(
-            codex_protocol::tool_failure::ToolFailureCode::Failed, message,
-        ).with_completed_execution(),
-    );
+    // The read_file boundary settles ordinary I/O errors as completed reads
+    // with no effects; preserve the specific missing-path receipt below.
     let contents = match result {
         Ok(Some(contents)) => contents,
         failure => {
@@ -253,7 +250,7 @@ pub(super) async fn read_environment_file(
                 )
             });
             let diagnostic_error = |message: String| {
-                read_error(match &primary_error {
+                FunctionCallError::RespondToModel(match &primary_error {
                     Some(primary) => {
                         format!("{primary}\nAdditional filesystem diagnostic: {message}")
                     }
@@ -457,7 +454,7 @@ pub(super) async fn read_environment_file(
                 }
                 return Err(diagnostic_error(format!("file exceeds the {MAX_FILE_MIB} MiB snapshot limit; use bounded byte selectors")));
             }
-            return Err(read_error(match failure {
+            return Err(FunctionCallError::RespondToModel(match failure {
                 Err(err) => format!(
                     "unable to read {}: {err}",
                     path.inferred_native_path_string()
@@ -469,12 +466,7 @@ pub(super) async fn read_environment_file(
         }
     };
     let file_bytes = contents.len();
-    let file = if args.selectors.is_some() {
-        encoding::decode_for_selection(contents, MAX_FILE_BYTES).await?
-    } else {
-        encoding::decode(contents, MAX_FILE_BYTES).await?
-    };
-    let (contents, decoded) = match file {
+    let (contents, decoded) = match decode(contents).await? {
         encoding::DecodedFile::Text(contents, decoded) => (contents, decoded),
         encoding::DecodedFile::Unsupported(classification, snapshot) => {
             let (snapshot, search) = if args.selectors.is_some() {

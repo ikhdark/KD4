@@ -313,18 +313,10 @@ async fn run_main_owned(
     set_default_client_residency_requirement(config.enforce_residency.value());
 
     // Defaults support configuration repair, not permission to bypass unresolved policy.
-    let remote_control_policy = if !config_resolved {
-        RemoteControlPolicy::Unresolved
-    } else if config
-            .config_layer_stack
-            .requirements()
-            .allow_remote_control
-            .as_ref()
-            .is_some_and(|requirement| !requirement.value)
-    {
-        RemoteControlPolicy::DisabledByRequirements
+    let remote_control_policy = if config_resolved {
+        ConfigManager::resolved_remote_control_policy(&config)
     } else {
-        RemoteControlPolicy::Allowed
+        RemoteControlPolicy::Unresolved
     };
     let remote_control_startup_mode = runtime_options.remote_control_startup_mode;
     let remote_control_explicitly_requested =

@@ -1,5 +1,5 @@
 import { CodexOptions } from "./codexOptions";
-import { CodexExec } from "./exec";
+import { assertResumeThreadId, CodexExec } from "./exec";
 import { Thread } from "./thread";
 import { ThreadOptions } from "./threadOptions";
 
@@ -32,9 +32,7 @@ export class Codex {
    * @returns A new thread instance.
    */
   resumeThread(id: string, options: ThreadOptions = {}): Thread {
-    if (typeof id !== "string" || id.trim().length === 0) {
-      throw new Error("A nonblank thread ID is required to resume a conversation");
-    }
+    assertResumeThreadId(id);
     return Thread.create(this.exec, options, id);
   }
 }

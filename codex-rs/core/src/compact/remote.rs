@@ -37,9 +37,7 @@ use codex_protocol::items::ContextCompactionStatus;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::CompactionOperation;
-use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TokenUsage;
-use codex_protocol::protocol::TurnStartedEvent;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -62,7 +60,7 @@ fn remote_compaction_progress_timeout() -> Duration {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_inline_remote_auto_compact_task(
+pub(crate) async fn run_inline_remote_compact_task(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     selected_skill_invocations: &[SkillInvocation],
@@ -72,12 +70,20 @@ pub(crate) async fn run_inline_remote_auto_compact_task(
     phase: CompactionPhase,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<()> {
-    let compaction_metadata = CompactionTurnMetadata::new(
-        CompactionTrigger::Auto,
-        reason,
-        phase,
-    );
-    run_remote_compact_task_inner(
+    let queue = step_context.turn.extension_data.get::<super::inline::InlineCompaction>();
+    let requested = queue.as_ref().is_some_and(|queue| queue.begin());
+    let manual = requested || matches!(reason, CompactionReason::UserRequested);
+    let compaction_metadata = if manual {
+        CompactionTurnMetadata::new(
+            CompactionTrigger::Manual,
+            CompactionReason::UserRequested,
+            phase,
+        )
+    } else {
+        CompactionTurnMetadata::new(CompactionTrigger::Auto, reason, phase)
+    };
+    crate::tasks::emit_compact_metric(&sess.services.session_telemetry, manual);
+    let result = run_remote_compact_task_inner(
         sess,
         step_context,
         selected_skill_invocations,
@@ -86,7 +92,11 @@ pub(crate) async fn run_inline_remote_auto_compact_task(
         compaction_metadata,
         cancellation_token,
     )
-    .await
+    .await;
+    if let Some(queue) = queue {
+        queue.finish();
+    }
+    result
 }
 
 pub(crate) async fn run_remote_compact_task(
@@ -96,13 +106,7 @@ pub(crate) async fn run_remote_compact_task(
 ) -> CodexResult<()> {
     // Standalone compaction is its own request boundary, so it captures a fresh step.
     let step_context = sess.capture_step_context(Arc::clone(&turn_context)).await?;
-    let start_event = EventMsg::TurnStarted(TurnStartedEvent {
-        turn_id: turn_context.sub_id.clone(),
-        trace_id: turn_context.trace_id.clone(),
-        started_at: turn_context.turn_timing_state.started_at_unix_secs().await,
-        model_context_window: turn_context.model_context_window(),
-    });
-    sess.send_event(&turn_context, start_event).await;
+    sess.emit_turn_started(&turn_context).await;
 
     let compaction_metadata = CompactionTurnMetadata::new(
         CompactionTrigger::Manual,
@@ -170,6 +174,10 @@ async fn run_remote_compact_task_inner(
         return Err(error);
     }
     let mut context_compaction_item = ContextCompactionItem::new();
+    context_compaction_item.source = Some(match trigger {
+        CompactionTrigger::Manual => codex_protocol::items::ContextCompactionSource::Manual,
+        CompactionTrigger::Auto => codex_protocol::items::ContextCompactionSource::Automatic,
+    });
     sess.emit_compaction_started(turn_context, &context_compaction_item)
         .await;
     let result = run_remote_compact_task_inner_impl(

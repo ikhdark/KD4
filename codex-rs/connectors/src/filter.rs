@@ -19,10 +19,7 @@ pub fn filter_tool_suggest_discoverable_connectors(
 
     let mut connectors = directory_connectors
         .into_iter()
-        .filter_map(|mut connector| {
-            connector.id = crate::canonical_connector_id(&connector.id)?.to_owned();
-            Some(connector)
-        })
+        .filter_map(crate::merge::canonicalize_connector)
         .filter(|connector| !accessible_connector_ids.contains(connector.id.as_str()))
         .filter(|connector| discoverable_connector_ids.contains(connector.id.as_str()))
         .collect::<Vec<_>>();

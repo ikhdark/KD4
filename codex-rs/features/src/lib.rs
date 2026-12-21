@@ -294,10 +294,7 @@ pub fn user_settable_feature_for_key(key: &str) -> Option<Feature> {
 
 /// Resolves a feature key accepted by managed feature requirements.
 pub fn feature_requirement_for_key(key: &str) -> Option<Feature> {
-    match canonical_feature_for_key(key)? {
-        feature if !matches!(feature.stage(), Stage::Internal) => Some(feature),
-        _ => None,
-    }
+    user_settable_feature_for_key(key)
 }
 
 /// Feature definitions exposed by current catalogs and listing commands.
@@ -407,17 +404,9 @@ impl FeaturesToml {
     }
 
     pub fn materialize_resolved_enabled(&mut self, features: &Features) {
-        self.retain_supported_entries();
-        for spec in FEATURES {
-            let enabled = features.enabled(spec.id);
-            if matches!(spec.stage, Stage::Internal)
-                && (enabled || feature_requirement_for_key(spec.key).is_none())
-            {
-                self.entries.remove(spec.key);
-            } else {
-                self.entries.insert(spec.key.to_string(), enabled);
-            }
-        }
+        self.entries = user_settable_features()
+            .map(|spec| (spec.key.to_string(), features.enabled(spec.id)))
+            .collect();
     }
 }
 

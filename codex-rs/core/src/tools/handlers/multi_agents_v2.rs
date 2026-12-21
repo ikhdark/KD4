@@ -24,6 +24,7 @@ use codex_tools::ToolName;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use std::sync::Arc;
 
 pub(crate) use interrupt_agent::Handler as InterruptAgentHandler;
 pub(crate) use list_agents::Handler as ListAgentsHandler;
@@ -42,6 +43,40 @@ pub(crate) use task::SetAgentGateHandler;
 pub(crate) use task::SubmitAgentReceiptHandler;
 pub(crate) use task::WaiveAgentGateHandler;
 pub(crate) use wait::Handler as WaitAgentHandler;
+
+// Pass-through JSON only. Wait leaves response success unspecified; metadata
+// and canonical recovery can differ by producer even with the same wire shape.
+macro_rules! json_output_methods {
+    ($tool_name:expr, $response_success:expr) => {
+        fn log_preview(&self) -> String {
+            tool_output_json_text(self, $tool_name)
+        }
+
+        fn success_for_logging(&self) -> bool {
+            true
+        }
+
+        fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
+            tool_output_response_item(call_id, payload, self, $response_success, $tool_name)
+        }
+
+        fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
+            tool_output_code_mode_result(self, $tool_name)
+        }
+    };
+}
+
+macro_rules! impl_json_output {
+    ($output:ty, $tool_name:expr) => {
+        impl ToolOutput for $output {
+            json_output_methods!($tool_name, Some(true));
+
+            fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
+                tool_output_projection_metadata(self, self.success_for_logging())
+            }
+        }
+    };
+}
 
 mod display;
 mod interrupt_agent;
@@ -68,6 +103,31 @@ impl std::io::Write for ReportBudget {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+fn complete_snapshot_id(
+    artifact: &crate::tools::command_output_artifact::CanonicalOutputArtifact,
+    canonical: &codex_tools::CanonicalToolResult,
+) -> Option<String> {
+    artifact.artifact_id().filter(|_| {
+        artifact.complete
+            && artifact.retained_bytes == canonical.exact_bytes
+            && artifact.unavailable_ranges.is_empty()
+    })
+}
+
+// The session owns protection and registration. Callers decide whether a
+// failed retention requires an error, inline delivery or individual recovery.
+async fn retain_snapshot(
+    session: &Arc<crate::session::Session>,
+    call_id: String,
+    canonical: &Arc<codex_tools::CanonicalToolResult>,
+) -> Result<String, String> {
+    let artifact = session
+        .create_source_snapshot_artifact(call_id, Arc::clone(canonical), None)
+        .await;
+    complete_snapshot_id(&artifact, canonical)
+        .ok_or_else(|| artifact.error.unwrap_or_else(|| "incomplete snapshot".into()))
 }
 
 /// The kind of a host-side storage failure, or `None` when the store rejected

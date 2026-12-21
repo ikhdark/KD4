@@ -58,9 +58,10 @@ pub(super) struct AcceptedStdinWriteIds {
 }
 
 impl AcceptedStdinWriteIds {
-    fn already_accepted(&self, write_id: u64) -> Result<bool, ExecServerError> {
+    // A retry of an accepted write stays accepted even after stdin closes.
+    fn prior_status(&self, write_id: u64) -> Result<Option<WriteStatus>, ExecServerError> {
         if self.ids.contains(&write_id) {
-            return Ok(true);
+            return Ok(Some(WriteStatus::Accepted));
         }
         if self.retired_through.is_some_and(|floor| write_id <= floor) {
             // Do not acknowledge an unknown gap or turn an expired retry into
@@ -70,7 +71,7 @@ impl AcceptedStdinWriteIds {
                     .to_string(),
             ));
         }
-        Ok(false)
+        Ok(self.closed.then_some(WriteStatus::StdinClosed))
     }
 
     fn remember(&mut self, write_id: u64) {
@@ -133,11 +134,8 @@ impl LocalProcess {
 
         {
             let accepted = accepted_stdin_write_ids.lock().await;
-            if accepted.already_accepted(write_id)? {
-                return Ok(WriteResponse { status: WriteStatus::Accepted });
-            }
-            if accepted.closed {
-                return Ok(WriteResponse { status: WriteStatus::StdinClosed });
+            if let Some(status) = accepted.prior_status(write_id)? {
+                return Ok(WriteResponse { status });
             }
         }
 
@@ -146,13 +144,9 @@ impl LocalProcess {
             .await
             .map_err(|_| invalid_request("stdin is closed; input was not accepted".to_string()))?;
         let mut accepted_stdin_write_ids = accepted_stdin_write_ids.lock().await;
-        if accepted_stdin_write_ids.already_accepted(write_id)? {
-            return Ok(WriteResponse {
-                status: WriteStatus::Accepted,
-            });
-        }
-        if accepted_stdin_write_ids.closed {
-            return Ok(WriteResponse { status: WriteStatus::StdinClosed });
+        // The queue wait can race a close or another acceptance.
+        if let Some(status) = accepted_stdin_write_ids.prior_status(write_id)? {
+            return Ok(WriteResponse { status });
         }
 
         // After this synchronous send, record the write id before any further await.

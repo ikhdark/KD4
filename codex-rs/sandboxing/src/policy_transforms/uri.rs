@@ -1,8 +1,6 @@
 //! Target-side permission overlays. Keep URI paths independent of the host filesystem.
 
-use codex_protocol::models::FileSystemPermissions;
 use codex_protocol::models::ManagedFileSystemPermissions;
-use codex_protocol::models::NetworkPermissions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
@@ -16,10 +14,14 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
 use super::access_covers;
+use super::finish_file_system_grant;
+use super::grants_network_access;
+use super::intersect_network_permissions;
 use super::merge_file_system_permissions;
 use super::merge_glob_scan_max_depth;
 use super::merge_network_permissions;
 use super::merge_permission_entries;
+use super::normalize_file_system_permissions;
 
 /// Normalizes a permission overlay without projecting its paths onto the host.
 pub fn normalize_uri_additional_permissions(
@@ -28,30 +30,7 @@ pub fn normalize_uri_additional_permissions(
     let network = additional_permissions
         .network
         .filter(|network| !network.is_empty());
-    let file_system = match additional_permissions.file_system {
-        Some(file_system) => {
-            let mut entries = Vec::with_capacity(file_system.entries.len());
-            let mut seen = HashSet::new();
-            for entry in file_system.entries {
-                if matches!(&entry.path, FileSystemPath::GlobPattern { .. })
-                    && entry.access != FileSystemAccessMode::Deny
-                {
-                    return Err(
-                        "glob file system permissions only support deny-read entries".to_string(),
-                    );
-                }
-                if seen.insert(entry.clone()) {
-                    entries.push(entry);
-                }
-            }
-            let file_system = FileSystemPermissions {
-                entries,
-                glob_scan_max_depth: file_system.glob_scan_max_depth,
-            };
-            (!file_system.is_empty()).then_some(file_system)
-        }
-        None => None,
-    };
+    let file_system = normalize_file_system_permissions(additional_permissions.file_system, Some)?;
     Ok(UriAdditionalPermissionProfile {
         network,
         file_system,
@@ -110,66 +89,23 @@ pub fn intersect_uri_permission_profiles(
                     entries.push(entry);
                 }
             }
-            if entries.is_empty() {
-                return None;
-            }
-            for entry in requested_file_system
-                .entries
-                .iter()
-                .chain(granted_file_system.entries.iter())
-                .filter(|entry| entry.access == FileSystemAccessMode::Read)
-            {
-                let Some(read_path) = resolve_uri_permission_path(&entry.path, cwd) else {
-                    continue;
-                };
-                if write_paths.iter().any(|write_path| {
-                    &read_path != write_path && read_path.starts_with(write_path)
-                }) {
-                    let entry = materialize_uri_cwd_dependent_entry(entry, cwd)?;
-                    if seen.insert(entry.clone()) {
-                        entries.push(entry);
-                    }
-                }
-            }
-            // This target's aliases, symlinks and glob matches are not known on the
-            // host. A lexical non-overlap is not enough to drop a deny from an
-            // accepted grant. In the absence of any grant, do not add an overlay.
-            for entry in requested_file_system
-                .entries
-                .iter()
-                .chain(granted_file_system.entries.iter())
-                .filter(|entry| entry.access == FileSystemAccessMode::Deny)
-            {
-                let entry = materialize_uri_cwd_dependent_entry(entry, cwd)?;
-                if seen.insert(entry.clone()) {
-                    entries.push(entry);
-                }
-            }
-            Some(FileSystemPermissions {
-                glob_scan_max_depth: merge_glob_scan_max_depth(
-                    &requested_file_system.entries,
-                    requested_file_system.glob_scan_max_depth.map(usize::from),
-                    &granted_file_system.entries,
-                    granted_file_system.glob_scan_max_depth.map(usize::from),
-                )
-                .and_then(NonZeroUsize::new),
+            finish_file_system_grant(
+                &requested_file_system,
+                &granted_file_system,
                 entries,
-            })
-        })
-        .filter(|file_system| !file_system.is_empty());
-    let network = match (requested.network, granted.network) {
-        (
-            Some(NetworkPermissions {
-                enabled: Some(true),
-            }),
-            Some(NetworkPermissions {
-                enabled: Some(true),
-            }),
-        ) => Some(NetworkPermissions {
-            enabled: Some(true),
-        }),
-        _ => None,
-    };
+                seen,
+                |path| {
+                    resolve_uri_permission_path(path, cwd).is_some_and(|read_path| {
+                        write_paths.iter().any(|write_path| {
+                            &read_path != write_path && read_path.starts_with(write_path)
+                        })
+                    })
+                },
+                |entry| materialize_uri_cwd_dependent_entry(entry, cwd),
+            )
+        });
+    let network =
+        intersect_network_permissions(requested.network.as_ref(), granted.network.as_ref());
     UriAdditionalPermissionProfile {
         network,
         file_system,
@@ -269,11 +205,7 @@ pub fn effective_permission_profile_uri(
     let Some(additional_permissions) = additional_permissions else {
         return effective;
     };
-    let network_enabled = additional_permissions
-        .network
-        .as_ref()
-        .and_then(|network| network.enabled)
-        .unwrap_or(false);
+    let network_enabled = grants_network_access(additional_permissions.network.as_ref());
     match &mut effective {
         PermissionProfile::Managed {
             file_system,

@@ -21,9 +21,7 @@ use codex_api::ResponseCreateWsRequest;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use http::HeaderValue;
 
-use terminal::{
-    finish_failed_model_attempt_with_usage, finish_model_attempt_with_usage, resolve_model_attempt,
-};
+use terminal::finish_with_deferred_diagnostics;
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
 struct ProviderPhaseReceipt {
@@ -255,7 +253,7 @@ impl ModelAttemptClock {
             let now_us = self.elapsed_us();
             let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let receipts = offsets.token_receipts.get_or_insert_with(|| ModelTokenReceipts {
-                version: 1, basis: "provider_output_text_logprobs", ..Default::default()
+                version: 1, basis: ModelTokenReceipts::TEXT_LOGPROBS, ..Default::default()
             });
             receipts.invalid |= receipts.scopes.is_some();
             receipts.record_batch(count, now_us);
@@ -270,21 +268,19 @@ impl ModelAttemptClock {
         }
         let now_us = self.elapsed_us();
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if observation.scoped_token_receipt_invalid {
-            let receipts = offsets.token_receipts.get_or_insert_with(|| ModelTokenReceipts {
+        if observation.scoped_token_receipt_invalid || observation.scoped_token_receipt.is_some() {
+            let ModelAttemptOffsets { token_receipts, provider_observations, .. } = &mut *offsets;
+            let receipts = token_receipts.get_or_insert_with(|| ModelTokenReceipts {
                 version: 1,
-                basis: "provider_scoped_token_receipts_v1",
+                basis: ModelTokenReceipts::SCOPED,
                 ..Default::default()
             });
-            receipts.invalid = true;
-        }
-        if let Some(packet) = observation.scoped_token_receipt.as_ref() {
-            let expected = offsets.provider_observations.as_ref().filter(|evidence| !evidence.invalid)
-                .and_then(|evidence| evidence.response_id.clone());
-            let receipts = offsets.token_receipts.get_or_insert_with(|| ModelTokenReceipts {
-                version: 1, basis: "provider_scoped_token_receipts_v1", ..Default::default()
-            });
-            receipts.record_scoped(packet, expected.as_deref(), &observation, now_us);
+            receipts.invalid |= observation.scoped_token_receipt_invalid;
+            if let Some(packet) = observation.scoped_token_receipt.as_ref() {
+                let expected = provider_observations.as_ref().filter(|evidence| !evidence.invalid)
+                    .and_then(|evidence| evidence.response_id.as_deref());
+                receipts.record_scoped(packet, expected, &observation, now_us);
+            }
         }
         if observation.phase == "scoped_output_tokens" {
             // An in-progress frame can carry independent tier and token receipts.
@@ -302,7 +298,7 @@ impl ModelAttemptClock {
             receipts.text_delta_bytes = observation.text_delta_bytes;
             receipts.text_final_bytes = observation.text_final_bytes;
             receipts.text_complete = observation.text_token_receipts_complete && !receipts.invalid
-                && receipts.basis == "provider_output_text_logprobs"
+                && receipts.basis == ModelTokenReceipts::TEXT_LOGPROBS
                 && observation.text_delta_bytes > 0
                 && observation.text_delta_bytes == observation.text_final_bytes;
             receipts.reported_output_tokens = observation.reported_output_tokens;
@@ -443,11 +439,7 @@ impl ModelAttemptClock {
             .offsets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(started_us) = offsets.connection_setup_started_us.take() {
-            offsets.connection_setup_us = offsets
-                .connection_setup_us
-                .saturating_add(now_us.saturating_sub(started_us));
-        }
+        finish_connection_setup_span(&mut offsets, now_us);
     }
 
     pub(super) fn mark_stream_established(&self) {
@@ -466,11 +458,7 @@ impl ModelAttemptClock {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if offsets.completed_us.is_none() {
             finish_queue_span(&mut offsets, now_us);
-            if let Some(started) = offsets.connection_setup_started_us.take() {
-                offsets.connection_setup_us = offsets
-                    .connection_setup_us
-                    .saturating_add(now_us.saturating_sub(started));
-            }
+            finish_connection_setup_span(&mut offsets, now_us);
             offsets.completed_us = Some(now_us);
         }
     }
@@ -573,6 +561,9 @@ struct ModelTokenScopes {
 }
 
 impl ModelTokenReceipts {
+    const SCOPED: &'static str = "provider_scoped_token_receipts_v1";
+    const TEXT_LOGPROBS: &'static str = "provider_output_text_logprobs";
+
     fn record_batch(&mut self, count: u64, now_us: u64) {
         if let Some(previous) = self.last_token_us {
             self.invalid |= now_us < previous;
@@ -589,7 +580,7 @@ impl ModelTokenReceipts {
         if self.token_count > 1 {
             self.max_inter_token_gap_us.get_or_insert(0);
         }
-        let ceiling = if self.basis == "provider_scoped_token_receipts_v1" {
+        let ceiling = if self.basis == Self::SCOPED {
             codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS
         } else {
             262_144
@@ -600,7 +591,7 @@ impl ModelTokenReceipts {
 
     fn record_scoped(&mut self, packet: &serde_json::Value, expected: Option<&str>,
                      observation: &codex_api::ProviderObservation, now_us: u64) {
-        self.invalid |= self.basis != "provider_scoped_token_receipts_v1" || self.complete;
+        self.invalid |= self.basis != Self::SCOPED || self.complete;
         let identity = packet.get("response_id").and_then(serde_json::Value::as_str);
         let reference = packet.get("evidence_ref").and_then(serde_json::Value::as_str);
         let scope = packet.get("scope").and_then(serde_json::Value::as_str);
@@ -656,6 +647,14 @@ fn finish_queue_span(offsets: &mut ModelAttemptOffsets, now_us: u64) {
     if let Some(started_us) = offsets.queue_started_us.take() {
         offsets.queue_us = offsets
             .queue_us
+            .saturating_add(now_us.saturating_sub(started_us));
+    }
+}
+
+fn finish_connection_setup_span(offsets: &mut ModelAttemptOffsets, now_us: u64) {
+    if let Some(started_us) = offsets.connection_setup_started_us.take() {
+        offsets.connection_setup_us = offsets
+            .connection_setup_us
             .saturating_add(now_us.saturating_sub(started_us));
     }
 }

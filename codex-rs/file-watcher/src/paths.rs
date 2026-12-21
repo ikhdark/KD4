@@ -294,12 +294,10 @@ pub(super) fn changed_path_for_matched_path(
     }
     if matched.path.starts_with(event_path) {
         let now_exists = matched.path.exists();
-        if subscriber_watch_state.fallback {
-            let should_notify = now_exists || subscriber_watch_state.last_exists;
-            subscriber_watch_state.last_exists = now_exists;
-            return should_notify.then(|| reported_path.clone());
-        }
-        if subscriber_watch_state.actual.path != matched.path || *reported_path != matched.path {
+        if subscriber_watch_state.fallback
+            || subscriber_watch_state.actual.path != matched.path
+            || *reported_path != matched.path
+        {
             let should_notify = now_exists || subscriber_watch_state.last_exists;
             subscriber_watch_state.last_exists = now_exists;
             return should_notify.then(|| reported_path.clone());

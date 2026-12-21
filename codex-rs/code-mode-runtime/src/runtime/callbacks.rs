@@ -49,7 +49,7 @@ pub(super) fn tool_callback(
             .enabled_tools
             .get(tool_index)
             .ok_or_else(|| "tool callback data is out of range".to_string())?;
-        let (semantic_name, semantic_input, timeout_override) = match state
+        let (semantic_name, timeout_input, timeout_override) = match state
             .enabled_tools
             .operation_semantics(tool_index, input.as_ref())?
         {
@@ -77,11 +77,18 @@ pub(super) fn tool_callback(
                 };
                 (name, Some(arguments), timeout_override)
             }
-            None => (&tool.tool_name, input.as_ref(), tool.default_timeout_ms),
+            None => {
+                // Only native process owners can select a passive wait or
+                // extend the wrapper timeout from their payload.
+                let timeout_input = input.as_ref().filter(|_| {
+                    state.enabled_tools.native_index(&tool.global_name) == Some(tool_index)
+                });
+                (&tool.tool_name, timeout_input, tool.default_timeout_ms)
+            }
         };
         let default_timeout_ms = tool_timeout_default(
             semantic_name,
-            semantic_input,
+            timeout_input,
             timeout_override.unwrap_or(state.default_tool_timeout_ms),
         );
         Ok::<_, String>((

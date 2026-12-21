@@ -211,6 +211,22 @@ impl Session {
         })?
     }
 
+    async fn find_steer_receipt(
+        &self,
+        db: &codex_state::StateRuntime,
+        scope: &str,
+        client_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<String>, SteerInputError> {
+        let original = db.input_receipt(self.thread_id, "steer", scope, client_id).await
+            .map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?;
+        match original {
+            Some(receipt) if receipt.fingerprint == fingerprint => Ok(Some(receipt.turn_id)),
+            Some(_) => Err(SteerInputError::IdempotencyConflict),
+            None => Ok(None),
+        }
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "steering admission keeps turn identity stable through durable receipt and queue publication"
@@ -235,11 +251,9 @@ impl Session {
             Some(self.receipt_db().map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?)
         } else { None };
         if let (Some(db), Some(client_id), Some(scope)) = (&db, &client_user_message_id, expected_turn_id)
-            && let Some(receipt) = db.input_receipt(self.thread_id, "steer", scope, client_id).await
-                .map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?
+            && let Some(turn_id) = self.find_steer_receipt(db, scope, client_id, &fingerprint).await?
         {
-            if receipt.fingerprint != fingerprint { return Err(SteerInputError::IdempotencyConflict); }
-            return Ok(receipt.turn_id);
+            return Ok(turn_id);
         }
         let (active_turn_context, target_turn_state, target_task, _preparation_custody) = {
             let active = self.active_turn.lock().await;
@@ -295,6 +309,14 @@ impl Session {
             )
         };
         let active_turn_id = active_turn_context.sub_id.clone();
+        // Generic user submissions infer the scope from the running task.
+        // Replay before preparing context or charging queue capacity again.
+        if expected_turn_id.is_none()
+            && let (Some(db), Some(client_id)) = (&db, &client_user_message_id)
+            && let Some(turn_id) = self.find_steer_receipt(db, &active_turn_id, client_id, &fingerprint).await?
+        {
+            return Ok(turn_id);
+        }
         // Recoverable context can wait on artifact I/O; do not block the turn
         // worker or terminal coordinator while preparing it.
         let additional_context = self
@@ -368,12 +390,12 @@ impl Session {
                     if let (Some(db), Some(receipt)) = (&db, &receipt) {
                         let accepted = db.reserve_input_receipt(self.thread_id, receipt).await
                             .map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?;
-                        if !accepted {
-                            let original = db.input_receipt(self.thread_id, "steer", &receipt.scope, &receipt.client_id).await
-                                .map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?;
-                            if !original.is_some_and(|original| original.fingerprint == receipt.fingerprint) {
-                                return Err(SteerInputError::IdempotencyConflict);
-                            }
+                        if !accepted
+                            && self.find_steer_receipt(
+                                db, &receipt.scope, &receipt.client_id, &receipt.fingerprint,
+                            ).await?.is_none()
+                        {
+                            return Err(SteerInputError::IdempotencyConflict);
                         }
                         return Ok(accepted);
                     }

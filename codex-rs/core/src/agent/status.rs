@@ -96,24 +96,14 @@ pub(crate) fn agent_status_and_handoff_from_task(
     task: &AgentTask,
     observed_status: Option<(codex_agent_task_store::AttemptId, &AgentStatus)>,
 ) -> Option<(AgentStatus, Option<AgentHandoff>)> {
-    let (mut status, mut handoff) = agent_status_from_task_inner(task, observed_status)?;
-    let current_observation =
-        observed_status.filter(|(attempt, _)| *attempt == task.current_attempt.attempt_id);
+    let current_observation = observed_status
+        .filter(|(attempt, _)| *attempt == task.current_attempt.attempt_id)
+        .map(|(_, status)| status);
+    let (mut status, mut handoff) = agent_status_from_task_inner(task, current_observation)?;
     let cause = match current_observation {
-        Some((_, AgentStatus::Stopped { stop_cause, .. })) => Some(*stop_cause),
+        Some(AgentStatus::Stopped { stop_cause, .. }) => Some(*stop_cause),
         Some(_) => None, // A later live outcome must not revive an older capacity stop.
-        None => task
-            .observations
-            .iter()
-            .rev()
-            .find(|observation| {
-                observation.attempt_id == task.current_attempt.attempt_id
-                    && observation.kind == codex_agent_task_store::ObservationKind::HostCompletion
-                    && observation
-                        .call_id
-                        .as_deref()
-                        .is_some_and(|origin| !is_delivery_recovery_origin(origin))
-            })
+        None => terminal_host_observation(task)
             .and_then(|observation| observation.execution_stop_cause.as_ref())
             .and_then(|code| serde_json::from_value(serde_json::Value::String(code.clone())).ok()),
     };
@@ -143,20 +133,8 @@ pub(crate) fn agent_status_and_handoff_from_task(
 /// Only the newest terminal origin and its delivery recovery apply. A later
 /// clean terminal marker supersedes older diagnostics even within one attempt.
 pub(crate) fn completion_diagnostics_from_task(task: &AgentTask) -> Option<String> {
-    let observations = || {
-        task.observations.iter().filter(|observation| {
-            observation.attempt_id == task.current_attempt.attempt_id
-                && observation.kind == codex_agent_task_store::ObservationKind::HostCompletion
-        })
-    };
-    let terminal = observations().rev().find(|observation| {
-        observation
-            .call_id
-            .as_deref()
-            .is_some_and(|origin| !is_delivery_recovery_origin(origin))
-    });
-    let Some(terminal) = terminal else {
-        return observations().next_back().map(|observation| {
+    let Some(terminal) = terminal_host_observation(task) else {
+        return current_host_completions(task).next_back().map(|observation| {
             format!(
                 "Terminal diagnostic provenance is incomplete. {}",
                 observation.summary,
@@ -169,7 +147,7 @@ pub(crate) fn completion_diagnostics_from_task(task: &AgentTask) -> Option<Strin
     if terminal.summary != NO_COMPLETION_DIAGNOSTICS {
         summaries.push(terminal.summary.as_str());
     }
-    if let Some(delivery) = observations()
+    if let Some(delivery) = current_host_completions(task)
         .rev()
         .find(|observation| {
             observation.call_id.as_deref() == Some(delivery_origin.as_str())
@@ -214,18 +192,22 @@ pub(crate) fn cold_agent_report_revision(task: &AgentTask) -> Option<ColdAgentRe
     })
 }
 
+fn current_host_completions(
+    task: &AgentTask,
+) -> impl DoubleEndedIterator<Item = &codex_agent_task_store::RuntimeObservation> {
+    task.observations.iter().filter(|observation| {
+        observation.attempt_id == task.current_attempt.attempt_id
+            && observation.kind == codex_agent_task_store::ObservationKind::HostCompletion
+    })
+}
+
 fn terminal_host_observation(task: &AgentTask) -> Option<&codex_agent_task_store::RuntimeObservation> {
-    task.observations
-        .iter()
-        .rev()
-        .find(|observation| {
-            observation.attempt_id == task.current_attempt.attempt_id
-                && observation.kind == codex_agent_task_store::ObservationKind::HostCompletion
-                && observation
-                    .call_id
-                    .as_deref()
-                    .is_some_and(|origin| !is_delivery_recovery_origin(origin))
-        })
+    current_host_completions(task).rev().find(|observation| {
+        observation
+            .call_id
+            .as_deref()
+            .is_some_and(|origin| !is_delivery_recovery_origin(origin))
+    })
 }
 
 /// Removes only an exact leading copy of a legacy host observation.
@@ -239,7 +221,7 @@ fn without_host_observation<'a>(message: &'a str, summary: Option<&str>) -> &'a 
 
 fn agent_status_from_task_inner(
     task: &AgentTask,
-    observed_status: Option<(codex_agent_task_store::AttemptId, &AgentStatus)>,
+    observed_status: Option<&AgentStatus>,
 ) -> Option<(AgentStatus, Option<AgentHandoff>)> {
     let receipt = task.receipt.as_ref()?;
     if receipt.attempt_id != task.current_attempt.attempt_id {
@@ -255,11 +237,6 @@ fn agent_status_from_task_inner(
             Some(AgentHandoff::NeedsMain),
         ));
     }
-    let observed_status = observed_status
-        .filter(|(attempt_id, _)| {
-            *attempt_id == task.current_attempt.attempt_id && *attempt_id == receipt.attempt_id
-        })
-        .map(|(_, status)| status);
     // Keep the already-produced report instead of making the parent wake a sealed
     // worker to reconstruct it. The attempt check above still excludes stale text,
     // and neither this prose nor a pending gate is promoted into verification.

@@ -276,15 +276,11 @@ fn recovery_artifact(recovery: &JsonValue) -> Option<&str> {
 /// Remove nondeterministic diagnostics, not lifecycle or recovery controls.
 /// The unprojected result has already been retained for session diagnostics.
 pub(super) fn script_visible_nested_result(
-    tool: &ToolName,
     mut value: JsonValue,
     call_id: &str,
     position: usize,
 ) -> JsonValue {
-    if tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
-        && let Some(object) = value.as_object_mut()
-    {
+    if let Some(object) = value.as_object_mut() {
         for key in [
             "wall_time_seconds",
             "original_token_count",

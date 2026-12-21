@@ -21,6 +21,8 @@ pub use crate::chatgpt_cloudflare_cookies::with_chatgpt_cloudflare_cookie_store;
 pub use crate::chatgpt_hosts::is_allowed_chatgpt_host;
 pub use crate::client::HttpError;
 pub use crate::client::HttpResponse;
+pub use crate::client::apply_default_headers;
+pub use crate::client::diagnostic_url;
 pub use crate::client_builder::HttpClientBuilder;
 pub use crate::custom_ca::BuildCustomCaTransportError;
 pub use crate::custom_ca::build_rustls_client_config_with_custom_ca;

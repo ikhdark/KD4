@@ -166,19 +166,14 @@ pub(super) fn run_sampling_request<'a>(
         let scaffold_guard = turn_context
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::RequestTransformation);
-        let mut request_scaffold = sess
-            .request_scaffold_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resolve(
-                &prepared_input,
-                sess.as_ref(),
-                &router,
-                step_context.as_ref(),
-                base_instructions,
-                terminal_completion_only,
-            );
-        let pending_tool_manifest = Arc::new(Mutex::new({
+        // Bind the scaffold and rollout manifest to the same finalized router
+        // for both the initial input and an authoritative recovery snapshot.
+        let resolve_surface = |prepared: &PreparedPromptInput, step: &StepContext, router: &Arc<ToolRouter>| {
+            let scaffold = sess
+                .request_scaffold_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resolve(prepared, &sess, router, step, base_instructions, terminal_completion_only);
             let previous_manifest_hash = sess
                 .queued_tool_manifest_hash
                 .lock()
@@ -188,28 +183,34 @@ pub(super) fn run_sampling_request<'a>(
                 turn_context.as_ref(),
                 previous_manifest_hash.as_deref(),
             );
-            Some(manifest)
-        }));
+            (scaffold, manifest)
+        };
+        let (mut request_scaffold, manifest) = resolve_surface(&prepared_input, &step_context, &router);
+        let pending_tool_manifest = Arc::new(Mutex::new(Some(manifest)));
 
         drop(scaffold_guard);
         let worker_preparation_guard = turn_context
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::Preparation);
-        let mut tool_runtime = ToolCallRuntime::new(
-            Arc::clone(&sess),
-            Arc::clone(&step_context),
-            Arc::clone(&turn_diff_tracker),
-        )
-        .with_sampling_request_signals(request_signals.clone())
-        .with_terminal_completion_only(terminal_completion_only);
-        let mut _code_mode_worker = (!terminal_completion_only).then(|| {
-            sess.services.code_mode_service.start_turn_worker(
-                &sess,
-                Arc::clone(&step_context),
+        let prepare_runtime = |step: &Arc<StepContext>| {
+            let runtime = ToolCallRuntime::new(
+                Arc::clone(&sess),
+                Arc::clone(step),
                 Arc::clone(&turn_diff_tracker),
-                request_signals.clone(),
             )
-        });
+            .with_sampling_request_signals(request_signals.clone())
+            .with_terminal_completion_only(terminal_completion_only);
+            let worker = (!terminal_completion_only).then(|| {
+                sess.services.code_mode_service.start_turn_worker(
+                    &sess,
+                    Arc::clone(step),
+                    Arc::clone(&turn_diff_tracker),
+                    request_signals.clone(),
+                )
+            });
+            (runtime, worker)
+        };
+        let (mut tool_runtime, mut _code_mode_worker) = prepare_runtime(&step_context);
         drop(worker_preparation_guard);
         let max_retries = codex_model_provider_info::STREAM_MAX_RETRIES;
         let mut recovery_wait = ResponsesRecoveryWait::default();
@@ -427,11 +428,6 @@ pub(super) fn run_sampling_request<'a>(
             turn_context.turn_timing_state.record_sampling_retry();
             outer_attempt_ordinal = outer_attempt_ordinal.saturating_add(1);
             outer_retry_reason = "response_stream_or_account_recovery";
-            if !attempt_progress.requires_authoritative_retry_input() {
-                // Nothing was accepted, so the next dispatch replays the same logical
-                // request rather than continuing the turn.
-                client_session.note_logical_request_replay();
-            }
             if attempt_progress.requires_authoritative_retry_input() {
                 // Accepted output invalidates the request snapshot, not this
                 // recovery episode's retry budget.
@@ -479,31 +475,11 @@ pub(super) fn run_sampling_request<'a>(
                     sess.clone_history().await,
                     turn_context.as_ref(),
                 );
-                request_scaffold = sess
-                    .request_scaffold_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .resolve(
-                        &retry_input,
-                        sess.as_ref(),
-                        &router,
-                        step_context.as_ref(),
-                        base_instructions,
-                        terminal_completion_only,
-                    );
+                let (scaffold, manifest) = resolve_surface(&retry_input, &step_context, &router);
+                request_scaffold = scaffold;
                 *pending_tool_manifest
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = {
-                    let previous = sess
-                        .queued_tool_manifest_hash
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    Some(
-                        router
-                            .tool_manifest_for_rollout(turn_context.as_ref(), previous.as_deref()),
-                    )
-                };
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(manifest);
                 accepted_attempt_input = retry_input.shared_items();
                 prepared_history = retry_input.history_extent();
                 omitted_restored_user_images = retry_input.omitted_restored_user_images();
@@ -515,8 +491,9 @@ pub(super) fn run_sampling_request<'a>(
                 );
                 prompt.soft_limit_waiver = soft_limit_waiver;
             } else {
-                // Reuse the prompt and advertised capabilities, but refresh the
-                // physical attempt's output-context budget.
+                // No output was accepted. Replay the same logical request and
+                // advertised capabilities, refreshing only the attempt's output budget.
+                client_session.note_logical_request_replay();
                 step_context = Arc::new(step_context.for_retry_attempt());
             }
             enforce_terminal_prompt_contract(
@@ -524,21 +501,7 @@ pub(super) fn run_sampling_request<'a>(
                 terminal_completion_only,
                 provider_enforced_tool_ban,
             );
-            tool_runtime = ToolCallRuntime::new(
-                Arc::clone(&sess),
-                Arc::clone(&step_context),
-                Arc::clone(&turn_diff_tracker),
-            )
-            .with_sampling_request_signals(request_signals.clone())
-            .with_terminal_completion_only(terminal_completion_only);
-            _code_mode_worker = (!terminal_completion_only).then(|| {
-                sess.services.code_mode_service.start_turn_worker(
-                    &sess,
-                    Arc::clone(&step_context),
-                    Arc::clone(&turn_diff_tracker),
-                    request_signals.clone(),
-                )
-            });
+            (tool_runtime, _code_mode_worker) = prepare_runtime(&step_context);
         }
     })
 }

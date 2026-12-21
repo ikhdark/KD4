@@ -1,6 +1,32 @@
+use std::time::Duration;
+
+use codex_core::exec::IO_DRAIN_TIMEOUT_MS;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
+use tokio::task::JoinError;
+use tokio::task::JoinHandle;
 
 pub(crate) const OUTPUT_CHUNK_SIZE_HINT: usize = 64 * 1024;
+
+/// Stop stdin before starting the shared post-exit grace period. Both readers
+/// drain their admitted bytes; each RPC decides how to report capture failures.
+pub(crate) async fn drain_stdio<T>(
+    stdin_writer: JoinHandle<()>,
+    timeout_tx: watch::Sender<bool>,
+    stdout: JoinHandle<T>,
+    stderr: JoinHandle<T>,
+) -> (Result<T, JoinError>, Result<T, JoinError>) {
+    stdin_writer.abort();
+    let _ = stdin_writer.await;
+    let timeout = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(IO_DRAIN_TIMEOUT_MS)).await;
+        let _ = timeout_tx.send(true);
+    });
+    let stdout = stdout.await;
+    let stderr = stderr.await;
+    timeout.abort();
+    (stdout, stderr)
+}
 
 pub(crate) struct OutputByteCap {
     limit: Option<usize>,

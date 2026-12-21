@@ -246,6 +246,15 @@ async fn assess_selected_with_calls_tx(
             }
         }
     } else { None };
+    let matches_reference = |call: &ValidationCall,
+                             reference: &crate::CriterionEvidenceRef,
+                             kind: CriterionEvidenceKind| {
+        call.call_id == reference.call_id
+            && cited_call_ids.contains(&call.call_id)
+            && reference.workspace_id == assignment.workspace_id
+            && reference.kind == kind
+            && call.evidence.end_epoch == Some(reference.evidence_epoch)
+    };
     let mut fingerprints = BTreeMap::new();
     let mut native_fingerprints = crate::model::NativeInputFingerprints::new();
     let mut observes_live_source = false;
@@ -264,12 +273,9 @@ async fn assess_selected_with_calls_tx(
                         .then(|| super::native_command_result(call)).flatten()
                 };
                 let proof = if let Some(reference) = reference {
-                    calls.iter().find(|call| call.call_id == reference.call_id
-                        && cited_call_ids.contains(&call.call_id)
-                        && reference.workspace_id == assignment.workspace_id
-                        && reference.kind == CriterionEvidenceKind::ValidationExecution
-                        && call.evidence.end_epoch == Some(reference.evidence_epoch))
-                        .and_then(find_proof)
+                    calls.iter().find(|call| {
+                        matches_reference(call, reference, CriterionEvidenceKind::ValidationExecution)
+                    }).and_then(find_proof)
                 } else if allow_uncited {
                     calls.iter().rev().filter_map(find_proof)
                         .find(|proof| expected.as_ref() == Some(&proof.argv)
@@ -313,11 +319,7 @@ async fn assess_selected_with_calls_tx(
             };
             let call = if let Some(reference) = reference {
                 calls.iter().filter(owned).find(|call| {
-                    call.call_id == reference.call_id
-                        && cited_call_ids.contains(&call.call_id)
-                        && reference.workspace_id == assignment.workspace_id
-                        && reference.kind == CriterionEvidenceKind::ValidationExecution
-                        && call.evidence.end_epoch == Some(reference.evidence_epoch)
+                    matches_reference(call, reference, CriterionEvidenceKind::ValidationExecution)
                 })
             } else if allow_uncited {
                 calls.iter().rfind(owned)
@@ -341,11 +343,9 @@ async fn assess_selected_with_calls_tx(
             continue;
         }
         let call = if let Some(reference) = reference {
-            calls.iter().find(|call| call.call_id == reference.call_id
-                && cited_call_ids.contains(&call.call_id)
-                && reference.workspace_id == assignment.workspace_id
-                && reference.kind == CriterionEvidenceKind::SourceInspection
-                && call.evidence.end_epoch == Some(reference.evidence_epoch))
+            calls.iter().find(|call| {
+                matches_reference(call, reference, CriterionEvidenceKind::SourceInspection)
+            })
         } else if allow_uncited {
             calls.iter().rev().find(|call| call.command_summary == requirement
                 && call.verified_evidence_kind() == Some(CriterionEvidenceKind::SourceInspection))

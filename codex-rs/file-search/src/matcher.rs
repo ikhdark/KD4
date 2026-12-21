@@ -79,8 +79,6 @@ pub(super) fn matcher_worker(
     const MAX_RANK_COOLDOWN: Duration = Duration::from_millis(200);
     let mut last_rank: Option<(Instant, Duration)> = None;
     let mut ranker = Ranker::new(inner.compute_indices);
-    let cancel_requested = || inner.cancelled.load(Ordering::Relaxed);
-    let shutdown_requested = || inner.shutdown.load(Ordering::Relaxed);
 
     let mut last_query: Option<QuerySubmission> = None;
     let mut last_snapshot = FileSearchSnapshot::default();
@@ -92,7 +90,7 @@ pub(super) fn matcher_worker(
     let mut walk_diagnostics = WalkDiagnostics::default();
 
     loop {
-        if cancel_requested() || shutdown_requested() {
+        if inner.stop.requested() {
             break;
         }
         select! {
@@ -142,8 +140,7 @@ pub(super) fn matcher_worker(
                     }
                     WorkSignal::WalkComplete => {
                         walk_finished = true;
-                        walk_diagnostics = inner.walk_diagnostics.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                        walk_diagnostics = inner.diagnostics().clone();
                         metadata_changed = true;
                         // Replace any pending tick: the terminal publication
                         // must not wait behind a deferred intermediate one.
@@ -162,7 +159,7 @@ pub(super) fn matcher_worker(
                 // Compare the parsed pattern while allowing updates during the walk.
                 metadata_changed |= status.changed;
                 let Some(query) = last_query.as_ref() else { continue; };
-                if cancel_requested() || shutdown_requested() {
+                if inner.stop.requested() {
                     break;
                 }
                 // A newer query may win before its coalesced work signal is read.
@@ -172,9 +169,10 @@ pub(super) fn matcher_worker(
                 }
                 let current_pattern = &nucleo.pattern.column_pattern(0).atoms;
                 let snapshot_pattern = &nucleo.snapshot().pattern().column_pattern(0).atoms;
+                let matches_query = current_pattern == snapshot_pattern;
                 let settled = walk_finished && !status.running;
                 if metadata_changed
-                    && current_pattern == snapshot_pattern
+                    && matches_query
                     && !settled
                     && last_snapshot.generation == query.generation
                     && let Some((ranked_at, rank_cost)) = last_rank
@@ -188,7 +186,7 @@ pub(super) fn matcher_worker(
                     next_notify = after(wait);
                     continue;
                 }
-                if metadata_changed && current_pattern == snapshot_pattern {
+                if metadata_changed && matches_query {
                     let rank_started = Instant::now();
                     let snapshot = nucleo.snapshot();
                     let matches = ranker.top_matches(snapshot, inner.limit, &inner.search_directories);
@@ -202,28 +200,27 @@ pub(super) fn matcher_worker(
                         walk_complete: walk_finished && walk_diagnostics.reasons.is_empty(),
                         incompleteness_reasons: walk_diagnostics.reasons.clone(),
                         incompleteness_details: walk_diagnostics.details.clone(),
-                        match_complete: walk_finished && !status.running,
+                        match_complete: settled,
                         cancelled: false,
                     };
                     last_snapshot = result;
                     inner.reporter.on_update(&last_snapshot);
                     metadata_changed = false;
                     last_rank = Some((Instant::now(), rank_started.elapsed()));
-                } else if current_pattern == snapshot_pattern
+                } else if matches_query
                     && last_snapshot.generation != query.generation
                 {
                     // No matcher or walk metadata changed; acknowledge the
                     // new generation without rebuilding the ranked top-N.
                     last_snapshot.generation = query.generation;
-                    last_snapshot.match_complete = walk_finished && !status.running;
+                    last_snapshot.match_complete = settled;
                     inner.reporter.on_update(&last_snapshot);
                 }
-                if !status.running && walk_finished
-                    && current_pattern == snapshot_pattern
+                if settled
+                    && matches_query
                     && inner.latest_query.is_current(query.generation)
                     && completed_generation != Some(query.generation)
-                    && !cancel_requested()
-                    && !shutdown_requested()
+                    && !inner.stop.requested()
                 {
                     if !last_snapshot.match_complete {
                         last_snapshot.query = query.text.clone();
@@ -240,7 +237,7 @@ pub(super) fn matcher_worker(
             }
         }
 
-        if cancel_requested() || shutdown_requested() {
+        if inner.stop.requested() {
             break;
         }
     }
@@ -259,11 +256,7 @@ pub(super) fn matcher_worker(
         last_snapshot.cancelled = true;
         // The matcher can see cancellation before WalkComplete is delivered.
         // Preserve errors the walker had already observed at that point.
-        let mut diagnostics = inner
-            .walk_diagnostics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut diagnostics = inner.diagnostics().clone();
         diagnostics.record_cancelled();
         last_snapshot.incompleteness_reasons = diagnostics.reasons;
         last_snapshot.incompleteness_details = diagnostics.details;

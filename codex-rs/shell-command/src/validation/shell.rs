@@ -247,6 +247,12 @@ pub enum ExecutionWrapper {
     Opaque,
 }
 
+/// Wrapper names understood by [`decode_execution_wrapper`]. Callers own
+/// executable normalization and the consequences of an opaque wrapper.
+pub fn is_execution_wrapper(binary: &str) -> bool {
+    matches!(binary, "env" | "command" | "time" | "exec" | "rustup")
+}
+
 pub fn decode_execution_wrapper(binary: &str, args: &[String]) -> ExecutionWrapper {
     if binary == "rustup" {
         let mut index = 0;

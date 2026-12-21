@@ -469,25 +469,19 @@ impl AgentsMdManager {
 
     /// Returns the published cache without claiming that it was refreshed for this consumer.
     pub(crate) async fn get_cached_observation(&self) -> AgentsMdObservation {
-        self.cached_observation_with_recovery(AgentsMdFreshness::CachedFallback).await
-    }
-
-    async fn cached_observation_with_recovery(&self, freshness: AgentsMdFreshness) -> AgentsMdObservation {
-        let available = match &self.omission_recovery {
-            Some(owner) => owner.cached_manifest_available().await,
-            None => true,
-        };
-        if !available {
-            return self
-                .cache
-                .lock()
-                .await
-                .unverified_recovery_observation(AgentsMdFreshness::CachedFallback);
+        let verified = crate::agents_md::ProjectDocOmissionRecovery::verified_manifest_notice(
+            self.omission_recovery.as_ref(),
+        )
+        .await;
+        let cache = self.cache.lock().await;
+        if cache
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.has_unverified_omission_receipt(verified.as_deref()))
+        {
+            return cache.unverified_recovery_observation(AgentsMdFreshness::CachedFallback);
         }
-        self.cache
-            .lock()
-            .await
-            .cached_observation(freshness)
+        cache.cached_observation(AgentsMdFreshness::CachedFallback)
     }
 
     pub(crate) fn user_instructions(&self) -> Option<UserInstructions> {

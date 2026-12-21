@@ -12,8 +12,7 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
       const r = row.value.initial;
       const key = publishedPathKey(r.path);
       if (!key || !patchPath(path) || files.has(path) || endpoints.has(key) || r.git_source || r.module_resolution ||
-          !patchHash(r.source_sha256) || !(r.readback_sha256 === r.source_sha256 ||
-            (r.snapshot_original_utf8 === true && (r.canonical_sha256 ?? r.source_sha256) === r.source_sha256)))
+          !patchHash(r.source_sha256) || !hasOriginalUtf8(r, r.source_sha256))
         throw new TypeError("expected distinct live original UTF-8 files");
       endpoints.add(key);
       files.set(path, { original, key, hash: r.source_sha256, sites: [] });

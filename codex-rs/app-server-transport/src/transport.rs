@@ -26,6 +26,8 @@ use tracing::warn;
 /// plenty for an interactive CLI.
 pub const CHANNEL_CAPACITY: usize = 128;
 pub const CONTROL_INGRESS_RESERVE: usize = 64;
+/// Per-control-request ceiling. Each queue still accounts for its own envelope.
+pub const MAX_CONTROL_REQUEST_BYTES: usize = 64 * 1024;
 const REJECTION_INGRESS_RESERVE: usize = 64;
 const MAX_REJECTION_ID_BYTES: usize = 64 * 1024;
 pub const INGRESS_CAPACITY: usize =
@@ -95,10 +97,6 @@ impl<T> ControlReserveSender<T> {
 
     async fn reserve_unreserved(&self) -> Result<mpsc::Permit<'_, T>, mpsc::error::SendError<()>> {
         self.sender.reserve().await
-    }
-
-    fn try_send_unreserved(&self, message: T) -> Result<(), mpsc::error::TrySendError<T>> {
-        self.sender.try_send(message)
     }
 
     fn is_closed(&self) -> bool {
@@ -264,6 +262,27 @@ pub enum TransportEvent {
         // Released after the shared dispatcher transfers or consumes this message.
         _ingress_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     },
+}
+
+impl ControlReserveSender<TransportEvent> {
+    /// Normal disconnects must reach the processor even under backpressure.
+    /// On transport shutdown still try once, but never block on a full queue.
+    /// Only a dropped processor is an error; shutdown may retire a pending send.
+    async fn send_connection_closed(
+        &self,
+        connection_id: ConnectionId,
+        transport_shutdown: &CancellationToken,
+    ) -> Result<(), mpsc::error::SendError<TransportEvent>> {
+        match self.sender.try_send(TransportEvent::ConnectionClosed { connection_id }) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(event)) => Err(mpsc::error::SendError(event)),
+            Err(mpsc::error::TrySendError::Full(event)) => tokio::select! {
+                biased;
+                _ = transport_shutdown.cancelled() => Ok(()),
+                result = self.send_unreserved(event) => result,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,8 +562,9 @@ fn ingress_message_is_control(message: &JSONRPCMessage, bytes: Option<usize>) ->
         // also the serialized size of the inner request envelope.
         JSONRPCMessage::Request(request) => {
             codex_app_server_protocol_types::client_request_is_control(&request.method)
-                && bytes.unwrap_or_else(|| serialized_request_bytes_up_to(request, 64 * 1024))
-                    <= 64 * 1024
+                && bytes.unwrap_or_else(|| {
+                    serialized_request_bytes_up_to(request, MAX_CONTROL_REQUEST_BYTES)
+                }) <= MAX_CONTROL_REQUEST_BYTES
         }
     }
 }

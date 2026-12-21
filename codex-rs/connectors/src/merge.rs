@@ -25,6 +25,11 @@ pub fn merge_connectors(
         if let Some(existing) = merged.get_mut(&connector_id) {
             existing.is_accessible = true;
             if existing.name == existing.id && connector.name != connector.id {
+                // A generated placeholder URL embeds the old name. Prefer the
+                // incoming link or rebuild it below; keep explicit directory URLs.
+                if has_generated_install_url(existing) {
+                    existing.install_url = None;
+                }
                 existing.name = connector.name;
             }
             if existing.description.is_none() && connector.description.is_some() {
@@ -146,14 +151,17 @@ pub fn plugin_connector_to_app_info(connector_id: String) -> Option<AppInfo> {
     })
 }
 
-fn canonicalize_connector(mut connector: AppInfo) -> Option<AppInfo> {
+fn has_generated_install_url(connector: &AppInfo) -> bool {
+    connector.install_url.as_ref().is_some_and(|url| {
+        *url == connector_install_url(&connector.name, &connector.id)
+    })
+}
+
+pub(crate) fn canonicalize_connector(mut connector: AppInfo) -> Option<AppInfo> {
     let id = canonical_connector_id(&connector.id)?;
     if id != connector.id {
         let id = id.to_string();
-        let generated_install_url = connector
-            .install_url
-            .as_ref()
-            .is_some_and(|url| *url == connector_install_url(&connector.name, &connector.id));
+        let generated_install_url = has_generated_install_url(&connector);
         if connector.name == connector.id {
             connector.name = id.clone();
         }

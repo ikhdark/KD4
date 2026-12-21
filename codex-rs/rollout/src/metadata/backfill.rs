@@ -43,6 +43,33 @@ const MAX_CONCURRENT_BACKFILL_READS: usize = 8;
 /// How much a killed worker can lose. Short processes must still add up to full coverage.
 const BACKFILL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
+// Revoke coverage and remember the read from the same classification. A
+// transient I/O error proves no gap and must not become a reusable outcome.
+fn observed_outcome(
+    extraction: Result<&codex_state::ExtractionOutcome, &anyhow::Error>,
+    gap_dependencies: Option<Vec<crate::PayloadDependencyVersion>>,
+) -> Option<BackfillMemoOutcome> {
+    match extraction {
+        Ok(outcome) if outcome.unresolved_payloads != 0 => {
+            Some(BackfillMemoOutcome::PayloadGap(gap_dependencies))
+        }
+        Ok(outcome) if !outcome.has_canonical_session_meta => {
+            Some(BackfillMemoOutcome::MissingCanonicalMetadata)
+        }
+        Ok(_) => Some(BackfillMemoOutcome::Settled),
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_none_or(|error| error.kind() == std::io::ErrorKind::InvalidData) =>
+        {
+            Some(BackfillMemoOutcome::MissingCanonicalMetadata)
+        }
+        Err(error) if is_repairable_payload_gap(error) => {
+            Some(BackfillMemoOutcome::PayloadGap(gap_dependencies))
+        }
+        Err(error) => unsupported_rollout_dependencies(error)
+            .map(|dependencies| BackfillMemoOutcome::Unsupported(dependencies.to_vec())),
+    }
+}
+
 /// Backfill rollout metadata into SQLite under the shared worker lease.
 ///
 /// At the soft deadline, stop admitting work and cancel speculative read-ahead.
@@ -168,6 +195,15 @@ pub(crate) async fn backfill_sessions_until(
     };
     let mut contiguous_watermark = backfill_state.last_watermark.clone();
     let mut checkpointed_watermark = backfill_state.last_watermark.clone();
+    let mut checkpoint = async |contiguous: Option<&str>| -> anyhow::Result<()> {
+        if let Some(watermark) = contiguous
+            && checkpointed_watermark.as_deref() != Some(watermark)
+        {
+            runtime.checkpoint_backfill_claim(&claim, watermark).await?;
+            checkpointed_watermark = Some(watermark.to_owned());
+        }
+        Ok(())
+    };
     let mut last_checkpoint = std::time::Instant::now();
     let mut stopped = false;
     let mut report = BackfillPassReport::default();
@@ -227,18 +263,13 @@ pub(crate) async fn backfill_sessions_until(
                 }
                 if last_checkpoint.elapsed() >= BACKFILL_CHECKPOINT_INTERVAL {
                     last_checkpoint = std::time::Instant::now();
-                    if contiguous_watermark != checkpointed_watermark
-                        && let Some(watermark) = contiguous_watermark.as_deref()
-                    {
-                        if let Err(err) = runtime.checkpoint_backfill_claim(&claim, watermark).await {
-                            unresolved_failures = true;
-                            warn!(target: super::LOG_TARGET,
-                                "failed to checkpoint backfill at {}: {err}",
-                                codex_home.display()
-                            );
-                            break 'batches;
-                        }
-                        checkpointed_watermark = contiguous_watermark.clone();
+                    if let Err(err) = checkpoint(contiguous_watermark.as_deref()).await {
+                        unresolved_failures = true;
+                        warn!(target: super::LOG_TARGET,
+                            "failed to checkpoint backfill at {}: {err}",
+                            codex_home.display()
+                        );
+                        break 'batches;
                     }
                 }
                 let (attempt, buffered) = loop {
@@ -309,7 +340,7 @@ pub(crate) async fn backfill_sessions_until(
                     }
                     _ => None,
                 };
-                let attempt = if let Some(source_version) = recheck_source
+                let mut attempt = if let Some(source_version) = recheck_source
                     && source_version.stamp.is_some()
                     && !backfill_source_version(&rollout.path)
                         .await
@@ -324,25 +355,19 @@ pub(crate) async fn backfill_sessions_until(
                     break 'batches;
                 }
                 stats.scanned = stats.scanned.saturating_add(1);
-                let metadata_gap = match &attempt {
-                    BackfillRead::Unchanged { status, .. } => {
-                        matches!(
-                            status,
-                            BackfillMemoStatus::PayloadGap
-                                | BackfillMemoStatus::MissingCanonicalMetadata
-                                | BackfillMemoStatus::Unsupported
-                        )
+                let mut remembered = None;
+                let metadata_gap = match &mut attempt {
+                    BackfillRead::Unchanged { status, .. } => *status != BackfillMemoStatus::Settled,
+                    BackfillRead::Read { start, extraction } => {
+                        remembered = observed_outcome(
+                            extraction.as_deref(),
+                            start.gap_dependencies.take(),
+                        );
+                        remembered.as_ref().is_some_and(|outcome| {
+                            !matches!(outcome, BackfillMemoOutcome::Settled)
+                        })
                     }
-                    BackfillRead::Read { extraction: Ok(outcome), .. } => {
-                        outcome.unresolved_payloads != 0 || !outcome.has_canonical_session_meta
-                    }
-                    BackfillRead::Read { extraction: Err(err), .. } => {
-                        is_repairable_payload_gap(err)
-                            || unsupported_rollout_dependencies(err).is_some()
-                            || err.downcast_ref::<std::io::Error>()
-                                .is_none_or(|err| err.kind() == std::io::ErrorKind::InvalidData)
-                    }
-                    _ => false,
+                    BackfillRead::SourceUnavailable | BackfillRead::AuthorityUnavailable => false,
                 };
                 // Revoke before publishing a provisional row, not at the end of a
                 // potentially long pass. Readers may otherwise trust incomplete lineage.
@@ -355,7 +380,7 @@ pub(crate) async fn backfill_sessions_until(
                     }
                     coverage_revoked = true;
                 }
-                let (source_version, gap_dependencies, expected, extraction) = match attempt {
+                let (source_version, expected, extraction) = match attempt {
                     BackfillRead::SourceUnavailable | BackfillRead::AuthorityUnavailable => {
                         memo_updates.push((rollout.path.clone(), None));
                         stats.failed = stats.failed.saturating_add(1);
@@ -378,11 +403,11 @@ pub(crate) async fn backfill_sessions_until(
                         continue;
                     }
                     BackfillRead::Read { start, extraction } => (
-                        start.source_version, start.gap_dependencies, start.expected, extraction,
+                        start.source_version, start.expected, extraction,
                     ),
                 };
                 report.extracted = report.extracted.saturating_add(1);
-                let (settled, remembered) = match extraction {
+                match extraction {
                     Ok(outcome) => {
                         if outcome.parse_errors > 0
                             && let Some(ref metric_client) = metric_client
@@ -398,16 +423,10 @@ pub(crate) async fn backfill_sessions_until(
                             })
                             .await;
                         }
-                        let recoverable_gap = outcome.unresolved_payloads != 0;
-                        let has_canonical_session_meta = outcome.has_canonical_session_meta;
                         let parent_thread_id = outcome.parent_thread_id;
                         let mut metadata = outcome.metadata;
                         metadata.legacy_name = legacy_names.get(&metadata.id).cloned().flatten();
                         metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
-                        if let Ok(Some(existing_metadata)) = runtime.get_thread(metadata.id).await {
-                            metadata.prefer_existing_git_info(&existing_metadata);
-                            metadata.prefer_existing_explicit_title(&existing_metadata);
-                        }
                         if rollout.archived && metadata.archived_at.is_none() {
                             let fallback_archived_at = metadata.updated_at;
                             metadata.archived_at = file_modified_time_utc(&rollout.path)
@@ -432,18 +451,10 @@ pub(crate) async fn backfill_sessions_until(
                         };
                         if let Err(err) = reconciled {
                             warn!(target: super::LOG_TARGET, "failed to reconcile rollout {}: {err}", rollout.path.display());
-                            (false, None)
+                            // A failed write cannot settle even a complete extraction.
+                            remembered = None;
                         } else {
                             stats.upserted = stats.upserted.saturating_add(1);
-                            // A provisional row keeps the rollout listed, but missing session
-                            // metadata may hide a parent edge. It cannot certify coverage.
-                            if recoverable_gap {
-                                (false, Some(BackfillMemoOutcome::PayloadGap(gap_dependencies)))
-                            } else if !has_canonical_session_meta {
-                                (false, Some(BackfillMemoOutcome::MissingCanonicalMetadata))
-                            } else {
-                                (true, Some(BackfillMemoOutcome::Settled))
-                            }
                         }
                     }
                     Err(err) => {
@@ -451,23 +462,9 @@ pub(crate) async fn backfill_sessions_until(
                             "failed to extract rollout {}: {err}",
                             rollout.path.display()
                         );
-                        // Even a permanent decode failure is not evidence of
-                        // complete lineage. Retain a memo for stable invalid
-                        // input, without advancing the contiguous checkpoint.
-                        let retryable_io = err
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|err| err.kind() != std::io::ErrorKind::InvalidData);
-                        if !retryable_io {
-                            (false, Some(BackfillMemoOutcome::MissingCanonicalMetadata))
-                        } else if is_repairable_payload_gap(&err) {
-                            (false, Some(BackfillMemoOutcome::PayloadGap(gap_dependencies)))
-                        } else if let Some(dependencies) = unsupported_rollout_dependencies(&err) {
-                            (false, Some(BackfillMemoOutcome::Unsupported(dependencies.to_vec())))
-                        } else {
-                            (false, None)
-                        }
                     }
-                };
+                }
+                let settled = matches!(remembered, Some(BackfillMemoOutcome::Settled));
                 if matches!(remembered, Some(BackfillMemoOutcome::PayloadGap(_))) {
                     payload_gaps = payload_gaps.saturating_add(1);
                 }
@@ -493,19 +490,13 @@ pub(crate) async fn backfill_sessions_until(
         }
         apply_backfill_memo_updates(memo, &mut memo_updates);
 
-        if contiguous_watermark != checkpointed_watermark
-            && let Some(watermark) = contiguous_watermark.as_deref()
-        {
-            if let Err(err) = runtime.checkpoint_backfill_claim(&claim, watermark).await {
-                unresolved_failures = true;
-                warn!(target: super::LOG_TARGET,
-                    "failed to checkpoint backfill at {}: {err}",
-                    codex_home.display()
-                );
-                break;
-            } else {
-                checkpointed_watermark = contiguous_watermark.clone();
-            }
+        if let Err(err) = checkpoint(contiguous_watermark.as_deref()).await {
+            unresolved_failures = true;
+            warn!(target: super::LOG_TARGET,
+                "failed to checkpoint backfill at {}: {err}",
+                codex_home.display()
+            );
+            break;
         }
     }
     apply_backfill_memo_updates(memo, &mut memo_updates);
@@ -513,9 +504,7 @@ pub(crate) async fn backfill_sessions_until(
     // A stopped run skipped its batch checkpoint; save the contiguous progress so the next
     // claim resumes after it instead of rescanning the batch.
     if stopped
-        && contiguous_watermark != checkpointed_watermark
-        && let Some(watermark) = contiguous_watermark.as_deref()
-        && let Err(err) = runtime.checkpoint_backfill_claim(&claim, watermark).await
+        && let Err(err) = checkpoint(contiguous_watermark.as_deref()).await
     {
         warn!(target: super::LOG_TARGET,
             "failed to checkpoint stopped backfill at {}: {err}",

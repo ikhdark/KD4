@@ -230,12 +230,17 @@ impl<'a> IncludedContent<'a> {
         Some(reference_with_digest(&owner.location, text.len(), digest))
     }
 
+    /// A reference must point to the first literal display, never its hidden raw bytes.
+    fn repeated_display_reference(&mut self, display: &str, location: &Value) -> Option<String> {
+        if let Some(owner) = self.packed_evidence.get(display) {
+            return Some(json!({"already_in_context":reference(owner, display)}).to_string());
+        }
+        self.packed_evidence.insert(display.to_owned(), location.clone());
+        None
+    }
+
     fn source_key(&mut self, value: &Value) -> Option<String> {
-        let key = source_key(value)?;
-        let hash = value
-            .get("canonical_sha256")
-            .or_else(|| value.get("source_sha256"))?
-            .as_str()?;
+        let (key, hash) = source_identity(value)?;
         if let Some(artifact) = value.get("artifact_id").and_then(Value::as_str) {
             let alias = (artifact.to_string(), hash.to_string());
             if value.get("path").is_some() || value.get("canonical_uri").is_some() {
@@ -418,21 +423,16 @@ impl<'a> IncludedContent<'a> {
             }
             // Reuse the visible, self-contained representation on exact
             // repeats, never the hidden original or an indirect reference.
-            if !display.starts_with("Layout 8\n") && !display.starts_with("Layout 9\n") {
-                if let Some(owner) = self.packed_evidence.get(&display) {
-                    let repeated = json!({"already_in_context":reference(owner, &display)}).to_string();
-                    if saves_tokens(&display, &repeated) {
-                        return Some(repeated);
-                    }
-                } else {
-                    self.packed_evidence.insert(display.clone(), location.clone());
-                }
+            if !display.starts_with("Layout 8\n")
+                && !display.starts_with("Layout 9\n")
+                && let Some(repeated) = self.repeated_display_reference(&display, location)
+                && saves_tokens(&display, &repeated)
+            {
+                return Some(repeated);
             }
             // Only the actual literal rows in the delivered packet can be
             // reused. An exact repeat returned above is not a new owner.
-            if display.starts_with("Layout 1\n") {
-                self.layouts.remember_visible(id, &display);
-            }
+            self.layouts.remember_visible(id, &display);
             return Some(display);
         }
         if is_code_mode_result
@@ -542,7 +542,7 @@ impl<'a> IncludedContent<'a> {
     }
 }
 
-fn source_key(value: &Value) -> Option<String> {
+fn source_identity(value: &Value) -> Option<(String, &str)> {
     let hash = value
         .get("canonical_sha256")
         .or_else(|| value.get("source_sha256"))?
@@ -555,7 +555,7 @@ fn source_key(value: &Value) -> Option<String> {
         .or_else(|| value.get("path"))
         .or_else(|| value.get("artifact_id"))?
         .as_str()?;
-    Some(
+    Some((
         json!([
             value.get("environment_id"),
             locator,
@@ -564,7 +564,8 @@ fn source_key(value: &Value) -> Option<String> {
             value.get("selector_coordinate_space")
         ])
         .to_string(),
-    )
+        hash,
+    ))
 }
 
 fn reference(location: &Value, text: &str) -> Value {

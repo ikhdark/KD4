@@ -65,97 +65,49 @@ pub struct FeedbackRequestTags<'a> {
     pub auth_recovery_followup_status: Option<u16>,
 }
 
-struct FeedbackRequestSnapshot<'a> {
-    endpoint: &'a str,
-    auth_header_attached: bool,
-    auth_header_name: &'a str,
-    auth_mode: &'a str,
-    auth_retry_after_unauthorized: String,
-    auth_recovery_mode: &'a str,
-    auth_recovery_phase: &'a str,
-    auth_connection_reused: String,
-    auth_request_id: &'a str,
-    auth_cf_ray: &'a str,
-    auth_error: &'a str,
-    auth_error_code: &'a str,
-    auth_recovery_followup_success: String,
-    auth_recovery_followup_status: String,
+fn optional_feedback_tag(value: Option<&str>) -> &str {
+    bounded_feedback_tag(value.unwrap_or(""))
 }
 
-impl<'a> FeedbackRequestSnapshot<'a> {
-    fn from_tags(tags: &'a FeedbackRequestTags<'a>) -> Self {
-        Self {
-            endpoint: bounded_feedback_tag(tags.endpoint),
-            auth_header_attached: tags.auth_header_attached,
-            auth_header_name: bounded_feedback_tag(tags.auth_header_name.unwrap_or("")),
-            auth_mode: bounded_feedback_tag(tags.auth_mode.unwrap_or("")),
-            auth_retry_after_unauthorized: tags
-                .auth_retry_after_unauthorized
-                .map_or_else(String::new, |value| value.to_string()),
-            auth_recovery_mode: bounded_feedback_tag(tags.auth_recovery_mode.unwrap_or("")),
-            auth_recovery_phase: bounded_feedback_tag(tags.auth_recovery_phase.unwrap_or("")),
-            auth_connection_reused: tags
-                .auth_connection_reused
-                .map_or_else(String::new, |value| value.to_string()),
-            auth_request_id: bounded_feedback_tag(tags.auth_request_id.unwrap_or("")),
-            auth_cf_ray: bounded_feedback_tag(tags.auth_cf_ray.unwrap_or("")),
-            auth_error: bounded_feedback_tag(tags.auth_error.unwrap_or("")),
-            auth_error_code: bounded_feedback_tag(tags.auth_error_code.unwrap_or("")),
-            auth_recovery_followup_success: tags
-                .auth_recovery_followup_success
-                .map_or_else(String::new, |value| value.to_string()),
-            auth_recovery_followup_status: tags
-                .auth_recovery_followup_status
-                .map_or_else(String::new, |value| value.to_string()),
-        }
-    }
+fn optional_tag_text(value: Option<impl ToString>) -> String {
+    value.map_or_else(String::new, |value| value.to_string())
+}
+
+// Keep one field list but separate static tracing callsites: the no-env event
+// must not declare the environment field, even with an empty value.
+macro_rules! emit_request_tags {
+    ($tags:ident $(, $auth_env:ident)?) => {
+        tracing::info!(
+            target: FEEDBACK_TAGS_TARGET,
+            endpoint = bounded_feedback_tag($tags.endpoint),
+            auth_header_attached = $tags.auth_header_attached,
+            auth_header_name = optional_feedback_tag($tags.auth_header_name),
+            auth_mode = optional_feedback_tag($tags.auth_mode),
+            auth_retry_after_unauthorized = &optional_tag_text($tags.auth_retry_after_unauthorized),
+            auth_recovery_mode = optional_feedback_tag($tags.auth_recovery_mode),
+            auth_recovery_phase = optional_feedback_tag($tags.auth_recovery_phase),
+            auth_connection_reused = &optional_tag_text($tags.auth_connection_reused),
+            auth_request_id = optional_feedback_tag($tags.auth_request_id),
+            auth_cf_ray = optional_feedback_tag($tags.auth_cf_ray),
+            auth_error = optional_feedback_tag($tags.auth_error),
+            auth_error_code = optional_feedback_tag($tags.auth_error_code),
+            auth_recovery_followup_success = &optional_tag_text($tags.auth_recovery_followup_success),
+            auth_recovery_followup_status = &optional_tag_text($tags.auth_recovery_followup_status),
+            // Emit only the presence flag, never arbitrary provider configuration.
+            $(auth_env_refresh_token_url_override_present = $auth_env.refresh_token_url_override_present,)?
+        );
+    };
 }
 
 pub fn emit_feedback_request_tags(tags: &FeedbackRequestTags<'_>) {
-    let snapshot = FeedbackRequestSnapshot::from_tags(tags);
-    tracing::info!(
-        target: FEEDBACK_TAGS_TARGET,
-        endpoint = snapshot.endpoint,
-        auth_header_attached = snapshot.auth_header_attached,
-        auth_header_name = snapshot.auth_header_name,
-        auth_mode = snapshot.auth_mode,
-        auth_retry_after_unauthorized = &snapshot.auth_retry_after_unauthorized,
-        auth_recovery_mode = snapshot.auth_recovery_mode,
-        auth_recovery_phase = snapshot.auth_recovery_phase,
-        auth_connection_reused = &snapshot.auth_connection_reused,
-        auth_request_id = snapshot.auth_request_id,
-        auth_cf_ray = snapshot.auth_cf_ray,
-        auth_error = snapshot.auth_error,
-        auth_error_code = snapshot.auth_error_code,
-        auth_recovery_followup_success = &snapshot.auth_recovery_followup_success,
-        auth_recovery_followup_status = &snapshot.auth_recovery_followup_status,
-    );
+    emit_request_tags!(tags);
 }
 
 pub fn emit_feedback_request_tags_with_auth_env(
     tags: &FeedbackRequestTags<'_>,
     auth_env: &AuthEnvTelemetry,
 ) {
-    let snapshot = FeedbackRequestSnapshot::from_tags(tags);
-    tracing::info!(
-        target: FEEDBACK_TAGS_TARGET,
-        endpoint = snapshot.endpoint,
-        auth_header_attached = snapshot.auth_header_attached,
-        auth_header_name = snapshot.auth_header_name,
-        auth_mode = snapshot.auth_mode,
-        auth_retry_after_unauthorized = &snapshot.auth_retry_after_unauthorized,
-        auth_recovery_mode = snapshot.auth_recovery_mode,
-        auth_recovery_phase = snapshot.auth_recovery_phase,
-        auth_connection_reused = &snapshot.auth_connection_reused,
-        auth_request_id = snapshot.auth_request_id,
-        auth_cf_ray = snapshot.auth_cf_ray,
-        auth_error = snapshot.auth_error,
-        auth_error_code = snapshot.auth_error_code,
-        auth_recovery_followup_success = &snapshot.auth_recovery_followup_success,
-        auth_recovery_followup_status = &snapshot.auth_recovery_followup_status,
-        // Custom provider `env_key` is arbitrary config text, so emit only a safe bucket.
-        auth_env_refresh_token_url_override_present = auth_env.refresh_token_url_override_present,
-    );
+    emit_request_tags!(tags, auth_env);
 }
 
 #[derive(Clone)]

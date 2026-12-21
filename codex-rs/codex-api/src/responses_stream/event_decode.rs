@@ -9,19 +9,12 @@ use crate::error::ApiError;
 use crate::responses::ResponseEvent;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
-use serde::Deserialize;
 use serde_json::Value;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::debug;
 use tracing::trace;
-
-#[derive(Debug, Deserialize)]
-struct Error {
-    code: Option<String>,
-    message: Option<String>,
-}
 
 pub(super) fn parse_usage(value: Option<Value>) -> Option<TokenUsage> {
     use codex_protocol::protocol::TokenUsageCoverage;
@@ -167,33 +160,18 @@ fn classify_provider_error_with_retry_after(
                 "cyber_policy" => ApiError::CyberPolicy {
                     message: cyber_policy_message(Some(message.to_owned())),
                 },
-                "server_is_overloaded" | "slow_down" | "rate_limit_exceeded" => {
-                    let delay = try_parse_retry_after(&Error {
-                        code: Some(code.to_owned()),
-                        message: Some(message.to_owned()),
-                    });
-                    ApiError::ServerOverloaded {
-                        retry_after: retry_after.or_else(|| {
-                            delay.map(|delay| {
-                                codex_http_client::RetryAfter::from_delay_at(delay, received_at)
-                            })
-                        }),
-                    }
-                }
-                "server_error" | "internal_server_error" => {
-                    let delay = try_parse_retry_after(&Error {
-                        code: Some(code.to_owned()),
-                        message: Some(message.to_owned()),
-                    });
-                    ApiError::Retryable {
-                        message: message.to_owned(),
-                        delay: retry_after.or_else(|| {
-                            delay.map(|delay| {
-                                codex_http_client::RetryAfter::from_delay_at(delay, received_at)
-                            })
-                        }),
-                    }
-                }
+                "server_is_overloaded" => ApiError::ServerOverloaded { retry_after },
+                "slow_down" | "rate_limit_exceeded" => ApiError::ServerOverloaded {
+                    retry_after: retry_after.or_else(|| {
+                        try_parse_retry_after(message).map(|delay| {
+                            codex_http_client::RetryAfter::from_delay_at(delay, received_at)
+                        })
+                    }),
+                },
+                "server_error" | "internal_server_error" => ApiError::Retryable {
+                    message: message.to_owned(),
+                    delay: retry_after,
+                },
                 "invalid_request_error" if !allow_generic => return None,
                 "invalid_request_error"
                 | "invalid_prompt"
@@ -461,11 +439,7 @@ pub(super) fn parse_required_response_item(
     Ok(item)
 }
 
-fn try_parse_retry_after(error: &Error) -> Option<Duration> {
-    if !matches!(error.code.as_deref(), Some("rate_limit_exceeded" | "slow_down")) {
-        return None;
-    }
-    let message = error.message.as_ref()?;
+fn try_parse_retry_after(message: &str) -> Option<Duration> {
     let captures = rate_limit_regex().captures(message)?;
     let expression = captures.get(1)?;
     let mut tail = message[expression.end()..].trim_start().as_bytes();

@@ -59,6 +59,7 @@ use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::server_notification_requires_delivery;
 use codex_app_server_transport::ControlReserveSender;
+use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::LoaderOverrides;
@@ -97,8 +98,8 @@ enum NotificationDelivery {
 
 fn in_process_request_is_control(request: &ClientRequest) -> bool {
     request.is_control()
-        && codex_app_server_transport::serialized_request_bytes_up_to(request, 64 * 1024)
-            <= 64 * 1024
+        && codex_app_server_transport::serialized_request_bytes_up_to(request, MAX_CONTROL_REQUEST_BYTES)
+            <= MAX_CONTROL_REQUEST_BYTES
 }
 
 async fn forward_server_notification(

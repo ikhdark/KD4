@@ -1,7 +1,8 @@
 use crate::OpaquePath;
 use crate::PathConvention;
 use crate::PathUri;
-use crate::is_windows_separator_byte;
+use crate::has_windows_drive_root;
+use crate::windows_drive_uri_letter;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -119,13 +120,7 @@ impl LegacyAppPathString {
     /// slash-prefixed paths are treated as POSIX even when they could also be
     /// interpreted as slash-delimited Windows UNC paths.
     pub fn infer_absolute_path_convention(&self) -> Option<PathConvention> {
-        let bytes = self.0.as_bytes();
-        let has_windows_drive_root = matches!(
-            bytes,
-            [drive, b':', separator, ..]
-                if drive.is_ascii_alphabetic() && is_windows_separator_byte(*separator)
-        );
-        if has_windows_drive_root || self.0.starts_with(r"\\") {
+        if has_windows_drive_root(self.0.as_bytes()) || self.0.starts_with(r"\\") {
             Some(PathConvention::Windows)
         } else if self.0.starts_with('/') {
             Some(PathConvention::Posix)
@@ -267,12 +262,9 @@ fn render_windows_path(path: &PathUri) -> Result<String, LegacyAppPathStringErro
         // A URI authority selects the UNC form: `file://server/share/file`
         // becomes `\\server\share\file`. The first segment is the share name,
         // which must be present.
-        let Some(share) = segments.next() else {
+        let Some(share) = segments.next().filter(|share| !share.is_empty()) else {
             return Err(incompatible_convention(path, PathConvention::Windows));
         };
-        if share.is_empty() {
-            return Err(incompatible_convention(path, PathConvention::Windows));
-        }
         rendered.push_str(r"\\");
         rendered.push_str(host);
         rendered.push('\\');
@@ -281,17 +273,10 @@ fn render_windows_path(path: &PathUri) -> Result<String, LegacyAppPathStringErro
         // Without an authority, Windows requires a drive root. For example,
         // `file:///C:/src/main.rs` begins with the `C:` URI segment and renders
         // as `C:\src\main.rs`; a POSIX URI such as `file:///usr/bin` is rejected.
-        let Some(drive) = segments.next() else {
+        let Some(letter) = segments.next().and_then(windows_drive_uri_letter) else {
             return Err(incompatible_convention(path, PathConvention::Windows));
         };
-        let drive = urlencoding::decode_binary(drive.as_bytes());
-        let [letter, b':'] = drive.as_ref() else {
-            return Err(incompatible_convention(path, PathConvention::Windows));
-        };
-        if !letter.is_ascii_alphabetic() {
-            return Err(incompatible_convention(path, PathConvention::Windows));
-        }
-        rendered.push(char::from(*letter));
+        rendered.push(char::from(letter));
         rendered.push(':');
     }
 

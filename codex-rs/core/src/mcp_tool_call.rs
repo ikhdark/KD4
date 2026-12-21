@@ -1,10 +1,7 @@
 mod approval;
 mod events;
 
-use events::notify_mcp_tool_call_completed;
-use events::notify_mcp_tool_call_skip;
-use events::notify_mcp_tool_call_started;
-use events::truncate_mcp_tool_result_for_event;
+use events::McpToolCallEvents;
 
 use approval::McpToolApprovalDecision;
 use approval::maybe_request_mcp_tool_approval;
@@ -71,140 +68,133 @@ pub(crate) async fn handle_mcp_tool_call(
 ) -> HandledMcpToolCall {
     let turn_context = &step_context.turn;
     let manager = step_context.mcp.manager();
-    let sampled_server = tool_info.server_name.clone();
-    let sampled_tool_name = tool_info.tool.name.to_string();
+    let sampled_server = tool_info.server_name.as_str();
+    let sampled_tool_name = tool_info.tool.name.as_ref();
     let owner_call_id = format!("{}/{call_id}", turn_context.sub_id);
     let failure_receipt = |failure: McpFailure| {
-        failure.into_tool_failure(&owner_call_id, &sampled_server, &sampled_tool_name)
+        failure.into_tool_failure(&owner_call_id, sampled_server, sampled_tool_name)
     };
     // Dispatch already parsed and validated the exact post-hook argument object.
+    let cancelled = |tool_input| HandledMcpToolCall {
+        result: CallToolResult::from_error_text(MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE.to_string()),
+        failure: Some(failure_receipt(McpFailure::not_admitted(
+            ToolFailureCode::Cancelled,
+            "cancelled_before_dispatch",
+        ))),
+        tool_input,
+    };
     if cancellation_token.is_cancelled() {
-        return HandledMcpToolCall {
-            result: CallToolResult::from_error_text(
-                MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE.to_string(),
-            ),
-            failure: Some(failure_receipt(McpFailure::not_admitted(
-                ToolFailureCode::Cancelled,
-                "cancelled_before_dispatch",
-            ))),
-            tool_input: arguments,
-        };
+        return cancelled(arguments);
     }
-    let live_tool_info = manager.tool_info(&sampled_server, &sampled_tool_name).await;
-    let Some(live_tool_info) = live_tool_info.filter(tool_is_model_visible) else {
-        let invocation = McpInvocation {
-            server: sampled_server.clone(),
-            tool: sampled_tool_name.clone(),
-            arguments: Some(arguments.clone()),
-        };
-        let result = notify_mcp_tool_call_skip(
-            sess.as_ref(),
-            turn_context.as_ref(),
-            &call_id,
-            invocation,
-            McpToolCallItemMetadata::from_tool_metadata(None),
-            format!(
-                "MCP tool `{sampled_server}/{sampled_tool_name}` is no longer available to the model"
-            ),
-        )
-        .await;
-        let status = if result.is_ok() { "ok" } else { "error" };
-        let outcome = McpCallMetricOutcome::from_status(status);
-        emit_mcp_call_metrics(
-            turn_context.as_ref(),
-            &outcome,
-            &sampled_server,
-            &sampled_tool_name,
-            /*duration*/ None,
-        );
-        return HandledMcpToolCall {
-            result: CallToolResult::from_result(result),
-            failure: Some(failure_receipt(McpFailure::not_admitted(
-                ToolFailureCode::StaleInput,
-                "catalog_unavailable",
-            ))),
-            tool_input: arguments,
-        };
+
+    let live = visible_mcp_tool(manager, tool_info).await;
+    let metadata = match live.as_ref() {
+        Some(tool) => tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return cancelled(arguments),
+            metadata = mcp_tool_metadata_from_tool_info(&sess, manager, tool) => Some(metadata),
+        },
+        None => None,
     };
-    let server = live_tool_info.server_name.clone();
-    let tool_name = live_tool_info.tool.name.to_string();
-    let hook_tool_name = live_mcp_hook_tool_name(&live_tool_info);
-    let metadata = tokio::select! {
-        biased;
-        _ = cancellation_token.cancelled() => {
-            return HandledMcpToolCall {
-                result: CallToolResult::from_error_text(
-                    MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE.to_string(),
-                ),
-                failure: Some(failure_receipt(McpFailure::not_admitted(
-                    ToolFailureCode::Cancelled,
-                    "cancelled_before_dispatch",
-                ))),
-                tool_input: arguments,
-            };
-        }
-        metadata = mcp_tool_metadata_from_tool_info(
-            sess.as_ref(),
-            manager,
-            &live_tool_info,
-        ) => Some(metadata),
-    };
+    let current = live.as_ref().unwrap_or(tool_info);
     let invocation = McpInvocation {
-        server: server.clone(),
-        tool: tool_name.clone(),
+        server: current.server_name.clone(),
+        tool: current.tool.name.to_string(),
         arguments: Some(arguments),
     };
-    let item_metadata = McpToolCallItemMetadata::from_tool_metadata(metadata.as_ref());
-    if !mcp_tool_contract_matches(tool_info, &live_tool_info) {
-        let result = notify_mcp_tool_call_skip(
-            sess.as_ref(),
-            turn_context.as_ref(),
-            &call_id,
-            invocation.clone(),
-            item_metadata,
-            changed_mcp_contract_message(&live_tool_info),
-        )
-        .await;
-        emit_mcp_call_metrics(
-            turn_context.as_ref(),
-            &McpCallMetricOutcome::from_status("error"),
-            &server,
-            &tool_name,
-            /*duration*/ None,
-        );
-        return HandledMcpToolCall {
-            result: CallToolResult::from_result(result),
-            failure: Some(failure_receipt(McpFailure::not_admitted(
-                ToolFailureCode::StaleInput,
-                "catalog_contract_changed",
-            ))),
-            tool_input: invocation.arguments
-                .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
-        };
-    }
-    notify_mcp_tool_call_started(
-        sess.as_ref(),
-        turn_context.as_ref(),
-        &call_id,
-        invocation.clone(),
-        item_metadata.clone(),
-    )
-    .await;
-    let lifecycle_started = Instant::now();
-    let fallback_tool_input = || {
-        invocation.arguments.clone().unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()))
+    let events = McpToolCallEvents {
+        call_id: &call_id,
+        invocation: &invocation,
+        metadata: metadata.as_ref(),
     };
+    events.started(&sess, turn_context).await;
+    let (outcome, metric_outcome) = match live.as_ref() {
+        Some(tool) if mcp_tool_contract_matches(tool_info, tool) => {
+            let outcome = approve_and_dispatch_mcp_tool_call(
+                &sess,
+                step_context,
+                &call_id,
+                &invocation,
+                tool,
+                metadata.as_ref(),
+                &cancellation_token,
+            )
+            .await;
+            let metrics = mcp_call_metric_outcome(&outcome.result);
+            (outcome, metrics)
+        }
+        stale => {
+            let (message, phase) = match stale {
+                Some(tool) => (changed_mcp_contract_message(tool), "catalog_contract_changed"),
+                None => (
+                    format!(
+                        "MCP tool `{sampled_server}/{sampled_tool_name}` is no longer available to the model"
+                    ),
+                    "catalog_unavailable",
+                ),
+            };
+            // A stale catalog is not an MCP request failure.
+            (
+                McpToolCallOutcome::skipped(
+                    message,
+                    McpFailure::not_admitted(ToolFailureCode::StaleInput, phase),
+                ),
+                McpCallMetricOutcome::from_status("error"),
+            )
+        }
+    };
+    events.completed(&sess, turn_context, &outcome).await;
+    emit_mcp_call_metrics(
+        turn_context,
+        &metric_outcome,
+        &invocation.server,
+        &invocation.tool,
+        outcome.metric_duration,
+    );
+
+    HandledMcpToolCall {
+        result: CallToolResult::from_result(outcome.result),
+        tool_input: invocation
+            .arguments
+            .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+        failure: outcome.failure.map(failure_receipt),
+    }
+}
+
+// Neither initial discovery nor a refresh during approval may return a hidden
+// tool's current schema or annotations to the model.
+async fn visible_mcp_tool(manager: &McpConnectionManager, tool: &ToolInfo) -> Option<ToolInfo> {
+    manager
+        .tool_info(&tool.server_name, &tool.tool.name)
+        .await
+        .filter(tool_is_model_visible)
+}
+
+async fn approve_and_dispatch_mcp_tool_call(
+    sess: &Arc<Session>,
+    step_context: &Arc<StepContext>,
+    call_id: &str,
+    invocation: &McpInvocation,
+    live_tool_info: &ToolInfo,
+    metadata: Option<&McpToolApprovalMetadata>,
+    cancellation_token: &CancellationToken,
+) -> McpToolCallOutcome {
+    let hook_tool_name = live_mcp_hook_tool_name(live_tool_info);
+    let lifecycle_started = Instant::now();
     let observation = McpDispatchObservation::default();
     let operation = async {
-        let approval_mode = manager.tool_approval_mode(&server, &tool_name);
+        let approval_mode = step_context
+            .mcp
+            .manager()
+            .tool_approval_mode(&invocation.server, &invocation.tool);
 
         if let Some(decision) = maybe_request_mcp_tool_approval(
-            &sess,
+            sess,
             step_context,
-            &call_id,
-            &invocation,
+            call_id,
+            invocation,
             &hook_tool_name,
-            metadata.as_ref(),
+            metadata,
             approval_mode,
         )
         .await
@@ -215,7 +205,6 @@ pub(crate) async fn handle_mcp_tool_call(
                 McpToolApprovalDecision::Decline { message } => {
                     return McpToolCallOutcome::skipped(
                         message.unwrap_or_else(|| "user rejected MCP tool call".to_string()),
-                        fallback_tool_input(),
                         McpFailure::not_admitted(
                             ToolFailureCode::PermissionDenied,
                             "approval_declined",
@@ -225,7 +214,6 @@ pub(crate) async fn handle_mcp_tool_call(
                 McpToolApprovalDecision::Cancel => {
                     return McpToolCallOutcome::skipped(
                         "MCP tool approval was cancelled".to_string(),
-                        fallback_tool_input(),
                         McpFailure::not_admitted(ToolFailureCode::Cancelled, "approval_cancelled"),
                     );
                 }
@@ -246,7 +234,6 @@ pub(crate) async fn handle_mcp_tool_call(
                     };
                     return McpToolCallOutcome::skipped(
                         message.to_string(),
-                        fallback_tool_input(),
                         McpFailure::not_admitted(ToolFailureCode::RequiredOperationBlocked, reason),
                     );
                 }
@@ -256,51 +243,22 @@ pub(crate) async fn handle_mcp_tool_call(
         execute_approved_mcp_tool_call(
             sess.as_ref(),
             step_context.as_ref(),
-            &call_id,
-            &invocation,
-            &live_tool_info,
-            metadata.as_ref(),
+            call_id,
+            invocation,
+            live_tool_info,
+            metadata,
             &observation,
         )
         .await
     };
-    let outcome = {
-        tokio::pin!(operation);
-        tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => McpToolCallOutcome::cancelled(
-                fallback_tool_input(),
-                lifecycle_started.elapsed(),
-                observation.attempted.load(Ordering::Acquire),
-            ),
-            outcome = &mut operation => outcome,
-        }
-    };
-
-    notify_mcp_tool_call_completed(
-        sess.as_ref(),
-        turn_context.as_ref(),
-        &call_id,
-        invocation,
-        item_metadata,
-        outcome.duration,
-        truncate_mcp_tool_result_for_event(&outcome.result),
-    )
-    .await;
-
-    let metric_outcome = mcp_call_metric_outcome(&outcome.result);
-    emit_mcp_call_metrics(
-        turn_context.as_ref(),
-        &metric_outcome,
-        &server,
-        &tool_name,
-        outcome.metric_duration,
-    );
-
-    HandledMcpToolCall {
-        result: CallToolResult::from_result(outcome.result),
-        tool_input: outcome.tool_input,
-        failure: outcome.failure.map(failure_receipt),
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        _ = cancellation_token.cancelled() => McpToolCallOutcome::cancelled(
+            lifecycle_started.elapsed(),
+            observation.attempted.load(Ordering::Acquire),
+        ),
+        outcome = &mut operation => outcome,
     }
 }
 
@@ -398,27 +356,21 @@ impl McpFailure {
 struct McpToolCallOutcome {
     result: Result<CallToolResult, String>,
     failure: Option<McpFailure>,
-    tool_input: JsonValue,
     duration: Duration,
     metric_duration: Option<Duration>,
 }
 
 impl McpToolCallOutcome {
-    fn skipped(message: String, tool_input: JsonValue, failure: McpFailure) -> Self {
+    fn skipped(message: String, failure: McpFailure) -> Self {
         Self {
             result: Err(message),
             failure: Some(failure),
-            tool_input,
             duration: Duration::ZERO,
             metric_duration: None,
         }
     }
 
-    fn cancelled(
-        tool_input: JsonValue,
-        duration: Duration,
-        dispatched: bool,
-    ) -> Self {
+    fn cancelled(duration: Duration, dispatched: bool) -> Self {
         let failure = if dispatched {
             McpFailure {
                 code: ToolFailureCode::Cancelled,
@@ -436,24 +388,8 @@ impl McpToolCallOutcome {
             }
             .to_string()),
             failure: Some(failure),
-            tool_input,
             duration,
             metric_duration: Some(duration),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct McpToolCallItemMetadata {
-    mcp_app_resource_uri: Option<String>,
-    plugin_id: Option<String>,
-}
-
-impl McpToolCallItemMetadata {
-    fn from_tool_metadata(metadata: Option<&McpToolApprovalMetadata>) -> Self {
-        Self {
-            mcp_app_resource_uri: metadata.and_then(|metadata| metadata.mcp_app_resource_uri.clone()),
-            plugin_id: metadata.and_then(|metadata| metadata.plugin_id.clone()),
         }
     }
 }
@@ -470,16 +406,10 @@ async fn execute_approved_mcp_tool_call(
     let turn_context = step_context.turn.as_ref();
     let server = invocation.server.as_str();
     let tool_name = invocation.tool.as_str();
-    let arguments_value = &invocation.arguments;
 
     // Approval may wait on user input. Do not carry its authority over a catalog
     // change, even when the sampled contract was current at handler entry.
-    match step_context
-        .mcp
-        .manager()
-        .tool_info(server, tool_name)
-        .await
-    {
+    match visible_mcp_tool(step_context.mcp.manager(), tool_info).await {
         Some(live) if mcp_tool_contract_matches(tool_info, &live) => {}
         live => {
             return McpToolCallOutcome::skipped(
@@ -488,9 +418,6 @@ async fn execute_approved_mcp_tool_call(
                     .unwrap_or_else(|| {
                         "MCP tool is no longer available; no tool was executed".to_string()
                     }),
-                arguments_value
-                    .clone()
-                    .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
                 McpFailure::not_admitted(
                     ToolFailureCode::StaleInput,
                     "catalog_changed_during_approval",
@@ -506,15 +433,11 @@ async fn execute_approved_mcp_tool_call(
     {
         return McpToolCallOutcome::skipped(
             "MCP provider authority changed during approval; no tool was executed. Request fresh consent.".into(),
-            arguments_value.clone().unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
             McpFailure::not_admitted(ToolFailureCode::PermissionDenied, "authority_changed_during_approval"),
         );
     }
 
     let start = Instant::now();
-    let tool_input = arguments_value
-        .clone()
-        .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
     let span = mcp_tool_call_span(
         sess,
         turn_context,
@@ -543,7 +466,6 @@ async fn execute_approved_mcp_tool_call(
     McpToolCallOutcome {
         result,
         failure,
-        tool_input,
         duration,
         metric_duration: Some(duration),
     }

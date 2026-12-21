@@ -93,7 +93,7 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
 /// Only exact source selections acquire inspection coverage. Search hydration,
 /// parsed JSON, outline listings and failed batches retain their ordinary read
 /// history without being promoted to a typed acquisition receipt.
-pub(super) fn source_inspection_delivery_eligible(packet: &serde_json::Value) -> bool {
+fn source_inspection_delivery_eligible(packet: &serde_json::Value) -> bool {
     packet["selector_errors"].as_array().is_none_or(Vec::is_empty)
         && packet["selector_errors_omitted"].as_u64().unwrap_or(0) == 0
         && packet["results"].as_array().is_some_and(|results| !results.is_empty()
@@ -101,9 +101,11 @@ pub(super) fn source_inspection_delivery_eligible(packet: &serde_json::Value) ->
                 Some("ok" | "selector_too_large" | "aggregate_omitted"))))
 }
 
-pub(in super::super) fn source_inspection_selectors(packet: &serde_json::Value) -> Vec<serde_json::Value> {
-    if !source_inspection_delivery_eligible(packet) { return Vec::new(); }
-    packet["results"].as_array().into_iter().flatten().filter_map(|result| {
+// An eligible packet with no literal ranges still binds its origin for
+// future recovery. A rejected batch must not bind an origin at all.
+pub(in super::super) fn source_inspection_selectors(packet: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    if !source_inspection_delivery_eligible(packet) { return None; }
+    Some(packet["results"].as_array()?.iter().filter_map(|result| {
         if result["status"] != "ok"
             // A bounded tail delivers only its exact suffix; neither the
             // requested line count nor its prefix child acquires any bytes.
@@ -115,7 +117,7 @@ pub(in super::super) fn source_inspection_selectors(packet: &serde_json::Value) 
         let start = result["canonical_range"]["start"].as_u64()?;
         let end = result["canonical_range"]["end"].as_u64()?;
         (start <= end).then(|| json!({"kind":"bytes", "start":start, "end":end}))
-    }).collect()
+    }).collect())
 }
 
 pub(in super::super) async fn completed_source_inspection_evidence(

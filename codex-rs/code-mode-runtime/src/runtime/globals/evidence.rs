@@ -20,8 +20,9 @@ pub(super) fn output_projections_callback(
         let factory = v8::Local::<v8::Function>::try_from(script.run(scope)?).ok()?;
         let count = v8::Function::new(scope, saves_evidence_tokens)?;
         let pack = v8::Function::new(scope, pack_evidence_sequence_callback)?;
+        let resolve_native = v8::Function::new(scope, super::tool_bindings::resolve_native_tool_callback)?;
         let receiver = v8::undefined(scope);
-        factory.call(scope, receiver.into(), &[count.into(), pack.into()])
+        factory.call(scope, receiver.into(), &[count.into(), pack.into(), resolve_native.into()])
     })();
     match value {
         Some(value) => retval.set(value),

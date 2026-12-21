@@ -1,7 +1,6 @@
 //! Runtime feature overrides share the policy generation and cache invalidation lock.
 //! Explicit configuration and managed requirements take precedence in both projections.
 
-use super::ConfigGenerationChanged;
 use super::ConfigManager;
 use codex_config::ConfigLayerStack;
 use codex_core::config::Config;
@@ -44,8 +43,8 @@ impl ConfigManager {
         let enablement = enablement.into_iter().collect::<BTreeMap<_, _>>();
         let _policy = self.cloud_config_bundle.write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if generation.is_some_and(|generation| generation != self.policy_generation()) {
-            return Err(std::io::Error::other(ConfigGenerationChanged));
+        if let Some(generation) = generation {
+            self.check_generation_locked(generation)?;
         }
         let mut runtime_feature_enablement = self
             .runtime_feature_enablement
@@ -64,7 +63,16 @@ impl ConfigManager {
     }
 
     pub(super) fn apply_runtime_feature_enablement(&self, config: &mut Config) {
-        apply_runtime_feature_enablement(config, &self.current_runtime_feature_enablement());
+        self.for_each_runtime_override(&config.config_layer_stack, |name, feature, enabled| {
+            if let Err(err) = config.features.set_enabled(feature, enabled) {
+                warn!(
+                    target: super::CONFIG_MANAGER_LOG_TARGET,
+                    feature = name,
+                    error = %err,
+                    "failed to apply runtime feature enablement"
+                );
+            }
+        });
     }
 
     pub fn apply_runtime_feature_enablement_to_features(
@@ -72,18 +80,32 @@ impl ConfigManager {
         features: &mut Features,
         config_layer_stack: &ConfigLayerStack,
     ) {
-        apply_runtime_feature_enablement_to_features(
-            features,
-            config_layer_stack,
-            &self.current_runtime_feature_enablement(),
-        );
+        self.for_each_runtime_override(config_layer_stack, |_, feature, enabled| {
+            features.set_enabled(feature, enabled);
+        });
     }
 
-    fn current_runtime_feature_enablement(&self) -> BTreeMap<String, bool> {
-        self.runtime_feature_enablement
+    fn for_each_runtime_override(
+        &self,
+        layers: &ConfigLayerStack,
+        mut apply: impl FnMut(&str, codex_features::Feature, bool),
+    ) {
+        let overrides = self
+            .runtime_feature_enablement
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        if overrides.is_empty() {
+            return;
+        }
+        let protected = protected_feature_keys(layers);
+        for (name, enabled) in overrides {
+            if !protected.contains(&name)
+                && let Some(feature) = user_settable_feature_for_key(&name)
+            {
+                apply(&name, feature, enabled);
+            }
+        }
     }
 }
 
@@ -104,50 +126,4 @@ fn protected_feature_keys(config_layer_stack: &ConfigLayerStack) -> BTreeSet<Str
     }
 
     protected_features
-}
-
-fn apply_runtime_feature_enablement(
-    config: &mut Config,
-    runtime_feature_enablement: &BTreeMap<String, bool>,
-) {
-    if runtime_feature_enablement.is_empty() {
-        return;
-    }
-    let protected_features = protected_feature_keys(&config.config_layer_stack);
-    for (name, enabled) in runtime_feature_enablement {
-        if protected_features.contains(name) {
-            continue;
-        }
-        let Some(feature) = user_settable_feature_for_key(name) else {
-            continue;
-        };
-        if let Err(err) = config.features.set_enabled(feature, *enabled) {
-            warn!(
-                target: super::CONFIG_MANAGER_LOG_TARGET,
-                feature = name,
-                error = %err,
-                "failed to apply runtime feature enablement"
-            );
-        }
-    }
-}
-
-fn apply_runtime_feature_enablement_to_features(
-    features: &mut Features,
-    config_layer_stack: &ConfigLayerStack,
-    runtime_feature_enablement: &BTreeMap<String, bool>,
-) {
-    if runtime_feature_enablement.is_empty() {
-        return;
-    }
-    let protected_features = protected_feature_keys(config_layer_stack);
-    for (name, enabled) in runtime_feature_enablement {
-        if protected_features.contains(name) {
-            continue;
-        }
-        let Some(feature) = user_settable_feature_for_key(name) else {
-            continue;
-        };
-        features.set_enabled(feature, *enabled);
-    }
 }

@@ -24,9 +24,10 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
             range:kind==="update"?[start,end]:null});
       }
       let notice = {};
-      if (resolve_tool("workspace_ledger")) {
+      const ledger = resolveNativeTool("workspace_ledger");
+      if (ledger) {
         try {
-          const advisory = await tools.workspace_ledger({claims});
+          const advisory = await ledger({claims});
           if (advisory.workspace_activity) notice.workspace_activity = advisory.workspace_activity;
         } catch { notice.claim_unavailable = true; }
       }

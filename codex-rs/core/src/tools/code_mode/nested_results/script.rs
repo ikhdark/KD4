@@ -24,6 +24,7 @@ pub(in crate::tools::code_mode) struct NestedScriptPacket {
 pub(in crate::tools::code_mode) fn prepare_packet(
     timing: &TurnTimingState,
     tool_name: &ToolName,
+    native_name: Option<&str>,
     mut result_value: JsonValue,
     operation_history: Option<JsonValue>,
     recovery: Option<JsonValue>,
@@ -48,9 +49,7 @@ pub(in crate::tools::code_mode) fn prepare_packet(
     }
     // Neither registry history nor JS-relative indexes are evidence of a
     // different producer result. Bind only the final, response-local rows.
-    let mut slices = if tool_name.namespace.is_none()
-        && matches!(tool_name.name.as_str(), "read_file" | "read_tool_output")
-    {
+    let mut slices = if matches!(native_name, Some("read_file" | "read_tool_output")) {
         search_slices::mappings(&result_value)
     } else {
         Vec::new()
@@ -65,7 +64,7 @@ pub(in crate::tools::code_mode) fn prepare_packet(
     {
         fields.entry("operation_history").or_insert(history);
     }
-    if (tool_name.namespace.is_none() && matches!(tool_name.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin"))
+    if matches!(native_name, Some("exec_command" | "cargo_workspace" | "write_stdin"))
         && result_value.get("output_reduced") == Some(&JsonValue::Bool(true))
     {
         timing.record_nested_tool_output_reduction();

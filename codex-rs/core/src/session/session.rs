@@ -4,7 +4,6 @@ use crate::agents_md_manager::AgentsMdManager;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::git_workspace::GitWorkspaceCache;
-use crate::skills::SkillError;
 use crate::startup_timing::StartupTimingState;
 use crate::state::ActiveTurn;
 use codex_extension_api::ExtensionDataInit;
@@ -217,30 +216,6 @@ pub(crate) struct AppServerClientMetadata {
     pub(crate) client_version: Option<String>,
 }
 
-async fn warm_plugins_and_skills_for_session_init(
-    config: Arc<Config>,
-    plugins_manager: Arc<PluginsManager>,
-    skills_service: Arc<SkillsService>,
-    turn_environments: &TurnEnvironmentSnapshot,
-    repository_sandbox: Option<codex_file_system::FileSystemSandboxContext>,
-) -> Vec<SkillError> {
-    let fs = turn_environments.primary_host_path_filesystem();
-    // The repository authority only applies to a filesystem that is discovered.
-    let repository_sandbox = fs.as_ref().and(repository_sandbox);
-    let plugins_input = config.plugins_config_input();
-    let plugin_outcome = plugins_manager.plugins_for_config(&plugins_input).await;
-    let effective_skill_roots = plugin_outcome.effective_plugin_skill_roots();
-    let plugin_skill_snapshots = plugins_manager.plugin_skill_snapshots_for_config(&plugins_input);
-    let skills_input = skills_load_input_from_config(config.as_ref(), effective_skill_roots)
-        .with_plugin_skill_snapshots(plugin_skill_snapshots);
-    skills_service
-        .snapshot_for_config(&skills_input, fs, repository_sandbox.as_ref())
-        .await
-        .outcome()
-        .errors
-        .clone()
-}
-
 impl Session {
     /// Returns the concrete identity for this thread.
     pub(crate) fn thread_id(&self) -> ThreadId {
@@ -289,7 +264,7 @@ impl Session {
         agent_status: watch::Sender<AgentStatus>,
         mut initial_history: InitialHistory,
         fork_origins: DiagnosticOrigins,
-        session_source: SessionSource,
+        initial_service_tier_warning: Option<String>,
         skills_service: Arc<SkillsService>,
         plugins_manager: Arc<PluginsManager>,
         mcp_manager: Arc<McpManager>,
@@ -348,10 +323,7 @@ impl Session {
         let storage_ownership =
             acquire_session_storage_ownership(config.codex_home.as_path(), thread_id).await?;
         phases.mark("storage_ownership");
-        let rollback_created_persistence_on_error = matches!(
-            &initial_history,
-            InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_)
-        );
+        let creates_thread = !matches!(&initial_history, InitialHistory::Resumed(_));
         let startup_timing = StartupTimingState::new(thread_id.to_string());
         let resumed_session_id = match &initial_history {
             InitialHistory::Resumed(resumed) => {
@@ -405,7 +377,7 @@ impl Session {
                         extra_config: config.extra_config.clone(),
                         forked_from_id,
                         parent_thread_id,
-                        source: session_source,
+                        source: session_configuration.session_source.clone(),
                         thread_source: session_configuration.thread_source.clone(),
                         originator: session_configuration.originator.clone(),
                         base_instructions: BaseInstructions {
@@ -653,16 +625,13 @@ impl Session {
                 AgentsMdManager::new(user_instructions).with_thread_id(thread_id.to_string()),
             );
             // Warm under the repository-skill authority the first turn will use.
-            let repository_skill_sandbox = resolved_environments
-                .primary()
-                .map(|_| codex_file_system::FileSystemSandboxContext::default());
-            let plugin_skill_warmup = warm_plugins_and_skills_for_session_init(
-                Arc::clone(&config),
-                Arc::clone(&plugins_manager),
-                Arc::clone(&skills_service),
-                &resolved_environments,
-                repository_skill_sandbox,
-            )
+            let plugin_skill_warmup = async {
+                load_skills_snapshot(&config, &plugins_manager, &skills_service, &resolved_environments)
+                    .await
+                    .outcome()
+                    .errors
+                    .clone()
+            }
             .instrument(info_span!(
                 "session_init.plugin_skill_warmup",
                 otel.name = "session_init.plugin_skill_warmup",
@@ -968,14 +937,14 @@ impl Session {
             sess.schedule_startup_transport_preconnect().await;
             // Dispatch the SessionConfiguredEvent first and then report any errors.
             // If resuming, include converted initial messages in the payload so UIs can render them immediately.
-            let mut startup_rollout_facts = StartupRolloutFacts::reduce(&initial_history);
+            let mut startup_rollout_facts = StartupRolloutFacts::prepare(&mut initial_history);
             sess.input_queue
                 .attach_mailbox_storage(
                     config.codex_home.to_path_buf(),
                     &sess,
                     &storage_ownership,
                     sess.live_thread(),
-                    !matches!(&initial_history, InitialHistory::Resumed(_)),
+                    creates_thread,
                     &rollout_path,
                 )
                 .await?;
@@ -1096,6 +1065,15 @@ impl Session {
                 state.queue_pending_session_start_source(session_start_source);
             }
             startup_timing.finish_session_initialization();
+            // Keep both initialization guards armed through the last async send.
+            // After committing, spawn can hand off to the loop without yielding.
+            if let Some(message) = initial_service_tier_warning {
+                sess.send_event_raw(Event {
+                    id: INITIAL_SUBMIT_ID.to_owned(),
+                    msg: EventMsg::Warning(WarningEvent { message }),
+                })
+                .await;
+            }
             Ok(sess)
         }
         .await;
@@ -1108,7 +1086,7 @@ impl Session {
             Err(err) => {
                 runtime_init.rollback().await;
                 live_thread_init.discard().await;
-                if rollback_created_persistence_on_error {
+                if creates_thread {
                     crate::thread_manager::rollback_created_thread_persistence(
                         &thread_store,
                         thread_id,

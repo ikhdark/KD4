@@ -95,11 +95,11 @@ pub(super) async fn finish_opened_remote_project(
     })
 }
 
+#[derive(Default)]
 pub(super) struct RecordedInputOutcome {
     pub(super) should_stop: bool,
     pub(super) accepted_context_input: bool,
     pub(super) instructions_changed: bool,
-    pub(super) renews_generation_budget: bool,
 }
 
 /// Extraction and recorder registration share the expected active-task lock.
@@ -136,12 +136,7 @@ pub(super) async fn drain_and_record_pending_inputs(
                 .await
         };
         if input.is_empty() {
-            return Ok(RecordedInputOutcome {
-                should_stop: false,
-                accepted_context_input: false,
-                instructions_changed: false,
-                renews_generation_budget: false,
-            });
+            return Ok(RecordedInputOutcome::default());
         }
         let owner = Arc::clone(sess);
         let turn = Arc::clone(turn_context);
@@ -327,10 +322,9 @@ pub(super) async fn inspect_inputs(
         outcome: RecordedInputOutcome {
             should_stop: blocked_input && !accepted_context_input,
             accepted_context_input,
-            // Owner/ancestor instructions and user/context steering reset
-            // passive evidence; reports still invalidate completion and caches.
+            // Owner/ancestor instructions and user/context steering renew the generation
+            // budget and reset passive evidence. Reports only invalidate completion and caches.
             instructions_changed: renews_budget,
-            renews_generation_budget: renews_budget,
         },
     })
 }

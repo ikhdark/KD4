@@ -1,6 +1,5 @@
 //! Runtime session readiness, cell lifecycle, and per-turn dispatch worker.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -21,6 +20,7 @@ use super::ExecContext;
 use super::delegate::CodeModeDispatchBroker;
 use super::delegate::CodeModeDispatchWorker;
 
+pub(super) const CANCELLED_BEFORE_CELL_START: &str = "Code Mode execution was cancelled; no cell was started.";
 const RUNTIME_REPLACED_EARLIER_IN_STEP: &str = "This cell did not run: an earlier `exec` call in this response reported that the Code Mode runtime was replaced. Follow that result's recovery guidance before retrying this unstarted cell if still needed.";
 
 impl CodeModeService {
@@ -37,7 +37,6 @@ impl CodeModeService {
             dispatch_broker,
             packet_admission: Mutex::new(CodeModePacketAdmission::default()),
             receipt_capacity: Arc::new(tokio::sync::Semaphore::new(256)),
-            cell_parent_call_ids: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -78,9 +77,8 @@ impl CodeModeService {
         owner: &Arc<Session>,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<codex_code_mode::StartedCell, String> {
-        const CANCELLED: &str = "Code Mode execution was cancelled; no cell was started.";
         if cancellation.is_cancelled() {
-            return Err(CANCELLED.into());
+            return Err(CANCELLED_BEFORE_CELL_START.into());
         }
         self.seal_completed_cells();
         // Terminal custody cannot grow without bound when callers abandon
@@ -114,13 +112,13 @@ impl CodeModeService {
             });
             tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => Err(CANCELLED.into()),
+                _ = cancellation.cancelled() => Err(CANCELLED_BEFORE_CELL_START.into()),
                 result = ready => result.map_err(|error| format!("Code Mode startup task failed: {error}"))?,
             }
         };
         drop(readiness);
         let result = match session {
-            Ok(_) if cancellation.is_cancelled() => Err(CANCELLED.into()),
+            Ok(_) if cancellation.is_cancelled() => Err(CANCELLED_BEFORE_CELL_START.into()),
             // Once execution is submitted, keep polling to acquire its handle.
             Ok(session) => session.execute(request).await,
             Err(error) => Err(error),
@@ -214,14 +212,8 @@ impl CodeModeService {
         self.dispatch_broker.mark_cell_ready_for_dispatch(cell_id);
     }
 
-
     pub(crate) fn bind_cell_environments(&self, cell_id: &CellId, step: &StepContext) {
-        self.dispatch_broker
-            .bind_cell_environments(cell_id, &step.environments);
-        self.dispatch_broker
-            .bind_cell_user_intent(cell_id, step.user_intent_epoch);
-        self.dispatch_broker
-            .bind_cell_plan_sampling(cell_id, step.plan_sampling_revision.clone());
+        self.dispatch_broker.bind_cell_step(cell_id, step);
     }
 
     pub(crate) fn record_owner_drained_continuation(

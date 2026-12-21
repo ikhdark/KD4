@@ -8,7 +8,7 @@ use codex_config::Constrained;
 use codex_config::ConstraintResult;
 use codex_config::LoaderOverrides;
 use codex_config::McpServerRequirement;
-use codex_config::PluginRequirementsToml;
+use codex_config::RequirementSource;
 use codex_config::Sourced;
 use codex_config::config_toml::ConfigToml;
 use codex_config::loader::load_config_layers_state;
@@ -68,18 +68,32 @@ impl Config {
         plugin_id: &str,
         mcp_servers: &mut HashMap<String, McpServerConfig>,
     ) {
-        filter_plugin_mcp_servers_by_requirements(
-            plugin_id,
-            mcp_servers,
-            self.config_layer_stack.requirements().plugins.as_ref(),
-        );
-        let empty_mcp_allowlist = self
-            .config_layer_stack
-            .requirements()
-            .mcp_servers
-            .as_ref()
-            .filter(|requirements| requirements.value.is_empty());
-        filter_mcp_servers_by_requirements(mcp_servers, empty_mcp_allowlist);
+        for (name, server) in mcp_servers {
+            self.apply_plugin_mcp_requirement(plugin_id, name, server);
+        }
+    }
+
+    fn apply_plugin_mcp_requirement(
+        &self,
+        plugin_id: &str,
+        name: &str,
+        server: &mut McpServerConfig,
+    ) {
+        let requirements = self.config_layer_stack.requirements();
+        if let Some(plugins) = &requirements.plugins {
+            let requirement = plugins
+                .value
+                .get(plugin_id)
+                .and_then(|plugin| plugin.mcp_servers.as_ref())
+                .and_then(|servers| servers.get(name));
+            apply_mcp_requirement(server, requirement, &plugins.source);
+        }
+        // Only an explicitly empty global allowlist also bans plugin servers.
+        if let Some(global) = &requirements.mcp_servers
+            && global.value.is_empty()
+        {
+            apply_mcp_requirement(server, None, &global.source);
+        }
     }
 
     pub async fn to_mcp_config(
@@ -132,17 +146,7 @@ impl Config {
         }
         for mut registration in additional_plugin_registrations {
             registration.edit_plugin_config(|plugin, name, server| {
-                apply_plugin_mcp_requirement(
-                    plugin, name, server, self.config_layer_stack.requirements().plugins.as_ref(),
-                );
-                if let Some(requirements) = self.config_layer_stack.requirements()
-                    .mcp_servers.as_ref().filter(|requirements| requirements.value.is_empty())
-                {
-                    server.enabled = false;
-                    server.disabled_reason = Some(McpServerDisabledReason::Requirements {
-                        source: requirements.source.clone(),
-                    });
-                }
+                self.apply_plugin_mcp_requirement(plugin, name, server);
             });
             catalog.register(registration);
         }
@@ -170,62 +174,17 @@ impl Config {
     }
 }
 
-fn filter_mcp_servers_by_requirements(
-    mcp_servers: &mut HashMap<String, McpServerConfig>,
-    mcp_requirements: Option<&Sourced<BTreeMap<String, McpServerRequirement>>>,
-) {
-    let Some(allowlist) = mcp_requirements else {
-        return;
-    };
-
-    let source = allowlist.source.clone();
-    for (name, server) in mcp_servers.iter_mut() {
-        let allowed = allowlist
-            .value
-            .get(name)
-            .is_some_and(|requirement| requirement.matches(server));
-        if allowed {
-            server.disabled_reason = None;
-        } else {
-            server.enabled = false;
-            server.disabled_reason = Some(McpServerDisabledReason::Requirements {
-                source: source.clone(),
-            });
-        }
-    }
-}
-
-fn filter_plugin_mcp_servers_by_requirements(
-    plugin_config_name: &str,
-    mcp_servers: &mut HashMap<String, McpServerConfig>,
-    plugin_requirements: Option<&Sourced<BTreeMap<String, PluginRequirementsToml>>>,
-) {
-    for (name, server) in mcp_servers.iter_mut() {
-        apply_plugin_mcp_requirement(plugin_config_name, name, server, plugin_requirements);
-    }
-}
-
-fn apply_plugin_mcp_requirement(
-    plugin_config_name: &str,
-    name: &str,
+fn apply_mcp_requirement(
     server: &mut McpServerConfig,
-    plugin_requirements: Option<&Sourced<BTreeMap<String, PluginRequirementsToml>>>,
+    requirement: Option<&McpServerRequirement>,
+    source: &RequirementSource,
 ) {
-    let Some(requirements) = plugin_requirements else {
-        return;
-    };
-    let allowed = requirements
-        .value
-        .get(plugin_config_name)
-        .and_then(|plugin| plugin.mcp_servers.as_ref())
-        .and_then(|mcp_requirements| mcp_requirements.get(name))
-        .is_some_and(|requirement| requirement.matches(server));
-    if allowed {
+    if requirement.is_some_and(|requirement| requirement.matches(server)) {
         server.disabled_reason = None;
     } else {
         server.enabled = false;
         server.disabled_reason = Some(McpServerDisabledReason::Requirements {
-            source: requirements.source.clone(),
+            source: source.clone(),
         });
     }
 }
@@ -234,13 +193,14 @@ pub(super) fn constrain_mcp_servers(
     mcp_servers: HashMap<String, McpServerConfig>,
     mcp_requirements: Option<&Sourced<BTreeMap<String, McpServerRequirement>>>,
 ) -> ConstraintResult<Constrained<HashMap<String, McpServerConfig>>> {
-    if mcp_requirements.is_none() {
+    let Some(allowlist) = mcp_requirements.cloned() else {
         return Ok(Constrained::allow_any(mcp_servers));
-    }
+    };
 
-    let mcp_requirements = mcp_requirements.cloned();
     Constrained::normalized(mcp_servers, move |mut servers| {
-        filter_mcp_servers_by_requirements(&mut servers, mcp_requirements.as_ref());
+        for (name, server) in &mut servers {
+            apply_mcp_requirement(server, allowlist.value.get(name), &allowlist.source);
+        }
         servers
     })
 }

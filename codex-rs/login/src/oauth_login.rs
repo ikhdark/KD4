@@ -7,6 +7,8 @@ use serde_json::Value as JsonValue;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use crate::auth::AuthDotJson;
 use crate::auth::PreparedAuthCommit;
@@ -15,6 +17,7 @@ use crate::success_page::LoginSuccessPage;
 use crate::token_data::TokenData;
 use crate::token_data::jwt_auth_claims;
 use crate::token_data::parse_chatgpt_jwt_claims;
+use crate::token_exchange::ExchangedTokens;
 
 pub(super) const DEFAULT_ISSUER: &str = "https://auth.openai.com";
 pub(super) const DEFAULT_PORT: u16 = 1455;
@@ -69,17 +72,33 @@ pub(crate) fn normalize_login_options(opts: &mut ServerOptions) -> io::Result<()
     Ok(())
 }
 
+/// Browser cancellation and credential commit compete for one irreversible claim.
+/// Device-code login is admitted separately by its caller before persistence.
+#[derive(Debug, Default)]
+pub(crate) struct LoginAdmission(AtomicBool);
+
+impl LoginAdmission {
+    pub(crate) fn try_claim(&self) -> bool {
+        self.0
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
 /// Persists exchanged credentials to CODEX_HOME/auth.json.
 pub(crate) async fn persist_tokens_async(
     opts: &ServerOptions,
-    id_token: String,
-    access_token: String,
-    refresh_token: String,
+    tokens: ExchangedTokens,
     prepared: Arc<PreparedAuthCommit>,
-    admission: Option<Arc<std::sync::atomic::AtomicU8>>,
+    admission: Option<Arc<LoginAdmission>>,
 ) -> io::Result<()> {
+    let ExchangedTokens {
+        id_token,
+        access_token,
+        refresh_token,
+    } = tokens;
     // Reject incomplete credentials before the durable login commit can be admitted.
-    crate::token_data::validate_chatgpt_tokens(&access_token, Some(&refresh_token))?;
+    crate::token_data::validate_chatgpt_tokens(&access_token, &refresh_token)?;
     // Reuse existing synchronous logic but run it off the async runtime.
     let oauth_context = (opts.issuer != DEFAULT_ISSUER || opts.client_id != crate::auth::CLIENT_ID)
         .then(|| crate::auth::OAuthContext {
@@ -103,16 +122,7 @@ pub(crate) async fn persist_tokens_async(
             tokens: Some(tokens),
             last_refresh: Some(Utc::now()),
         };
-        if let Some(admission) = admission
-            && admission
-                .compare_exchange(
-                    0,
-                    2,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                )
-                .is_err()
-        {
+        if admission.is_some_and(|admission| !admission.try_claim()) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Login cancelled before credential commit",
@@ -136,18 +146,6 @@ pub(crate) fn ensure_workspace_allowed(
     let claims = jwt_auth_claims(id_token);
     let Some(actual) = claims.get("chatgpt_account_id").and_then(JsonValue::as_str) else {
         return Err("Login is restricted to a specific workspace, but the token did not include an chatgpt_account_id claim.".to_string());
-    };
-
-    ensure_workspace_account_allowed(Some(expected), actual)
-}
-
-/// Validates an already known ChatGPT account ID against an optional workspace restriction.
-pub(crate) fn ensure_workspace_account_allowed(
-    expected: Option<&[String]>,
-    actual: &str,
-) -> Result<(), String> {
-    let Some(expected) = expected else {
-        return Ok(());
     };
 
     if expected.iter().any(|workspace_id| workspace_id == actual) {

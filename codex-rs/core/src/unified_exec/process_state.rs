@@ -9,6 +9,24 @@ pub(crate) struct ProcessState {
 }
 
 impl ProcessState {
+    pub(super) fn shutdown_is_pending(&self) -> bool {
+        use crate::tools::context::ExecShutdownStatus;
+        match self.shutdown {
+            Some(ExecShutdownStatus::CancellationRequested | ExecShutdownStatus::ShutdownUncertain) => true,
+            Some(ExecShutdownStatus::ShutdownConfirmed) | None => false,
+        }
+    }
+
+    pub(super) fn observation_status(&self) -> &'static str {
+        if self.shutdown_is_pending() || !self.has_exited && self.failure_message.is_some() {
+            "uncertain"
+        } else if self.has_exited {
+            "exited"
+        } else {
+            "running"
+        }
+    }
+
     pub(crate) fn exited(&self, exit_code: Option<i32>) -> Self {
         Self {
             has_exited: true,

@@ -22,7 +22,6 @@ use crate::PluginSkillSnapshots;
 use crate::SkillLoadOutcome;
 use crate::build_implicit_skill_path_indexes;
 use crate::config_rules::SkillConfigRules;
-use crate::config_rules::resolve_disabled_skill_paths;
 use crate::config_rules::skill_config_rules_from_stack;
 use crate::loader::SkillRoot;
 use crate::loader::load_skills_from_roots_with_repository_sandbox;
@@ -381,8 +380,7 @@ impl SkillsService {
         .await;
         let mut outcome =
             crate::filter_skill_load_outcome_for_product(outcome, self.restriction_product);
-        crate::config_rules::apply_skill_metadata_overrides(&mut outcome.skills, skill_config_rules);
-        let disabled_paths = resolve_disabled_skill_paths(&outcome.skills, skill_config_rules);
+        let disabled_paths = skill_config_rules.apply_to(&mut outcome.skills);
         finalize_skill_outcome(outcome, disabled_paths)
     }
 

@@ -31,6 +31,10 @@ struct Arguments {
     if_sha256: Option<String>,
 }
 
+pub(super) fn is_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("checksum_file")
@@ -78,7 +82,7 @@ impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
             let expected = args
                 .if_sha256
                 .map(|hash| {
-                    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    if !is_sha256_hex(&hash) {
                         return Err(checksum_input_failure(
                             "invalid_expected_digest",
                             "/if_sha256",

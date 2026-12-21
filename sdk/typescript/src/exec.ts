@@ -145,9 +145,7 @@ export class CodexExec {
     }
 
     if (args.threadId != null) {
-      if (typeof args.threadId !== "string" || args.threadId.trim().length === 0) {
-        throw new Error("A nonblank thread ID is required to resume a conversation");
-      }
+      assertResumeThreadId(args.threadId);
       commandArgs.push("resume");
     }
 
@@ -356,6 +354,12 @@ export class CodexExec {
   }
 }
 
+export function assertResumeThreadId(id: string): void {
+  if (typeof id !== "string" || id.trim().length === 0) {
+    throw new Error("A nonblank thread ID is required to resume a conversation");
+  }
+}
+
 function appendCliValue(args: string[], flag: string, value: string): void {
   // A separate dash-leading value would be parsed as another option.
   if (value.startsWith("-")) args.push(`${flag}=${value}`);
@@ -456,32 +460,22 @@ export function resolvesBeforeDeadline<T>(
 }
 
 function serializeConfigOverrides(configOverrides: CodexConfigObject): string[] {
+  if (!isPlainObject(configOverrides)) {
+    throw new Error("Codex config overrides must be a plain object");
+  }
   const overrides: string[] = [];
   flattenConfigOverrides(configOverrides, "", overrides);
   return overrides;
 }
 
 function flattenConfigOverrides(
-  value: CodexConfigValue,
+  value: CodexConfigObject,
   prefix: string,
   overrides: string[],
 ): void {
-  if (!isPlainObject(value)) {
-    if (prefix) {
-      overrides.push(`${prefix}=${toTomlValue(value, prefix)}`);
-      return;
-    } else {
-      throw new Error("Codex config overrides must be a plain object");
-    }
-  }
-
   const entries = Object.entries(value);
-  if (!prefix && entries.length === 0) {
-    return;
-  }
-
-  if (prefix && entries.length === 0) {
-    overrides.push(`${prefix}={}`);
+  if (entries.length === 0) {
+    if (prefix) overrides.push(`${prefix}={}`);
     return;
   }
 

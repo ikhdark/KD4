@@ -1,3 +1,4 @@
+use codex_core_skills::injection::SkillInjection;
 use codex_core_skills::render_available_skills_body;
 use codex_core_skills::skill_instruction_role;
 use codex_core_skills::skill_scope_label;
@@ -65,7 +66,8 @@ impl SkillInstructions {
                 Ok(())
             }
         }
-        let mut counter = Counter("<skill></skill>".len());
+        let (start, end) = Self::type_markers();
+        let mut counter = Counter(start.len() + end.len());
         let _ = Self::write_body(&mut counter, name, path, contents, scope);
         counter.0
     }
@@ -102,7 +104,7 @@ impl ContextualUserFragment for SkillInstructions {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        ("<skill>", "</skill>")
+        SkillInjection::type_markers()
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {

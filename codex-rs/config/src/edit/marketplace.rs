@@ -1,5 +1,3 @@
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use codex_file_system::acquire_resolved_atomic_write_lock;
@@ -11,6 +9,7 @@ use toml_edit::Value as TomlValue;
 use toml_edit::value;
 
 use crate::CONFIG_TOML_FILE;
+use super::new_implicit_table;
 use super::read_or_create_config_document;
 
 pub struct MarketplaceConfigUpdate<'a> {
@@ -52,18 +51,7 @@ pub fn remove_user_marketplace_config(
 ) -> std::io::Result<RemoveMarketplaceConfigOutcome> {
     let config_path = codex_home.join(CONFIG_TOML_FILE);
     let (write_paths, _lock) = acquire_resolved_atomic_write_lock(&config_path)?;
-    let Some(read_path) = write_paths.read_path.as_deref() else {
-        return Ok(RemoveMarketplaceConfigOutcome::NotFound);
-    };
-    let mut doc = match fs::read_to_string(read_path) {
-        Ok(raw) => raw
-            .parse::<DocumentMut>()
-            .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(RemoveMarketplaceConfigOutcome::NotFound);
-        }
-        Err(err) => return Err(err),
-    };
+    let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
 
     let outcome = remove_marketplace(&mut doc, marketplace_name);
     if outcome != RemoveMarketplaceConfigOutcome::Removed {
@@ -129,48 +117,26 @@ fn remove_marketplace(
     marketplace_name: &str,
 ) -> RemoveMarketplaceConfigOutcome {
     let root = doc.as_table_mut();
-    let Some(marketplaces_item) = root.get_mut("marketplaces") else {
+    let Some(marketplaces) = root
+        .get_mut("marketplaces")
+        .and_then(TomlItem::as_table_like_mut)
+    else {
         return RemoveMarketplaceConfigOutcome::NotFound;
     };
 
-    let mut remove_marketplaces = false;
-    let outcome = match marketplaces_item {
-        TomlItem::Table(marketplaces) => {
-            let outcome = if marketplaces.remove(marketplace_name).is_some() {
-                RemoveMarketplaceConfigOutcome::Removed
-            } else if let Some(configured_name) =
-                case_mismatched_key(marketplaces.iter().map(|(key, _)| key), marketplace_name)
-            {
+    if marketplaces.remove(marketplace_name).is_none() {
+        let keys = marketplaces.iter().map(|(key, _)| key);
+        return match case_mismatched_key(keys, marketplace_name) {
+            Some(configured_name) => {
                 RemoveMarketplaceConfigOutcome::NameCaseMismatch { configured_name }
-            } else {
-                RemoveMarketplaceConfigOutcome::NotFound
-            };
-            remove_marketplaces = marketplaces.is_empty();
-            outcome
-        }
-        TomlItem::Value(value) => {
-            let Some(marketplaces) = value.as_inline_table_mut() else {
-                return RemoveMarketplaceConfigOutcome::NotFound;
-            };
-            let outcome = if marketplaces.remove(marketplace_name).is_some() {
-                RemoveMarketplaceConfigOutcome::Removed
-            } else if let Some(configured_name) =
-                case_mismatched_key(marketplaces.iter().map(|(key, _)| key), marketplace_name)
-            {
-                RemoveMarketplaceConfigOutcome::NameCaseMismatch { configured_name }
-            } else {
-                RemoveMarketplaceConfigOutcome::NotFound
-            };
-            remove_marketplaces = marketplaces.is_empty();
-            outcome
-        }
-        _ => RemoveMarketplaceConfigOutcome::NotFound,
-    };
-
-    if outcome == RemoveMarketplaceConfigOutcome::Removed && remove_marketplaces {
+            }
+            None => RemoveMarketplaceConfigOutcome::NotFound,
+        };
+    }
+    if marketplaces.is_empty() {
         root.remove("marketplaces");
     }
-    outcome
+    RemoveMarketplaceConfigOutcome::Removed
 }
 
 fn case_mismatched_key<'a>(
@@ -179,10 +145,4 @@ fn case_mismatched_key<'a>(
 ) -> Option<String> {
     keys.find(|key| *key != requested_name && key.eq_ignore_ascii_case(requested_name))
         .map(str::to_string)
-}
-
-fn new_implicit_table() -> TomlTable {
-    let mut table = TomlTable::new();
-    table.set_implicit(true);
-    table
 }

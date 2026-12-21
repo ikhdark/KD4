@@ -2,7 +2,6 @@ use futures::FutureExt;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -20,6 +19,7 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
+use codex_code_mode::WaitOutcome;
 use codex_protocol::protocol::DeterministicContinuationClass;
 use codex_protocol::protocol::DeterministicContinuationHostAction;
 use codex_protocol::protocol::TurnAbortReason;
@@ -61,25 +61,6 @@ struct ExecWaitArgs {
     max_tokens: Option<usize>,
     #[serde(default)]
     terminate: bool,
-}
-
-#[derive(Debug)]
-pub(super) enum OwnerHeldCodeModeExit {
-    Runtime(codex_code_mode::WaitOutcome),
-    ObservationFailure(String),
-    InputActivity(InputQueueActivity),
-}
-
-#[derive(Debug)]
-pub(super) struct OwnerHeldCodeModeWait {
-    pub(super) exit: OwnerHeldCodeModeExit,
-    pub(super) drained_observations: u32,
-}
-
-#[derive(Debug)]
-pub(super) struct OwnerHeldCodeModeWaitError {
-    pub(super) message: String,
-    pub(super) drained_observations: u32,
 }
 
 fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError>
@@ -157,10 +138,8 @@ impl CodeModeWaitHandler {
                     .services
                     .code_mode_service
                     .output_budget(cell_id.as_str());
-                let (observation, drained_observations) = if args.terminate {
-                    observe_cell_termination(&exec, &cell_id, None, Some(&cancellation_token))
-                        .await
-                        .map(|response| (OwnerHeldCodeModeExit::Runtime(response), 0))
+                let observation = if args.terminate {
+                    observe_cell_termination(&exec, &cell_id, None, Some(&cancellation_token)).await
                 } else {
                     let turn_state = exec
                         .session
@@ -175,67 +154,21 @@ impl CodeModeWaitHandler {
                     // Buffered output is not a new model decision. The script
                     // owns its awaited continuation until explicit yield or
                     // completion; input and the idle bound remain steerable.
-                    let held = hold_until_state_change(
-                        || {
-                            exec.session
-                                .services
-                                .code_mode_service
-                                .wait_for_decision(cell_id.clone())
-                        },
+                    hold_until_state_change(
+                        &exec,
+                        &cell_id,
+                        turn_state.as_deref(),
+                        activity_rx,
                         &cancellation_token,
-                        queued_input_activity(&exec, turn_state.as_deref(), activity_rx.clone()),
-                        queued_steering_activity(&exec, turn_state.as_deref(), activity_rx),
                         "wait cancelled",
                     )
-                    .await;
-                    let held = match held {
-                        Ok(held) => held,
-                        Err(error) if cancellation_token.is_cancelled() => OwnerHeldCodeModeWait {
-                            exit: terminate_interrupted_cell(&exec, &cell_id).await
-                                .map(OwnerHeldCodeModeExit::Runtime)
-                                .unwrap_or_else(OwnerHeldCodeModeExit::ObservationFailure),
-                            drained_observations: error.drained_observations,
-                        },
-                        Err(error) => {
-                            OwnerHeldCodeModeWait {
-                                exit: OwnerHeldCodeModeExit::ObservationFailure(error.message),
-                                drained_observations: error.drained_observations,
-                            }
-                        }
-                    };
-                    Ok((held.exit, held.drained_observations))
-                }
-                .unwrap_or_else(|error| (OwnerHeldCodeModeExit::ObservationFailure(error), 0));
-                let (wait_response, observation_failed) = match observation {
-                    OwnerHeldCodeModeExit::Runtime(response) => {
-                        // Missing lifecycle evidence cannot certify an unstarted script.
-                        let missing = matches!(&response, codex_code_mode::WaitOutcome::MissingCell(_));
-                        (response, missing)
-                    },
-                    OwnerHeldCodeModeExit::InputActivity(activity) => (
-                        codex_code_mode::WaitOutcome::LiveCell(input_activity_response(&cell_id, activity)),
-                        false,
-                    ),
-                    OwnerHeldCodeModeExit::ObservationFailure(error) => (
-                        codex_code_mode::WaitOutcome::LiveCell(
-                            super::runtime_response::observation_error_response(&cell_id, error)),
-                        true,
-                    ),
+                    .await
                 };
-                let authoritative_wait_signal = (!observation_failed)
-                    .then(|| terminal_wait_owner_signal(&wait_response, &cell_id)).flatten();
-                let keep_dispatch_open = matches!(
-                    &wait_response,
-                    codex_code_mode::WaitOutcome::LiveCell(response)
-                        if observation_failed || !super::runtime_response::runtime_response_is_terminal(response)
-                );
-                // Observation errors do not prove that the cell stopped. Only
-                // retire a confirmed terminal response, after packet formatting.
                 let dispatch_lease =
                     CellDispatchLease::new(Arc::clone(&exec.session), cell_id.clone());
-                if keep_dispatch_open {
-                    dispatch_lease.keep_open();
-                }
+                let (wait_response, observation_failed) = dispatch_lease.observe(observation);
+                let authoritative_wait_signal = (!observation_failed)
+                    .then(|| terminal_wait_owner_signal(&wait_response, &cell_id)).flatten();
                 let mut terminal_parent_call_id = None;
                 if let codex_code_mode::WaitOutcome::LiveCell(response) = &wait_response
                     && !observation_failed
@@ -283,8 +216,6 @@ impl CodeModeWaitHandler {
                 if !retention_settled {
                     super::runtime_response::attach_pending_retention(&mut output, &cell_id, &call_id);
                 }
-                output =
-                    attach_drained_wait_evidence(&exec, output, &cell_id, drained_observations);
                 if let Some(signal) = authoritative_wait_signal {
                     output = super::response_projection::merge_code_mode_signal(output, signal);
                 }
@@ -435,97 +366,58 @@ fn terminal_wait_owner_signal(
     }))
 }
 
-pub(super) async fn hold_until_state_change<F, Fut>(
-    wait_once: F,
+/// One decision wait for either entry point. The session, not this observer,
+/// retains a submitted receive if steering drops the wait.
+pub(super) async fn hold_until_state_change(
+    exec: &ExecContext,
+    cell_id: &codex_code_mode::CellId,
+    turn_state: Option<&tokio::sync::Mutex<crate::state::TurnState>>,
+    activity_rx: tokio::sync::watch::Receiver<InputQueueActivity>,
     cancellation_token: &tokio_util::sync::CancellationToken,
-    input_activity: impl Future<Output = InputQueueActivity>,
-    steering_activity: impl Future<Output = ()>,
     cancellation_message: &'static str,
-) -> Result<OwnerHeldCodeModeWait, OwnerHeldCodeModeWaitError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<codex_code_mode::WaitOutcome, String>>,
-{
-    let cancelled = || OwnerHeldCodeModeWaitError {
-        message: cancellation_message.to_string(),
-        drained_observations: 0,
-    };
-    let steered = |activity| OwnerHeldCodeModeWait {
-        exit: OwnerHeldCodeModeExit::InputActivity(activity),
-        drained_observations: 0,
-    };
-    let decided = |result: Result<codex_code_mode::WaitOutcome, String>| {
-        result
-            .map(|response| OwnerHeldCodeModeWait {
-                exit: OwnerHeldCodeModeExit::Runtime(response),
-                drained_observations: 0,
-            })
-            .map_err(|message| OwnerHeldCodeModeWaitError {
-                message,
-                drained_observations: 0,
-            })
-    };
-    if cancellation_token.is_cancelled() {
-        return Err(cancelled());
-    }
-    tokio::pin!(input_activity);
-    tokio::pin!(steering_activity);
-    // Answer input that is already waiting before starting an observation.
-    // Dropping an observation does not lose a decision: the process-owned
-    // session keeps its receiving future and hands the result to the next wait.
-    if let Some(activity) = input_activity.as_mut().now_or_never() {
-        if activity != InputQueueActivity::Mailbox {
-            return Ok(steered(activity));
+) -> Result<WaitOutcome, String> {
+    let result = async {
+        let cancelled = || Err(cancellation_message.to_string());
+        if cancellation_token.is_cancelled() {
+            return cancelled();
         }
-        // Mail queued while the model was writing this call would preempt a
-        // cell that is about to finish and cost a model round trip only to
-        // observe its completion. The mail stays queued for the next sampling
-        // request either way, so let an imminent decision arrive first.
-        return tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => Err(cancelled()),
-            result = wait_once() => decided(result),
-            _ = &mut steering_activity => Ok(steered(InputQueueActivity::Steer)),
-            _ = tokio::time::sleep(MAILBOX_PREEMPTION_GRACE) => Ok(steered(activity)),
+        let input = queued_activity(exec, turn_state, activity_rx.clone(), false);
+        let observation = exec.session.services.code_mode_service.wait_for_decision(cell_id.clone());
+        tokio::pin!(input, observation);
+
+        // Retained input wins before the first observation poll. Afterwards
+        // a simultaneous decision wins; input stays queued for the next turn.
+        let activity = match input.as_mut().now_or_never() {
+            Some(activity) => activity,
+            None => tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => return cancelled(),
+                result = &mut observation => return result,
+                activity = &mut input => activity,
+            },
         };
-    }
-    let observation = wait_once();
-    tokio::pin!(observation);
-    tokio::select! {
-        biased;
-        _ = cancellation_token.cancelled() => Err(cancelled()),
-        // A decision delivered in the same wakeup as new input wins; the input
-        // stays queued for the next sampling request.
-        result = &mut observation => decided(result),
-        activity = &mut input_activity => {
-            if activity != InputQueueActivity::Mailbox {
-                return Ok(steered(activity));
-            }
+        // Whether mail was already queued or just arrived, give an imminent
+        // decision the same grace without restarting the observation.
+        let activity = if activity == InputQueueActivity::Mailbox {
             tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => Err(cancelled()),
-                result = &mut observation => decided(result),
-                _ = &mut steering_activity => Ok(steered(InputQueueActivity::Steer)),
-                _ = tokio::time::sleep(MAILBOX_PREEMPTION_GRACE) => Ok(steered(activity)),
+                _ = cancellation_token.cancelled() => return cancelled(),
+                result = &mut observation => return result,
+                activity = queued_activity(exec, turn_state, activity_rx, true) => activity,
+                _ = tokio::time::sleep(MAILBOX_PREEMPTION_GRACE) => activity,
             }
-        }
+        } else {
+            activity
+        };
+        Ok(WaitOutcome::LiveCell(input_activity_response(cell_id, activity)))
     }
-}
-
-pub(super) async fn queued_input_activity(
-    exec: &ExecContext,
-    turn_state: Option<&tokio::sync::Mutex<crate::state::TurnState>>,
-    activity_rx: tokio::sync::watch::Receiver<InputQueueActivity>,
-) -> InputQueueActivity {
-    queued_activity(exec, turn_state, activity_rx, false).await
-}
-
-pub(super) async fn queued_steering_activity(
-    exec: &ExecContext,
-    turn_state: Option<&tokio::sync::Mutex<crate::state::TurnState>>,
-    activity_rx: tokio::sync::watch::Receiver<InputQueueActivity>,
-) {
-    queued_activity(exec, turn_state, activity_rx, true).await;
+    .await;
+    // Release the observer before starting termination. A successful decision
+    // still wins if the caller was cancelled as the host answered.
+    match result {
+        Err(_) if cancellation_token.is_cancelled() => terminate_interrupted_cell(exec, cell_id).await,
+        result => result,
+    }
 }
 
 async fn queued_activity(
@@ -581,7 +473,7 @@ fn unchanged_wait_receipt(
     }
 }
 
-pub(super) fn input_activity_response(
+fn input_activity_response(
     cell_id: &codex_code_mode::CellId,
     activity: InputQueueActivity,
 ) -> codex_code_mode::RuntimeResponse {
@@ -600,19 +492,15 @@ pub(super) fn input_activity_response(
     }
 }
 
-pub(super) fn record_internally_drained_waits(exec: &ExecContext, count: u32) {
-    exec.turn
-        .turn_timing_state
-        .record_internally_drained_waits(count);
-}
-
 pub(super) fn attach_drained_wait_evidence(
     exec: &ExecContext,
     mut output: FunctionToolOutput,
     cell_id: &codex_code_mode::CellId,
     drained_observations: u32,
 ) -> FunctionToolOutput {
-    record_internally_drained_waits(exec, drained_observations);
+    exec.turn
+        .turn_timing_state
+        .record_internally_drained_waits(drained_observations);
     if drained_observations > 0 {
         output = output.with_deterministic_continuation_receipt(unchanged_wait_receipt(
             cell_id,

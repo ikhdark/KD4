@@ -93,20 +93,11 @@ impl ThreadManagerState {
             session_source,
             parent_thread_id,
         } = options;
-        let resume_entry = match &initial_history {
-            InitialHistory::Resumed(resumed) => Some(self.resume_leases.entry(resumed.conversation_id)),
-            _ => None,
-        };
-        let _resume_guard = match resume_entry.as_ref() {
-            Some(entry) => Some(entry.lock.lock().await),
-            None => None,
-        };
+        let _resume_guard = self.acquire_resume_lease(&initial_history).await;
         // Restore the child's persisted identity and settings, not the sender's.
-        let persisted = resolve_persisted_thread_settings(
-            &initial_history,
-            &mut ThreadSettingsReconstruction::default(),
-        );
-        let config = apply_reconstructed_settings_to_config_async(config, &persisted).await?;
+        let (config, persisted) = ThreadSettingsReconstruction::default()
+            .apply_to(config, &initial_history)
+            .await?;
         if !tokio::fs::metadata(config.cwd.as_path())
             .await
             .map(|m| m.is_dir())
@@ -139,46 +130,6 @@ impl ThreadManagerState {
                 settings: persisted,
                 recover_descendants: false,
             }),
-        ))
-        .await
-    }
-
-    /// Spawn a new thread with optional history and register it with the manager.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn spawn_thread(
-        &self,
-        config: Config,
-        initial_history: InitialHistory,
-        fork_origins: DiagnosticOrigins,
-        auth_manager: Arc<AuthManager>,
-        agent_control: AgentControl,
-        parent_thread_id: Option<ThreadId>,
-        forked_from_thread_id: Option<ThreadId>,
-        thread_source: Option<ThreadSource>,
-        dynamic_tools: Vec<codex_protocol::dynamic_tools::DynamicToolSpec>,
-        metrics_service_name: Option<String>,
-        parent_trace: Option<W3cTraceContext>,
-        thread_extension_init: ExtensionDataInit,
-        supports_openai_form_elicitation: bool,
-    ) -> CodexResult<NewThread> {
-        Box::pin(self.spawn_thread_with_source(
-            config,
-            initial_history,
-            fork_origins,
-            auth_manager,
-            agent_control,
-            self.session_source.clone(),
-            parent_thread_id,
-            forked_from_thread_id,
-            thread_source,
-            dynamic_tools,
-            metrics_service_name,
-            /*inherited_environments*/ None,
-            /*inherited_exec_policy*/ None,
-            parent_trace,
-            thread_extension_init,
-            supports_openai_form_elicitation,
-            /*resume_setup*/ None,
         ))
         .await
     }
@@ -381,8 +332,15 @@ impl ThreadManagerState {
         rollback_persistence_on_error: bool,
         resume_setup: Option<ResumedRuntimeSetup>,
     ) -> CodexResult<NewThread> {
-        let event = match codex.next_event().await {
-            Ok(event) => event,
+        let configured = codex.next_event().await.and_then(|event| match event {
+            Event {
+                id,
+                msg: EventMsg::SessionConfigured(configured),
+            } if id == INITIAL_SUBMIT_ID => Ok(configured),
+            _ => Err(CodexErr::SessionConfiguredNotFirstEvent),
+        });
+        let session_configured = match configured {
+            Ok(configured) => configured,
             Err(err) => {
                 if let Err(shutdown_err) = codex.shutdown_and_wait_for_terminals().await {
                     warn!(target: "codex_core::thread_manager", "failed to shut down unregistered thread {thread_id}: {shutdown_err}");
@@ -391,21 +349,6 @@ impl ThreadManagerState {
                     rollback_created_thread_persistence(&self.thread_store, thread_id).await;
                 }
                 return Err(err);
-            }
-        };
-        let session_configured = match event {
-            Event {
-                id,
-                msg: EventMsg::SessionConfigured(session_configured),
-            } if id == INITIAL_SUBMIT_ID => session_configured,
-            _ => {
-                if let Err(err) = codex.shutdown_and_wait_for_terminals().await {
-                    warn!(target: "codex_core::thread_manager", "failed to shut down unregistered thread {thread_id}: {err}");
-                }
-                if rollback_persistence_on_error {
-                    rollback_created_thread_persistence(&self.thread_store, thread_id).await;
-                }
-                return Err(CodexErr::SessionConfiguredNotFirstEvent);
             }
         };
 
@@ -477,24 +420,17 @@ impl ThreadManagerState {
         if let Err(err) = thread.codex.shutdown_and_wait_for_terminals().await {
             warn!(target: "codex_core::thread_manager", "failed to shut down duplicate thread {thread_id}: {err}");
         }
-        if removal_blocked {
-            if rollback_persistence_on_error {
-                rollback_created_thread_persistence(&self.thread_store, thread_id).await;
-            }
-            return Err(CodexErr::InvalidRequest(format!(
-                "thread {thread_id} or its parent is being deleted"
-            )));
+        // A duplicate is owned by another runtime. Never delete its persistence.
+        if rollback_persistence_on_error && (removal_blocked || agent_close_blocked) {
+            rollback_created_thread_persistence(&self.thread_store, thread_id).await;
         }
-        if agent_close_blocked {
-            if rollback_persistence_on_error {
-                rollback_created_thread_persistence(&self.thread_store, thread_id).await;
-            }
-            return Err(CodexErr::InvalidRequest(format!(
-                "agent {thread_id} or its parent is closing"
-            )));
-        }
-        Err(CodexErr::InvalidRequest(format!(
-            "thread {thread_id} is already running"
-        )))
+        let reason = if removal_blocked {
+            format!("thread {thread_id} or its parent is being deleted")
+        } else if agent_close_blocked {
+            format!("agent {thread_id} or its parent is closing")
+        } else {
+            format!("thread {thread_id} is already running")
+        };
+        Err(CodexErr::InvalidRequest(reason))
     }
 }

@@ -58,7 +58,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session_startup_prewarm::SessionStartupPrewarmResolution;
-use crate::state::TerminalWakeResult;
+use crate::state::SamplingAdmission;
 use crate::stream_events_utils::FinalizedAssistantOutput;
 use crate::stream_events_utils::HandleOutputCtx;
 use crate::stream_events_utils::InFlightToolResult;
@@ -308,7 +308,7 @@ pub(super) fn try_run_sampling_request<'a>(
             Arc::clone(&turn_context),
             request_effort.clone(),
             cancellation_token.clone(),
-            terminal,
+            Arc::clone(&terminal),
             &pending_tool_manifest,
         )
         .await;
@@ -982,6 +982,7 @@ pub(super) fn try_run_sampling_request<'a>(
             &mut in_flight,
             sess.clone(),
             turn_context.clone(),
+            &terminal,
             reconcile_interruption,
         )
         .await;
@@ -989,26 +990,17 @@ pub(super) fn try_run_sampling_request<'a>(
         let (required_tool_terminal, background_completions, settled_interruption_checkpoint) =
             required_tool_terminal?;
 
-        let terminal = {
-            let active_turn = sess.active_turn.lock().await;
-            active_turn
-                .as_ref()
-                .and_then(|active| active.terminal.clone())
-                .filter(|terminal| terminal.turn_id() == turn_context.sub_id)
-        };
-        if let Some(terminal) = terminal
-            && terminal.interrupt_pending()
-        {
-            let generation = terminal.wake_generation_id();
+        // Settle the coordinator captured at admission, never a successor.
+        // The decision lock pairs the accepted interruption with its generation.
+        if let SamplingAdmission::Fenced(generation) = terminal.sampling_admission() {
             if let Err(err) = sess.flush_rollout().await {
                 let _ = terminal.mark_interrupt_persistence_failed(&generation);
                 return Err(CodexErr::Fatal(format!(
                     "failed to durably flush interrupted request_user_input output: {err}"
                 )));
             }
-            if terminal.mark_interrupt_output_durable(&generation) == TerminalWakeResult::Stale {
-                return Err(CodexErr::TurnAborted);
-            }
+            // A stale resolution cannot release a newer fence. Either way this attempt stops.
+            let _ = terminal.mark_interrupt_output_durable(&generation);
             return Err(CodexErr::TurnAborted);
         }
 

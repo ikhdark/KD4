@@ -1,5 +1,6 @@
 use super::PluginRequestProcessor;
 use super::plugin_app_category_by_id_from_value;
+use super::plugin_service_config;
 use super::remote_plugin_catalog_error_to_jsonrpc;
 use codex_analytics::PluginInstallSource;
 use codex_app_server_protocol_types::PluginAvailability;
@@ -25,9 +26,9 @@ use crate::request_processors::PluginInstallResponse;
 use crate::request_processors::PluginUninstallParams;
 use crate::request_processors::PluginUninstallResponse;
 use crate::request_processors::RemotePluginCatalogError;
-use crate::request_processors::RemotePluginServiceConfig;
 use crate::request_processors::Result;
 use crate::request_processors::connectors;
+use crate::request_processors::load_latest_config;
 use crate::request_processors::warn;
 use crate::request_processors::workspace_codex_plugins_enabled;
 
@@ -79,7 +80,7 @@ impl PluginRequestProcessor {
             }
         };
         let config_cwd = marketplace_path.as_path().parent().map(Path::to_path_buf);
-        let config = self.load_latest_config(config_cwd.clone()).await?;
+        let config = load_latest_config(&self.config_manager, config_cwd.clone()).await?;
         let auth = self.auth_manager.auth().await;
 
         if !workspace_codex_plugins_enabled(
@@ -117,7 +118,7 @@ impl PluginRequestProcessor {
             }
         };
         self.on_effective_plugins_changed();
-        if let Err(err) = self.load_latest_config(config_cwd).await {
+        if let Err(err) = load_latest_config(&self.config_manager, config_cwd).await {
             warn!(target: "codex_app_server_handlers::request_processors::plugins", "failed to reload config after plugin install, using current config: {err:?}");
         }
 
@@ -161,7 +162,7 @@ impl PluginRequestProcessor {
     ) -> Result<PluginInstallResponse, JSONRPCErrorError> {
         let auth_epoch = self.auth_manager.with_policy_identity(|identity| identity.current_epoch)
             .map_err(|error| internal_error(error.to_string()))?;
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         validate_remote_plugin_id(&remote_plugin_id)?;
 
         let auth = self.remote_plugin_mutation_auth(auth_epoch).await?;
@@ -172,10 +173,7 @@ impl PluginRequestProcessor {
         ).await {
             return Err(invalid_request("Codex plugins are disabled for this workspace"));
         }
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         let remote_detail =
             codex_core_plugins::remote::fetch_remote_plugin_detail_with_download_urls(
                 &remote_plugin_service_config,
@@ -231,6 +229,19 @@ impl PluginRequestProcessor {
                     "failed to acquire remote plugin cache mutation: {error}"
                 ))
             })?;
+        let bundle_error = |err: RemotePluginBundleInstallError| {
+            let error_type = remote_plugin_bundle_install_error_type(&err);
+            let sub_error_type = err.sub_error_type();
+            self.track_plugin_install_failed_for_remote_plugin(
+                &remote_plugin_id,
+                &actual_remote_marketplace_name,
+                Some(&resolved_plugin_id),
+                error_type,
+                sub_error_type,
+                err.to_string(),
+            );
+            remote_plugin_bundle_install_error_to_jsonrpc(err)
+        };
         let validated_bundle = codex_core_plugins::remote_bundle::validate_remote_plugin_bundle(
             &remote_plugin_id,
             &actual_remote_marketplace_name,
@@ -239,19 +250,7 @@ impl PluginRequestProcessor {
             remote_detail.bundle_download_url.as_deref(),
             remote_detail.app_manifest.clone(),
         )
-        .map_err(|err| {
-            let error_type = remote_plugin_bundle_install_error_type(&err);
-            let sub_error_type = err.sub_error_type();
-            self.track_plugin_install_failed_for_remote_plugin(
-                &remote_plugin_id,
-                &actual_remote_marketplace_name,
-                Some(&resolved_plugin_id),
-                error_type,
-                sub_error_type,
-                err.to_string(),
-            );
-            remote_plugin_bundle_install_error_to_jsonrpc(err)
-        })?;
+        .map_err(bundle_error)?;
 
         let result = codex_core_plugins::remote_bundle::download_and_install_remote_plugin_bundle(
             config.codex_home.to_path_buf(),
@@ -259,19 +258,7 @@ impl PluginRequestProcessor {
             remote_plugin_service_config.http_clients(),
         )
         .await
-        .map_err(|err| {
-            let error_type = remote_plugin_bundle_install_error_type(&err);
-            let sub_error_type = err.sub_error_type();
-            self.track_plugin_install_failed_for_remote_plugin(
-                &remote_plugin_id,
-                &actual_remote_marketplace_name,
-                Some(&resolved_plugin_id),
-                error_type,
-                sub_error_type,
-                err.to_string(),
-            );
-            remote_plugin_bundle_install_error_to_jsonrpc(err)
-        })?;
+        .map_err(bundle_error)?;
 
         // Cache first so a backend install cannot succeed when local materialization fails.
         // If this backend call fails, the cache entry is harmless because remote installed state
@@ -469,14 +456,11 @@ impl PluginRequestProcessor {
     ) -> Result<PluginUninstallResponse, JSONRPCErrorError> {
         let auth_epoch = self.auth_manager.with_policy_identity(|identity| identity.current_epoch)
             .map_err(|error| internal_error(error.to_string()))?;
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         validate_remote_plugin_id(&plugin_id)?;
 
         let auth = self.remote_plugin_mutation_auth(auth_epoch).await?;
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         let uninstall_target = codex_core_plugins::remote::resolve_remote_plugin_uninstall_target(
             &remote_plugin_service_config,
             auth.as_ref(),

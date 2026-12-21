@@ -456,15 +456,8 @@ async fn close_stdio_connection(
 ) {
     cancellation.cancel();
     // Only the owner publishes close, after the pipes are released or the
-    // replacement is registered. Keep normal cleanup reliable under pressure,
-    // but do not wait for ingress once the host may have stopped consuming it.
-    if let Err(mpsc::error::TrySendError::Full(event)) =
-        transport_event_tx.try_send_unreserved(TransportEvent::ConnectionClosed { connection_id })
-    {
-        tokio::select! {
-            biased;
-            _ = shutdown_token.cancelled() => {}
-            _ = transport_event_tx.send_unreserved(event) => {}
-        }
-    }
+    // replacement is registered.
+    let _ = transport_event_tx
+        .send_connection_closed(connection_id, shutdown_token)
+        .await;
 }

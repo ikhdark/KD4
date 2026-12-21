@@ -25,11 +25,10 @@ use super::messages::RemoteSession;
 
 impl ConnectionDriver {
     pub(super) fn handle_command(&mut self, command: DriverCommand) -> bool {
-        let control = matches!(&command, DriverCommand::Terminate { .. } | DriverCommand::ShutdownSession { .. });
-        if let Some(error) = self.admission_error(control) {
+        if let Some(error) = self.admission_error(command.is_destructive_control()) {
             match command {
                 DriverCommand::ShutdownSession { response_tx, .. }
-                    if self.alive.load(std::sync::atomic::Ordering::Acquire) => {
+                    if self.lifecycle.is_alive() => {
                     // Capacity refusal has no host effects, but storage still
                     // belongs to the session. Keep its existing close observer
                     // and host lease alive until shutdown can be admitted.
@@ -148,11 +147,14 @@ impl ConnectionDriver {
         caller_cancellation: CancellationToken,
         response_tx: oneshot::Sender<Result<DeliveredExecute, String>>,
     ) -> bool {
-        if let Err(err) = self.sessions.require_ready(&session) {
-            let _ = response_tx.send(Err(err));
-            return true;
-        }
-        if request.state_path.is_some() && !self.named_state_snapshots {
+        let catalog_slot = match self.sessions.require_ready(&session) {
+            Ok(slot) => slot,
+            Err(err) => {
+                let _ = response_tx.send(Err(err));
+                return true;
+            }
+        };
+        if request.state_path.is_some() && !self.capabilities.named_state_snapshots {
             let _ = response_tx.send(Err(
                 "code-mode host does not support named-state snapshots; no cell started".into(),
             ));
@@ -163,8 +165,8 @@ impl ConnectionDriver {
             return true;
         }
         let mut replacement = None;
-        let catalog = if self.tool_catalog_references {
-            match self.catalogs.get(&session.id) {
+        let catalog = if self.capabilities.tool_catalog_references {
+            match catalog_slot.as_ref() {
                 Some(previous) if previous.confirmed && previous.tools == request.enabled_tools => {
                     request.enabled_tools = Arc::from([]);
                     Some(codex_code_mode_protocol::host::WireToolCatalog {
@@ -246,7 +248,7 @@ impl ConnectionDriver {
         if let Some(replacement) = replacement {
             // Keep the issued revision monotonic, but do not send references
             // until the host confirms admission of this exact registration.
-            self.catalogs.insert(session.id.clone(), replacement);
+            *catalog_slot = Some(replacement);
         }
         let cancellation = CancellableRequest::new(caller_cancellation);
         self.requests.insert_pending(
@@ -276,7 +278,7 @@ impl ConnectionDriver {
             let _ = response_tx.send(Err(err));
             return true;
         }
-        if !self.receipt_recovery {
+        if !self.capabilities.receipt_recovery {
             if request
                 .recovery
                 .as_ref()
@@ -375,7 +377,8 @@ impl ConnectionDriver {
             HostRequest::Terminate {
                 session_id: session.id.clone(),
                 cell_id,
-                interrupt_cause,
+                interrupt_cause: interrupt_cause
+                    .filter(|_| self.capabilities.interrupt_cause_supported),
             },
             PendingRequest::Terminate {
                 session,
@@ -395,7 +398,6 @@ impl ConnectionDriver {
             let _ = response_tx.send(Err(err));
             return true;
         }
-        self.catalogs.remove(&session.id);
         self.send_request(
             HostRequest::ShutdownSession {
                 session_id: session.id.clone(),

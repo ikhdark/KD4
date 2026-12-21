@@ -303,11 +303,12 @@ async fn compilation_reuse_fingerprints(
         let Ok(absolute) = codex_utils_absolute_path::AbsolutePathBuf::try_from(path.clone()) else { continue; };
         let uri = codex_utils_path_uri::PathUri::from_abs_path(&absolute);
         let Ok(metadata) = fs.get_metadata(&uri, Some(sandbox)).await else { continue; };
-        if !metadata.is_file || metadata.size > remaining.min(128 * 1024 * 1024) { continue; }
+        let limit = remaining.min(128 * 1024 * 1024);
+        if !metadata.is_file || metadata.size > limit { continue; }
         // The existing filesystem owner checks opened-object and path revision
         // stability while streaming; no raw input bytes or native bypass here.
         if let Ok(Some(digest)) = fs.checksum_file(&uri, false, Some(sandbox)).await
-            && digest.file_bytes <= remaining.min(128 * 1024 * 1024)
+            && digest.file_bytes <= limit
         {
             remaining -= digest.file_bytes;
             result.insert(path.clone(), codex_agent_task_store::NativeCommandResult::input_fingerprint(&digest));
@@ -434,6 +435,8 @@ pub(crate) async fn retain_compilation_success(
         duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
         input_fingerprints: current,
     };
+    // Do not publish an ID for a receipt the task and plan owners would reject.
+    if !proof.is_success(call_id) { return None; }
     let canonical = codex_tools::CanonicalToolResult::json(serde_json::json!(proof));
     let thread = session.thread_id().to_string();
     let artifact = crate::tools::command_output_artifact::create_durable_receipt_artifact(
@@ -499,16 +502,20 @@ pub(crate) fn reservation_owner(session: &Session, turn: &TurnContext, call: &st
     format!("{}:{}:{call}", session.thread_id(), turn.sub_id)
 }
 
+// A preliminary lookup only. Recheck the state under the checkpoint guard before launch.
+fn policy_attempt_owner(ctx: &ToolCtx) -> Option<String> {
+    let owner = reservation_owner(&ctx.session, &ctx.turn, &ctx.call_id);
+    let budget = &ctx.turn.full_suite_budget;
+    (budget.reserved_for(&owner) || budget.started_for(&owner)).then_some(owner)
+}
+
 pub(crate) async fn acquire_execution_resources(
     ctx: &ToolCtx,
     command: &[String],
     cwd: Option<&std::path::Path>,
     prepared_launch: Option<(&[String], &std::collections::HashMap<String, String>)>,
 ) -> Result<Option<crate::validation_resources::ValidationResourceLease>, String> {
-    let owner = reservation_owner(&ctx.session, &ctx.turn, &ctx.call_id);
-    if !ctx.turn.full_suite_budget.reserved_for(&owner)
-        && !ctx.turn.full_suite_budget.started_for(&owner)
-    {
+    if policy_attempt_owner(ctx).is_none() {
         return Ok(None);
     }
     let Some(cwd) = cwd else { return Ok(None); };
@@ -517,11 +524,8 @@ pub(crate) async fn acquire_execution_resources(
 
 /// Checkpoint consumption before launch. Only proven nonexecution permits retry.
 pub(crate) async fn begin_policy_attempt(ctx: &ToolCtx) -> Result<(), String> {
-    let owner = reservation_owner(&ctx.session, &ctx.turn, &ctx.call_id);
+    let Some(owner) = policy_attempt_owner(ctx) else { return Ok(()); };
     let budget = &ctx.turn.full_suite_budget;
-    if !budget.reserved_for(&owner) && !budget.started_for(&owner) {
-        return Ok(());
-    }
     let checkpoint = budget.owned_checkpoint_guard().await;
     if budget.started_for(&owner) {
         return Err("Validation already crossed the possible-start boundary for this call; retain its result or resume its live process instead of relaunching.".into());
@@ -581,16 +585,9 @@ async fn settle_policy_attempt_not_spawned(
     call_id: &str,
 ) {
     turn.full_suite_budget.acknowledge_not_spawned(owner);
-    let root_result = session.services.agent_control.persist_root_validation_checkpoint(turn).await;
-    // An unavailable root must not prevent correcting the local recorded copy.
-    let local_result = persist_local_policy_checkpoint(session, turn).await;
-    for error in [root_result, local_result].into_iter().filter_map(Result::err) {
-        tracing::warn!(
-            %error,
-            %call_id,
-            "failed to persist the validation attempt as not spawned"
-        );
-    }
+    persist_policy_settlement(
+        session, turn, call_id, "failed to persist the validation attempt as not spawned",
+    ).await;
 }
 
 /// Only the original command's terminal owner may publish retry eligibility.
@@ -606,11 +603,23 @@ pub(crate) async fn policy_attempt_interrupted(
     let _checkpoint = turn.full_suite_budget.checkpoint_guard().await;
     let owner = reservation_owner(session, turn, call_id);
     if turn.full_suite_budget.confirm_compilation_interruption(&owner) {
-        let root_result = session.services.agent_control.persist_root_validation_checkpoint(turn).await;
-        let local_result = persist_local_policy_checkpoint(session, turn).await;
-        for error in [root_result, local_result].into_iter().filter_map(Result::err) {
-            tracing::warn!(%error, %call_id, "failed to persist confirmed validation interruption");
-        }
+        persist_policy_settlement(
+            session, turn, call_id, "failed to persist confirmed validation interruption",
+        ).await;
+    }
+}
+
+/// Unlike launch admission, settlement must correct the local copy even if the root is unavailable.
+async fn persist_policy_settlement(
+    session: &Session,
+    turn: &std::sync::Arc<TurnContext>,
+    call_id: &str,
+    failure: &'static str,
+) {
+    let root_result = session.services.agent_control.persist_root_validation_checkpoint(turn).await;
+    let local_result = persist_local_policy_checkpoint(session, turn).await;
+    for error in [root_result, local_result].into_iter().filter_map(Result::err) {
+        tracing::warn!(%error, %call_id, "{failure}");
     }
 }
 

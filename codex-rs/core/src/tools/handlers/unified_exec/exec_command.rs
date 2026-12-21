@@ -131,7 +131,10 @@ impl ExecCommandHookArgs {
     }
 }
 
-pub(super) fn exec_command_hook_input(arguments: &str) -> Option<serde_json::Value> {
+fn exec_command_hook_input(payload: &ToolPayload) -> Option<serde_json::Value> {
+    let ToolPayload::Function { arguments } = payload else {
+        return None;
+    };
     let args = parse_arguments::<ExecCommandHookArgs>(arguments).ok()?;
     let mut input = args.command_invocation().ok()?.hook_input();
     if !args.env.is_empty() {
@@ -255,15 +258,8 @@ impl ExecCommandHandler {
                 "exec_command requires a ready local execution environment".to_string(),
             ));
         };
-        let environment_cwd = turn_environment.cwd();
         let cwd = environment_args
-            .workdir
-            .as_deref()
-            .filter(|workdir| !workdir.is_empty())
-            .map_or_else(
-                || Ok(environment_cwd.clone()),
-                |workdir| environment_cwd.join(workdir),
-            )
+            .resolve_cwd(turn_environment.cwd())
             .map_err(|err| command_argument_refusal(err.to_string()))?;
         let fs = turn_environment.environment.get_filesystem();
 
@@ -409,8 +405,8 @@ impl ExecCommandHandler {
         let is_powershell_script = command_invocation.is_powershell_script();
         let command_for_display = hook_command.clone();
 
-        let nested_search_window = args.uses_nested_search_window(nested, search_no_match_eligible);
-        let yield_time_ms = args.observation_yield_time_ms(nested, search_no_match_eligible);
+        let (yield_time_ms, nested_search_window) =
+            args.observation_window(nested, search_no_match_eligible);
         let ExecCommandArgs {
             tty,
             pipe_stdin,
@@ -672,22 +668,23 @@ impl ExecCommandHandler {
                 &mut validation_owner,
             )
             .await;
+        let apply_presentation = |output: &mut ExecCommandToolOutput, notice: Option<String>| {
+            output.quiet_on_success = quiet_on_success;
+            if let Some(notice) = notice {
+                output.repair_notice = Some(match output.repair_notice.take() {
+                    Some(receipt) => format!("{notice}\n{receipt}"),
+                    None => notice,
+                });
+            }
+        };
         let exec_result = match (super::nested_failure_return_bound(context.source.nested_deadline()), exec_result) {
             (Some(bound), Err(UnifiedExecError::ProcessFailedWithOutput { mut output, .. })) => {
                 // Finite nested launches always register a watcher. In the
                 // failure path that watcher owns completion, the final process
                 // artifact and repository observation. Re-entering those owners
                 // here can strand bytes the manager has already acknowledged.
-                output.max_output_tokens = max_output_tokens;
-                output.truncation_policy = turn.model_info.truncation_policy.into();
-                output.quiet_on_success = quiet_on_success;
+                apply_presentation(&mut output, repair_notice);
                 output.raw_output_artifact.get_or_insert(raw_output_artifact);
-                if let Some(notice) = repair_notice {
-                    output.repair_notice = Some(match output.repair_notice.take() {
-                        Some(receipt) => format!("{notice}\n{receipt}"),
-                        None => notice,
-                    });
-                }
                 attach_powershell_failure_advisory(&mut output, shell_wrapper_is_owned, is_powershell_script);
                 let _ = super::bounded_failure_read(
                     Some(bound),
@@ -723,27 +720,17 @@ impl ExecCommandHandler {
             .await;
         let mut background_process_expected = false;
         let exec_result = match exec_result {
-            Err(UnifiedExecError::ProcessFailedWithOutput { mut output, .. }) => {
-                output.max_output_tokens = max_output_tokens;
-                output.truncation_policy = turn.model_info.truncation_policy.into();
-                Ok(*output)
-            }
+            Err(UnifiedExecError::ProcessFailedWithOutput { output, .. }) => Ok(*output),
             other => other,
         };
         let result = match exec_result {
             Ok(mut response) => {
-                response.quiet_on_success = quiet_on_success;
+                apply_presentation(&mut response, repair_notice);
                 background_process_expected = response.process_id.is_some();
                 let finalized_artifact = response
                     .raw_output_artifact
                     .clone()
                     .unwrap_or_else(|| raw_output_artifact.clone());
-                if let Some(notice) = repair_notice {
-                    response.repair_notice = Some(match response.repair_notice.take() {
-                        Some(receipt) => format!("{notice}\n{receipt}"),
-                        None => notice,
-                    });
-                }
                 // A script that prints only `output` must not mistake the
                 // partial listing of a search that is still scanning for its
                 // complete answer or for a no-match result.
@@ -970,19 +957,13 @@ impl CoreToolRuntime for ExecCommandHandler {
         _tool_name: &codex_tools::ToolName,
         payload: &ToolPayload,
     ) -> Option<HookToolName> {
-        matches!(payload, ToolPayload::Function { .. }).then(HookToolName::exec_command)
+        super::unified_exec_hook_name(payload)
     }
 
     fn pre_tool_use_payload(&self, invocation: &ToolInvocation) -> Option<PreToolUsePayload> {
-        let ToolPayload::Function { arguments } = &invocation.payload else {
-            return None;
-        };
         let tool_name = self.pre_tool_use_hook_name(&invocation.tool_name, &invocation.payload)?;
-
-        exec_command_hook_input(arguments).map(|tool_input| PreToolUsePayload {
-            tool_name,
-            tool_input,
-        })
+        let tool_input = exec_command_hook_input(&invocation.payload)?;
+        Some(PreToolUsePayload { tool_name, tool_input })
     }
 
     /// Resolves `workdir` against the ready local environment, as in `handle_call`.
@@ -996,19 +977,11 @@ impl CoreToolRuntime for ExecCommandHandler {
             &invocation.step_context.environments,
         )
         .ok()??;
-        let environment_cwd = environment.cwd();
-        args.workdir
-            .as_deref()
-            .filter(|workdir| !workdir.is_empty())
-            .map_or_else(
-                || Ok(environment_cwd.clone()),
-                |workdir| environment_cwd.join(workdir),
-            )
-            .ok()
+        args.resolve_cwd(environment.cwd()).ok()
     }
 
     fn post_tool_use_hook_name(&self, invocation: &ToolInvocation) -> Option<HookToolName> {
-        matches!(&invocation.payload, ToolPayload::Function { .. }).then(HookToolName::exec_command)
+        super::unified_exec_hook_name(&invocation.payload)
     }
 
     fn with_updated_hook_input(
@@ -1040,7 +1013,11 @@ impl CoreToolRuntime for ExecCommandHandler {
         invocation: &ToolInvocation,
         result: &dyn crate::tools::context::ToolOutput,
     ) -> Option<PostToolUsePayload> {
-        post_unified_exec_tool_use_payload(invocation, result)
+        post_unified_exec_tool_use_payload(
+            invocation,
+            result,
+            exec_command_hook_input(&invocation.payload),
+        )
     }
 }
 

@@ -245,9 +245,9 @@ impl UnifiedExecProcessManager {
         {
             let mut store = self.process_store.lock().await;
             if store.occupied_slots() >= MAX_UNIFIED_EXEC_PROCESSES {
-                return Err(UnifiedExecError::process_failed(format!(
-                    "unified exec process limit ({MAX_UNIFIED_EXEC_PROCESSES}) reached; all slots are active, reserved, or awaiting output recovery; command was not started"
-                )));
+                return Err(UnifiedExecError::ProcessCapacity {
+                    limit: MAX_UNIFIED_EXEC_PROCESSES,
+                });
             }
             // Hold admission across approvals, launch, and the initial response.
             // The existing reservation owns cancellation cleanup until transfer.
@@ -278,6 +278,7 @@ impl UnifiedExecProcessManager {
         raw_output_artifact: crate::tools::command_output_artifact::RawOutputArtifact,
         initial_exec_command_active: Arc<AtomicBool>,
         registration: &mut PendingProcessRegistration,
+        classified_search: bool,
         validation_launch: bool,
         validation_started_at: Option<Instant>,
         validation_owner: &mut crate::validation_task::ExecValidationOwner,
@@ -301,10 +302,7 @@ impl UnifiedExecProcessManager {
             process_id,
             cwd: cwd.clone(),
             initial_exec_command_active,
-            search_exit_one_is_no_match: attempt_key.is_search_no_match(Some(1))
-                || (!validation_launch
-                    && process.validation().is_none()
-                    && crate::tools::shell_output_summary::ends_with_native_search(&hook_command)),
+            search_exit_one_is_no_match: classified_search,
             hook_command,
             hook_cwd,
             tty,
@@ -313,7 +311,6 @@ impl UnifiedExecProcessManager {
             session: Arc::downgrade(&context.session),
             last_used: started_at,
         };
-        let classified_search = entry.search_exit_one_is_no_match;
         {
             let store = self.process_store.lock().await;
             // Bind the exact output/replay identity before ledger promotion, but

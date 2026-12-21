@@ -1,13 +1,9 @@
 //! Copy verified history evidence into a fork's thread namespace.
 use std::path::Path;
 
-use codex_tools::CanonicalJsonIndex;
 use codex_tools::CanonicalToolResult;
-use codex_tools::CanonicalToolResultKind;
 
-use crate::{
-    ArtifactProtection, ToolOutputArtifactId, artifact_residency_file, raw_json_pointer_index,
-};
+use crate::{ArtifactProtection, ToolOutputArtifactId, artifact_residency_file};
 use crate::artifact_family::logical_artifact_family_exists;
 use crate::canonical::create::create_canonical_output_artifact_with_backing;
 use crate::history_protection::{
@@ -59,11 +55,9 @@ pub async fn remint_tool_history_artifact_for_thread(
                     err.for_model()
                 )
             })?;
-        if !metadata.capture_complete
-            || !metadata.complete
+        if !metadata.coverage_complete()
             || metadata.retained_bytes != expected_bytes
             || metadata.canonical_bytes != expected_bytes
-            || !metadata.unavailable_ranges.is_empty()
             || metadata.canonical_sha256 != expected_sha256_for_check
             || metadata.retained_sha256.as_deref().is_some_and(|digest| digest != expected_sha256_for_check)
         {
@@ -75,12 +69,7 @@ pub async fn remint_tool_history_artifact_for_thread(
         // recoverable payload and address bounds before carrying them forward.
         let bytes = match snapshot {
             Some(bytes) => {
-                metadata.json_pointers = CanonicalJsonIndex::from_wire_map(
-                    raw_json_pointer_index(&bytes).unwrap_or_default(),
-                );
-                if !metadata.json_pointers.is_empty() {
-                    metadata.canonical_kind = CanonicalToolResultKind::Json;
-                }
+                metadata.derive_raw_json_addresses(&bytes);
                 bytes
             }
             None => load_validated_logical_snapshot(&source_path, &metadata)

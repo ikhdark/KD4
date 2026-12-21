@@ -18,7 +18,6 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use crate::DISABLED_HOOKS_PATH;
-use crate::historical::GIT_ROUTING_ENV;
 use crate::historical::git_diagnostic;
 use crate::operations::DEFAULT_GIT_OUTPUT_LIMIT;
 use crate::operations::GitCommandControl;
@@ -228,14 +227,9 @@ fn write_temp_patch(diff: &str) -> io::Result<(tempfile::TempDir, PathBuf)> {
 
 fn apply_git_command(cwd: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(crate::git_executable());
-    for &name in GIT_ROUTING_ENV {
-        command.env_remove(name);
-    }
-    for name in ["GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
-        command.env_remove(name);
-    }
+    crate::operations::configure_git_command(&mut command, cwd);
     // The command's diagnostics are also the input to the outcome parser.
-    command.env("LC_ALL", "C").current_dir(cwd);
+    command.env("LC_ALL", "C");
     command
 }
 

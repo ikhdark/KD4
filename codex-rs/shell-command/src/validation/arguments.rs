@@ -297,6 +297,16 @@ pub(super) fn node_command_index(binary: &str, args: &[String]) -> Option<usize>
     None
 }
 
+// A missing or opaque child is still an exec invocation: it cannot inherit
+// the caller's repository runner or working directory.
+pub(super) fn node_exec_arguments<'a>(binary: &str, args: &'a [String]) -> Option<&'a [String]> {
+    if !matches!(binary, "npm" | "pnpm" | "yarn") {
+        return None;
+    }
+    let index = node_command_index(binary, args)?;
+    (args[index] == "exec").then_some(&args[index + 1..])
+}
+
 pub(super) fn node_project_option_takes_value(binary: &str, option: &str) -> bool {
     matches!(
         (binary, option),

@@ -8,12 +8,14 @@ use super::decode::InboundDecodeInput;
 use super::decode::InboundEnvelope;
 use super::decode::InboundReceipt;
 use super::decode::count_client_message;
-use super::ingress::ingress_is_initialize;
 use super::ingress::run_client_ingress;
 use super::replay::AckObservation;
+use crate::transport::CONTROL_INGRESS_RESERVE;
+use crate::transport::MAX_CONTROL_REQUEST_BYTES;
 use crate::transport::remote_control::protocol::ClientEnvelope;
 use crate::transport::remote_control::protocol::ClientEvent;
 use crate::transport::remote_control::protocol::ClientId;
+use crate::transport::remote_control::protocol::ClientStreamChange;
 use crate::transport::remote_control::protocol::StreamId;
 use crate::transport::remote_control::segment::ClientSegmentObservation;
 use crate::transport::remote_control::segment::REMOTE_CONTROL_SEGMENT_MAX_BYTES;
@@ -424,7 +426,9 @@ impl RemoteControlWebsocket {
                 let bytes = if matches!(&envelope.event, ClientEvent::ReassemblyRejected) { wire_size_bytes } else { bytes };
                 (envelope, bytes, completion)
             };
-            let initialize = ingress_is_initialize(&client_envelope.event);
+            let change = client_envelope.event.stream_change();
+            let initialize = change == Some(ClientStreamChange::Initialize);
+            let closing_route = change == Some(ClientStreamChange::Close);
             let initialize_cursor = if initialize {
                 match completed.as_ref() {
                     Some(completed) => completed.initialize_cursor.clone(),
@@ -444,7 +448,7 @@ impl RemoteControlWebsocket {
             let mut delivery = ClientDeliveryMetadata::from(&client_envelope);
             {
                 let mut state = state.lock().await;
-                if matches!(&client_envelope.event, ClientEvent::ClientMessage { .. } | ClientEvent::ClientClosed | ClientEvent::ReassemblyRejected)
+                if (matches!(&client_envelope.event, ClientEvent::ClientMessage { .. }) || closing_route)
                     && let Some(cursor) = client_envelope.cursor.as_deref()
                     && !state.client_segment_reassembler.replay.observe(
                         cursor, next_delivery_ordinal, pending.back().map_or(0, |delivery| delivery.ordinal), initialize,
@@ -460,11 +464,10 @@ impl RemoteControlWebsocket {
                     }
                     continue;
                 }
-                if matches!(&client_envelope.event, ClientEvent::ClientClosed | ClientEvent::ReassemblyRejected)
+                if closing_route
                     && let Some(stream) = client_envelope.stream_id.as_ref()
                 {
                     let client = &client_envelope.client_id;
-                    state.client_segment_reassembler.invalidate_stream(client, stream);
                     state.invalidate_client_message_stream(client, stream);
                 }
                 if !initialize
@@ -505,12 +508,13 @@ impl RemoteControlWebsocket {
             // Overflow is explicit failure; no unadmitted message commits its cursor.
             // The blocking decoder already counted large messages exactly.
             let message_bytes = message_bytes.or_else(|| count_client_message(&client_envelope));
-            let control = bytes <= 64 * 1024 && matches!(&client_envelope.event,
+            let control = bytes <= MAX_CONTROL_REQUEST_BYTES && matches!(&client_envelope.event,
                 ClientEvent::ClientMessage { message } if crate::transport::ingress_message_is_control(message, message_bytes))
                 || matches!(&client_envelope.event, ClientEvent::ReassemblyRejected);
             let exhausted = if control {
-                control_count >= crate::transport::CONTROL_INGRESS_RESERVE
-                    || bytes > (crate::transport::CONTROL_INGRESS_RESERVE * 64 * 1024).saturating_sub(control_bytes)
+                control_count >= CONTROL_INGRESS_RESERVE
+                    || bytes > (CONTROL_INGRESS_RESERVE * MAX_CONTROL_REQUEST_BYTES)
+                        .saturating_sub(control_bytes)
             } else {
                 pending.len() - control_count >= super::super::CHANNEL_CAPACITY
                     || bytes > super::super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES.saturating_sub(pending_bytes - control_bytes)

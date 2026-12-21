@@ -38,8 +38,6 @@ pub(super) fn walker_worker(
     walk_roots: Vec<(PathBuf, Option<ignore::overrides::Override>)>,
     injector: Injector<IndexedPath>,
 ) {
-    let stopped =
-        || inner.cancelled.load(Ordering::Relaxed) || inner.shutdown.load(Ordering::Relaxed);
     let explicit_roots = inner
         .search_directories
         .iter()
@@ -57,20 +55,10 @@ pub(super) fn walker_worker(
     let raw_entries_seen = AtomicUsize::new(0);
     let directories_seen = AtomicUsize::new(0);
     let limits = inner.walk_limits;
-    let diagnostics = || {
-        inner
-            .walk_diagnostics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-
-    let ignore_reader = Arc::new(SearchIgnoreReader::new(
-        Arc::clone(&inner.cancelled),
-        Arc::clone(&inner.shutdown),
-    ));
+    let ignore_reader = Arc::new(SearchIgnoreReader::new(Arc::clone(&inner.stop)));
 
     'roots: for (root_idx, (root, overrides)) in walk_roots.into_iter().enumerate() {
-        if stopped() {
+        if inner.stop.requested() {
             break;
         }
         // WalkDir treats "-" as a literal root; ignore reserves it for stdin.
@@ -109,13 +97,13 @@ pub(super) fn walker_worker(
             .max_open(depth_probe.saturating_add(1))
             .into_iter();
         loop {
-            if stopped() {
+            if inner.stop.requested() {
                 break 'roots;
             }
             let Some(entry) = walk.next() else {
                 break;
             };
-            if stopped() {
+            if inner.stop.requested() {
                 break 'roots;
             }
             // Charge raw work before filters can discard an entry. Looking one
@@ -125,7 +113,7 @@ pub(super) fn walker_worker(
                     Ok(entry) => entry.path(),
                     Err(error) => error.path().unwrap_or(&root),
                 };
-                diagnostics().record_limit(Limit::RawEntries, limits.max_raw_entries, path);
+                inner.diagnostics().record_limit(Limit::RawEntries, limits.max_raw_entries, path);
                 break 'roots;
             }
             let entry = match entry {
@@ -134,13 +122,13 @@ pub(super) fn walker_worker(
                     let path = error.path().unwrap_or(&root);
                     let depth = error.depth();
                     match error.io_error() {
-                        Some(source) => diagnostics().record(
+                        Some(source) => inner.diagnostics().record(
                             Reason::TraversalError,
                             None,
                             Some(path),
                             format_args!("depth {depth}, {:?}: {source}", source.kind()),
                         ),
-                        None => diagnostics().record(
+                        None => inner.diagnostics().record(
                             Reason::TraversalError,
                             None,
                             Some(path),
@@ -148,7 +136,7 @@ pub(super) fn walker_worker(
                         ),
                     }
                     if !reserve_walk_slot(&entries_seen, limits.max_entries) {
-                        diagnostics().record_limit(Limit::Entries, limits.max_entries, path);
+                        inner.diagnostics().record_limit(Limit::Entries, limits.max_entries, path);
                         break 'roots;
                     }
                     continue;
@@ -170,7 +158,7 @@ pub(super) fn walker_worker(
                 let target_within_roots = match fs::canonicalize(entry.path()) {
                     Ok(target) => target.ancestors().any(|ancestor| canonical_roots.contains(ancestor)),
                     Err(error) => {
-                        diagnostics().record(
+                        inner.diagnostics().record(
                             Reason::TraversalError,
                             None,
                             Some(entry.path()),
@@ -188,7 +176,7 @@ pub(super) fn walker_worker(
             }
             let explicit_file = depth == 0 && !is_dir;
             let Ok(relative) = entry.path().strip_prefix(&root) else {
-                diagnostics().record(
+                inner.diagnostics().record(
                     Reason::TraversalError,
                     None,
                     Some(entry.path()),
@@ -214,11 +202,11 @@ pub(super) fn walker_worker(
                 };
                 let (matched, error) = ignore.matched_with_errors(ignore_path, is_dir);
                 if let Some(error) = error {
-                    if stopped() {
+                    if inner.stop.requested() {
                         break 'roots;
                     }
                     let fatal = error.is_ignore_reader_failure();
-                    diagnostics().record(Reason::IgnoreFileError, None, Some(entry.path()), error);
+                    inner.diagnostics().record(Reason::IgnoreFileError, None, Some(entry.path()), error);
                     if fatal {
                         continue 'roots;
                     }
@@ -232,22 +220,22 @@ pub(super) fn walker_worker(
                 relative
             };
             if depth > limits.max_depth.saturating_add(usize::from(!is_dir)) {
-                diagnostics().record_limit(Limit::Depth, limits.max_depth, entry.path());
+                inner.diagnostics().record_limit(Limit::Depth, limits.max_depth, entry.path());
                 if is_dir {
                     walk.skip_current_dir();
                 }
                 continue;
             }
             if depth > 0 && !reserve_walk_slot(&entries_seen, limits.max_entries) {
-                diagnostics().record_limit(Limit::Entries, limits.max_entries, entry.path());
+                inner.diagnostics().record_limit(Limit::Entries, limits.max_entries, entry.path());
                 break 'roots;
             }
             if is_dir && !reserve_walk_slot(&directories_seen, limits.max_directories) {
-                diagnostics().record_limit(Limit::Directories, limits.max_directories, entry.path());
+                inner.diagnostics().record_limit(Limit::Directories, limits.max_directories, entry.path());
                 break 'roots;
             }
             let Some(full_path) = entry.path().to_str() else {
-                diagnostics().record(
+                inner.diagnostics().record(
                     Reason::UnsupportedPath,
                     None,
                     Some(entry.path()),
@@ -258,7 +246,7 @@ pub(super) fn walker_worker(
             // The relative slice and the ignore policy came from this walk's
             // root. Do not reassign the result to another explicit root.
             let Some(relative_path) = relative.to_str() else {
-                diagnostics().record(
+                inner.diagnostics().record(
                     Reason::UnsupportedPath,
                     None,
                     Some(entry.path()),
@@ -282,8 +270,8 @@ pub(super) fn walker_worker(
             );
         }
     }
-    if stopped() {
-        diagnostics().record_cancelled();
+    if inner.stop.requested() {
+        inner.diagnostics().record_cancelled();
     }
     let _ = inner.work_tx.send(WorkSignal::WalkComplete);
 }

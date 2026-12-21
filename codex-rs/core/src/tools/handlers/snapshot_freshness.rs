@@ -19,6 +19,7 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::checksum_file::FileChecksum;
 use crate::tools::handlers::checksum_file::checksum_source;
+use crate::tools::handlers::checksum_file::is_sha256_hex;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
 use crate::tools::registry::CoreToolRuntime;
@@ -79,7 +80,7 @@ impl CheckInput {
             .into_iter()
             .flatten()
         {
-            if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !is_sha256_hex(hash) {
                 return Err("snapshot identity must be a 64-character hexadecimal SHA-256");
             }
             hash.make_ascii_lowercase();

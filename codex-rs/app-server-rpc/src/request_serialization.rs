@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use codex_app_server_protocol_types::ClientRequestSerializationScope;
+use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::sync::Mutex;
@@ -463,7 +464,7 @@ impl RequestSerializationQueues {
             if is_control {
                 // Match the independent outer control envelope. Never charge
                 // ordinary bytes here: they may be full during an interrupt.
-                if request.estimated_bytes() > 64 * 1024 {
+                if request.estimated_bytes() > MAX_CONTROL_REQUEST_BYTES {
                     return RequestAdmission::Rejected(RequestAdmissionError::TotalBytes);
                 }
                 if state.total_control >= MAX_TOTAL_QUEUED_REQUESTS {
@@ -496,6 +497,12 @@ impl RequestSerializationQueues {
                 if key_bytes.saturating_add(request_bytes) > MAX_QUEUED_BYTES_PER_KEY {
                     return RequestAdmission::Rejected(RequestAdmissionError::PerKeyBytes);
                 }
+            }
+            // A preparation can finish after disconnect swept this gate. Treat
+            // admitted work as immediately cancelled under the same queue lock,
+            // without pinning its lease behind another connection's handler.
+            if request.request.gate.cancellation_token().is_cancelled() {
+                return RequestAdmission::Accepted;
             }
             let request_bytes = if is_control {
                 0

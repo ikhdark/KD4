@@ -22,12 +22,6 @@ pub(crate) struct PreToolUseOutput {
     pub invalid_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PermissionRequestDecision {
-    Allow,
-    Deny { message: String },
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct PermissionRequestOutput {
     pub universal: UniversalOutput,
@@ -35,12 +29,19 @@ pub(crate) struct PermissionRequestOutput {
     pub invalid_reason: Option<String>,
 }
 
+/// A block is actionable only with a nonblank reason. PostToolUse also
+/// accepts a standalone reason as feedback when processing stops.
+#[derive(Debug, Clone)]
+pub(crate) enum BlockDecision {
+    NoDecision(Option<String>),
+    Block(String),
+    Invalid(String),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PostToolUseOutput {
     pub universal: UniversalOutput,
-    pub should_block: bool,
-    pub reason: Option<String>,
-    pub invalid_block_reason: Option<String>,
+    pub decision: BlockDecision,
     pub additional_context: Option<String>,
     pub invalid_reason: Option<String>,
 }
@@ -48,18 +49,14 @@ pub(crate) struct PostToolUseOutput {
 #[derive(Debug, Clone)]
 pub(crate) struct UserPromptSubmitOutput {
     pub universal: UniversalOutput,
-    pub should_block: bool,
-    pub reason: Option<String>,
-    pub invalid_block_reason: Option<String>,
+    pub decision: BlockDecision,
     pub additional_context: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct StopOutput {
     pub universal: UniversalOutput,
-    pub should_block: bool,
-    pub reason: Option<String>,
-    pub invalid_block_reason: Option<String>,
+    pub decision: BlockDecision,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +66,8 @@ pub(crate) struct InterruptOutput {
 
 use std::fmt;
 
+use crate::events::common::trimmed_non_empty;
+use crate::events::permission_request::PermissionRequestDecision;
 use crate::schema::BlockDecisionWire;
 use crate::schema::HookEventNameWire;
 use crate::schema::HookUniversalOutputWire;
@@ -201,7 +200,7 @@ pub(crate) fn parse_pre_tool_use(stdout: &str) -> Result<PreToolUseOutput, Outpu
     } else {
         legacy_block
     };
-    let invalid_reason = unsupported_pre_tool_use_universal(&universal).or_else(|| {
+    let invalid_reason = unsupported_approval_fields("PreToolUse", &universal).or_else(|| {
         if use_hook_specific_decision {
             modern_invalid_reason
         } else {
@@ -209,14 +208,14 @@ pub(crate) fn parse_pre_tool_use(stdout: &str) -> Result<PreToolUseOutput, Outpu
         }
     });
     let block_reason = if use_legacy_block {
-        legacy_reason.and_then(trimmed_reason)
+        legacy_reason.and_then(trimmed_non_empty)
     } else if invalid_reason.is_none() {
         if use_hook_specific_decision && should_block {
             hook_specific_output
                 .and_then(|output| output.permission_decision_reason.as_deref())
-                .and_then(trimmed_reason)
+                .and_then(trimmed_non_empty)
         } else if !use_hook_specific_decision {
-            legacy_reason.and_then(trimmed_reason)
+            legacy_reason.and_then(trimmed_non_empty)
         } else {
             None
         }
@@ -263,7 +262,7 @@ fn keep_legacy_block(
     if let Ok(legacy) = serde_json::from_str::<LegacyBlock>(stdout)
         && matches!(legacy.decision, PreToolUseDecisionWire::Block)
         && legacy.hook_specific_output.is_some()
-        && let Some(reason) = trimmed_reason(&legacy.reason)
+        && let Some(reason) = trimmed_non_empty(&legacy.reason)
     {
         return Ok(PreToolUseOutput {
             universal: UniversalOutput {
@@ -297,7 +296,7 @@ pub(crate) fn parse_permission_request(
     let universal = UniversalOutput::from(wire.universal);
     let hook_specific_output = wire.hook_specific_output.as_ref();
     let decision = hook_specific_output.and_then(|output| output.decision.as_ref());
-    let invalid_reason = unsupported_permission_request_universal(&universal).or_else(|| {
+    let invalid_reason = unsupported_approval_fields("PermissionRequest", &universal).or_else(|| {
         hook_specific_output.and_then(|output| {
             unsupported_permission_request_hook_specific_output(output.decision.as_ref())
         })
@@ -328,17 +327,11 @@ pub(crate) fn parse_post_tool_use(stdout: &str) -> Result<PostToolUseOutput, Out
             .as_ref()
             .and_then(unsupported_post_tool_use_hook_specific_output)
     });
-    let should_block = matches!(wire.decision, Some(BlockDecisionWire::Block));
-    let invalid_block_reason = if should_block
-        && match wire.reason.as_deref() {
-            Some(reason) => reason.trim().is_empty(),
-            None => true,
-        } {
-        Some(invalid_block_message("PostToolUse"))
-    } else if !should_block && universal.continue_processing && wire.reason.is_some() {
-        Some("PostToolUse hook returned reason without decision".to_string())
-    } else {
-        None
+    let decision = match (wire.decision, wire.reason) {
+        (None, Some(_)) if universal.continue_processing => {
+            BlockDecision::Invalid("PostToolUse hook returned reason without decision".to_string())
+        }
+        (decision, reason) => block_decision("PostToolUse", decision, reason),
     };
     let additional_context = wire
         .hook_specific_output
@@ -346,9 +339,7 @@ pub(crate) fn parse_post_tool_use(stdout: &str) -> Result<PostToolUseOutput, Out
 
     Ok(PostToolUseOutput {
         universal,
-        should_block: should_block && invalid_block_reason.is_none(),
-        reason: wire.reason,
-        invalid_block_reason,
+        decision,
         additional_context,
         invalid_reason,
     })
@@ -381,24 +372,12 @@ pub(crate) fn parse_user_prompt_submit(
             .map(|output| &output.hook_event_name),
         HookEventNameWire::UserPromptSubmit,
     )?;
-    let should_block = matches!(wire.decision, Some(BlockDecisionWire::Block));
-    let invalid_block_reason = if should_block
-        && match wire.reason.as_deref() {
-            Some(reason) => reason.trim().is_empty(),
-            None => true,
-        } {
-        Some(invalid_block_message("UserPromptSubmit"))
-    } else {
-        None
-    };
     let additional_context = wire
         .hook_specific_output
         .and_then(|output| output.additional_context);
     Ok(UserPromptSubmitOutput {
         universal: UniversalOutput::from(wire.universal),
-        should_block: should_block && invalid_block_reason.is_none(),
-        reason: wire.reason,
-        invalid_block_reason,
+        decision: block_decision("UserPromptSubmit", wire.decision, wire.reason),
         additional_context,
     })
 }
@@ -429,21 +408,25 @@ fn stop_output(
     reason: Option<String>,
     event_name: &str,
 ) -> StopOutput {
-    let should_block = matches!(decision, Some(BlockDecisionWire::Block));
-    let invalid_block_reason = if should_block
-        && match reason.as_deref() {
-            Some(reason) => reason.trim().is_empty(),
-            None => true,
-        } {
-        Some(invalid_block_message(event_name))
-    } else {
-        None
-    };
     StopOutput {
         universal: UniversalOutput::from(universal),
-        should_block: should_block && invalid_block_reason.is_none(),
-        reason,
-        invalid_block_reason,
+        decision: block_decision(event_name, decision, reason),
+    }
+}
+
+fn block_decision(
+    event_name: &str,
+    decision: Option<BlockDecisionWire>,
+    reason: Option<String>,
+) -> BlockDecision {
+    match (decision, reason) {
+        (None, reason) => BlockDecision::NoDecision(reason),
+        (Some(BlockDecisionWire::Block), Some(reason)) if !reason.trim().is_empty() => {
+            BlockDecision::Block(reason)
+        }
+        (Some(BlockDecisionWire::Block), _) => {
+            BlockDecision::Invalid(invalid_block_message(event_name))
+        }
     }
 }
 
@@ -490,28 +473,17 @@ fn invalid_block_message(event_name: &str) -> String {
     format!("{event_name} hook returned decision:block without a non-empty reason")
 }
 
-fn unsupported_pre_tool_use_universal(universal: &UniversalOutput) -> Option<String> {
-    if !universal.continue_processing {
-        Some("PreToolUse hook returned unsupported continue:false".to_string())
+fn unsupported_approval_fields(event_name: &str, universal: &UniversalOutput) -> Option<String> {
+    let field = if !universal.continue_processing {
+        "continue:false"
     } else if universal.stop_reason.is_some() {
-        Some("PreToolUse hook returned unsupported stopReason".to_string())
+        "stopReason"
     } else if universal.suppress_output {
-        Some("PreToolUse hook returned unsupported suppressOutput".to_string())
+        "suppressOutput"
     } else {
-        None
-    }
-}
-
-fn unsupported_permission_request_universal(universal: &UniversalOutput) -> Option<String> {
-    if !universal.continue_processing {
-        Some("PermissionRequest hook returned unsupported continue:false".to_string())
-    } else if universal.stop_reason.is_some() {
-        Some("PermissionRequest hook returned unsupported stopReason".to_string())
-    } else if universal.suppress_output {
-        Some("PermissionRequest hook returned unsupported suppressOutput".to_string())
-    } else {
-        None
-    }
+        return None;
+    };
+    Some(format!("{event_name} hook returned unsupported {field}"))
 }
 
 fn unsupported_post_tool_use_universal(universal: &UniversalOutput) -> Option<String> {
@@ -546,7 +518,7 @@ fn permission_request_decision(
             message: decision
                 .message
                 .as_deref()
-                .and_then(trimmed_reason)
+                .and_then(trimmed_non_empty)
                 .unwrap_or_else(|| "PermissionRequest hook denied approval".to_string()),
         },
     }
@@ -586,7 +558,7 @@ fn unsupported_pre_tool_use_hook_specific_output(
                 if output
                     .permission_decision_reason
                     .as_deref()
-                    .and_then(trimmed_reason)
+                    .and_then(trimmed_non_empty)
                     .is_none()
                 {
                     Some(invalid_pre_tool_use_reason_message())
@@ -614,7 +586,7 @@ fn unsupported_pre_tool_use_legacy_decision(
             Some("PreToolUse hook returned unsupported decision:approve".to_string())
         }
         Some(PreToolUseDecisionWire::Block) => {
-            if reason.and_then(trimmed_reason).is_none() {
+            if reason.and_then(trimmed_non_empty).is_none() {
                 Some(invalid_block_message("PreToolUse"))
             } else {
                 None
@@ -633,13 +605,4 @@ fn unsupported_pre_tool_use_legacy_decision(
 fn invalid_pre_tool_use_reason_message() -> String {
     "PreToolUse hook returned permissionDecision:deny without a non-empty permissionDecisionReason"
         .to_string()
-}
-
-fn trimmed_reason(reason: &str) -> Option<String> {
-    let trimmed = reason.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
 }

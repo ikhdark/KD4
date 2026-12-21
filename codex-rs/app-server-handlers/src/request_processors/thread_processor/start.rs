@@ -43,6 +43,7 @@ use crate::request_processors::project_trust_key;
 use crate::request_processors::resolve_root_git_project_for_trust;
 use crate::request_processors::resolve_runtime_workspace_roots;
 use crate::request_processors::resolve_thread_status;
+use crate::request_processors::thread_access::set_app_server_client_info;
 use crate::request_processors::thread_response_active_permission_profile;
 use crate::request_processors::thread_started_notification;
 use crate::request_processors::warn;
@@ -431,7 +432,7 @@ impl ThreadRequestProcessor {
                     .await
                     .map_err(|err| core_thread_write_error("assign initial project", err))?;
             }
-            Self::set_app_server_client_info(
+            set_app_server_client_info(
                 thread.as_ref(),
                 app_server_client_name,
                 app_server_client_version,

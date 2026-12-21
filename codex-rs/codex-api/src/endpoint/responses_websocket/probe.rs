@@ -1,8 +1,6 @@
 //! Probe evidence keeps wire values available to callers, never in Debug or Display.
 
 use super::ResponsesWebsocketClient;
-use super::connect_websocket;
-use super::merge_request_headers;
 use super::pump::WsReceiveFailure;
 use crate::error::ApiError;
 use codex_client::TransportError;
@@ -173,33 +171,15 @@ impl ResponsesWebsocketClient {
         immediate_close_timeout: Duration,
         setup_deadline: Option<Instant>,
     ) -> Result<ResponsesWebsocketProbe, ResponsesWebsocketProbeError> {
-        let ws_url = self
-            .provider
-            .websocket_url_for_path("responses")
-            .map_err(|err| {
-                ApiError::Transport(TransportError::Build(format!(
-                    "failed to build websocket URL: {err}"
-                )))
-            })?;
-
-        let mut headers =
-            merge_request_headers(&self.provider.headers, extra_headers, default_headers);
-        self.auth
-            .try_add_auth_headers(&mut headers)
-            .map_err(TransportError::from)
-            .map_err(ApiError::from)?;
-
-        let connected = codex_http_client::with_dispatch_guard(
-            self.auth.dispatch_guard(),
-            connect_websocket(
-                ws_url.clone(),
-                headers,
+        let connected = self
+            .handshake(
                 http_client_factory,
+                extra_headers,
+                default_headers,
                 /*turn_state*/ None,
                 setup_deadline,
-            ),
-        )
-        .await?;
+            )
+            .await?;
         let status = connected.response.status();
         let headers = probe_tracking_headers(connected.response.headers());
         let mut stream = connected.stream;
@@ -231,7 +211,7 @@ impl ResponsesWebsocketClient {
         };
 
         Ok(ResponsesWebsocketProbe {
-            url: ws_url.to_string(),
+            url: connected.url.to_string(),
             status,
             headers,
             reasoning_included: connected.metadata.reasoning_included(),

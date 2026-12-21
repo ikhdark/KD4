@@ -63,9 +63,7 @@ impl DiffInspection {
         path: String,
         expected: Option<String>,
     ) -> Result<PathLayers, String> {
-        if expected.as_ref().is_some_and(|hash| {
-            hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) {
+        if expected.as_deref().is_some_and(|hash| !crate::historical::valid_sha256(hash)) {
             return Err("if_layer_sha256 must be a previous layer observation SHA-256".into());
         }
         if path.len() > 1024

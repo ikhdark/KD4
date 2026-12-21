@@ -34,7 +34,7 @@ mod items;
 
 pub(crate) struct EventProcessorWithHumanOutput {
     stderr: FallibleStderr,
-    terminal_items: HashMap<String, Option<[u8; 32]>>,
+    terminal_items: HashSet<String>,
     displayed_command_starts: HashSet<String>,
     terminal_items_limit_reported: bool,
     bold: Style,
@@ -76,7 +76,7 @@ impl EventProcessorWithHumanOutput {
         let style = |styled: Style, plain: Style| if with_ansi { styled } else { plain };
         Self {
             stderr: FallibleStderr::default(),
-            terminal_items: HashMap::new(),
+            terminal_items: HashSet::new(),
             displayed_command_starts: HashSet::new(),
             terminal_items_limit_reported: false,
             bold: style(Style::new().bold(), Style::new()),
@@ -147,7 +147,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                     return CodexStatus::InitiateShutdown;
                 }
                 if crate::event_processor::item_is_in_progress(&item)
-                    || self.terminal_items.contains_key(item.id())
+                    || self.terminal_items.contains(item.id())
                 {
                     continue;
                 }

@@ -13,7 +13,7 @@ pub use arguments::cargo_option_args;
 use arguments::cargo_subcommand_index;
 pub use arguments::is_python_launcher;
 use arguments::just_option_value_count;
-use arguments::node_command_index;
+use arguments::node_exec_arguments;
 use arguments::node_exec_child;
 pub use arguments::python_module;
 pub use arguments::python_script_index;
@@ -34,6 +34,7 @@ pub use shell::ExecutionWrapper;
 pub use shell::decode_execution_wrapper;
 use shell::executing_posix_shell_script;
 use shell::grouped_command_body;
+pub use shell::is_execution_wrapper;
 use shell::is_shell_assignment;
 use shell::powershell_if_statement_parts;
 use shell::split_deterministic_script;
@@ -292,16 +293,7 @@ fn classify_simple_script(
             })
             .collect::<Vec<_>>();
         let authoritative = operators.iter().all(|operator| operator == "&&")
-            && classifications.iter().all(|classification| {
-                matches!(
-                    classification,
-                    ValidationClassification::Validation {
-                        exit_code_is_authoritative: true,
-                        has_unclassified_targets: false,
-                        ..
-                    }
-                )
-            });
+            && all_validations_authoritative(&classifications);
         let mut combined = combine_validation_classifications(classifications);
         if let ValidationClassification::Validation {
             exit_code_is_authoritative,
@@ -382,17 +374,7 @@ fn classify_literal_script(
     // Only an all-validation && chain proves every suite ran successfully.
     // Semicolons, ||, opaque setup, and trailing commands can mask failures or
     // change the workspace after validation. Keep those conservative.
-    let authoritative_chain = success_chain
-        && classifications.iter().all(|classification| {
-            matches!(
-                classification,
-                ValidationClassification::Validation {
-                    exit_code_is_authoritative: true,
-                    has_unclassified_targets: false,
-                    ..
-                }
-            )
-        });
+    let authoritative_chain = success_chain && all_validations_authoritative(&classifications);
     let mut combined = combine_validation_classifications(classifications);
     if let ValidationClassification::Validation {
         exit_code_is_authoritative,
@@ -402,6 +384,19 @@ fn classify_literal_script(
         *exit_code_is_authoritative |= authoritative_chain;
     }
     combined
+}
+
+fn all_validations_authoritative(classifications: &[ValidationClassification]) -> bool {
+    classifications.iter().all(|classification| {
+        matches!(
+            classification,
+            ValidationClassification::Validation {
+                exit_code_is_authoritative: true,
+                has_unclassified_targets: false,
+                ..
+            }
+        )
+    })
 }
 
 pub fn classify_argv(program: &str, args: &[String]) -> ValidationClassification {
@@ -472,12 +467,9 @@ fn classify_argv_at_depth(
         return classification;
     }
 
-    if matches!(binary.as_str(), "npm" | "pnpm" | "yarn")
-        && let Some(index) = node_command_index(&binary, args)
-        && args[index] == "exec"
-    {
+    if let Some(exec_args) = node_exec_arguments(&binary, args) {
         // Package selection can change the child's working directory.
-        return match node_exec_child(&binary, &args[index + 1..]) {
+        return match node_exec_child(&binary, exec_args) {
             Some(NodeExecChild::Command(program, args)) => {
                 classify_argv_at_depth(program, args, depth + 1, &[])
             }
@@ -495,7 +487,7 @@ fn classify_argv_at_depth(
         return classify_argv_at_depth(program, &args[2..], depth + 1, runners);
     }
 
-    if matches!(binary.as_str(), "env" | "command" | "time" | "exec" | "rustup") {
+    if is_execution_wrapper(&binary) {
         let index = match decode_execution_wrapper(&binary, args) {
             ExecutionWrapper::Child(index) => index,
             ExecutionWrapper::NonExecution => return ValidationClassification::NonValidation,
@@ -536,15 +528,6 @@ fn classify_argv_at_depth(
         return simple;
     }
     if binary == "cmd" {
-        let Some(index) = args
-            .iter()
-            .position(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))
-        else {
-            return ValidationClassification::Opaque;
-        };
-        if args.get(index + 1).is_none() {
-            return ValidationClassification::Opaque;
-        }
         // CMD has different expansion and exit semantics from POSIX shells.
         return ValidationClassification::Opaque;
     }
@@ -616,7 +599,7 @@ pub fn is_build_or_discovery<'a>(mut program: &'a str, mut args: &'a [String]) -
     // wrapper that does not run its child cannot inherit its observation wait.
     for _ in 0..=MAX_WRAPPER_DEPTH {
         let binary = normalized_program_name(program);
-        if !matches!(binary.as_str(), "env" | "command" | "time" | "exec" | "rustup") {
+        if !is_execution_wrapper(&binary) {
             return is_direct_build_or_discovery(&binary, args);
         }
         let ExecutionWrapper::Child(index) = decode_execution_wrapper(&binary, args) else {

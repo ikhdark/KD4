@@ -26,10 +26,9 @@ pub struct TokenData {
 }
 
 /// Validates token presence without treating an expired access token as absent.
-/// Only externally managed ChatGPT auth may omit the refresh token.
 pub(crate) fn validate_chatgpt_tokens(
     access_token: &str,
-    required_refresh_token: Option<&str>,
+    refresh_token: &str,
 ) -> std::io::Result<()> {
     if access_token.is_empty() || !access_token.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(std::io::Error::new(
@@ -37,7 +36,7 @@ pub(crate) fn validate_chatgpt_tokens(
             "ChatGPT credentials are missing a usable access token",
         ));
     }
-    if required_refresh_token.is_some_and(|token| token.trim().is_empty()) {
+    if refresh_token.trim().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Managed ChatGPT credentials are missing a refresh token",

@@ -1,4 +1,5 @@
 use super::*;
+use super::approvals::interactive_approval_owner;
 use codex_conversation::user_decision;
 use crate::state::PendingUserInput;
 use crate::state::UserInputDismissal;
@@ -76,29 +77,16 @@ impl Session {
         let (tx_response, rx_response) = oneshot::channel();
         let event_id = sub_id.clone();
         let response_key = format!("user-input:{}", uuid::Uuid::now_v7());
-        let (originating_turn_state, prev_entry) = {
-            let mut active = self.active_turn.lock().await;
-            let Some(at) = active.as_mut() else {
+        let (owner, originating_turn_state, prev_entry) = {
+            let active = self.active_turn.lock().await;
+            let Some(at) = active.as_ref() else {
                 return Ok(None);
             };
-            // A late tool/delegate must not register an old turn's response key
-            // in whichever turn happens to be active now.
-            let active_id = at
-                .terminal
-                .as_ref()
-                .map(|terminal| terminal.turn_id())
-                .or_else(|| {
-                    at.task
-                        .as_ref()
-                        .map(|task| task.turn_context.sub_id.as_str())
-                });
-            if active_id != Some(sub_id.as_str())
-                || at.terminal.as_ref().is_some_and(|terminal|
-                    terminal.interrupt_pending() || terminal.interaction_released())
-                || at.task.as_ref().is_some_and(|task| task.cancellation_token.is_cancelled())
-            {
+            // Terminal claim takes the task before it releases the turn. A
+            // prompt registered in that gap could never receive an answer.
+            let Some(owner) = interactive_approval_owner(Some(at), &sub_id) else {
                 return Ok(None);
-            }
+            };
             let mut ts = at.turn_state.lock().await;
             let previous = ts.insert_pending_user_input(
                 sub_id,
@@ -110,7 +98,7 @@ impl Session {
                     tx_response,
                 },
             );
-            (Arc::clone(&at.turn_state), previous)
+            (owner, Arc::clone(&at.turn_state), previous)
         };
         self.terminal_tasks.spawn(async move {
             cleanup.cancelled().await;
@@ -142,11 +130,19 @@ impl Session {
         turn_context
             .turn_metadata_state
             .mark_user_input_requested_during_turn();
-        self.send_event(turn_context, event).await;
+        tokio::select! {
+            biased;
+            _ = owner.cancelled() => return Ok(None),
+            () = self.send_event(turn_context, event) => {}
+        }
         let _interactive_wait_guard = turn_context
             .turn_timing_state
             .begin_interactive_wait(InteractiveWaitKind::UserInput);
-        rx_response.await.ok().transpose()
+        tokio::select! {
+            biased;
+            _ = owner.cancelled() => Ok(None),
+            response = rx_response => response.ok().transpose(),
+        }
     }
 
 
@@ -158,35 +154,28 @@ impl Session {
     )]
     pub async fn notify_user_input_response_for_request(
         self: &Arc<Self>,
-        sub_id: &str,
+        reply_id: &str,
         call_id: Option<&str>,
         mut response: RequestUserInputResponse,
     ) {
         let (pending, terminal, turn_context, in_flight) = {
             let active = self.active_turn.lock().await;
             let Some(at) = active.as_ref() else {
-                warn!(target: "codex_core::session", "No pending user input found for sub_id: {sub_id}");
+                warn!(target: "codex_core::session", "No pending user input found for reply_id: {reply_id}");
                 return;
             };
             // Terminalization takes the task under this same lock. A newly
             // admitted answer must enter its owned commit prefix before then.
-            let Some(task) = at.task.as_ref() else {
+            let (Some(task), Some(terminal)) = (&at.task, &at.terminal) else {
                 return;
             };
-            let active_id = at.terminal.as_ref().map_or(
-                task.turn_context.sub_id.as_str(),
-                |terminal| terminal.turn_id(),
-            );
-            if at.terminal.as_ref().is_some_and(|terminal| {
-                    terminal.interrupt_pending() || terminal.interaction_released()
-                })
-                || task.cancellation_token.is_cancelled()
-            {
+            let active_id = terminal.turn_id();
+            let mut ts = at.turn_state.lock().await;
+            if interactive_approval_owner(Some(at), active_id).is_none() {
                 return;
             }
-            let mut ts = at.turn_state.lock().await;
-            let Some(pending) = ts.remove_matching_user_input(active_id, sub_id, call_id) else {
-                warn!(target: "codex_core::session", "No pending user input found for sub_id: {sub_id}");
+            let Some(pending) = ts.remove_matching_user_input(active_id, reply_id, call_id) else {
+                warn!(target: "codex_core::session", "No pending user input found for reply_id: {reply_id}");
                 return;
             };
             if pending.tx_response.is_closed() {
@@ -194,7 +183,7 @@ impl Session {
             }
             (
                 pending,
-                at.terminal.clone(),
+                Arc::clone(terminal),
                 Arc::clone(&task.turn_context),
                 self.retain_tool_dispatch_commit(),
             )
@@ -231,13 +220,9 @@ impl Session {
             // retained, sampling-fenced delivery without taking the history gate.
             let delivery = tokio::spawn(async move {
                 let _in_flight = in_flight;
-                if let Some(terminal) = terminal {
-                    terminal
-                        .mark_interrupt_pending_if(|| tx_response.send(Ok(outcome)).is_ok())
-                        .await;
-                } else {
-                    tx_response.send(Ok(outcome)).ok();
-                }
+                terminal
+                    .mark_interrupt_pending_if(|| tx_response.send(Ok(outcome)).is_ok())
+                    .await;
             });
             if let Err(error) = delivery.await {
                 warn!(target: "codex_core::session", "Interrupted user input delivery owner failed: {error}");
@@ -255,7 +240,6 @@ impl Session {
             .as_ref()
             .is_some_and(|control| control.is_dismissal_candidate(&response));
         let session = Arc::clone(self);
-        let sub_id = sub_id.to_owned();
         let (queued, admission) = oneshot::channel();
         tokio::spawn(async move {
             let _in_flight = in_flight;
@@ -273,7 +257,8 @@ impl Session {
                 .map_err(|_| std::io::Error::other("history commit gate is closed"))?;
                 if may_record_decision
                     && let Some(item) = user_decision::AcceptedUserDecision::snapshot(
-                        &sub_id, &call_id, &args, &response,
+                        // A call-id-less reply may name a per-prompt key, not the turn.
+                        &turn_context.sub_id, &call_id, &args, &response,
                     )
                     .map_err(std::io::Error::other)?
                 {

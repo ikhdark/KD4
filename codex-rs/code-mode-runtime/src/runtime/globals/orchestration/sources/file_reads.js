@@ -1,6 +1,20 @@
+// Representation only: the caller still checks the source guard, delivery,
+// live path and any required content digest against its own evidence.
+function hasOriginalUtf8(snapshot, hash) {
+  return snapshot.readback_sha256 === hash || (snapshot.snapshot_original_utf8 === true &&
+    (snapshot.canonical_sha256 ?? hash) === hash);
+}
+
 function installFileReads({
   fail, integer, bytes, capability, ownDescriptor, nativeIsArray, arrayPush, isLineWindow,
 }, restoreLineWindows) {
+  // Oversized native selectors are envelopes; only their fragments deliver text.
+  const textEnvelope = part => part.status === "selector_too_large" && part.complete === false &&
+    part.text === undefined && Array.isArray(part.child_selectors);
+  const contiguousText = (part, offset) => part.status === "ok" && part.complete === true &&
+    typeof part.text === "string" && part.canonical_range?.start === offset &&
+    part.canonical_range.end === offset + bytes(part.text);
+
   Object.defineProperty(globalThis, "read_files", {
     value: (() => {
       const implementation = async function read_files(
@@ -337,27 +351,10 @@ function installFileReads({
             }
             const before = offset;
             for (const part of page.results) {
-              // An oversized selector is an envelope, not delivered source.
-              // Native recovery appends its exact fragments as separate results.
-              if (
-                part.status === "selector_too_large" &&
-                part.complete === false &&
-                part.text === undefined &&
-                Array.isArray(part.child_selectors)
-              )
-                continue;
+              if (textEnvelope(part)) continue;
               const range = part.canonical_range;
-              if (
-                part.status !== "ok" ||
-                part.complete !== true ||
-                typeof part.text !== "string" ||
-                !range ||
-                range.start !== offset ||
-                !Number.isSafeInteger(range.end) ||
-                range.end > size ||
-                range.end <= offset ||
-                bytes(part.text) !== range.end - range.start
-              ) {
+              if (!Number.isSafeInteger(range?.end) || range.end > size || range.end <= offset ||
+                  !contiguousText(part, offset)) {
                 fail("noncontiguous or incomplete snapshot evidence", evidence);
               }
               offset = range.end;
@@ -376,27 +373,18 @@ function installFileReads({
           }
           // The full-read scope is already authorized. Recover only the unread
           // suffix of the original artifact, never reopen a mutable source file.
-          const recovery = () => ({
-            tool: "read_tool_output",
-            arguments: {
-              artifact_id: initial.artifact_id,
-              selectors: [{ kind: "bytes", start: offset, end: size }],
-              max_bytes: 1024 * 1024,
-            },
+          const recoveryArgs = () => ({
+            artifact_id: initial.artifact_id,
+            selectors: [{ kind: "bytes", start: offset, end: size }],
+            max_bytes: 1024 * 1024,
           });
+          const recovery = () => ({ tool: "read_tool_output", arguments: recoveryArgs() });
           let recover;
           for (let call = 0; offset < size && call < 64; call++) {
             let page;
             try {
               recover ??= capability("read_tool_output");
-              page = await schedule(() =>
-                recover({
-                  artifact_id: initial.artifact_id,
-                  selectors: [{ kind: "bytes", start: offset, end: size }],
-                  max_bytes: 1024 * 1024,
-                }),
-                branch,
-              );
+              page = await schedule(() => recover(recoveryArgs()), branch);
             } catch (cause) {
               evidence.cause = cause;
               // Only transport failure exposes the last verified cursor. A
@@ -405,21 +393,13 @@ function installFileReads({
               fail("snapshot recovery failed", evidence);
             }
             evidence.pages.push(page);
-            if (
-              page.canonical_sha256 !== hash ||
-              page.canonical_bytes !== size ||
-              page.artifact_id !== initial.artifact_id
-            ) {
+            if (!sameSnapshotPage(page, initial.artifact_id, hash, size)) {
               fail("snapshot identity changed", evidence);
             }
             consume(page);
             if (offset < size) {
               const stop = page.continuation_stop;
-              // Budget and automatic page-limit stops are both bounded,
-              // resumable pages of this same snapshot.
-              if (
-                (stop?.reason !== "budget" && stop?.reason !== "page_limit") ||
-                stop.resumable !== true ||
+              if (!resumableBudgetStop(stop) ||
                 stop.selector?.kind !== "bytes" ||
                 stop.selector.start !== offset ||
                 stop.selector.end !== size
@@ -507,15 +487,12 @@ function installFileReads({
       const parts = [];
       let offset = 0;
       for (const page of [initial, ...value.pages]) {
-        if (page !== initial && (!initial.artifact_id || page.artifact_id !== initial.artifact_id ||
-            page.canonical_sha256 !== (initial.canonical_sha256 ?? initial.source_sha256) ||
-            page.canonical_bytes !== initial.canonical_bytes))
+        if (page !== initial && (!initial.artifact_id || !sameSnapshotPage(page, initial.artifact_id,
+            initial.canonical_sha256 ?? initial.source_sha256, initial.canonical_bytes)))
           fail("full_read_text snapshot changed", row);
         for (const part of page.results) {
-          if (part.status === "selector_too_large" && part.complete === false &&
-              part.text === undefined && Array.isArray(part.child_selectors)) continue;
-          if (part.status !== "ok" || part.complete !== true || typeof part.text !== "string" ||
-              part.canonical_range?.start !== offset || part.canonical_range.end !== offset + bytes(part.text))
+          if (textEnvelope(part)) continue;
+          if (!contiguousText(part, offset))
             fail("full_read_text needs contiguous text", row);
           parts.push(part.text);
           offset = part.canonical_range.end;
@@ -531,9 +508,7 @@ function installFileReads({
     value: function full_read_bytes(row) {
       const initial = row?.value?.initial;
       const hash = initial?.source_sha256;
-      if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash) ||
-          !(initial.readback_sha256 === hash || (initial.snapshot_original_utf8 === true &&
-            (initial.canonical_sha256 ?? hash) === hash)))
+      if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash) || !hasOriginalUtf8(initial, hash))
         fail("full_read_bytes requires a whole original UTF-8 readback", row);
       return new TextEncoder().encode(full_read_text(row));
     },

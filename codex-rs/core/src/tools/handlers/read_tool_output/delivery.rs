@@ -139,6 +139,21 @@ pub(super) fn recovery_tool_output(
     result
 }
 
+// Fit and deliver exactly the same snapshot envelope. Authenticity and the
+// verified descendant owner are part of the direct delivery budget, too.
+pub(super) fn snapshot_envelope(
+    snapshot: &ToolOutputSnapshot,
+    transaction: &DrainedRecoveryTransaction,
+    source_thread_id: Option<codex_protocol::ThreadId>,
+) -> serde_json::Result<Value> {
+    let mut envelope = recovery_envelope(&transaction.output, transaction.continuation_stop.as_ref())?;
+    envelope["historical_authenticity"] = serde_json::json!(snapshot.historical_authenticity());
+    if let Some(source_thread_id) = source_thread_id {
+        envelope["source_thread_id"] = serde_json::json!(source_thread_id);
+    }
+    Ok(envelope)
+}
+
 pub(super) async fn drain_recovery_snapshot_for_delivery(
     snapshot: &std::sync::Arc<ToolOutputSnapshot>,
     selectors: Vec<ToolOutputSelector>,
@@ -162,16 +177,8 @@ pub(super) async fn drain_recovery_snapshot_for_delivery(
         let Some(policy) = policy else {
             return Ok(result);
         };
-        let mut envelope = recovery_envelope(&result.output, result.continuation_stop.as_ref())
+        let envelope = snapshot_envelope(snapshot, &result, source_thread_id)
             .map_err(|error| ReadToolOutputError::Io(error.to_string()))?;
-        // This field is always present in the final direct result. Omitting it
-        // here lets a page fill the budget and then fail the exact-delivery guard.
-        envelope["historical_authenticity"] = serde_json::json!(snapshot.historical_authenticity());
-        // Descendant recovery adds its owner to the final packet too. Fit the
-        // same envelope that the exact-delivery guard will receive below.
-        if let Some(source_thread_id) = source_thread_id {
-            envelope["source_thread_id"] = serde_json::json!(source_thread_id);
-        }
         let projected = codex_code_mode::model_visible_tool_result(
             &ToolName::plain(READ_TOOL_OUTPUT_TOOL_NAME),
             &envelope,

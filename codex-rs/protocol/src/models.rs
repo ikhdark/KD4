@@ -278,6 +278,40 @@ pub enum ResponseItem {
     Other,
 }
 
+// Match on the caller's borrow so readers and writers share one exhaustive
+// table of ID slots, prefixes and optional metadata slots. AdditionalTools
+// has an ID but cannot carry turn metadata.
+macro_rules! response_item_slots {
+    ($item:expr) => {
+        response_item_slots!($item;
+            Message => "msg",
+            AgentMessage => "amsg",
+            Reasoning => "rs",
+            FunctionCall => "fc",
+            ToolSearchCall => "tsc",
+            FunctionCallOutput => "fco",
+            CustomToolCall => "ctc",
+            CustomToolCallOutput => "ctco",
+            ToolSearchOutput => "tso",
+            ImageGenerationCall => "ig",
+            Compaction => "cmp",
+        )
+    };
+    ($item:expr; $($variant:ident => $prefix:literal,)+) => {
+        match $item {
+            Self::AdditionalTools { id, .. } => Some((id, "at", None)),
+            $(
+                Self::$variant {
+                    id,
+                    internal_chat_message_metadata_passthrough: metadata,
+                    ..
+                } => Some((id, $prefix, Some(metadata))),
+            )+
+            Self::ConfigurationUpdate { .. } | Self::CompactionTrigger { .. } | Self::Other => None,
+        }
+    };
+}
+
 impl ResponseItem {
     /// Returns whether this item is an ordinary user-role message.
     pub fn is_user_message(&self) -> bool {
@@ -286,59 +320,21 @@ impl ResponseItem {
 
     /// Returns the Responses API item ID, if present.
     pub fn id(&self) -> Option<&ResponseItemId> {
-        match self {
-            Self::AdditionalTools { id, .. }
-            | Self::Message { id, .. }
-            | Self::AgentMessage { id, .. }
-            | Self::FunctionCall { id, .. }
-            | Self::ToolSearchCall { id, .. }
-            | Self::FunctionCallOutput { id, .. }
-            | Self::CustomToolCall { id, .. }
-            | Self::CustomToolCallOutput { id, .. }
-            | Self::ToolSearchOutput { id, .. }
-            | Self::Reasoning { id, .. }
-            | Self::ImageGenerationCall { id, .. }
-            | Self::Compaction { id, .. } => id.as_ref(),
-            Self::ConfigurationUpdate { .. } | Self::CompactionTrigger { .. } | Self::Other => None,
-        }
+        let (id, _, _) = response_item_slots!(self)?;
+        id.as_ref()
     }
 
     /// Sets or clears the Responses API item ID for variants that carry one.
     pub fn set_id(&mut self, new_id: Option<ResponseItemId>) {
-        match self {
-            Self::AdditionalTools { id, .. }
-            | Self::Message { id, .. }
-            | Self::AgentMessage { id, .. }
-            | Self::FunctionCall { id, .. }
-            | Self::ToolSearchCall { id, .. }
-            | Self::FunctionCallOutput { id, .. }
-            | Self::CustomToolCall { id, .. }
-            | Self::CustomToolCallOutput { id, .. }
-            | Self::ToolSearchOutput { id, .. }
-            | Self::Reasoning { id, .. }
-            | Self::ImageGenerationCall { id, .. }
-            | Self::Compaction { id, .. } => *id = new_id,
-            Self::ConfigurationUpdate { .. } | Self::CompactionTrigger { .. } | Self::Other => {}
+        if let Some((id, _, _)) = response_item_slots!(self) {
+            *id = new_id;
         }
     }
 
     /// Returns the Responses API item ID prefix for variants that carry an ID.
     pub fn id_prefix(&self) -> Option<&'static str> {
-        match self {
-            Self::AdditionalTools { .. } => Some("at"),
-            Self::Message { .. } => Some("msg"),
-            Self::AgentMessage { .. } => Some("amsg"),
-            Self::Reasoning { .. } => Some("rs"),
-            Self::FunctionCall { .. } => Some("fc"),
-            Self::ToolSearchCall { .. } => Some("tsc"),
-            Self::FunctionCallOutput { .. } => Some("fco"),
-            Self::CustomToolCall { .. } => Some("ctc"),
-            Self::CustomToolCallOutput { .. } => Some("ctco"),
-            Self::ToolSearchOutput { .. } => Some("tso"),
-            Self::ImageGenerationCall { .. } => Some("ig"),
-            Self::Compaction { .. } => Some("cmp"),
-            Self::ConfigurationUpdate { .. } | Self::CompactionTrigger { .. } | Self::Other => None,
-        }
+        let (_, prefix, _) = response_item_slots!(self)?;
+        Some(prefix)
     }
 
     /// Returns the non-empty turn ID stamped onto this item, if present.
@@ -374,15 +370,28 @@ impl ResponseItem {
     where
         S: Serializer,
     {
-        if self.internal_chat_message_metadata_passthrough().is_none() {
-            return ProviderItem(self).serialize(serializer);
+        self.serialize_for_provider(serializer, /*include_metadata*/ false)
+    }
+
+    fn serialize_for_provider<S: Serializer>(
+        &self,
+        serializer: S,
+        include_metadata: bool,
+    ) -> Result<S::Ok, S::Error> {
+        let omit_metadata =
+            !include_metadata && self.internal_chat_message_metadata_passthrough().is_some();
+        let omit_content =
+            matches!(self, Self::Reasoning { content, .. } if omit_provider_content(content));
+        if !omit_metadata && !omit_content {
+            return self.serialize(serializer);
         }
+
         macro_rules! serialize_item {
             ($tag:literal, $($field:ident $(if $include:expr)?),* $(,)?) => {{
                 let mut item = serializer.serialize_map(None)?;
                 item.serialize_entry("type", $tag)?;
                 $(
-                    if true $(&& ($include))? {
+                    $(if $include)? {
                         item.serialize_entry(stringify!($field), $field)?;
                     }
                 )*
@@ -403,10 +412,12 @@ impl ResponseItem {
                 "agent_message", id if id.is_some(), author, recipient, content,
             ),
             Self::Reasoning { id, summary, content, encrypted_content,
-                internal_chat_message_metadata_passthrough: _,
+                internal_chat_message_metadata_passthrough,
             } => serialize_item!(
                 "reasoning", id if id.is_some(), summary,
-                content if !omit_provider_content(content), encrypted_content,
+                content if !omit_content, encrypted_content,
+                internal_chat_message_metadata_passthrough
+                    if include_metadata && internal_chat_message_metadata_passthrough.is_some(),
             ),
             Self::FunctionCall { id, name, namespace, arguments, call_id,
                 internal_chat_message_metadata_passthrough: _,
@@ -466,111 +477,15 @@ impl ResponseItem {
     pub fn internal_chat_message_metadata_passthrough(
         &self,
     ) -> Option<&InternalChatMessageMetadataPassthrough> {
-        match self {
-            Self::Message {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::AgentMessage {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::Reasoning {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::FunctionCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::ToolSearchCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::FunctionCallOutput {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::CustomToolCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::CustomToolCallOutput {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::ToolSearchOutput {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::ImageGenerationCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::Compaction {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            } => metadata.as_ref(),
-            Self::ConfigurationUpdate { .. }
-            | Self::CompactionTrigger { .. }
-            | Self::AdditionalTools { .. }
-            | Self::Other => None,
-        }
+        let (_, _, metadata) = response_item_slots!(self)?;
+        metadata?.as_ref()
     }
 
     fn internal_chat_message_metadata_passthrough_mut(
         &mut self,
     ) -> Option<&mut Option<InternalChatMessageMetadataPassthrough>> {
-        match self {
-            Self::Message {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::AgentMessage {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::Reasoning {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::FunctionCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::ToolSearchCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::FunctionCallOutput {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::CustomToolCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::CustomToolCallOutput {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::ToolSearchOutput {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::ImageGenerationCall {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            }
-            | Self::Compaction {
-                internal_chat_message_metadata_passthrough: metadata,
-                ..
-            } => Some(metadata),
-            Self::ConfigurationUpdate { .. }
-            | Self::CompactionTrigger { .. }
-            | Self::AdditionalTools { .. }
-            | Self::Other => None,
-        }
+        let (_, _, metadata) = response_item_slots!(self)?;
+        metadata
     }
 }
 
@@ -698,23 +613,7 @@ pub struct ProviderItem<'a>(pub &'a ResponseItem);
 
 impl Serialize for ProviderItem<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if let ResponseItem::Reasoning { id, summary, content, encrypted_content,
-            internal_chat_message_metadata_passthrough } = self.0
-            && omit_provider_content(content)
-        {
-            let mut item = serializer.serialize_map(None)?;
-            item.serialize_entry("type", "reasoning")?;
-            if id.is_some() {
-                item.serialize_entry("id", id)?;
-            }
-            item.serialize_entry("summary", summary)?;
-            item.serialize_entry("encrypted_content", encrypted_content)?;
-            if internal_chat_message_metadata_passthrough.is_some() {
-                item.serialize_entry("internal_chat_message_metadata_passthrough", internal_chat_message_metadata_passthrough)?;
-            }
-            return item.end();
-        }
-        self.0.serialize(serializer)
+        self.0.serialize_for_provider(serializer, /*include_metadata*/ true)
     }
 }
 

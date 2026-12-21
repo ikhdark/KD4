@@ -399,32 +399,23 @@ WITH RECURSIVE subtree(child_thread_id, depth) AS (
         builder.push_bind(root_thread_id.clone());
         builder.push(" AND child_thread_id != ");
         builder.push_bind(root_thread_id.clone());
-        if let Some(status) = status {
-            let status = status.to_string();
+        let status = status.map(|status| status.to_string());
+        if let Some(status) = &status {
             builder.push(" AND status = ").push_bind(status.clone());
-            builder.push(
-                r#"
+        }
+        builder.push(
+            r#"
     UNION ALL
     SELECT edge.child_thread_id, subtree.depth + 1
     FROM thread_spawn_edges AS edge
     JOIN subtree ON edge.parent_thread_id = subtree.child_thread_id
     WHERE edge.child_thread_id !=
-                "#,
-            );
-            builder.push_bind(root_thread_id);
+            "#,
+        );
+        builder.push_bind(root_thread_id);
+        if let Some(status) = status {
             builder.push(" AND edge.status = ");
             builder.push_bind(status);
-        } else {
-            builder.push(
-                r#"
-    UNION ALL
-    SELECT edge.child_thread_id, subtree.depth + 1
-    FROM thread_spawn_edges AS edge
-    JOIN subtree ON edge.parent_thread_id = subtree.child_thread_id
-    WHERE edge.child_thread_id !=
-                "#,
-            );
-            builder.push_bind(root_thread_id);
         }
         builder.push(
             r#"

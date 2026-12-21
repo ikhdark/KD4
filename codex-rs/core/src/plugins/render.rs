@@ -1,21 +1,27 @@
 use crate::plugins::PluginCapabilitySummary;
 
+// Manifest labels and skill prefixes must stay inside a single inline code span.
+fn breaks_inline_code(value: &str) -> bool {
+    value.contains(['`', '\u{2028}', '\u{2029}']) || value.chars().any(char::is_control)
+}
+
 pub(crate) fn render_explicit_plugin_instructions(
     plugin: &PluginCapabilitySummary,
     skill_namespace: Option<&str>,
     available_mcp_servers: &[String],
 ) -> Option<String> {
+    let display_name = if breaks_inline_code(&plugin.display_name) {
+        &plugin.config_name
+    } else {
+        &plugin.display_name
+    };
     let mut lines = vec![format!(
         "Capabilities from the `{}` plugin:",
-        plugin.display_name
+        display_name
     )];
 
     if let Some(namespace) = skill_namespace {
-        // The manifest name is not the validated config ID. Do not let it break
-        // the inline code span or turn a single catalog hint into new lines.
-        if namespace.contains(['`', '\u{2028}', '\u{2029}'])
-            || namespace.chars().any(char::is_control)
-        {
+        if breaks_inline_code(namespace) {
             lines.push("- This plugin supplies skills in the active skills catalog.".to_string());
         } else {
             lines.push(format!(

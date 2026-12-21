@@ -93,6 +93,9 @@ pub(super) fn exec_command_error_output(
         UnifiedExecError::MissingCommandLine | UnifiedExecError::ForeignPath { .. } => {
             ToolFailure::no_effects(ToolFailureCode::InvalidInput, message)
         }
+        UnifiedExecError::ProcessCapacity { .. } if no_process_registered => {
+            return Err(super::command_not_started(message));
+        }
         // The process owner cancelled before its launch boundary; nothing ran.
         UnifiedExecError::CancelledBeforeLaunch if no_process_registered => {
             ToolFailure::no_effects(ToolFailureCode::Cancelled, message)

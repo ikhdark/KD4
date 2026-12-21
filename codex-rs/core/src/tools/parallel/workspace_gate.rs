@@ -60,15 +60,28 @@ pub(super) async fn workspace_resource_key_for_admission(
 pub(super) struct WorkspaceAdmissionPlan {
     pub(super) native_additions: Option<crate::scoped_workspace_gate::NativeAdditions>,
     pub(super) native_read_cohort: bool,
-    pub(super) bypass_outer_gate: bool,
     pub(super) resource_key: Option<std::path::PathBuf>,
     pub(super) shared_resource: bool,
     pub(super) supports_parallel: bool,
     pub(super) workspace_capable: bool,
 }
 
+impl WorkspaceAdmissionPlan {
+    /// A dispatch hold can invalidate a queued footprint. Retrying admission
+    /// must not reuse its resource, join a read cohort or rerun any hooks.
+    pub(super) fn exclusive() -> Self {
+        Self {
+            native_additions: None,
+            native_read_cohort: false,
+            resource_key: None,
+            shared_resource: false,
+            supports_parallel: false,
+            workspace_capable: true,
+        }
+    }
+}
+
 pub(super) fn workspace_admission_plan(
-    delegates_workspace_admission: bool,
     permits_shared_observation: bool,
     classification: &crate::tool_history::WorkspaceCallClassification,
     resource_key: Option<std::path::PathBuf>,
@@ -78,7 +91,6 @@ pub(super) fn workspace_admission_plan(
     WorkspaceAdmissionPlan {
         native_additions: None,
         native_read_cohort: false,
-        bypass_outer_gate: delegates_workspace_admission,
         resource_key,
         shared_resource: classification.observes_workspace && permits_shared_observation,
         supports_parallel,
@@ -405,14 +417,13 @@ pub(super) async fn acquire_workspace_gate_for_call(
             >,
         >,
     >,
-    mut admission: WorkspaceAdmissionPlan,
+    admission: WorkspaceAdmissionPlan,
     turn_timing_state: &Arc<TurnTimingState>,
     global_holders: &WorkspaceGlobalHolders,
     call: &ToolCall,
     source: &ToolCallSource,
 ) -> Result<WorkspaceGateGuard, WorkspaceGateTimeout> {
     let started = TokioInstant::now();
-    let additions = admission.native_additions.take();
     let mut waiting_resource = None;
     let owner = WorkspaceGateCall {
         tool_name: call.tool_name.to_string(),
@@ -425,7 +436,6 @@ pub(super) async fn acquire_workspace_gate_for_call(
             workspace_execution,
             admission,
             turn_timing_state,
-            additions,
             global_holders,
             &mut waiting_resource,
         ),
@@ -515,7 +525,6 @@ async fn acquire_workspace_gate_with_additions(
     >,
     admission: WorkspaceAdmissionPlan,
     turn_timing_state: &Arc<TurnTimingState>,
-    additions: Option<crate::scoped_workspace_gate::NativeAdditions>,
     global_holders: &WorkspaceGlobalHolders,
     waiting_resource: &mut Option<Arc<crate::scoped_workspace_gate::ScopedWorkspaceGate>>,
 ) -> WorkspaceGateGuard {
@@ -525,7 +534,7 @@ async fn acquire_workspace_gate_with_additions(
         shared_resource,
         supports_parallel,
         workspace_capable,
-        ..
+        native_additions: additions,
     } = admission;
     if native_read_cohort
         && resource_key.is_none()

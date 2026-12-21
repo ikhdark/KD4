@@ -253,18 +253,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                     self.revision_guard_mismatch = error.is_revision_guard_mismatch();
                     // Preflight reports conflicts in order, so the first typed
                     // mismatch is the one a retry must correct first.
-                    match error.primary_error() {
-                        codex_apply_patch::ApplyPatchError::PatchContextMismatch(mismatch) => {
-                            self.patch_mismatch = Some(mismatch.clone());
-                        }
-                        codex_apply_patch::ApplyPatchError::MultiplePatchConflicts {
-                            mismatches,
-                            ..
-                        } => {
-                            self.patch_mismatch = mismatches.first().cloned();
-                        }
-                        _ => {}
-                    }
+                    self.patch_mismatch = error.context_mismatches().first().cloned();
                     let kind = patch_failure_kind(&error);
                     (delta, kind)
                 }
@@ -362,19 +351,18 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         PatchContextMismatchKind::MalformedRange => ToolFailureCode::InvalidSyntax,
         _ => ToolFailureCode::InvalidInput,
     };
+    let mismatches = error.context_mismatches();
     let code = match error {
         ApplyPatchError::ParseError(_) => ToolFailureCode::InvalidSyntax,
         _ if error.is_revision_guard_mismatch() => ToolFailureCode::StaleInput,
-        ApplyPatchError::PatchContextMismatch(mismatch) => mismatch_code(mismatch.kind),
-        ApplyPatchError::MultiplePatchConflicts { mismatches, .. } => mismatches.first()
-            .map(|mismatch| mismatch_code(mismatch.kind)).unwrap_or(ToolFailureCode::InvalidInput),
         ApplyPatchError::IoError(error) => {
             if std::error::Error::source(error).and_then(|error| error.downcast_ref::<std::io::Error>())
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
                 ToolFailureCode::PermissionDenied
             } else { ToolFailureCode::Failed }
         }
-        _ => ToolFailureCode::InvalidInput,
+        _ => mismatches.first()
+            .map(|mismatch| mismatch_code(mismatch.kind)).unwrap_or(ToolFailureCode::InvalidInput),
     };
     let (message, expected) = match code {
         ToolFailureCode::InvalidSyntax => ("Patch syntax is invalid.", "the advertised patch grammar and valid range syntax"),
@@ -393,11 +381,6 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
     failure.field_errors.push(ToolFieldError {
         path: String::new(), expected: expected.into(), correction: failure.safe_next_actions[0].clone(),
     });
-    let mismatches = match error {
-        ApplyPatchError::PatchContextMismatch(mismatch) => std::slice::from_ref(mismatch),
-        ApplyPatchError::MultiplePatchConflicts { mismatches, .. } => mismatches.as_slice(),
-        _ => &[],
-    };
     if !mismatches.is_empty() {
         // Preserve full typed evidence in the owner and manifest. Only
         // project what fits in a bounded model-facing diagnostic.

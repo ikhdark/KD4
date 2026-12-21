@@ -213,16 +213,15 @@ impl ExecExpiration {
         }
     }
 
-    fn cancellation_tokens(&self) -> Vec<CancellationToken> {
+    fn is_cancelled(&self) -> bool {
         match self {
-            ExecExpiration::Timeout(_) | ExecExpiration::DefaultTimeout => Vec::new(),
-            ExecExpiration::Cancellation(cancellation)
-            | ExecExpiration::TimeoutOrCancellation { cancellation, .. } => {
-                vec![cancellation.clone()]
+            Self::Timeout(_) | Self::DefaultTimeout => false,
+            Self::Cancellation(cancellation) | Self::TimeoutOrCancellation { cancellation, .. } => {
+                cancellation.is_cancelled()
             }
-            ExecExpiration::CancellationSet(cancellations)
-            | ExecExpiration::TimeoutOrCancellationSet { cancellations, .. } => {
-                cancellations.clone()
+            Self::CancellationSet(cancellations)
+            | Self::TimeoutOrCancellationSet { cancellations, .. } => {
+                cancellations.iter().any(CancellationToken::is_cancelled)
             }
         }
     }
@@ -510,14 +509,16 @@ async fn exec(
         ))
     })?;
     let arg0_ref = arg0.as_deref();
-    let cancellations = expiration.cancellation_tokens();
-    if cancellations.iter().any(CancellationToken::is_cancelled) {
-        return Err(CodexErr::Io(io::Error::new(io::ErrorKind::Interrupted, "execution cancelled before spawn")));
-    }
+    let check_before_spawn = || {
+        if expiration.is_cancelled() {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "execution cancelled before spawn"))
+        } else {
+            Ok(())
+        }
+    };
+    check_before_spawn()?;
     let managed_root = ManagedRootProcess::reserve_with_reclaim().await?;
-    if cancellations.iter().any(CancellationToken::is_cancelled) {
-        return Err(CodexErr::Io(io::Error::new(io::ErrorKind::Interrupted, "execution cancelled before spawn")));
-    }
+    check_before_spawn()?;
     let (child, observation, managed_root) = spawn_child_with_observation_async(
         SpawnChildRequest {
             program: PathBuf::from(program),
@@ -538,7 +539,16 @@ async fn exec(
     let attach_result = child
         .id()
         .ok_or_else(|| io::Error::other("missing child process id"))
-        .and_then(|pid| managed_root.attach_and_resume(pid));
+        .and_then(|pid| {
+            // Creation can wait on a blocking worker. If cancelled meanwhile,
+            // contain the suspended root without letting its command run.
+            // The normal capture owner still terminates, reaps and reports it.
+            if expiration.is_cancelled() {
+                managed_root.attach(pid)
+            } else {
+                managed_root.attach_and_resume(pid)
+            }
+        });
     if let Err(err) = attach_result {
         // Cleanup may outlive this caller and its task-local timing scope.
         let timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();

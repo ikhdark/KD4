@@ -238,6 +238,10 @@ impl ToolRouter {
         self.registry.tool_exposure(name)
     }
 
+    pub(crate) fn native_name(&self, name: &ToolName) -> Option<&str> {
+        self.registry.registered_tool(name)?.native_name()
+    }
+
     pub(crate) fn tool_search_sources(&self) -> &str {
         &self.tool_search_sources
     }
@@ -488,6 +492,7 @@ impl ToolRouter {
         cancellation_token: CancellationToken,
         tracker: SharedTurnDiffTracker,
         call: ToolCall,
+        hook_notice: Option<String>,
         deferred_name: Option<ToolName>,
         source: ToolCallSource,
         dispatch_state: Arc<ToolDispatchState>,
@@ -545,7 +550,7 @@ impl ToolRouter {
 
         let result = self
             .registry
-            .dispatch_any_with_terminal_outcome(invocation, Arc::clone(&dispatch_state))
+            .dispatch_any_with_terminal_outcome(invocation, hook_notice, Arc::clone(&dispatch_state))
             .await;
         if let Some(refusals) = refusals
             && result.as_ref().is_ok_and(|output| {

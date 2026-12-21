@@ -283,78 +283,50 @@ impl RolloutLineReader {
         if !crate::payload_artifact::may_be_reference(&line) {
             return Ok(Some(HydratedRecord::Text(line)));
         }
-        if self.exclude_context_replay
-            && crate::payload_artifact::is_context_replay_reference(&line)
-        {
+        let replay = (self.exclude_context_replay || self.enroll_payloads)
+            && crate::payload_artifact::is_context_replay_reference(&line);
+        if self.exclude_context_replay && replay {
             // Return the small reference for the operational decoder to account
             // for its record slot without opening or retaining the diagnostic blob.
             return Ok(Some(HydratedRecord::Text(line)));
-        }
-        if self.enroll_payloads && crate::payload_artifact::is_context_replay_reference(&line) {
-            // Append preflight never consumes a diagnostic replay body either: the
-            // resumed history and append visitors discard it. Confirm the body is
-            // present at its recorded size and enroll it for the durable barrier
-            // without reading, hashing or parsing it. A missing or wrong-size body
-            // stays an unresolved payload; full diagnostic readers still verify it.
-            let path = self.path.clone();
-            let payload_sync_owner = crate::payload_artifact::PayloadSyncOwner::new(&path);
-            let measure = timing.is_some();
-            let capture_versions = self.payload_versions.is_some();
-            let (line, result, elapsed, dependencies) = tokio::task::spawn_blocking(move || {
-                let started = measure.then(std::time::Instant::now);
-                let dependencies = if capture_versions {
-                    crate::payload_artifact::named_payload_version(&path, &line)
-                } else {
-                    Default::default()
-                };
-                let result = crate::payload_artifact::enroll_replay_reference(&path, &line);
-                drop(payload_sync_owner);
-                (line, result, started.map(|started| started.elapsed()), dependencies)
-            })
-            .await
-            .map_err(io::Error::other)?;
-            if let Some(versions) = &mut self.payload_versions {
-                for dependency in dependencies {
-                    versions.entry(dependency.path.clone()).or_insert(dependency);
-                }
-            }
-            if let Some(timing) = timing {
-                timing.candidates += 1;
-                timing.replay_size_checked += 1;
-                if let Some(elapsed) = elapsed {
-                    timing.enroll += elapsed;
-                }
-            }
-            return match result {
-                Ok(()) => Ok(Some(HydratedRecord::Text(line))),
-                Err(error) => {
-                    self.unresolved_payloads = self.unresolved_payloads.saturating_add(1);
-                    tracing::warn!(target: super::LOG_TARGET, path = %self.path.display(), %error, "skipping unreadable rollout payload");
-                    Ok(Some(HydratedRecord::Text("invalid rollout payload record".to_owned())))
-                }
-            };
         }
         let path = self.path.clone();
         let enroll = self.enroll_payloads;
         let capture_versions = self.payload_versions.is_some();
         let payload_sync_owner = enroll.then(|| crate::payload_artifact::PayloadSyncOwner::new(&path));
         let measure_payload = timing.is_some();
-        let (version, result, contribution) = tokio::task::spawn_blocking(move || {
-            let version = if capture_versions {
+        let (dependencies, result, contribution) = tokio::task::spawn_blocking(move || {
+            let started = (replay && measure_payload).then(std::time::Instant::now);
+            let dependencies = if capture_versions {
                 crate::payload_artifact::named_payload_version(&path, &line)
             } else {
                 Default::default()
             };
             let mut contribution = measure_payload.then(Default::default);
-            let result = crate::payload_artifact::hydrate_record(
-                &path,
-                line,
-                enroll,
-                decode_value,
-                contribution.as_mut(),
-            );
+            let result = if replay {
+                // Append preflight never consumes a diagnostic replay body either: the
+                // resumed history and append visitors discard it. Confirm the body is
+                // present at its recorded size and enroll it for the durable barrier
+                // without reading, hashing or parsing it. A missing or wrong-size body
+                // stays an unresolved payload; full diagnostic readers still verify it.
+                crate::payload_artifact::enroll_replay_reference(&path, &line)
+                    .map(|()| HydratedRecord::Text(line))
+            } else {
+                crate::payload_artifact::hydrate_record(
+                    &path,
+                    line,
+                    enroll,
+                    decode_value,
+                    contribution.as_mut(),
+                )
+            };
             drop(payload_sync_owner);
-            (version, result, contribution)
+            if let (Some(timing), Some(started)) = (contribution.as_mut(), started) {
+                timing.candidates += 1;
+                timing.replay_size_checked += 1;
+                timing.enroll += started.elapsed();
+            }
+            (dependencies, result, contribution)
         })
         .await
         .map_err(io::Error::other)?;
@@ -362,7 +334,7 @@ impl RolloutLineReader {
             timing.add(contribution);
         }
         if let Some(versions) = &mut self.payload_versions {
-            for version in version {
+            for version in dependencies {
                 // Retain the first pre-hydration observation for repeated references:
                 // replacement during replay must invalidate this projection.
                 versions.entry(version.path.clone()).or_insert(version);
@@ -467,7 +439,7 @@ async fn open_once(path: &Path) -> io::Result<RolloutLineReader> {
         .await?
         .unwrap_or_else(|| path.to_path_buf());
     let source_path = path.clone();
-    if path::is_compressed_rollout_path(path.as_path()) {
+    let inner = if path::is_compressed_rollout_path(path.as_path()) {
         let reader = tokio::task::spawn_blocking(move || {
             let input = File::open(path.as_path())?;
             let decoder = zstd::stream::read::Decoder::new(input)?;
@@ -475,29 +447,23 @@ async fn open_once(path: &Path) -> io::Result<RolloutLineReader> {
         })
         .await
         .map_err(io::Error::other)??;
-        return Ok(RolloutLineReader {
-            path: source_path,
-            last_line_terminated: true,
-            wire_format: Default::default(),
-            source_revision: None,
-            source_only: false,
-            exclude_context_replay: false,
-            enroll_payloads: false,
-            unresolved_payloads: 0,
-            payload_versions: None,
-            inner: RolloutLineReaderInner::Blocking(BlockingRolloutLineReader {
-                state: std::sync::Mutex::new(Some(BlockingReaderState {
-                    reader,
-                    partial: Vec::new(),
-                    ready: Default::default(),
-                    eof: false,
-                    error: None,
-                })),
-                pending: None,
-            }),
-        });
-    }
-    let file = tokio::fs::File::open(path).await?;
+        RolloutLineReaderInner::Blocking(BlockingRolloutLineReader {
+            state: std::sync::Mutex::new(Some(BlockingReaderState {
+                reader,
+                partial: Vec::new(),
+                ready: Default::default(),
+                eof: false,
+                error: None,
+            })),
+            pending: None,
+        })
+    } else {
+        let file = tokio::fs::File::open(path).await?;
+        RolloutLineReaderInner::Plain {
+            reader: tokio::io::BufReader::new(file),
+            partial: Vec::new(),
+        }
+    };
     Ok(RolloutLineReader {
         path: source_path,
         last_line_terminated: true,
@@ -508,9 +474,6 @@ async fn open_once(path: &Path) -> io::Result<RolloutLineReader> {
         enroll_payloads: false,
         unresolved_payloads: 0,
         payload_versions: None,
-        inner: RolloutLineReaderInner::Plain {
-            reader: tokio::io::BufReader::new(file),
-            partial: Vec::new(),
-        },
+        inner,
     })
 }

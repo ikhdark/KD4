@@ -67,6 +67,46 @@ macro_rules! experimental_type_entry {
     };
 }
 
+// ServerRequest exposes a borrowed method(); the other envelopes retain
+// method_name() for borrowed access and method() for an owned string.
+macro_rules! rpc_accessors {
+    (@borrowed $method:ident; $($variant:ident => $wire:literal),*) => {
+        pub fn id(&self) -> &RequestId {
+            match self {
+                $(Self::$variant { request_id, .. } => request_id,)*
+            }
+        }
+
+        /// Content-free registered wire method, without serializing params.
+        pub fn $method(&self) -> &'static str {
+            match self {
+                $(Self::$variant { .. } => $wire,)*
+            }
+        }
+    };
+    ($($variant:ident => $wire:literal),*) => {
+        rpc_accessors!(@borrowed method_name; $($variant => $wire),*);
+
+        pub fn method(&self) -> String {
+            self.method_name().to_string()
+        }
+    };
+}
+
+macro_rules! response_ts_export {
+    ($export:ident; $($response:ty),*) => {
+        pub fn $export(
+            out_dir: &::std::path::Path,
+        ) -> ::std::result::Result<(), ::ts_rs::ExportError> {
+            let config = ::ts_rs::Config::from_env().with_out_dir(out_dir).with_large_int("number");
+            $(
+                <$response as ::ts_rs::TS>::export_all(&config)?;
+            )*
+            Ok(())
+        }
+    };
+}
+
 mod client_requests;
 mod fuzzy_file_search;
 mod notifications;

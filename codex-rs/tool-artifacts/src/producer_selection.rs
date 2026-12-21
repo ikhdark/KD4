@@ -261,26 +261,15 @@ pub fn select_file_snapshot_for_script(
             .saturating_sub(result_bytes)
             .saturating_sub(usize::from(!response.results.is_empty()));
         let mut semantic_overflow = false;
-        let mut selected = if let Some(message) = pointers
+        let mut selected = if let Some(invalid) = pointers
             .as_ref()
-            .and_then(|pointers| pointers.error(&selector))
+            .and_then(|pointers| pointers.invalid_result(&selector))
         {
-            let mut result = ToolOutputSelectorResult::state(
-                selector.clone(),
-                ToolOutputSelectorStatus::Invalid,
-            );
-            result.message = Some(message.into());
-            result.child_selectors = vec![ToolOutputSelector::Bytes {
-                start: 0,
-                end: metadata.retained_bytes,
-            }];
-            result
+            invalid
         } else if matches!(selector, ToolOutputSelector::Tail { .. }) {
             snapshot_tail_result(&selector, &canonical.bytes, remaining)
         } else if matches!(selector, ToolOutputSelector::Structured { .. }) {
-            let coverage_complete = metadata.capture_complete
-                && metadata.complete
-                && metadata.unavailable_ranges.is_empty();
+            let coverage_complete = metadata.coverage_complete();
             structured::select_snapshot(&canonical.bytes, &metadata.line_starts, None, selector.clone(), coverage_complete, None,
                 |frame| serde_json::to_vec(frame).map_or(0, |bytes| remaining.saturating_sub(bytes.len())))
         } else if selector.is_search() {
@@ -414,10 +403,7 @@ pub fn select_file_snapshot_for_script(
             break;
         }
     }
-    response.complete = response
-        .results
-        .iter()
-        .all(|result| result.status == ToolOutputSelectorStatus::Ok && result.complete);
+    response.complete = response.results.iter().all(ToolOutputSelectorResult::is_complete);
     if default_read
         && let Some(end) = response
             .results

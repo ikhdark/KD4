@@ -7,7 +7,8 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::checksum_file::FileChecksum;
 use crate::tools::handlers::checksum_file::checksum_source;
-use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::deserialize_argument_value;
+use crate::tools::handlers::parse_function_argument_value;
 use codex_tools::builtin_specs::REQUEST_USER_INPUT_TOOL_NAME;
 use codex_tools::builtin_specs::create_request_user_input_tool;
 use codex_tools::builtin_specs::normalize_request_user_input_args;
@@ -287,9 +288,9 @@ fn handoff_error(message: &str) -> FunctionCallError {
 fn parse_tool_args(
     arguments: &str,
 ) -> Result<(RequestUserInputArgs, Option<ArtifactBindings>, Option<ScopeReductionBinding>), FunctionCallError> {
-    let mut value: serde_json::Value = parse_arguments(arguments)?;
+    let mut value = parse_function_argument_value(arguments)?;
     let Some(fields) = value.as_object_mut() else {
-        return parse_user_input_with_header_fallback(arguments).map(|args| (args, None, None));
+        return parse_user_input_with_header_fallback(value).map(|args| (args, None, None));
     };
     let reduction = fields.remove("scope_reduction").map(|value| {
         serde_json::from_value(value).map_err(|_| scope_reduction_error("expected an exact revision and target IDs"))
@@ -306,11 +307,7 @@ fn parse_tool_args(
         }
         Ok(artifacts)
     }).transpose()?;
-    if reduction.is_none() && artifact_handoff.is_none() {
-        return parse_user_input_with_header_fallback(arguments).map(|args| (args, None, None));
-    }
-    parse_user_input_with_header_fallback(&value.to_string())
-        .map(|args| (args, artifact_handoff, reduction))
+    parse_user_input_with_header_fallback(value).map(|args| (args, artifact_handoff, reduction))
 }
 
 async fn observe_artifacts(
@@ -363,13 +360,12 @@ fn selected_option(
 /// Keep the public protocol strict; repair only this tool's presentation field,
 /// preserving its complete text in the question before validating again.
 fn parse_user_input_with_header_fallback(
-    arguments: &str,
+    mut value: serde_json::Value,
 ) -> Result<RequestUserInputArgs, FunctionCallError> {
-    let original_error = match parse_arguments::<RequestUserInputArgs>(arguments) {
+    let original_error = match deserialize_argument_value(&value) {
         Ok(args) => return Ok(args),
         Err(error) => error,
     };
-    let mut value: serde_json::Value = parse_arguments(arguments)?;
     let Some(questions) = value
         .get_mut("questions")
         .and_then(serde_json::Value::as_array_mut)
@@ -397,9 +393,7 @@ fn parse_user_input_with_header_fallback(
         return Err(original_error);
     }
     // Never relax IDs, choice counts, unknown fields, or approval semantics.
-    serde_json::from_value(value).map_err(|error| {
-        FunctionCallError::RespondToModel(format!("failed to parse function arguments: {error}"))
-    })
+    deserialize_argument_value(&value)
 }
 
 impl CoreToolRuntime for RequestUserInputHandler {

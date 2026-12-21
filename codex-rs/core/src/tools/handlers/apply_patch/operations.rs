@@ -79,7 +79,8 @@ impl NativeCheckpoint {
     }
 
     fn store(self, receipt: &Value) -> Result<(), FunctionCallError> {
-        let bytes = sealed_inline_receipt(receipt, &self.seal_key)?;
+        let mut bytes = serde_json::to_vec(receipt).map_err(|error| unknown(error.to_string()))?;
+        seal_inline_receipt(&mut bytes, &self.seal_key)?;
         if bytes.len() >= MAX_JOURNAL_BYTES {
             return Err(unknown("Native patch checkpoint exceeds its retention bound; do not reapply."));
         }
@@ -385,14 +386,13 @@ fn verify_inline_receipt(receipt: &mut Value, bytes: &[u8], key: &str) -> Result
     Ok(())
 }
 
-fn sealed_inline_receipt(receipt: &Value, key: &str) -> Result<Vec<u8>, FunctionCallError> {
-    let mut bytes = serde_json::to_vec(receipt).map_err(|error| unknown(error.to_string()))?;
+fn seal_inline_receipt(bytes: &mut Vec<u8>, key: &str) -> Result<(), FunctionCallError> {
     if bytes.pop() != Some(b'}') {
         return Err(receipt_identity_error());
     }
-    let seal = inline_receipt_sha256(key, &bytes);
+    let seal = inline_receipt_sha256(key, bytes);
     bytes.extend_from_slice(inline_receipt_suffix(&seal).as_bytes());
-    Ok(bytes)
+    Ok(())
 }
 
 impl Operation {
@@ -421,11 +421,7 @@ impl Operation {
                 "sha256": hex::encode(Sha256::digest(&bytes)),
             })).map_err(|e| unknown(e.to_string()))?;
         } else {
-            if bytes.pop() != Some(b'}') {
-                return Err(receipt_identity_error());
-            }
-            let seal = inline_receipt_sha256(&self.journal_key, &bytes);
-            bytes.extend_from_slice(inline_receipt_suffix(&seal).as_bytes());
+            seal_inline_receipt(&mut bytes, &self.journal_key)?;
         }
         if bytes.len() >= MAX_JOURNAL_BYTES - self.reservation_bytes {
             return Err(unknown("Patch receipt reference exceeds the journal bound; do not reapply."));

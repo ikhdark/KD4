@@ -5,17 +5,13 @@
 //! stopping execution outright; instead they can return a concrete allow/deny
 //! decision, or decline to decide and let the normal approval flow continue.
 //!
-//! The event also mirrors the rest of the hook system's lifecycle:
-//!
-//! 1. Preview matching handlers so the UI can render pending hook rows.
-//! 2. Execute every matching handler in precedence order.
-//! 3. Parse each handler into transcript-visible output plus an optional
-//!    decision.
-//! 4. Fold the decisions conservatively: any deny wins, otherwise the last
-//!    allow wins, otherwise there is no hook verdict.
+//! Preview pending handlers for the UI, then run claimed handlers concurrently.
+//! Report each result in configured order. Any denial wins; without denials,
+//! an allow wins over no verdict.
 use std::path::PathBuf;
 
 use super::common;
+use super::common::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
 use crate::engine::ScopedRunGate;
@@ -66,30 +62,18 @@ pub struct PermissionRequestOutcome {
     pub decision: Option<PermissionRequestDecision>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-struct PermissionRequestHandlerData {
-    decision: Option<PermissionRequestDecision>,
-}
-
 pub(crate) fn preview(
     handlers: &[ConfiguredHandler],
     request: &PermissionRequestRequest,
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    dispatcher::matching_handlers_for_matcher_inputs(
+    let matched = dispatcher::matching_handlers_for_matcher_inputs(
         handlers,
         HookEventName::PermissionRequest,
         &matcher_inputs,
-    )
-    .filter(|handler| gate.admits(handler))
-    .map(|handler| {
-        common::hook_run_for_tool_use(
-            dispatcher::running_summary(handler),
-            &request.run_id_suffix,
-        )
-    })
-    .collect()
+    );
+    common::preview_tool_handlers(matched, gate, &request.run_id_suffix)
 }
 
 pub(crate) async fn run(
@@ -99,13 +83,12 @@ pub(crate) async fn run(
     gate: &ScopedRunGate<'_>,
 ) -> PermissionRequestOutcome {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    let matched: Vec<_> = dispatcher::matching_handlers_for_matcher_inputs(
+    let matched = dispatcher::claim_handlers(
         handlers,
+        gate,
         HookEventName::PermissionRequest,
         &matcher_inputs,
-    )
-    .filter_map(|handler| gate.claim(handler))
-    .collect();
+    );
     if matched.is_empty() {
         return PermissionRequestOutcome {
             hook_events: Vec::new(),
@@ -142,12 +125,8 @@ pub(crate) async fn run(
     )
     .await;
 
-    // Preserve the most specific matching allow, but treat any deny as final so
-    // broader policy layers cannot accidentally overrule a more specific block.
     let decision = resolve_permission_request_decision(
-        results
-            .iter()
-            .filter_map(|result| result.data.decision.as_ref()),
+        results.iter().filter_map(|result| result.data.as_ref()),
     );
 
     PermissionRequestOutcome {
@@ -202,120 +181,67 @@ fn parse_completed(
     handler: &ConfiguredHandler,
     run_result: CommandRunResult,
     turn_id: Option<String>,
-) -> dispatcher::ParsedHandler<PermissionRequestHandlerData> {
+) -> dispatcher::ParsedHandler<Option<PermissionRequestDecision>> {
     let mut entries = Vec::new();
     let mut status = HookRunStatus::Completed;
     let mut decision = None;
 
-    match (run_result.output_failure, run_result.error.as_deref()) {
-        (Some(failure), _) => {
+    match common::decision_output(&run_result) {
+        Err(error) => status = common::record_failure(&mut entries, error),
+        Ok(DecisionOutput::Unusable { message, entry }) => {
             status = HookRunStatus::Blocked;
             decision = Some(PermissionRequestDecision::Deny {
                 message: format!(
-                    "PermissionRequest hook denied execution because its output could not be used: {}",
-                    failure.message()
+                    "PermissionRequest hook denied execution because its output could not be used: {message}"
                 ),
             });
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(failure.message(), &run_result.stderr),
-            });
+            entries.push(entry);
         }
-        (_, Some(error)) => {
-            status = HookRunStatus::Failed;
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(error, &run_result.stderr),
-            });
-        }
-        (_, None) => match run_result.exit_code {
-            Some(0) => match output_parser::parse_permission_request(&run_result.stdout) {
-                Ok(parsed) => {
-                    if let Some(system_message) = parsed.universal.system_message {
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Warning,
-                            text: system_message,
-                        });
-                    }
-                    if let Some(invalid_reason) = parsed.invalid_reason {
-                        status = HookRunStatus::Failed;
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Error,
-                            text: invalid_reason,
-                        });
-                    }
-                    // Unsupported ancillary fields cannot erase an independent veto.
-                    if let Some(parsed_decision) = parsed.decision {
-                        match parsed_decision {
-                            output_parser::PermissionRequestDecision::Allow => {
-                                decision = Some(PermissionRequestDecision::Allow);
-                            }
-                            output_parser::PermissionRequestDecision::Deny { message } => {
-                                status = HookRunStatus::Blocked;
-                                entries.push(HookOutputEntry {
-                                    kind: HookOutputEntryKind::Feedback,
-                                    text: message.clone(),
-                                });
-                                decision = Some(PermissionRequestDecision::Deny { message });
-                            }
-                        }
-                    }
+        Ok(DecisionOutput::Stdout(stdout)) => match output_parser::parse_permission_request(stdout) {
+            Ok(parsed) => {
+                common::append_system_message(&mut entries, parsed.universal.system_message);
+                if let Some(invalid_reason) = parsed.invalid_reason {
+                    status = common::record_failure(&mut entries, invalid_reason);
                 }
-                Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
-                Err(error) => {
-                    status = HookRunStatus::Failed;
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: common::output_parse_error_message("PermissionRequest", &error),
-                    });
-                }
-            },
-            Some(2) => {
-                if let Some(message) = common::trimmed_non_empty(&run_result.stderr) {
+                // Unsupported ancillary fields cannot erase an independent veto.
+                decision = parsed.decision;
+                if let Some(PermissionRequestDecision::Deny { message }) = &decision {
                     status = HookRunStatus::Blocked;
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Feedback,
                         text: message.clone(),
                     });
-                    decision = Some(PermissionRequestDecision::Deny { message });
-                } else {
-                    status = HookRunStatus::Blocked;
-                    decision = Some(PermissionRequestDecision::Deny {
-                        message:
-                            "PermissionRequest hook denied execution without providing a reason"
-                                .to_string(),
-                    });
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: "PermissionRequest hook exited with code 2 but did not write a denial reason to stderr".to_string(),
-                    });
                 }
             }
-            Some(exit_code) => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
-                });
-            }
-            None => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(None, &run_result.stderr),
-                });
+            Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
+            Err(error) => {
+                status = common::record_parse_failure(&mut entries, handler.event_name, &error);
             }
         },
+        Ok(DecisionOutput::Block(message)) => {
+            status = HookRunStatus::Blocked;
+            if let Some(message) = message {
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Feedback,
+                    text: message.clone(),
+                });
+                decision = Some(PermissionRequestDecision::Deny { message });
+            } else {
+                decision = Some(PermissionRequestDecision::Deny {
+                    message:
+                        "PermissionRequest hook denied execution without providing a reason"
+                            .to_string(),
+                });
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Error,
+                    text: "PermissionRequest hook exited with code 2 but did not write a denial reason to stderr".to_string(),
+                });
+            }
+        }
     }
 
-    let completed = HookCompletedEvent {
-        turn_id,
-        run: dispatcher::completed_summary(handler, &run_result, status, entries),
-    };
-
     dispatcher::ParsedHandler {
-        completed,
-        data: PermissionRequestHandlerData { decision },
-        completion_order: 0,
+        completed: dispatcher::completed_event(handler, &run_result, turn_id, status, entries),
+        data: decision,
     }
 }

@@ -11,10 +11,9 @@ use codex_hooks::PreToolUseRequest;
 use codex_protocol::protocol::HookEventName;
 use serde_json::Value;
 
+use super::HookEvents;
 use super::context::admit_hook_feedback;
 use super::context::prepare_hook_feedback;
-use super::emit_hook_completed_events;
-use super::emit_hook_started_events;
 use super::hook_permission_mode;
 use super::record_additional_contexts;
 use super::thread_spawn_subagent_hook_context;
@@ -36,6 +35,27 @@ fn hook_tool_cwd(
     tool_cwd?.to_abs_path().ok()
 }
 
+// The three public requests have flat, distinct payloads. Populate their common
+// routing identity in one place without serializing matcher aliases as names.
+macro_rules! tool_hook_request {
+    ($request:ident, $sess:ident, $turn:ident, $name:expr, $tool_cwd:expr, $($payload:tt)+) => {{
+        let name: &HookToolName = $name;
+        $request {
+            session_id: $sess.session_id().into(),
+            turn_id: $turn.sub_id.clone(),
+            subagent: thread_spawn_subagent_hook_context($sess, $turn),
+            tool_cwd: hook_tool_cwd($tool_cwd),
+            model: $turn.model_info.slug.clone(),
+            permission_mode: hook_permission_mode($turn),
+            tool_name: name.name().to_string(),
+            matcher_aliases: name.matcher_aliases().to_vec(),
+            mcp_server_name: name.mcp_server_name(),
+            mcp_tool_name: name.mcp_tool_name(),
+            $($payload)+
+        }
+    }};
+}
+
 /// Runs matching `PreToolUse` hooks before a tool executes.
 ///
 /// `tool_name` is the canonical name serialized to hook stdin. Matcher aliases
@@ -55,26 +75,17 @@ pub(crate) async fn run_pre_tool_use_hooks(
             updated_input: None,
         };
     }
-    let request = PreToolUseRequest {
-        session_id: sess.session_id().into(),
-        turn_id: turn_context.sub_id.clone(),
-        subagent: thread_spawn_subagent_hook_context(sess, turn_context),
+    let request = tool_hook_request!(
+        PreToolUseRequest, sess, turn_context, tool_name, tool_cwd,
         cwd: turn_context.cwd().clone(),
-        tool_cwd: hook_tool_cwd(tool_cwd),
         transcript_path: sess.hook_transcript_path().await,
-        model: turn_context.model_info.slug.clone(),
-        permission_mode: hook_permission_mode(turn_context),
-        tool_name: tool_name.name().to_string(),
-        matcher_aliases: tool_name.matcher_aliases().to_vec(),
-        mcp_server_name: tool_name.mcp_server_name(),
-        mcp_tool_name: tool_name.mcp_tool_name(),
         tool_use_id,
         tool_input: tool_input.clone(),
         turn_tool_calls: Vec::new(),
-    };
+    );
     let history_count = turn_context.dispatched_tool_count();
     let preview_runs = hooks.preview_pre_tool_use(&request);
-    emit_hook_started_events(sess, turn_context, preview_runs).await;
+    let events = HookEvents::start(sess, turn_context, preview_runs, None).await;
 
     let PreToolUseOutcome {
         hook_events,
@@ -87,7 +98,7 @@ pub(crate) async fn run_pre_tool_use_hooks(
             turn_context.dispatched_tool_names(history_count)
         })
         .await;
-    emit_hook_completed_events(sess, turn_context, hook_events).await;
+    events.complete(hook_events).await;
     // Reserve budget for the controlling denial before optional context.
     let block_reason = if should_block {
         prepare_hook_feedback(
@@ -144,30 +155,21 @@ pub(crate) async fn run_permission_request_hooks(
     if !hooks.has_handler_for(HookEventName::PermissionRequest) {
         return None;
     }
-    let request = PermissionRequestRequest {
-        session_id: sess.session_id().into(),
-        turn_id: turn_context.sub_id.clone(),
-        subagent: thread_spawn_subagent_hook_context(sess, turn_context),
+    let request = tool_hook_request!(
+        PermissionRequestRequest, sess, turn_context, &payload.tool_name, tool_cwd,
         cwd: turn_context.cwd().to_path_buf(),
-        tool_cwd: hook_tool_cwd(tool_cwd),
         transcript_path: sess.hook_transcript_path().await,
-        model: turn_context.model_info.slug.clone(),
-        permission_mode: hook_permission_mode(turn_context),
-        tool_name: payload.tool_name.name().to_string(),
-        matcher_aliases: payload.tool_name.matcher_aliases().to_vec(),
-        mcp_server_name: payload.tool_name.mcp_server_name(),
-        mcp_tool_name: payload.tool_name.mcp_tool_name(),
         run_id_suffix: run_id_suffix.to_string(),
         tool_input: payload.tool_input,
-    };
+    );
     let preview_runs = hooks.preview_permission_request(&request);
-    emit_hook_started_events(sess, turn_context, preview_runs).await;
+    let events = HookEvents::start(sess, turn_context, preview_runs, None).await;
 
     let PermissionRequestOutcome {
         hook_events,
         decision,
     } = hooks.run_permission_request(request).await;
-    emit_hook_completed_events(sess, turn_context, hook_events).await;
+    events.complete(hook_events).await;
 
     match decision {
         Some(PermissionRequestDecision::Deny { message }) => {
@@ -198,26 +200,17 @@ pub(crate) async fn run_post_tool_use_hooks(
     tool_response: Value,
     tool_cwd: Option<codex_utils_path_uri::PathUri>,
 ) -> PostToolUseOutcome {
-    let request = PostToolUseRequest {
-        session_id: sess.session_id().into(),
-        turn_id: turn_context.sub_id.clone(),
-        subagent: thread_spawn_subagent_hook_context(sess, turn_context),
+    let request = tool_hook_request!(
+        PostToolUseRequest, sess, turn_context, &tool_name, tool_cwd,
         cwd: turn_context.cwd().clone(),
-        tool_cwd: hook_tool_cwd(tool_cwd),
         transcript_path: sess.hook_transcript_path().await,
-        model: turn_context.model_info.slug.clone(),
-        permission_mode: hook_permission_mode(turn_context),
-        tool_name: tool_name.name().to_string(),
-        matcher_aliases: tool_name.matcher_aliases().to_vec(),
-        mcp_server_name: tool_name.mcp_server_name(),
-        mcp_tool_name: tool_name.mcp_tool_name(),
         tool_use_id,
         tool_input,
         tool_response,
-    };
+    );
     let hooks = sess.hooks();
     let preview_runs = hooks.preview_planned_post_tool_use(&plan, &request);
-    emit_hook_started_events(sess, turn_context, preview_runs).await;
+    let events = HookEvents::start(sess, turn_context, preview_runs, None).await;
 
     let mut outcome = hooks.run_planned_post_tool_use(plan, request).await;
     let feedback_role = if outcome.should_block { "developer" } else { "tool" };
@@ -228,6 +221,6 @@ pub(crate) async fn run_post_tool_use_hooks(
     if let Some(stop_reason) = &outcome.stop_reason {
         let _ = turn_context.post_tool_stop_reason.set(stop_reason.clone());
     }
-    emit_hook_completed_events(sess, turn_context, std::mem::take(&mut outcome.hook_events)).await;
+    events.complete(std::mem::take(&mut outcome.hook_events)).await;
     outcome
 }

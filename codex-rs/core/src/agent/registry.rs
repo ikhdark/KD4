@@ -17,11 +17,11 @@ use std::sync::atomic::Ordering;
 
 /// Owns agent identity and lifecycle registration for the shared session tree.
 /// Execution and residency admission apply the session capacity separately.
+#[derive(Default)]
 pub(crate) struct AgentRegistry {
     active_agents: Mutex<ActiveAgents>,
     spawn_graph_revision: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) resource_locks: super::resource_locks::AgentResourceLocks,
-    capacity_updates: tokio::sync::watch::Sender<u64>,
     /// Latches on the first registered sub-agent and never clears.
     ///
     /// `has_live_agents` reflects the current graph, which empties when children
@@ -29,18 +29,6 @@ pub(crate) struct AgentRegistry {
     /// tool schemas — part of the cached prompt prefix — cannot be retracted and
     /// re-added as children come and go.
     ever_had_live_agents: AtomicBool,
-}
-
-impl Default for AgentRegistry {
-    fn default() -> Self {
-        Self {
-            active_agents: Mutex::default(),
-            spawn_graph_revision: None,
-            resource_locks: Default::default(),
-            capacity_updates: tokio::sync::watch::channel(0).0,
-            ever_had_live_agents: AtomicBool::new(false),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -71,6 +59,12 @@ pub(crate) struct AgentMetadata {
     pub(crate) agent_nickname: Option<String>,
     pub(crate) agent_role: Option<String>,
     pub(crate) last_task_message: Option<String>,
+}
+
+impl AgentMetadata {
+    fn is_live_child(&self) -> bool {
+        self.agent_id.is_some() && !self.agent_path.as_ref().is_some_and(AgentPath::is_root)
+    }
 }
 
 fn format_agent_nickname(name: &str, nickname_reset_count: usize) -> String {
@@ -117,56 +111,42 @@ impl AgentRegistry {
         }
     }
 
-    pub(crate) fn notify_execution_capacity_released(&self) {
-        self.capacity_updates
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
-    }
-
     pub(crate) fn release_spawned_thread(&self, thread_id: ThreadId) {
-        let removed_counted_agent = {
-            let mut active_agents = self
-                .active_agents
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let removed_key = active_agents
-                .agent_tree
-                .iter()
-                .find_map(|(key, metadata)| (metadata.agent_id == Some(thread_id)).then_some(key))
-                .cloned();
-            active_agents.input_queues.remove(&thread_id);
-            active_agents.followup_turns.remove(&thread_id);
-            if !active_agents.parents.contains_key(&thread_id) {
-                active_agents.followup_started.remove(&thread_id);
-            }
-            let removed = removed_key
-                .and_then(|key| active_agents.agent_tree.remove(key.as_str()))
-                .is_some_and(|metadata| {
-                    !metadata.agent_path.as_ref().is_some_and(AgentPath::is_root)
-                });
-            // Cold ancestors stay reachable, but explicitly closed leaf branches
-            // must not retain one edge per historical spawn forever.
-            let mut retired = thread_id;
-            while !active_agents
-                .agent_tree
+        let mut active_agents = self
+            .active_agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed_key = active_agents
+            .agent_tree
+            .iter()
+            .find_map(|(key, metadata)| (metadata.agent_id == Some(thread_id)).then_some(key))
+            .cloned();
+        active_agents.input_queues.remove(&thread_id);
+        active_agents.followup_turns.remove(&thread_id);
+        if !active_agents.parents.contains_key(&thread_id) {
+            active_agents.followup_started.remove(&thread_id);
+        }
+        if let Some(key) = removed_key {
+            active_agents.agent_tree.remove(key.as_str());
+        }
+        // Cold ancestors stay reachable, but explicitly closed leaf branches
+        // must not retain one edge per historical spawn forever.
+        let mut retired = thread_id;
+        while !active_agents
+            .agent_tree
+            .values()
+            .any(|agent| agent.agent_id == Some(retired))
+            && !active_agents
+                .parents
                 .values()
-                .any(|agent| agent.agent_id == Some(retired))
-                && !active_agents
-                    .parents
-                    .values()
-                    .any(|parent| *parent == retired)
-            {
-                let Some(parent) = active_agents.parents.remove(&retired) else {
-                    break;
-                };
-                self.note_spawn_edge_change();
-                active_agents.followup_started.remove(&retired);
-                retired = parent;
-            }
-            removed
-        };
-        if removed_counted_agent {
-            self.capacity_updates
-                .send_modify(|generation| *generation = generation.wrapping_add(1));
+                .any(|parent| *parent == retired)
+        {
+            let Some(parent) = active_agents.parents.remove(&retired) else {
+                break;
+            };
+            self.note_spawn_edge_change();
+            active_agents.followup_started.remove(&retired);
+            retired = parent;
         }
     }
 
@@ -270,10 +250,7 @@ impl AgentRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .agent_tree
             .values()
-            .filter(|metadata| {
-                metadata.agent_id.is_some()
-                    && !metadata.agent_path.as_ref().is_some_and(AgentPath::is_root)
-            })
+            .filter(|metadata| metadata.is_live_child())
             .cloned()
             .collect()
     }
@@ -284,10 +261,7 @@ impl AgentRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .agent_tree
             .values()
-            .any(|metadata| {
-                metadata.agent_id.is_some()
-                    && !metadata.agent_path.as_ref().is_some_and(AgentPath::is_root)
-            })
+            .any(AgentMetadata::is_live_child)
     }
 
     /// Whether a sub-agent has ever been live in this session tree.
@@ -308,7 +282,7 @@ impl AgentRegistry {
         false
     }
 
-    pub(crate) fn update_last_task_message(&self, thread_id: ThreadId, last_task_message: String) {
+    pub(crate) fn update_last_task_message(&self, thread_id: ThreadId, preview: Option<String>) {
         let mut active_agents = self
             .active_agents
             .lock()
@@ -318,21 +292,7 @@ impl AgentRegistry {
             .values_mut()
             .find(|metadata| metadata.agent_id == Some(thread_id))
         {
-            metadata.last_task_message = Some(bounded_task_message(last_task_message));
-        }
-    }
-
-    pub(crate) fn clear_last_task_message(&self, thread_id: ThreadId) {
-        let mut active_agents = self
-            .active_agents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(metadata) = active_agents
-            .agent_tree
-            .values_mut()
-            .find(|metadata| metadata.agent_id == Some(thread_id))
-        {
-            metadata.last_task_message = None;
+            metadata.last_task_message = preview.map(bounded_task_message);
         }
     }
 
@@ -518,7 +478,6 @@ pub(crate) struct AgentTreeClosingGuard {
 
 pub(crate) struct SpawnReservation {
     state: Arc<AgentRegistry>,
-    active: bool,
     reserved_agent_path: Option<AgentPath>,
     parent_thread_id: Option<ThreadId>,
 }

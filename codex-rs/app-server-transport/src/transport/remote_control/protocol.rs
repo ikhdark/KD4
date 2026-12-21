@@ -145,6 +145,27 @@ pub enum ClientEvent {
     ReassemblyRejected,
 }
 
+/// Reader replay, ingress ordering and client tracking must agree on which
+/// logical stream generation a message can open or retire.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClientStreamChange {
+    Initialize,
+    Close,
+}
+
+impl ClientEvent {
+    pub(super) fn stream_change(&self) -> Option<ClientStreamChange> {
+        match self {
+            Self::ClientMessage {
+                message: JSONRPCMessage::Request(request),
+            } if request.method == "initialize" => Some(ClientStreamChange::Initialize),
+            Self::ClientClosed | Self::ReassemblyRejected => Some(ClientStreamChange::Close),
+            Self::ClientMessage { .. } | Self::ClientMessageChunk { .. } | Self::Ack { .. }
+            | Self::Ping => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) struct ClientEnvelope {

@@ -1,6 +1,5 @@
 use super::*;
 use crate::git_workspace::GitWorkspaceMetadataSource;
-use codex_file_system::FileSystemSandboxContext;
 use codex_protocol::SessionId;
 use tracing::instrument;
 
@@ -121,17 +120,6 @@ impl Session {
         );
         let session_source = session_configuration.session_source.clone();
         let session_telemetry_for_context = session_telemetry;
-        let resolved_service_tier = get_service_tier(
-            per_turn_config.service_tier.clone(),
-            per_turn_config.features.enabled(Feature::FastMode),
-            &model_info,
-        );
-        let mut per_turn_config = per_turn_config;
-        // The config is usually shared with the cross-turn cache; an
-        // unconditional write would clone it and defeat that reuse.
-        if per_turn_config.service_tier != resolved_service_tier {
-            Arc::make_mut(&mut per_turn_config).service_tier = resolved_service_tier;
-        }
         let turn_metadata_state = Arc::new(TurnMetadataState::new_with_git_metadata_source(
             session_id.to_string(),
             thread_id.to_string(),
@@ -309,7 +297,6 @@ impl Session {
             .snapshot(&turn_environments)
             .await
             .primary_local_metadata_source();
-        let primary_turn_environment = turn_environments.primary().cloned();
         let cwd = turn_environments.cwd().unwrap_or_else(|| session_configuration.cwd()).clone();
         let previous_config = self.turn_config_cache.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -327,28 +314,12 @@ impl Session {
                 per_turn_config.http_client_factory(),
             ),
             async {
-                let plugins_input = per_turn_config.plugins_config_input();
-                let plugin_outcome = self.services.plugins_manager
-                    .plugins_for_config(&plugins_input).await;
-                let effective_skill_roots = plugin_outcome.effective_plugin_skill_roots();
-                let plugin_skill_snapshots = self.services.plugins_manager
-                    .plugin_skill_snapshots_for_config(&plugins_input);
-                let skills_input = skills_load_input_from_config(&per_turn_config, effective_skill_roots)
-                    .with_plugin_skill_snapshots(plugin_skill_snapshots);
-                // Repository skills come from the primary environment; discover and read
-                // them under the authority this turn's TurnContext will enforce there.
-                // The walk starts at the host-native `cwd` above, so a foreign primary
-                // (whose cwd fell back to the session cwd) contributes no repository
-                // filesystem rather than being paired with an unrelated host path.
-                let fs = turn_environments.primary_host_path_filesystem();
-                let repository_sandbox = fs
-                    .as_ref()
-                    .and(primary_turn_environment.as_ref())
-                    .map(|_| FileSystemSandboxContext::default());
-                Ok(self.services
-                    .skills_service
-                    .snapshot_for_config(&skills_input, fs, repository_sandbox.as_ref())
-                    .await)
+                Ok(load_skills_snapshot(
+                    &per_turn_config,
+                    &self.services.plugins_manager,
+                    &self.services.skills_service,
+                    &turn_environments,
+                ).await)
             },
         )?;
         let model_info = selection.model_info;
@@ -363,6 +334,8 @@ impl Session {
             &model_info,
         );
         let mut per_turn_config = per_turn_config;
+        // Resolve before caching. Only write a changed tier: this config
+        // may already be shared with the cross-turn cache.
         if per_turn_config.service_tier != resolved_service_tier {
             Arc::make_mut(&mut per_turn_config).service_tier = resolved_service_tier;
         }

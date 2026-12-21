@@ -24,16 +24,14 @@ impl PluginId {
     }
 
     pub fn parse(plugin_key: &str) -> Result<Self, PluginIdError> {
-        let Some((plugin_name, marketplace_name)) = plugin_key.rsplit_once('@') else {
+        let Some((plugin_name, marketplace_name)) = plugin_key
+            .rsplit_once('@')
+            .filter(|(plugin, marketplace)| !plugin.is_empty() && !marketplace.is_empty())
+        else {
             return Err(PluginIdError::Invalid(format!(
                 "invalid plugin key `{plugin_key}`; expected <plugin>@<marketplace>"
             )));
         };
-        if plugin_name.is_empty() || marketplace_name.is_empty() {
-            return Err(PluginIdError::Invalid(format!(
-                "invalid plugin key `{plugin_key}`; expected <plugin>@<marketplace>"
-            )));
-        }
 
         Self::new(plugin_name.to_string(), marketplace_name.to_string()).map_err(|err| match err {
             PluginIdError::Invalid(message) => {

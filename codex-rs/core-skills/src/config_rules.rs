@@ -28,6 +28,15 @@ pub struct SkillConfigRules {
     pub entries: Vec<SkillConfigRule>,
 }
 
+impl SkillConfigRules {
+    /// Both the host catalog and plugin inventory apply overrides before resolving enablement.
+    #[must_use]
+    pub fn apply_to(&self, skills: &mut [SkillMetadata]) -> HashSet<AbsolutePathBuf> {
+        apply_skill_metadata_overrides(skills, self);
+        resolve_disabled_skill_paths(skills, self)
+    }
+}
+
 pub fn skill_config_rules_from_stack(config_layer_stack: &ConfigLayerStack) -> SkillConfigRules {
     let mut entries = Vec::new();
     for layer in config_layer_stack.get_layers(

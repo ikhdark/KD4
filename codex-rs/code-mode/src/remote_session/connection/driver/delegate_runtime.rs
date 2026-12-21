@@ -32,7 +32,7 @@ use super::messages::DriverEvent;
 use super::notify_cell_closed;
 use super::session_registry::CellOwner;
 use super::session_registry::DelegateTarget;
-use super::session_registry::FailedSession;
+use super::session_registry::RetiredSession;
 
 const MAX_RECENT_DELEGATE_REQUEST_IDS: usize = 4096;
 const DELEGATE_CANCELLATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -83,20 +83,6 @@ enum DelegateTask {
         cell_id: codex_code_mode_protocol::CellId,
         text: String,
     },
-}
-
-pub(super) struct DelegateEffects {
-    pub(super) response: Option<(DelegateRequestId, Result<DelegateResponse, String>)>,
-    pub(super) closed_cells: Vec<CellOwner>,
-}
-
-impl DelegateEffects {
-    fn empty() -> Self {
-        Self {
-            response: None,
-            closed_cells: Vec::new(),
-        }
-    }
 }
 
 pub(super) struct DelegateRuntime {
@@ -253,19 +239,6 @@ impl DelegateRuntime {
         }
     }
 
-    pub(super) fn complete(
-        &mut self,
-        id: DelegateRequestId,
-        result: Result<DelegateResponse, String>,
-    ) -> DelegateEffects {
-        if self.remove_call(id).is_none() {
-            return DelegateEffects::empty();
-        }
-        let mut effects = DelegateEffects::empty();
-        effects.response = Some((id, result));
-        effects
-    }
-
     fn revoke_cell(&mut self, owner: &CellOwner) {
         let key = CellKey::for_owner(owner);
         if let Some(ids) = self.calls_by_cell.remove(&key) {
@@ -277,32 +250,14 @@ impl DelegateRuntime {
         }
     }
 
-    pub(super) fn close_cell(&mut self, owner: CellOwner) -> DelegateEffects {
-        self.revoke_cell(&owner);
-        DelegateEffects {
-            response: None,
-            closed_cells: vec![owner],
-        }
-    }
-
-    pub(super) fn close_cells(&mut self, owners: Vec<CellOwner>) -> DelegateEffects {
-        for owner in &owners {
-            self.revoke_cell(owner);
-        }
-        DelegateEffects {
-            response: None,
-            closed_cells: owners,
-        }
-    }
-
-    pub(super) fn fail_all(&mut self, failed_sessions: Vec<FailedSession>) {
+    pub(super) fn fail_all(&mut self, failed_sessions: Vec<RetiredSession>) {
         self.calls_by_cell.clear();
         self.pending_pauses.clear();
         for (_, call) in self.calls.drain() {
             call.revoke();
         }
         for session in failed_sessions {
-            session.cleanup.fail(session.cells);
+            session.cleanup.finish(session.cells);
         }
     }
 
@@ -377,7 +332,10 @@ impl ConnectionDriver {
                 return false;
             }
         };
-        if let Err(err) = self.delegates.start(id, target, request, self.timeout_pause) {
+        if let Err(err) = self
+            .delegates
+            .start(id, target, request, self.capabilities.timeout_pause)
+        {
             self.fail(err);
             return false;
         }
@@ -389,8 +347,10 @@ impl ConnectionDriver {
         id: DelegateRequestId,
         result: Result<DelegateResponse, String>,
     ) -> bool {
-        let effects = self.delegates.complete(id, result);
-        self.apply_delegate_effects(effects)
+        if self.delegates.remove_call(id).is_none() {
+            return true;
+        }
+        self.send_delegate_response(id, result)
     }
 
     pub(super) fn pause_delegate_timeout(&mut self, id: DelegateRequestId, paused: bool) -> bool {
@@ -468,30 +428,19 @@ impl ConnectionDriver {
                 return false;
             }
         };
-        let effects = self.delegates.close_cell(owner);
-        self.apply_delegate_effects(effects)
-    }
-
-    pub(super) fn close_session_locally(&mut self, session_id: &SessionId) -> bool {
-        self.requests.remove_unclaimed_for_session(session_id);
-        let Some((cleanup, owners)) = self.sessions.remove_session(session_id) else {
-            return true;
-        };
-        let effects = self.delegates.close_cells(owners);
-        let applied = self.apply_delegate_effects(effects);
-        cleanup.finish();
-        applied
-    }
-
-    pub(super) fn apply_delegate_effects(&mut self, effects: DelegateEffects) -> bool {
-        if let Some((id, result)) = effects.response
-            && !self.send_delegate_response(id, result)
-        {
-            return false;
-        }
-        for closed in effects.closed_cells {
-            notify_cell_closed(&closed.delegate, &closed.cell_id);
-        }
+        self.delegates.revoke_cell(&owner);
+        notify_cell_closed(&owner.delegate, &owner.cell_id);
         true
+    }
+
+    pub(super) fn close_session_locally(&mut self, session_id: &SessionId) {
+        self.requests.remove_unclaimed_for_session(session_id);
+        if let Some(session) = self.sessions.remove_session(session_id) {
+            // Revoke all response paths before the first closure callback.
+            for owner in &session.cells {
+                self.delegates.revoke_cell(owner);
+            }
+            session.cleanup.finish(session.cells);
+        }
     }
 }

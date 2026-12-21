@@ -20,7 +20,20 @@ pub(super) struct StartupRolloutFacts {
 }
 
 impl StartupRolloutFacts {
-    pub(super) fn reduce(history: &InitialHistory) -> Self {
+    pub(super) fn prepare(history: &mut InitialHistory) -> Self {
+        // Normalize the child's copied observations before either the initial
+        // UI events or the live usage snapshot can inherit the parent's costs.
+        // Keep the original attempt for recovery, including receipt-only rows.
+        if let InitialHistory::Forked(items) = history {
+            for item in items {
+                if let RolloutItem::EventMsg(EventMsg::TokenCount(event)) = item {
+                    event.usage_source = Some("inherited".to_owned());
+                    if let Some(info) = event.info.as_mut() {
+                        *info = info.for_fork();
+                    }
+                }
+            }
+        }
         let items = history.get_rollout_items();
         let mut initial_messages =
             (!matches!(history, InitialHistory::New | InitialHistory::Cleared)).then(Vec::new);
@@ -143,18 +156,11 @@ impl Session {
         fork_origins: DiagnosticOrigins,
     ) -> std::io::Result<()> {
         let is_subagent = {
-            let state = self.state.lock().await;
-            state
-                .session_configuration
-                .session_source
-                .is_non_root_agent()
-        };
-        let has_prior_user_turns = startup_rollout_facts.has_prior_user_turns;
-        let last_token_info = startup_rollout_facts.last_token_info;
-        {
             let mut state = self.state.lock().await;
-            state.set_next_turn_is_first(!has_prior_user_turns);
-        }
+            state.set_next_turn_is_first(!startup_rollout_facts.has_prior_user_turns);
+            state.session_configuration.session_source.is_non_root_agent()
+        };
+        let last_token_info = startup_rollout_facts.last_token_info;
         match conversation_history {
             InitialHistory::New | InitialHistory::Cleared => {
                 // Defer initial context insertion until the first real turn starts so
@@ -257,17 +263,6 @@ impl Session {
                     if let RolloutItem::ResponseItem(response_item) = rollout_item {
                         Self::assign_missing_response_item_id(response_item);
                     }
-                    // Rewrite only the child's copied observations. This keeps
-                    // their turn attribution and makes every inherited prefix
-                    // safe to resume without billing the parent's work again.
-                    if let RolloutItem::EventMsg(EventMsg::TokenCount(event)) = rollout_item {
-                        // Retain the parent's original attempt for history recovery,
-                        // including receipt-only rows, but never meter it here.
-                        event.usage_source = Some("inherited".to_owned());
-                        if let Some(info) = event.info.as_mut() {
-                            *info = info.for_fork();
-                        }
-                    }
                 }
                 self.apply_rollout_reconstruction_with_marker(
                     &turn_context,
@@ -281,7 +276,7 @@ impl Session {
                 // Parent usage informs inherited context pressure, never child cost.
                 if let Some(info) = last_token_info {
                     let mut state = self.state.lock().await;
-                    state.set_token_info(Some(info.for_fork()));
+                    state.set_token_info(Some(info));
                 }
 
                 // Persist the fork history with any missing item IDs assigned above

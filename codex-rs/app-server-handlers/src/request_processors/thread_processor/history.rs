@@ -13,7 +13,6 @@ use crate::request_processors::Result;
 use crate::request_processors::SortDirection;
 use crate::request_processors::StoreListItemsParams;
 use crate::request_processors::StoreListTurnsParams;
-use crate::request_processors::StoreSortDirection;
 use crate::request_processors::StoreStoredTurnItemsView;
 use crate::request_processors::StoreStoredTurnStatus;
 use crate::request_processors::ThreadId;
@@ -33,6 +32,7 @@ use crate::request_processors::TurnStatus;
 use crate::request_processors::build_legacy_api_turns_from_rollout_items;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
+use crate::request_processors::thread_access::parse_thread_id_for_request;
 
 impl ThreadRequestProcessor {
     async fn live_history_state(&self, thread_id: ThreadId) -> Option<(HistoryProjection, u64)> {
@@ -68,8 +68,7 @@ impl ThreadRequestProcessor {
             sort_direction,
             items_view,
         } = params;
-        let thread_uuid = ThreadId::from_string(&thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_uuid = parse_thread_id_for_request(&thread_id)?;
         let page_size = thread_page_size(limit);
         let sort_direction = sort_direction.unwrap_or(SortDirection::Desc);
         let items_view = items_view.unwrap_or(TurnItemsView::Summary);
@@ -86,10 +85,7 @@ impl ThreadRequestProcessor {
                     include_archived: true,
                     cursor: cursor.clone(),
                     page_size,
-                    sort_direction: match sort_direction {
-                        SortDirection::Asc => StoreSortDirection::Asc,
-                        SortDirection::Desc => StoreSortDirection::Desc,
-                    },
+                    sort_direction: sort_direction.into(),
                     items_view: match items_view {
                         TurnItemsView::NotLoaded => StoreStoredTurnItemsView::NotLoaded,
                         TurnItemsView::Summary => StoreStoredTurnItemsView::Summary,
@@ -301,8 +297,7 @@ impl ThreadRequestProcessor {
             limit,
             sort_direction,
         } = params;
-        let thread_id = ThreadId::from_string(&thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_id = parse_thread_id_for_request(&thread_id)?;
         let page_size = thread_page_size(limit);
         let sort_direction = sort_direction.unwrap_or(SortDirection::Asc);
         let thread_state = self.live_history_state(thread_id).await;
@@ -318,10 +313,7 @@ impl ThreadRequestProcessor {
                     include_archived: true,
                     cursor: cursor.clone(),
                     page_size,
-                    sort_direction: match sort_direction {
-                        SortDirection::Asc => StoreSortDirection::Asc,
-                        SortDirection::Desc => StoreSortDirection::Desc,
-                    },
+                    sort_direction: sort_direction.into(),
                 })
                 .await
         };

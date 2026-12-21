@@ -25,7 +25,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     (binding, inline_attempt): (Option<&AgentTaskBinding>, Option<&str>),
     protected_host_summary: Option<&str>,
 ) -> Result<Option<InterAgentCommunication>, String> {
-    if matches!(status, AgentStatus::PendingInit | AgentStatus::Running | AgentStatus::Interrupted) {
+    if !crate::agent::status::is_final(status) {
         return Ok(None);
     }
     let receipt = binding.map(|binding| {
@@ -165,17 +165,20 @@ fn format_inter_agent_completion_message_with_diagnostics(
     receipt: Option<&str>,
     protected_host_summary: Option<&str>,
 ) -> Option<(String, bool)> {
+    let with_heading = |mut heading: String| {
+        if let Some(summary) = protected_host_summary.filter(|summary| !summary.is_empty()) {
+            heading.push_str("\n\n");
+            heading.push_str(summary);
+        }
+        heading
+    };
     let payload = match status {
         AgentStatus::Stopped {
             last_agent_message,
             stop_cause,
         } => {
             let cause = serde_json::to_string(stop_cause).unwrap_or_default();
-            let stop = format!("Host execution stop cause: {cause}.");
-            let protected = match protected_host_summary.filter(|summary| !summary.is_empty()) {
-                Some(summary) => format!("{stop}\n\n{summary}"),
-                None => stop,
-            };
+            let protected = with_heading(format!("Host execution stop cause: {cause}."));
             return Some(format_bounded_inter_agent_completion_message(
                 task_name,
                 sender,
@@ -196,10 +199,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
                     AgentHandoff::NeedsMain => "Agent handback — needs main action.",
                     AgentHandoff::Blocked => "Agent handback — blocked.",
                 };
-                let protected = match protected_host_summary.filter(|summary| !summary.is_empty()) {
-                    Some(summary) => format!("{heading}\n\n{summary}"),
-                    None => heading.to_string(),
-                };
+                let protected = with_heading(heading.to_string());
                 return Some(format_bounded_inter_agent_completion_message(
                     task_name,
                     sender,

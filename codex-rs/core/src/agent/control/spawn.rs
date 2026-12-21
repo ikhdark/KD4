@@ -23,7 +23,7 @@ pub(crate) struct PreparedTypedSpawn {
     reservation: crate::agent::registry::SpawnReservation,
     session_source: SessionSource,
     agent_metadata: AgentMetadata,
-    residency_slot: Option<super::residency::V2ResidencySlot>,
+    residency_slot: super::residency::V2ResidencySlot,
     cleanup_admission: PendingSpawnCleanupAdmission,
 }
 
@@ -34,13 +34,7 @@ impl std::fmt::Debug for PreparedTypedSpawn {
 }
 
 /// Revalidated logical capacity consumed immediately before durable assignment creation.
-pub(crate) struct ConsumedTypedSpawn {
-    reservation: crate::agent::registry::SpawnReservation,
-    session_source: SessionSource,
-    agent_metadata: AgentMetadata,
-    residency_slot: Option<super::residency::V2ResidencySlot>,
-    cleanup_admission: PendingSpawnCleanupAdmission,
-}
+pub(crate) struct ConsumedTypedSpawn(PreparedTypedSpawn);
 
 impl PreparedTypedSpawn {
     fn consume(
@@ -61,13 +55,7 @@ impl PreparedTypedSpawn {
                 "prepared typed spawn parent does not match the requested parent".to_string(),
             ));
         }
-        Ok(ConsumedTypedSpawn {
-            reservation: self.reservation,
-            session_source: self.session_source,
-            agent_metadata: self.agent_metadata,
-            residency_slot: self.residency_slot,
-            cleanup_admission: self.cleanup_admission,
-        })
+        Ok(ConsumedTypedSpawn(self))
     }
 }
 
@@ -280,7 +268,7 @@ impl PendingSpawnCleanup {
         child_thread: Arc<crate::CodexThread>,
         child_thread_id: ThreadId,
         reservation: Option<crate::agent::registry::SpawnReservation>,
-        residency_slot: Option<super::residency::V2ResidencySlot>,
+        residency_slot: super::residency::V2ResidencySlot,
         admission: PendingSpawnCleanupAdmission,
     ) -> Self {
         Self {
@@ -290,7 +278,7 @@ impl PendingSpawnCleanup {
             admission: Some(admission),
             capacity: PendingSpawnCapacity {
                 reservation,
-                residency_slot,
+                residency_slot: Some(residency_slot),
             },
         }
     }
@@ -412,10 +400,9 @@ impl AgentControl {
             )?,
             _ => unreachable!("requested source was validated above"),
         };
-        let residency_slot = Some(
-            self.reserve_v2_residency_slot(&state, /*protected_thread_id*/ None)
-                .await?,
-        );
+        let residency_slot = self
+            .reserve_v2_residency_slot(&state, /*protected_thread_id*/ None)
+            .await?;
         Ok(PreparedTypedSpawn {
             reservation,
             session_source: prepared_source,
@@ -456,7 +443,7 @@ impl AgentControl {
         payload: String,
         mut binding: AgentTaskBindingDraft,
         mut options: SpawnAgentOptions,
-        consumed: ConsumedTypedSpawn,
+        ConsumedTypedSpawn(consumed): ConsumedTypedSpawn,
     ) -> CodexResult<LiveAgent> {
         let state = self.upgrade()?;
         let parent = consumed.session_source.parent_thread_id().ok_or_else(|| {
@@ -485,7 +472,7 @@ impl AgentControl {
         if let Some(validation) = child_control.inherited_validation_context.as_ref() {
             config.validation_mode = validation.mode;
         }
-        let ConsumedTypedSpawn {
+        let PreparedTypedSpawn {
             reservation,
             session_source,
             mut agent_metadata,
@@ -594,34 +581,30 @@ impl AgentControl {
                 (turn, timing.execution_id().0.clone(), at)
             }));
         agent_metadata.last_task_message = Some("TaskCapsuleV1".to_string());
-        let has_residency_slot = pending_cleanup.capacity.residency_slot.is_some();
-        let mut publish = |lease: Option<&crate::thread_manager::ThreadRegistryLease>| {
-            let execution_guard = self.reserve_execution_capacity(&notification_source)?;
-            #[expect(
-                clippy::expect_used,
-                reason = "PendingSpawnCleanup owns the reservation until this commit consumes it"
-            )]
-            let reservation = pending_cleanup
-                .capacity
-                .reservation
-                .as_mut()
-                .expect("created child retains its uncommitted spawn reservation");
-            reservation.try_commit(agent_metadata.clone())?;
-            drop(pending_cleanup.capacity.reservation.take());
-            if let Some(lease) = lease
-                && let Some(slot) = pending_cleanup.capacity.residency_slot.take()
-            {
-                slot.commit(lease, new_thread.thread_id, &new_thread.thread);
-            }
-            CodexResult::Ok(execution_guard)
-        };
         // Publish identity and its rooted lineage before delivering initial
         // input. Once admitted, a concurrent close can find and stop this
         // exact child; a parent already closing never receives new work.
         let published = state.with_current_thread_generation(
             new_thread.thread_id,
             &new_thread.thread,
-            |lease| publish(has_residency_slot.then_some(lease)),
+            |lease| {
+                let execution_guard = self.reserve_execution_capacity(&notification_source)?;
+                #[expect(
+                    clippy::expect_used,
+                    reason = "PendingSpawnCleanup owns the reservation until this commit consumes it"
+                )]
+                let reservation = pending_cleanup
+                    .capacity
+                    .reservation
+                    .as_mut()
+                    .expect("created child retains its uncommitted spawn reservation");
+                reservation.try_commit(agent_metadata.clone())?;
+                drop(pending_cleanup.capacity.reservation.take());
+                if let Some(slot) = pending_cleanup.capacity.residency_slot.take() {
+                    slot.commit(lease, new_thread.thread_id, &new_thread.thread);
+                }
+                CodexResult::Ok(execution_guard)
+            },
         ).await;
         let execution_guard = match published {
             Some(Ok(guard)) => guard,

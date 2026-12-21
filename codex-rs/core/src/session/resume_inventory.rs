@@ -482,26 +482,16 @@ impl Session {
             });
         }
         let mut evidence = Vec::new();
+        let mut descendants = None;
         for (id, expected) in references {
-            let (mut audit, _) =
-                crate::tools::command_output_artifact::audit_tool_output_reference(
-                    home,
-                    &self.thread_id.to_string(),
-                    &id,
-                    16_384,
-                )
-                .await;
+            let mut audit = self.audit_history_artifact(home, &id, 16_384, &mut descendants).await;
             audit["recorded_reference"] = history
                 .tool_history_state_ref()
                 .retention_recovery_obligation(&id);
-            audit["identity_matches_record"] = expected
-                .map(|(bytes, sha)| {
-                    json!(
-                        audit["identity"]["canonical_bytes"].as_u64() == Some(bytes)
-                            && audit["identity"]["canonical_sha256"].as_str() == Some(sha.as_str())
-                    )
-                })
-                .unwrap_or(Value::Null);
+            let matches = expected.and_then(|(bytes, sha)| {
+                super::tool_artifacts::recorded_identity_match(&audit, Some(bytes), Some(&sha))
+            });
+            audit["identity_matches_record"] = json!(matches);
             budget.write_json(&audit)?;
             evidence.push(audit);
         }
@@ -552,7 +542,7 @@ impl Session {
             })).collect::<Vec<_>>();
         // Outstanding evidence comes from the owners' own state: a reference held
         // by an unfinished operation or live process owner, retention still being
-        // written, or an identity that differs from the recorded one. Settled
+        // written, or a recorded identity that cannot be confirmed. Settled
         // references stay counted and complete at /retained_evidence.
         let held = inventory["operations"].as_array().into_iter().flatten()
             .filter(|record| record["outcome"] != "durable_terminal_receipt")
@@ -566,6 +556,8 @@ impl Session {
             .enumerate().filter(|(_, evidence)| filter.is_some()
                 || evidence["access"] == "writing"
                 || evidence["identity_matches_record"] == false
+                || (evidence["identity_matches_record"].is_null()
+                    && evidence["recorded_reference"]["reference_status"] == "recorded")
                 || evidence["artifact_id"].as_str().is_some_and(|id| held.contains(id)))
             .take(32).map(|(index, evidence)| json!({
                 "pointer": format!("/retained_evidence/{index}"),
@@ -582,7 +574,7 @@ impl Session {
             "rollout_parse_complete": inventory["rollout_parse_complete"],
             "operations": operations, "unresolved_invocations": invocations,
             "retained_evidence": evidence,
-            "retained_evidence_selection": "unfiltered view lists only references held by an unfinished operation or live owner, still being written, or whose identity differs from the record; counts.evidence_references includes every reference",
+            "retained_evidence_selection": "unfiltered view lists only references held by an unfinished operation or live owner, still being written, or with an unconfirmed recorded identity; counts.evidence_references includes every reference",
             "current_process_owner": owners, "limit_per_group": 32,
             "recovery": "Use read_tool_output on this read's retained artifact with the exact JSON pointers above. For remaining rows use structured selectors over /operations, /unresolved_invocations, /current_process_owner or /retained_evidence; do not reconstruct the inventory to page it. Counts include omitted rows. No new control authority is granted.",
         });

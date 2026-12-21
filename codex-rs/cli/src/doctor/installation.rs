@@ -54,7 +54,6 @@ pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
 
     let mut status = CheckStatus::Ok;
     let mut summary = "installation looks consistent".to_string();
-    let mut remediation = None;
     let mut path_probe_issue = None;
 
     match codex_path_entries() {
@@ -88,51 +87,12 @@ pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
         }
     }
 
-    if doctor_managed_by_npm(current_exe.as_deref()) {
-        match npm_global_root_check() {
-            NpmRootCheck::Match { package_root } => {
-                details.push(format!("npm update target: {}", package_root.display()));
-            }
-            NpmRootCheck::Mismatch {
-                running_package_root,
-                npm_package_root,
-            } => {
-                status = CheckStatus::Fail;
-                summary =
-                    "The npm global prefix targets a different installation; use matched KD4 packages".to_string();
-                remediation = Some(format!(
-                    "Fix PATH or npm prefix so the running package root ({}) matches the npm global package root ({}).",
-                    running_package_root.display(),
-                    npm_package_root.display()
-                ));
-                details.push(format!(
-                    "running package root: {}",
-                    running_package_root.display()
-                ));
-                details.push(format!("npm package root: {}", npm_package_root.display()));
-            }
-            NpmRootCheck::MissingPackageRoot => {
-                status = status.max(CheckStatus::Warning);
-                summary = "npm-managed launch is missing package-root provenance".to_string();
-                remediation = Some(
-                    "Reinstall or update Codex so the JS shim provides CODEX_MANAGED_PACKAGE_ROOT."
-                        .to_string(),
-                );
-            }
-            NpmRootCheck::NpmUnavailable(error) => {
-                status = status.max(CheckStatus::Warning);
-                summary = "npm-managed launch could not inspect npm global root".to_string();
-                details.push(format!("npm root -g failed: {error}"));
-            }
-        }
-    }
-
     let mut check = DoctorCheck::new("installation", "install", status, summary).details(details);
     if let Some(issue) = path_probe_issue {
         check = check.issue(issue);
     }
-    if let Some(remediation) = remediation {
-        check = check.remediation(remediation);
+    if doctor_managed_by_npm(current_exe.as_deref()) {
+        npm_global_root_check().apply(&mut check, NpmCheckContext::Installation);
     }
     check
 }
@@ -245,6 +205,72 @@ pub(super) enum NpmRootCheck {
     },
     MissingPackageRoot,
     NpmUnavailable(String),
+}
+
+pub(super) enum NpmCheckContext {
+    Installation,
+    Updates,
+}
+
+impl NpmRootCheck {
+    pub(super) fn apply(self, check: &mut DoctorCheck, context: NpmCheckContext) {
+        let summary = match self {
+            Self::Match { package_root } => {
+                check
+                    .details
+                    .push(format!("npm update target: {}", package_root.display()));
+                return;
+            }
+            Self::Mismatch {
+                running_package_root,
+                npm_package_root,
+            } => {
+                check.status = CheckStatus::Fail;
+                check.remediation = Some(format!(
+                    "Fix PATH or npm prefix so the running package root ({}) matches the npm global package root ({}).",
+                    running_package_root.display(),
+                    npm_package_root.display()
+                ));
+                check.details.push(format!(
+                    "running package root: {}",
+                    running_package_root.display()
+                ));
+                check
+                    .details
+                    .push(format!("npm package root: {}", npm_package_root.display()));
+                match context {
+                    NpmCheckContext::Installation => {
+                        "The npm global prefix targets a different installation; use matched KD4 packages"
+                    }
+                    NpmCheckContext::Updates => "update would target a different npm install",
+                }
+            }
+            Self::MissingPackageRoot => {
+                check.status = check.status.max(CheckStatus::Warning);
+                check.remediation = Some(
+                    "Reinstall or update Codex so the JS shim provides CODEX_MANAGED_PACKAGE_ROOT."
+                        .to_string(),
+                );
+                match context {
+                    NpmCheckContext::Installation => {
+                        "npm-managed launch is missing package-root provenance"
+                    }
+                    NpmCheckContext::Updates => "npm update target could not be proven",
+                }
+            }
+            Self::NpmUnavailable(error) => {
+                check.status = check.status.max(CheckStatus::Warning);
+                check.details.push(format!("npm root -g failed: {error}"));
+                match context {
+                    NpmCheckContext::Installation => {
+                        "npm-managed launch could not inspect npm global root"
+                    }
+                    NpmCheckContext::Updates => "npm update target could not be inspected",
+                }
+            }
+        };
+        check.summary = summary.to_string();
+    }
 }
 
 pub(super) fn npm_global_root_check() -> NpmRootCheck {

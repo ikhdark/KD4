@@ -313,7 +313,7 @@ impl ExecutorFileSystem for DirectFileSystem {
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<codex_file_system::FileSystemLookupResult>> {
         let _ = sandbox;
-        Box::pin(lookup_batch_direct(requests.to_vec()))
+        Box::pin(lookup_batch_direct(requests))
     }
 
     /// The trait default's ordered probe sequence in one blocking task instead
@@ -324,10 +324,13 @@ impl ExecutorFileSystem for DirectFileSystem {
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<PathUri>> {
         let _ = sandbox;
-        let candidates = candidates.to_vec();
-        Box::pin(run_cancellable_file_system_task(move |cancel| {
-            codex_file_system::with_guard_memo(|| first_regular_file_sync(&candidates, &cancel))
-        }))
+        Box::pin(async move {
+            let candidates = candidates.to_vec();
+            run_cancellable_file_system_task(move |cancel| {
+                codex_file_system::with_guard_memo(|| first_regular_file_sync(&candidates, &cancel))
+            })
+            .await
+        })
     }
 
     fn mutate_file_if_matches<'a>(
@@ -604,11 +607,13 @@ impl ExecutorFileSystem for DirectFileSystem {
 }
 
 async fn lookup_batch_direct(
-    requests: Vec<codex_file_system::FileSystemLookup>,
+    requests: &[codex_file_system::FileSystemLookup],
 ) -> FileSystemResult<Vec<codex_file_system::FileSystemLookupResult>> {
     use codex_file_system::FileSystemLookup;
     use codex_file_system::FileSystemLookupResult;
-    codex_file_system::validate_lookup_batch(&requests)?;
+    // Reject the batch before taking ownership for the blocking task.
+    codex_file_system::validate_lookup_batch(requests)?;
+    let requests = requests.to_vec();
     run_cancellable_file_system_task(move |cancel| {
         codex_file_system::with_guard_memo(|| {
             let mut results = Vec::with_capacity(requests.len());
@@ -639,62 +644,25 @@ fn canonicalize_sync(path: &PathUri) -> io::Result<PathUri> {
 /// missing candidates are skipped and any other probe error stops the search.
 /// Same probes as [`DirectFileSystem::get_metadata`] per candidate, then the
 /// stored file-name case for a non-link match.
-fn first_regular_file_sync(candidates: &[PathUri], cancel: &CancellationToken) -> io::Result<Option<PathUri>> {
+fn first_regular_file_sync(
+    candidates: &[PathUri],
+    cancel: &CancellationToken,
+) -> io::Result<Option<PathUri>> {
     for candidate in candidates {
         check_file_system_cancelled(cancel)?;
-        let probed = (|| -> io::Result<FileMetadata> {
-            let path = candidate.to_abs_path()?;
-            let _capture = codex_file_system::guard_patch_read(path.as_path())?;
-            let symlink_metadata = std::fs::symlink_metadata(path.as_path())?;
-            if symlink_metadata.file_type().is_symlink() {
-                let metadata = match std::fs::metadata(path.as_path()) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => symlink_metadata,
-                    Err(error) => return Err(error),
-                };
-                Ok(file_metadata(&metadata, true))
-            } else {
-                Ok(file_metadata(&symlink_metadata, false))
-            }
-        })();
-        let metadata = match probed {
-            Ok(metadata) => metadata,
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
-                continue;
-            }
-            Err(error) => {
-                // Wrapping the diagnostic drops raw_os_error; retain Windows
-                // sharing-denial semantics in the portable kind.
-                let kind = if matches!(error.raw_os_error(), Some(32 | 33)) {
-                    io::ErrorKind::PermissionDenied
-                } else {
-                    error.kind()
-                };
-                return Err(io::Error::new(
-                    kind,
-                    format!(
-                        "unable to inspect candidate {}: {error}",
-                        candidate.inferred_native_path_string()
-                    ),
-                ));
-            }
-        };
-        if !metadata.is_file {
+        let probe = candidate.to_abs_path().and_then(|path| {
+            let (metadata, is_symlink) = metadata_following_links(path.as_path())?;
+            Ok(file_metadata(&metadata, is_symlink))
+        });
+        let Some(metadata) = codex_file_system::regular_file_candidate(candidate, probe)? else {
             continue;
-        }
-        // Report git.exe rather than a PATHEXT spelling such as git.EXE.
-        // A link keeps its own name; canonicalization names its target.
-        let stored = if metadata.is_symlink {
-            None
-        } else {
-            canonicalize_sync(candidate)
-                .ok()
-                .and_then(|canonical| canonical.basename())
-                .zip(candidate.basename())
-                .filter(|(stored, requested)| stored != requested && stored.eq_ignore_ascii_case(requested))
-                .and_then(|(stored, _)| candidate.parent()?.join(&stored).ok())
         };
-        return Ok(Some(stored.unwrap_or_else(|| candidate.clone())));
+        let path = if metadata.is_symlink {
+            candidate.clone()
+        } else {
+            codex_file_system::stored_file_spelling(candidate, canonicalize_sync(candidate))
+        };
+        return Ok(Some(path));
     }
     Ok(None)
 }

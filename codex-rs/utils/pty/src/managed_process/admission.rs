@@ -304,13 +304,7 @@ fn reclaimable_reservation(
 ) -> io::Result<Option<ManagedRootProcess>> {
     match result {
         Ok(root) => Ok(Some(root)),
-        Err(error)
-            if error.get_ref().is_some_and(
-                <dyn std::error::Error + Send + Sync>::is::<AdmissionCapacityExhausted>,
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(error) if ManagedRootProcess::is_capacity_refusal(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -533,9 +527,7 @@ impl ManagedRootProcess {
         };
         observe_reclaim(match &result {
             Ok(Ok(_)) => "reclaim_admitted",
-            Ok(Err(error)) if error.get_ref().is_some_and(
-                <dyn std::error::Error + Send + Sync>::is::<AdmissionCapacityExhausted>,
-            ) => "reclaim_rejected",
+            Ok(Err(error)) if Self::is_capacity_refusal(error) => "reclaim_rejected",
             Ok(Err(_)) => "reclaim_failed",
             Err(_) => "reclaim_timed_out",
         });

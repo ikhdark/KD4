@@ -94,11 +94,14 @@ fn is_direct_rustfmt_stdout(command: &[String]) -> bool {
     stdout
 }
 
-fn is_read_only_format_command(command: &[String], tokens: &[String], direct: bool) -> bool {
-    if command
+fn contains_shell_syntax(command: &[String]) -> bool {
+    command
         .iter()
         .any(|token| token.contains([';', '&', '|', '>', '<', '`', '$', '\n', '\r']))
-    {
+}
+
+fn is_read_only_format_command(command: &[String], tokens: &[String], direct: bool) -> bool {
+    if contains_shell_syntax(command) {
         return false;
     }
     let Some(program) = tokens.first().map(|token| command_basename(token)) else {
@@ -164,43 +167,10 @@ fn looks_like_mutating_command(command: &[String], direct: bool) -> bool {
         // is read-only. Do not classify it from a flattened argv prefix.
         return true;
     }
-    let mutating_format =
-        is_format_only_tokens(unwrapped) && !unwrapped.iter().any(|token| token == "--check");
-    let mutating_just_recipe = matches!(
-        unwrapped,
-        [first, second, ..]
-            if first == "just"
-                && matches!(second.as_str(), "fix" | "fix-lane" | "fix-workspace" | "fmt")
-    );
-    if mutating_format || mutating_just_recipe {
-        return true;
-    }
-    if let Some(subcommand) = git_subcommand(unwrapped) {
-        if matches!(
-            subcommand,
-            "add"
-                | "apply"
-                | "checkout"
-                | "clean"
-                | "commit"
-                | "merge"
-                | "mv"
-                | "rebase"
-                | "reset"
-                | "restore"
-                | "rm"
-                | "switch"
-        ) {
-            return true;
-        }
-        if git_argv_is_read_only(command, subcommand, true) {
-            return false;
-        }
-    }
-
-    // Mutation tracking fails closed for every command that ordinary safety
-    // classification has not proven read-only.
-    true
+    // Only a proven reader may escape mutation tracking. Classify specific
+    // writers separately in is_known_mutating_argv, not from flattened tokens.
+    git_subcommand(unwrapped)
+        .is_none_or(|subcommand| !git_argv_is_read_only(command, subcommand, true))
 }
 
 fn is_direct_file_read_command(command: &[String], unwrapped: &[String]) -> bool {
@@ -418,10 +388,7 @@ fn is_known_mutating_program(program: &str) -> bool {
 }
 
 pub fn command_reads_repository_history(command: &[String]) -> bool {
-    if command
-        .iter()
-        .any(|token| token.contains([';', '&', '|', '>', '<', '`', '$', '\n', '\r']))
-    {
+    if contains_shell_syntax(command) {
         return false;
     }
     let normalized = normalized_command_tokens(command);
@@ -475,10 +442,7 @@ fn git_subcommand(tokens: &[String]) -> Option<&str> {
 
 /// True for a plain `git` invocation whose subcommand only reads repository state.
 pub fn command_is_read_only_git(command: &[String]) -> bool {
-    if command
-        .iter()
-        .any(|token| token.contains([';', '&', '|', '>', '<', '`', '$', '\n', '\r']))
-    {
+    if contains_shell_syntax(command) {
         return false;
     }
     git_subcommand(command)
@@ -486,6 +450,9 @@ pub fn command_is_read_only_git(command: &[String]) -> bool {
 }
 
 fn git_argv_is_read_only(command: &[String], subcommand: &str, allow_cwd_change: bool) -> bool {
+    if !is_read_only_git_subcommand(subcommand) {
+        return false;
+    }
     // Preserve known presentation-only configuration, not arbitrary executable
     // overrides. Keep exact argv case: -C changes cwd, whereas -c sets config.
     let removable = match command.get(1).map(String::as_str) {
@@ -515,9 +482,8 @@ fn git_argv_is_read_only(command: &[String], subcommand: &str, allow_cwd_change:
         // Unknown options can run pagers, upload helpers, or content filters.
         // Preserve ordinary operand-only readers, but do not certify arbitrary
         // global configuration or unsupported subcommand options as read-only.
-        is_read_only_git_subcommand(subcommand)
-            && command.get(1).is_some_and(|arg| arg == subcommand)
-            && (subcommand == "status" || command.iter().skip(2).all(|arg| !arg.starts_with('-')))
+        command.get(1).is_some_and(|arg| arg == subcommand)
+            && command.iter().skip(2).all(|arg| !arg.starts_with('-'))
     }
 }
 

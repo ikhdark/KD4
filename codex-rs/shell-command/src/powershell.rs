@@ -27,12 +27,7 @@ use crate::shell_detect::is_pwsh_executable;
 pub const UTF8_OUTPUT_PREFIX: &str =
     "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 
-pub fn prefix_powershell_script_with_utf8(command: &[String]) -> Vec<String> {
-    let Some(extracted) = extract_powershell_command_details(command) else {
-        return command.to_vec();
-    };
-
-    let trimmed = extracted.script.trim_start();
+fn has_powershell_preamble(trimmed: &str) -> bool {
     // Using/parameter/advanced-script preambles have placement rules. When
     // comments, attributes or a BOM hide the insertion point, leave the source
     // intact rather than adding a statement or introducing a new scope.
@@ -40,7 +35,7 @@ pub fn prefix_powershell_script_with_utf8(command: &[String]) -> Vec<String> {
         .split(|ch: char| !ch.is_alphanumeric())
         .next()
         .unwrap_or_default();
-    if trimmed.starts_with(['#', '[', '\u{feff}'])
+    trimmed.starts_with(['#', '[', '\u{feff}'])
         || trimmed.starts_with("<#")
         || [
             "using",
@@ -53,22 +48,27 @@ pub fn prefix_powershell_script_with_utf8(command: &[String]) -> Vec<String> {
         ]
         .iter()
         .any(|word| first_word.eq_ignore_ascii_case(word))
-    {
-        return command.to_vec();
-    }
-    let script = if trimmed.starts_with(UTF8_OUTPUT_PREFIX) {
-        extracted.script.to_string()
+}
+
+/// Do not place an executable statement before a position-sensitive script header.
+pub fn script_with_utf8_output(script: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = script.trim_start();
+    if has_powershell_preamble(trimmed) || trimmed.starts_with(UTF8_OUTPUT_PREFIX) {
+        script.into()
     } else {
-        format!("{UTF8_OUTPUT_PREFIX}{}", extracted.script)
+        format!("{UTF8_OUTPUT_PREFIX}{script}").into()
+    }
+}
+
+pub fn prefix_powershell_script_with_utf8(command: &[String]) -> Vec<String> {
+    let Some(extracted) = extract_powershell_command_details(command) else {
+        return command.to_vec();
     };
 
-    let mut command = command.to_vec();
-    command[extracted.script_index] = format!(
-        "{}{}",
-        &command[extracted.script_index][..extracted.script_offset],
-        script
-    );
-    command
+    match script_with_utf8_output(extracted.script) {
+        std::borrow::Cow::Borrowed(_) => command.to_vec(),
+        std::borrow::Cow::Owned(script) => extracted.with_script(command, &script),
+    }
 }
 
 /// Clears a stale native exit code before the command runs.
@@ -95,13 +95,7 @@ pub fn preserve_powershell_native_exit_code(
     let script = format!(
         "{preamble}{NATIVE_EXIT_CODE_PROLOGUE}{original_script}{NATIVE_EXIT_CODE_EPILOGUE}"
     );
-    let mut command = command.to_vec();
-    command[extracted.script_index] = format!(
-        "{}{}",
-        &command[extracted.script_index][..extracted.script_offset],
-        script
-    );
-    Some(command)
+    Some(extracted.with_script(command, &script))
 }
 
 /// One command invocation of bare words and literal single-quoted strings: no
@@ -109,24 +103,7 @@ pub fn preserve_powershell_native_exit_code(
 /// and no preamble keyword whose placement rules a prologue would break.
 fn is_plain_powershell_command_line(script: &str) -> bool {
     let script = script.trim();
-    let first_word = script
-        .split(|ch: char| !ch.is_alphanumeric())
-        .next()
-        .unwrap_or_default();
-    if script.is_empty()
-        || script.starts_with('\u{feff}')
-        || [
-            "using",
-            "param",
-            "dynamicparam",
-            "begin",
-            "process",
-            "end",
-            "clean",
-        ]
-        .iter()
-        .any(|word| first_word.eq_ignore_ascii_case(word))
-    {
+    if script.is_empty() || has_powershell_preamble(script) {
         return false;
     }
     let mut in_single_quote = false;
@@ -160,6 +137,14 @@ struct ExtractedPowershellCommand<'a> {
     script_index: usize,
     script_offset: usize,
     no_profile: bool,
+}
+
+impl ExtractedPowershellCommand<'_> {
+    fn with_script(&self, command: &[String], script: &str) -> Vec<String> {
+        let mut command = command.to_vec();
+        command[self.script_index].replace_range(self.script_offset.., script);
+        command
+    }
 }
 
 /// Extract the PowerShell script body from an invocation such as:

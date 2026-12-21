@@ -20,14 +20,6 @@ use super::module_loader::exit_requested;
 use super::value;
 use super::value::value_to_error_text;
 
-pub(super) enum CompletionState {
-    Pending,
-    Completed {
-        stored_value_writes: HashMap<String, StoredValue>,
-        error_text: Option<String>,
-    },
-}
-
 pub(super) extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
     v8::callback_scope!(unsafe scope, &message);
     let promise = v8::Global::new(scope, message.get_promise());
@@ -63,21 +55,17 @@ pub(super) extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
 /// At a microtask checkpoint, unhandled rejections fail the cell. Completion
 /// waits for accepted notifications, but not timers. Remaining tool calls are
 /// reported as unawaited work and cancelled by the host before terminal delivery.
-pub(super) fn completion_state(
+/// A true result means the terminal event has been sent; stop pumping the isolate.
+pub(super) fn finish_if_settled(
     scope: &mut v8::PinScope<'_, '_>,
+    event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     pending_promise: Option<&v8::Global<v8::Promise>>,
-) -> CompletionState {
+) -> bool {
     // Uncatchable exit can leave a top-level promise pending. This isolate
     // belongs to this cell, so never await or pump it again after exit.
     if exit_requested(scope) {
-        let stored_value_writes = scope
-            .get_slot_mut::<RuntimeState>()
-            .map(RuntimeState::stored_value_completion)
-            .unwrap_or_default();
-        return CompletionState::Completed {
-            stored_value_writes,
-            error_text: None,
-        };
+        send_scope_result(scope, event_tx, None);
+        return true;
     }
     let unhandled = scope.get_slot::<RuntimeState>().and_then(|state| {
         state
@@ -114,7 +102,7 @@ pub(super) fn completion_state(
                         || !state.pending_notifications.is_empty()
                         || !state.pending_timeouts.is_empty()
                 }) {
-                    return CompletionState::Pending;
+                    return false;
                 }
                 Some("unresolved top-level promise: no pending tools, timers, or notifications can resolve it".to_string())
             }
@@ -135,19 +123,13 @@ pub(super) fn completion_state(
             .get_slot::<RuntimeState>()
             .is_some_and(|state| !state.exit_requested && !state.pending_notifications.is_empty())
     {
-        return CompletionState::Pending;
+        return false;
     }
-    let stored_value_writes = scope
-        .get_slot_mut::<RuntimeState>()
-        .map(RuntimeState::stored_value_completion)
-        .unwrap_or_default();
-    CompletionState::Completed {
-        stored_value_writes,
-        error_text,
-    }
+    send_scope_result(scope, event_tx, error_text);
+    true
 }
 
-pub(super) fn capture_scope_send_error(
+pub(super) fn send_scope_result(
     scope: &mut v8::PinScope<'_, '_>,
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     error_text: Option<String>,
@@ -189,7 +171,7 @@ pub(super) fn send_result(
     mut stored_value_writes: HashMap<String, StoredValue>,
     error_text: Option<String>,
 ) {
-    // Timer exit bypasses completion_state. Every terminal path must reject
+    // Timer exit bypasses finish_if_settled. Every terminal path must reject
     // abandoned tools, including exit(), without replacing an earlier error.
     // Exception rendering may itself call exit(); do not turn that exit into
     // a formatting failure. Outstanding tools still retain their error below.

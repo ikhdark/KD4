@@ -12,6 +12,7 @@ use super::InstructionProvenance;
 use super::LoadedAgentsMd;
 use super::LoadedProjectDoc;
 use super::PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES;
+use super::PROJECT_DOC_OMISSION_PREFIX;
 use super::ProjectDocCandidate;
 use super::ProjectDocOmission;
 use super::ProjectDocRead;
@@ -61,20 +62,10 @@ pub(super) fn render_project_docs(
             environment_id,
             remaining.saturating_sub(separator_bytes + source_header_bytes),
         ) else {
-            omitted_documents.push(ProjectDocOmission {
-                environment_id: environment_id.to_string(),
-                cwd: cwd.inferred_native_path_string(),
-                path: candidate.path.inferred_native_path_string(),
-                source_bytes: read.original_bytes,
-            });
-            for LoadedProjectDoc { candidate, read } in project_docs {
-                omitted_documents.push(ProjectDocOmission {
-                    environment_id: environment_id.to_string(),
-                    cwd: cwd.inferred_native_path_string(),
-                    path: candidate.path.inferred_native_path_string(),
-                    source_bytes: read.original_bytes,
-                });
-            }
+            let omitted = std::iter::once(LoadedProjectDoc { candidate, read }).chain(project_docs);
+            omitted_documents.extend(omitted.map(|doc| {
+                ProjectDocOmission::new(environment_id, cwd, &doc.candidate.path, doc.read.original_bytes)
+            }));
             // Do not let a shorter broad-file notice displace this nearer document.
             break;
         };
@@ -133,7 +124,7 @@ pub(super) fn project_doc_omission_notice(documents: &[ProjectDocOmission], reco
     let manifest = serde_json::to_vec(documents).unwrap_or_default();
     let manifest_sha256 = hex::encode(Sha256::digest(&manifest));
     let mut notice = format!(
-        "Project docs omitted: count={} bytes={} manifest_sha256={}; read these exact paths before relying on their instructions:",
+        "{PROJECT_DOC_OMISSION_PREFIX} count={} bytes={} manifest_sha256={}; read these exact paths before relying on their instructions:",
         documents.len(),
         source_bytes,
         manifest_sha256,
@@ -236,7 +227,7 @@ pub(super) fn truncate_project_doc_to_budget(project_doc: &mut ProjectDocRead, m
     project_doc.retained_data.truncate(retained_bytes);
 }
 
-pub(super) fn retained_project_doc_bytes(retained_data: &[u8], max_bytes: usize) -> usize {
+fn retained_project_doc_bytes(retained_data: &[u8], max_bytes: usize) -> usize {
     if retained_data.len() <= max_bytes {
         return retained_data.len();
     }

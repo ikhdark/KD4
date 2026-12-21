@@ -1,12 +1,9 @@
-use std::future::Future;
-use std::pin::Pin;
-
 use codex_tools::ToolName;
 
 use crate::ExtensionData;
 
 /// Future returned by one tool-lifecycle callback.
-pub type ToolLifecycleFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+pub type ToolLifecycleFuture<'a> = super::ExtensionFuture<'a, ()>;
 
 pub use codex_tools::ToolCallSource;
 

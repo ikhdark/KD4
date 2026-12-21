@@ -61,23 +61,22 @@ fn truncate_before_nth_user_message(
         return truncate_owned_initial_history(history, cut, origins);
     }
 
-    let snapshot_state = snapshot_turn_state(&history);
-    let cut = if snapshot_state.ends_mid_turn {
-        snapshot_state
-            .active_turn_start_index
+    let cut = match snapshot_turn_state(&history) {
+        SnapshotTurnState::Closed => items.len(),
+        SnapshotTurnState::Open { start, .. } => start
             .or_else(|| user_positions.last().copied())
-            .unwrap_or(items.len())
-    } else {
-        items.len()
+            .unwrap_or(items.len()),
     };
     truncate_owned_initial_history(history, cut, origins)
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct SnapshotTurnState {
-    ends_mid_turn: bool,
-    active_turn_id: Option<String>,
-    active_turn_start_index: Option<usize>,
+enum SnapshotTurnState {
+    Closed,
+    Open {
+        turn_id: Option<String>,
+        start: Option<usize>,
+    },
 }
 
 /// The turn a persisted rollout ends inside when the process stopped before
@@ -90,6 +89,15 @@ struct SnapshotTurnState {
 pub(crate) fn resumed_rollout_unfinished_turn(
     rollout_items: &[RolloutItem],
 ) -> Option<(Option<String>, usize)> {
+    match recorded_turn_state(rollout_items)? {
+        SnapshotTurnState::Open { turn_id, start: Some(start) } => Some((turn_id, start)),
+        SnapshotTurnState::Open { start: None, .. } | SnapshotTurnState::Closed => None,
+    }
+}
+
+/// Share lifecycle and legacy evidence. Only a fork infers an open turn
+/// from a synthetic response-only history when this evidence is absent.
+fn recorded_turn_state(rollout_items: &[RolloutItem]) -> Option<SnapshotTurnState> {
     let mut builder = ThreadHistoryBuilder::new();
     for item in rollout_items {
         builder.handle_rollout_item(item);
@@ -97,78 +105,49 @@ pub(crate) fn resumed_rollout_unfinished_turn(
     if !builder.has_active_turn() {
         return None;
     }
-    let start = builder.active_turn_start_index()?;
-    let active_turn_id = builder.active_turn_id_if_explicit();
-    if active_turn_id.is_some() {
-        return (!builder.active_turn_was_aborted()).then_some((active_turn_id, start));
-    }
-    (implicit_legacy_turn_is_unfinished(rollout_items, start) == Some(true))
-        .then_some((None, start))
+    let start = builder.active_turn_start_index();
+    let turn_id = builder.active_turn_id_if_explicit();
+    let open = match &turn_id {
+        Some(_) => !builder.active_turn_was_aborted(),
+        None => implicit_legacy_turn_is_unfinished(rollout_items, start?)?,
+    };
+    Some(if open {
+        SnapshotTurnState::Open { turn_id, start }
+    } else {
+        SnapshotTurnState::Closed
+    })
 }
 
 fn snapshot_turn_state(history: &InitialHistory) -> SnapshotTurnState {
     let rollout_items = history.get_rollout_items();
-    let mut builder = ThreadHistoryBuilder::new();
-    for item in rollout_items {
-        builder.handle_rollout_item(item);
-    }
-    let active_turn_id = builder.active_turn_id_if_explicit();
-    if builder.has_active_turn() && active_turn_id.is_some() {
-        if builder.active_turn_was_aborted() {
-            return SnapshotTurnState {
-                ends_mid_turn: false,
-                active_turn_id: None,
-                active_turn_start_index: None,
-            };
-        }
-
-        return SnapshotTurnState {
-            ends_mid_turn: true,
-            active_turn_id,
-            active_turn_start_index: builder.active_turn_start_index(),
-        };
-    }
-
-    if builder.has_active_turn()
-        && let Some(active_turn_start_index) = builder.active_turn_start_index()
-        && let Some(unfinished) =
-            implicit_legacy_turn_is_unfinished(rollout_items, active_turn_start_index)
-    {
-        return SnapshotTurnState {
-            ends_mid_turn: unfinished,
-            active_turn_id: None,
-            active_turn_start_index: unfinished.then_some(active_turn_start_index),
-        };
+    if let Some(state) = recorded_turn_state(rollout_items) {
+        return state;
     }
 
     let Some(last_user_position) = truncation::user_message_positions_in_rollout(rollout_items)
         .last()
         .copied()
     else {
-        return SnapshotTurnState {
-            ends_mid_turn: false,
-            active_turn_id: None,
-            active_turn_start_index: None,
-        };
+        return SnapshotTurnState::Closed;
     };
 
     // Synthetic fork/resume histories can contain user/assistant response items
     // without explicit turn lifecycle events. If the persisted snapshot has no
     // terminating boundary after its last user message, treat it as mid-turn.
-    SnapshotTurnState {
-        ends_mid_turn: !rollout_items[last_user_position + 1..].iter().any(|item| {
-            matches!(
-                item,
-                RolloutItem::EventMsg(
-                    EventMsg::TurnComplete(_)
-                        | EventMsg::TurnAborted(_)
-                        | EventMsg::ImportedTurnClosed(_)
-                )
-            )
-        }),
-        active_turn_id: None,
-        active_turn_start_index: None,
+    if rollout_items[last_user_position + 1..].iter().any(is_turn_boundary) {
+        SnapshotTurnState::Closed
+    } else {
+        SnapshotTurnState::Open { turn_id: None, start: None }
     }
+}
+
+fn is_turn_boundary(item: &RolloutItem) -> bool {
+    matches!(
+        item,
+        RolloutItem::EventMsg(
+            EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_) | EventMsg::ImportedTurnClosed(_)
+        )
+    )
 }
 
 fn implicit_legacy_turn_is_unfinished(
@@ -212,14 +191,7 @@ fn implicit_legacy_turn_is_unfinished(
                             && message.content.iter().any(|part| matches!(
                                 part, AgentMessageContent::Text { text } if !text.is_empty()
                             )))
-            ) || matches!(
-                item,
-                RolloutItem::EventMsg(
-                    EventMsg::TurnComplete(_)
-                        | EventMsg::TurnAborted(_)
-                        | EventMsg::ImportedTurnClosed(_)
-                )
-            )
+            ) || is_turn_boundary(item)
         });
     Some(!completed)
 }
@@ -256,14 +228,11 @@ pub(super) fn fork_history_from_snapshot(
                     InitialHistory::Forked(Arc::unwrap_or_clone(resumed.history))
                 }
             };
-            if snapshot_state.ends_mid_turn {
-                append_interrupted_boundary(
-                    history,
-                    snapshot_state.active_turn_id,
-                    interrupted_marker,
-                )
-            } else {
-                history
+            match snapshot_state {
+                SnapshotTurnState::Open { turn_id, .. } => {
+                    append_interrupted_boundary(history, turn_id, interrupted_marker)
+                }
+                SnapshotTurnState::Closed => history,
             }
         }
     }
@@ -332,29 +301,14 @@ fn append_interrupted_boundary(
         timing: None,
     }));
 
-    match history {
-        InitialHistory::New | InitialHistory::Cleared => {
-            let mut history = Vec::new();
-            if let Some(marker) = interrupted_turn_history_marker(interrupted_marker) {
-                history.push(RolloutItem::ResponseItem(marker));
-            }
-            history.push(aborted_event);
-            InitialHistory::Forked(history)
-        }
-        InitialHistory::Forked(mut history) => {
-            if let Some(marker) = interrupted_turn_history_marker(interrupted_marker) {
-                history.push(RolloutItem::ResponseItem(marker));
-            }
-            history.push(aborted_event);
-            InitialHistory::Forked(history)
-        }
-        InitialHistory::Resumed(resumed) => {
-            let mut history = Arc::unwrap_or_clone(resumed.history);
-            if let Some(marker) = interrupted_turn_history_marker(interrupted_marker) {
-                history.push(RolloutItem::ResponseItem(marker));
-            }
-            history.push(aborted_event);
-            InitialHistory::Forked(history)
-        }
+    let mut items = match history {
+        InitialHistory::New | InitialHistory::Cleared => Vec::new(),
+        InitialHistory::Forked(items) => items,
+        InitialHistory::Resumed(resumed) => Arc::unwrap_or_clone(resumed.history),
+    };
+    if let Some(marker) = interrupted_turn_history_marker(interrupted_marker) {
+        items.push(RolloutItem::ResponseItem(marker));
     }
+    items.push(aborted_event);
+    InitialHistory::Forked(items)
 }

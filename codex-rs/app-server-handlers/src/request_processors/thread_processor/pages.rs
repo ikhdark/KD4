@@ -12,7 +12,7 @@ use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::merge_turn_history_with_active_turn;
 use crate::thread_state::clone_turn_with_items_view;
-use crate::thread_state::turn_summary_item_indices;
+use codex_app_server_protocol_projection::turn_summary_item_indices;
 
 struct ThreadTurnsPage {
     pub(super) turns: Vec<Turn>,
@@ -238,10 +238,9 @@ pub(super) fn apply_thread_turns_items_view(turns: &mut [Turn], items_view: Turn
         match items_view {
             TurnItemsView::NotLoaded => {
                 turn.items.clear();
-                turn.items_view = TurnItemsView::NotLoaded;
             }
             TurnItemsView::Summary => {
-                let (user_index, agent_index) = turn_summary_item_indices(&turn.items);
+                let (user_index, agent_index) = turn_summary_item_indices(&turn.items, |item| item);
                 let (mut user, mut agent) = (None, None);
                 for (index, item) in std::mem::take(&mut turn.items).into_iter().enumerate() {
                     if Some(index) == user_index {
@@ -251,12 +250,10 @@ pub(super) fn apply_thread_turns_items_view(turns: &mut [Turn], items_view: Turn
                     }
                 }
                 turn.items = user.into_iter().chain(agent).collect();
-                turn.items_view = TurnItemsView::Summary;
             }
-            TurnItemsView::Full => {
-                turn.items_view = TurnItemsView::Full;
-            }
+            TurnItemsView::Full => {}
         }
+        turn.items_view = items_view;
     }
 }
 

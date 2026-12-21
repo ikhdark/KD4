@@ -1,3 +1,19 @@
+// Page identity, authority and cursor coverage are separate facts. The
+// requesting workflow still validates the exact selector and progress.
+function sameSnapshotPage(page, id, hash, size) {
+  return page?.artifact_id === id && page.canonical_sha256 === hash && page.canonical_bytes === size;
+}
+
+function retainedPageAuthority(page, owner, authenticity) {
+  return page.source_thread_id === owner && page.historical_authenticity === authenticity &&
+    page.retained_artifact_complete === true && !page.unavailable_ranges?.length;
+}
+
+// Cancelled or still-writing owners can be resumable, but never automatically.
+function resumableBudgetStop(stop) {
+  return stop?.resumable === true && (stop.reason === "budget" || stop.reason === "page_limit");
+}
+
 function installOutputRecovery({fail, integer, capped, bytes, capability, nativeStringify}) {
   Object.defineProperty(globalThis, "recover_output", {
     value: async function recover_output(initial, { max_calls = 64, max_bytes = 8 * 1024 * 1024 } = {}) {
@@ -31,10 +47,7 @@ function installOutputRecovery({fail, integer, capped, bytes, capability, native
       };
       let retained = 0;
       const consume = (packet, scope) => {
-        if (packet?.artifact_id !== id || packet.canonical_sha256 !== hash ||
-            packet.canonical_bytes !== size || packet.source_thread_id !== owner ||
-            packet.historical_authenticity !== "authenticated" ||
-            packet.retained_artifact_complete !== true || packet.unavailable_ranges?.length ||
+        if (!sameSnapshotPage(packet, id, hash, size) || !retainedPageAuthority(packet, owner, "authenticated") ||
             !Array.isArray(packet.results) || !packet.results.length)
           reject("snapshot identity, authority or retention is incomplete");
         retained += bytes(nativeStringify(packet));
@@ -67,9 +80,7 @@ function installOutputRecovery({fail, integer, capped, bytes, capability, native
       const remaining = (packet) => {
         const stop = packet.continuation_stop;
         if (!stop && packet.delivered_selection_complete === true) return [];
-        // Cancelled and still-writing receipts can be resumable too. They
-        // require their owner/user decision, never an automatic retry here.
-        if (stop?.resumable !== true || !["budget", "page_limit"].includes(stop.reason) ||
+        if (!resumableBudgetStop(stop) ||
             !Array.isArray(stop.remaining_selectors) || !stop.remaining_selectors.length ||
             stop.remaining_selectors.length > 64)
           reject("recovery needs a decision");
@@ -96,19 +107,16 @@ function installOutputRecovery({fail, integer, capped, bytes, capability, native
       for (let call = 0; work.length; ++call) {
         // Reserve one maximum native packet before dispatch. A smaller helper
         // bound never increases native recovery's 1 MiB source/serialized caps.
+        const request = { artifact_id: id, ...(owner === undefined ? {} : { source_thread_id: owner }),
+          selectors: work, max_bytes: 1024 * 1024 };
         if (call >= max_calls || max_bytes - retained < 1024 * 1024) {
-          evidence.recovery = { tool: "read_tool_output", arguments: {
-            artifact_id: id, ...(owner === undefined ? {} : { source_thread_id: owner }),
-            selectors: work, max_bytes: 1024 * 1024,
-          } };
+          evidence.recovery = { tool: "read_tool_output", arguments: request };
           reject("recovery call or aggregate byte limit reached");
         }
         let page;
         try {
           recover ??= capability("read_tool_output");
-          page = await recover({ artifact_id: id,
-            ...(owner === undefined ? {} : { source_thread_id: owner }),
-            selectors: work, max_bytes: 1024 * 1024 });
+          page = await recover(request);
         } catch (cause) {
           evidence.cause = cause;
           reject("native recovery failed; inspect its owner receipt before resuming");

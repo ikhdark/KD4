@@ -2,7 +2,6 @@ mod install;
 mod listing;
 mod sharing;
 
-use super::config_errors::ConfigLoadResultExt;
 use super::AbsolutePathBuf;
 use super::AnalyticsEventsClient;
 use super::AppSummary;
@@ -20,7 +19,6 @@ use super::JSONRPCErrorError;
 use super::MarketplaceError;
 use super::MarketplacePluginSource;
 use super::Path;
-use super::PathBuf;
 use super::PluginDetail;
 use super::PluginInterface;
 use super::PluginManifestInterface;
@@ -44,6 +42,7 @@ use super::Result;
 use super::SkillSummary;
 use super::ThreadManager;
 use super::connectors;
+use super::load_latest_config;
 use super::warn;
 use super::workspace_settings;
 use crate::error_code::internal_error;
@@ -56,6 +55,10 @@ use codex_core_plugins::PluginMarketplaceScope;
 use codex_core_plugins::remote::RemoteAppTemplateUnavailableReason;
 use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_plugin::PluginId;
+
+fn plugin_service_config(config: &Config) -> RemotePluginServiceConfig {
+    RemotePluginServiceConfig::new(config.chatgpt_base_url.clone(), config.http_client_factory())
+}
 
 #[derive(Clone)]
 pub(crate) struct PluginRequestProcessor {
@@ -362,16 +365,6 @@ impl PluginRequestProcessor {
         self.thread_manager.skills_service().clear_cache();
     }
 
-    async fn load_latest_config(
-        &self,
-        fallback_cwd: Option<PathBuf>,
-    ) -> Result<Config, JSONRPCErrorError> {
-        self.config_manager
-            .load_latest_config(fallback_cwd)
-            .await
-            .map_config_load_error()
-    }
-
     async fn load_marketplace_scopes(
         &self,
         roots: &[AbsolutePathBuf],
@@ -396,7 +389,7 @@ impl PluginRequestProcessor {
             if !seen.insert(cwd) {
                 continue;
             }
-            match self.load_latest_config(Some(cwd.to_path_buf())).await {
+            match load_latest_config(&self.config_manager, Some(cwd.to_path_buf())).await {
                 Ok(config) => scopes.push(PluginMarketplaceScope {
                     config: config.plugins_config_input(),
                     roots: vec![cwd.clone()],
@@ -433,7 +426,7 @@ impl PluginRequestProcessor {
             marketplace_path.as_path().parent().map(Path::to_path_buf)
         });
 
-        let config = self.load_latest_config(config_cwd).await?;
+        let config = load_latest_config(&self.config_manager, config_cwd).await?;
         let plugins_input = config.plugins_config_input();
         let auth = self.auth_manager.auth().await;
         plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::auth_mode));
@@ -451,10 +444,7 @@ impl PluginRequestProcessor {
                 let share_context = load_share_context_for_source(&config, &outcome.plugin.source).await?;
                 let sharing = async { match share_context {
                     Some(context) => {
-                        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-                            config.chatgpt_base_url.clone(),
-                            config.http_client_factory(),
-                        );
+                        let remote_plugin_service_config = plugin_service_config(&config);
                         match codex_core_plugins::remote::fetch_remote_plugin_share_context(
                             &remote_plugin_service_config,
                             auth.as_ref(),
@@ -553,10 +543,7 @@ impl PluginRequestProcessor {
                 }
             }
             Err(remote_marketplace_name) => {
-                let remote_plugin_service_config = RemotePluginServiceConfig::new(
-                    config.chatgpt_base_url.clone(),
-                    config.http_client_factory(),
-                );
+                let remote_plugin_service_config = plugin_service_config(&config);
                 validate_remote_plugin_id(&plugin_name)?;
                 let remote_detail = codex_core_plugins::remote::fetch_remote_plugin_detail(
                     &remote_plugin_service_config,
@@ -603,7 +590,7 @@ impl PluginRequestProcessor {
             skill_name,
         } = params;
 
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         validate_remote_plugin_id(&remote_plugin_id)?;
         if skill_name.is_empty() {
             return Err(invalid_request(
@@ -612,10 +599,7 @@ impl PluginRequestProcessor {
         }
 
         let auth = self.auth_manager.auth().await;
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         let remote_skill_detail = codex_core_plugins::remote::fetch_remote_plugin_skill_detail(
             &remote_plugin_service_config,
             auth.as_ref(),

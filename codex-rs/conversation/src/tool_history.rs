@@ -546,7 +546,8 @@ fn canonical_model_visible_output_text(body: &FunctionCallOutputBody) -> Option<
     }
 }
 
-fn replace_model_visible_output_text(body: &mut FunctionCallOutputBody, replacement: String) {
+/// Replace only text, preserving images and opaque parts in their original order.
+pub fn replace_model_visible_output_text(body: &mut FunctionCallOutputBody, replacement: String) {
     match body {
         FunctionCallOutputBody::Text(text) => *text = replacement,
         FunctionCallOutputBody::ContentItems(items) => {

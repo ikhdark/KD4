@@ -172,9 +172,7 @@ impl Session {
                 runtime
                     .config()
                     .mcp_server_catalog
-                    .configured_servers()
-                    .values()
-                    .filter(|server| server.enabled)
+                    .enabled_configs()
                     .all(|server| {
                         runtime
                             .runtime_context()
@@ -389,6 +387,41 @@ impl Session {
         runtime
     }
 
+    // Both refresh paths must retry a projection if a different runtime wins
+    // while contributors are loading. Never hold the lock across their awaits.
+    async fn prepare_mcp_refresh(
+        &self,
+        turn_context: &TurnContext,
+        refresh_config: &Config,
+        materialized_servers: Option<&HashMap<String, McpServerConfig>>,
+    ) -> (McpRuntimeProjection, Arc<McpRuntimeSnapshot>) {
+        loop {
+            let expected_runtime = self.services.latest_mcp_runtime();
+            let mut mcp_projection = self
+                .services
+                .mcp_manager
+                .runtime_config_for_step(
+                    refresh_config,
+                    &self.services.mcp_thread_init,
+                    &self.services.thread_extension_data,
+                    &turn_context.originator,
+                )
+                .await;
+            if let Some(servers) = materialized_servers {
+                mcp_projection.config.mcp_server_catalog = mcp_projection
+                    .config
+                    .mcp_server_catalog
+                    .with_materialized_servers(servers.clone());
+            }
+            let Ok(_guard) = self.services.mcp_projection_lock.acquire().await else {
+                unreachable!("MCP projection semaphore is never closed");
+            };
+            if Arc::ptr_eq(&self.services.latest_mcp_runtime(), &expected_runtime) {
+                return (mcp_projection, expected_runtime);
+            }
+        }
+    }
+
     pub(crate) async fn refresh_mcp_servers_if_requested(&self, turn_context: &TurnContext) {
         // Preparation is cancellable by the submission dispatcher. Keep the request
         // queued until its configuration is actually published, without holding the
@@ -423,34 +456,9 @@ impl Session {
             .invalidate_caches();
         let refresh_config = self.get_config().await;
 
-        let (mcp_projection, expected_runtime) = loop {
-            let expected_runtime = self.services.latest_mcp_runtime();
-            let mut mcp_projection = self
-                .services
-                .mcp_manager
-                .runtime_config_for_step(
-                    &refresh_config,
-                    &self.services.mcp_thread_init,
-                    &self.services.thread_extension_data,
-                    &turn_context.originator,
-                )
-                .await;
-            mcp_projection.config.mcp_server_catalog = mcp_projection
-                .config
-                .mcp_server_catalog
-                .with_materialized_servers(mcp_servers.clone());
-            let expected_runtime = {
-                let Ok(_guard) = self.services.mcp_projection_lock.acquire().await else {
-                    unreachable!("MCP projection semaphore is never closed");
-                };
-                let current = self.services.latest_mcp_runtime();
-                if !Arc::ptr_eq(&current, &expected_runtime) {
-                    continue;
-                }
-                current
-            };
-            break (mcp_projection, expected_runtime);
-        };
+        let (mcp_projection, expected_runtime) = self
+            .prepare_mcp_refresh(turn_context, &refresh_config, Some(&mcp_servers))
+            .await;
         let local_context =
             self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
         let capability = mcp_projection.config.client_elicitation_capability.clone();
@@ -535,30 +543,9 @@ impl Session {
             .latest_mcp_runtime()
             .manager()
             .invalidate_caches();
-        let (mcp_projection, expected_runtime) = loop {
-            let expected_runtime = self.services.latest_mcp_runtime();
-            let mcp_projection = self
-                .services
-                .mcp_manager
-                .runtime_config_for_step(
-                    refresh_config,
-                    &self.services.mcp_thread_init,
-                    &self.services.thread_extension_data,
-                    &turn_context.originator,
-                )
-                .await;
-            let expected_runtime = {
-                let Ok(_guard) = self.services.mcp_projection_lock.acquire().await else {
-                    unreachable!("MCP projection semaphore is never closed");
-                };
-                let current = self.services.latest_mcp_runtime();
-                if !Arc::ptr_eq(&current, &expected_runtime) {
-                    continue;
-                }
-                current
-            };
-            break (mcp_projection, expected_runtime);
-        };
+        let (mcp_projection, expected_runtime) = self
+            .prepare_mcp_refresh(turn_context, refresh_config, None)
+            .await;
         let local_context =
             self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
         self.refresh_mcp_servers_inner(

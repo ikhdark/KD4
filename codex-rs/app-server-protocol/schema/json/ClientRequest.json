@@ -5166,6 +5166,23 @@
       ],
       "type": "object"
     },
+    "TurnCompactParams": {
+      "properties": {
+        "expectedTurnId": {
+          "description": "Only compact this running turn. Never start or replace a turn.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "expectedTurnId",
+        "threadId"
+      ],
+      "type": "object"
+    },
     "TurnInterruptParams": {
       "properties": {
         "threadId": {
@@ -7563,6 +7580,30 @@
         "params"
       ],
       "title": "Turn/steerRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "turn/compact"
+          ],
+          "title": "Turn/compactRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/TurnCompactParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Turn/compactRequest",
       "type": "object"
     },
     {

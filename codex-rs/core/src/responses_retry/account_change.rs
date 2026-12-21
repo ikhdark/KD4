@@ -83,12 +83,11 @@ pub(crate) async fn wait_for_account_change(
     }
     let now = tokio::time::Instant::now();
     let first_wait = !std::mem::replace(&mut retry_state.account_wait_started, true);
-    let Some(deadline) = retry_state.interactive_wait_deadline(&turn_context.session_source) else {
-        return Ok(false);
-    };
+    let deadline = retry_state.recovery_wait.start_or_reuse_deadline();
     retry_state.check_retry_budget(cancellation_token)?;
+    let account_switched = || current_account().is_some_and(|account| Some(account) != failed_account);
     if matches!(reason, AccountChangeWait::UsageLimit(..))
-        && current_account().is_some_and(|account| Some(account) != failed_account)
+        && account_switched()
         && !turn_context.provider.missing_required_credentials()
     {
         return Ok(true);
@@ -146,6 +145,11 @@ pub(crate) async fn wait_for_account_change(
     warn!(target: "codex_core::responses_retry", turn_id = %turn_context.sub_id, "{message}");
     let notice = sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }));
     let _retry_timing_guard = turn_context.turn_timing_state.begin_retry_backoff();
+    let account_ready = || {
+        !turn_context.provider.missing_required_credentials()
+            && (matches!(reason, AccountChangeWait::MissingCredentials) || account_switched())
+    };
+    let wake_at = reset_at.unwrap_or(deadline);
     let wait_for_account = async {
         let mut reload = tokio::time::interval_at(
             now + ACCOUNT_CHANGE_RELOAD_INTERVAL,
@@ -159,14 +163,11 @@ pub(crate) async fn wait_for_account_change(
                 _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
                 changed = auth_changes.changed() => {
                     if changed.is_err() { return Ok(false); }
-                    if !turn_context.provider.missing_required_credentials()
-                        && (matches!(reason, AccountChangeWait::MissingCredentials)
-                            || current_account().is_some_and(|account| Some(account) != failed_account))
-                    {
+                    if account_ready() {
                         return Ok(true);
                     }
                 }
-                _ = tokio::time::sleep_until(reset_at.unwrap_or(deadline)) => {
+                _ = tokio::time::sleep_until(wake_at) => {
                     retry_state.check_retry_budget(cancellation_token)?;
                     return Ok(reset_at.is_some());
                 }
@@ -180,16 +181,13 @@ pub(crate) async fn wait_for_account_change(
                         tokio::select! {
                             biased;
                             _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
-                            _ = tokio::time::sleep_until(reset_at.unwrap_or(deadline)) => {
+                            _ = tokio::time::sleep_until(wake_at) => {
                                 retry_state.check_retry_budget(cancellation_token)?;
                                 return Ok(reset_at.is_some());
                             }
                             changed = auth_changes.changed() => {
                                 if changed.is_err() { return Ok(false); }
-                                if !turn_context.provider.missing_required_credentials()
-                                    && (matches!(reason, AccountChangeWait::MissingCredentials)
-                                        || current_account().is_some_and(|account| Some(account) != failed_account))
-                                {
+                                if account_ready() {
                                     return Ok(true);
                                 }
                             }

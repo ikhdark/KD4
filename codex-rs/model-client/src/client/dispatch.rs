@@ -127,57 +127,38 @@ impl ModelClientSession {
             } else {
                 self.prepared_startup_websocket_attempt.take()
             };
-            let (client_setup, request, transport_readiness_guard, request_transformation_guard) =
-                match prepared_attempt {
-                    Some(PreparedStartupWebsocketAttempt {
+            let PreparedStartupWebsocketAttempt {
+                client_setup,
+                transport_readiness_guard,
+                request_transformation_guard,
+            } = match prepared_attempt {
+                Some(prepared) => prepared,
+                None => {
+                    let transport_readiness_guard = self.turn_timing.as_ref().map(|timing| {
+                        timing.begin_local_phase(TurnLocalPhase::TransportReadiness)
+                    });
+                    let client_setup = self.client.current_client_setup().await?;
+                    let request_transformation_guard =
+                        self.turn_timing.as_ref().map(|timing| {
+                            timing.begin_local_phase(TurnLocalPhase::RequestTransformation)
+                        });
+                    PreparedStartupWebsocketAttempt {
                         client_setup,
                         transport_readiness_guard,
                         request_transformation_guard,
-                    }) => {
-                        // Setup is reusable; request inputs may have changed since the claim.
-                        let request = self.client.build_responses_request(
-                            &client_setup,
-                            prompt,
-                            model_info,
-                            effort.clone(),
-                            summary,
-                            service_tier.clone(),
-                            responses_metadata,
-                        ).await?;
-                        (
-                            client_setup,
-                            request,
-                            transport_readiness_guard,
-                            request_transformation_guard,
-                        )
                     }
-                    None => {
-                        let transport_readiness_guard = self.turn_timing.as_ref().map(|timing| {
-                            timing.begin_local_phase(TurnLocalPhase::TransportReadiness)
-                        });
-                        let client_setup = self.client.current_client_setup().await?;
-                        let request_transformation_guard =
-                            self.turn_timing.as_ref().map(|timing| {
-                                timing.begin_local_phase(TurnLocalPhase::RequestTransformation)
-                            });
-                        let request = self.client.build_responses_request(
-                            &client_setup,
-                            prompt,
-                            model_info,
-                            effort.clone(),
-                            summary,
-                            service_tier.clone(),
-                            responses_metadata,
-                        ).await?;
-                        (
-                            client_setup,
-                            request,
-                            transport_readiness_guard,
-                            request_transformation_guard,
-                        )
-                    }
-                };
-            let mut request = request;
+                }
+            };
+            // Setup is reusable; request inputs may have changed since the claim.
+            let mut request = self.client.build_responses_request(
+                &client_setup,
+                prompt,
+                model_info,
+                effort.clone(),
+                summary,
+                service_tier.clone(),
+                responses_metadata,
+            ).await?;
             let mut cache_comparison = if warmup {
                 None
             } else {
@@ -405,11 +386,7 @@ impl ModelClientSession {
                     tool_history_fallback: false,
                 };
             }
-            let previous_response_id_present = match &ws_request {
-                ResponsesWsRequest::ResponseCreate(payload) => {
-                    payload.previous_response_id.is_some()
-                }
-            };
+            let previous_response_id_present = final_payload.previous_response_id.is_some();
             let baseline_generation = self
                 .websocket_session
                 .last_request_history
@@ -434,11 +411,10 @@ impl ModelClientSession {
                             && last.input.is_some_and(|n| n >= 96_000), "cache forecast");
                 }
             }
-            let ResponsesWsRequest::ResponseCreate(ws_payload) = &mut ws_request;
             self.client
-                .prepare_response_items_for_request(&mut ws_payload.input);
+                .prepare_response_items_for_request(&mut final_payload.input);
             if let Some(clock) = attempt_clock.as_ref() {
-                clock.record_request_projection(ws_payload, service_tier.as_deref());
+                clock.record_request_projection(final_payload, service_tier.as_deref());
             }
             let logical_request_for_measurement = if warmup {
                 None

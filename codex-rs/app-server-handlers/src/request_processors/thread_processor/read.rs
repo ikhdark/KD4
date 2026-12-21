@@ -35,6 +35,7 @@ use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::path_utils;
 use crate::request_processors::set_thread_status_and_interrupt_stale_turns;
+use crate::request_processors::thread_access::parse_thread_id_for_request;
 use crate::request_processors::with_thread_spawn_agent_metadata;
 
 impl ThreadRequestProcessor {
@@ -47,8 +48,7 @@ impl ThreadRequestProcessor {
             include_turns,
         } = params;
 
-        let thread_uuid = ThreadId::from_string(&thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_uuid = parse_thread_id_for_request(&thread_id)?;
 
         let thread = self
             .read_thread_view(thread_uuid, include_turns)

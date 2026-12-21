@@ -86,10 +86,11 @@ impl MessageProcessor {
     ) -> Result<(), JSONRPCErrorError> {
         let connection_id = connection_request_id.connection_id;
         if matches!(&codex_request, ClientRequest::Initialize { .. }) {
-            let bytes = serialized_request_bytes_up_to(&codex_request, 64 * 1024);
-            let bytes = bytes.saturating_add(request_context.retained_trace_bytes_up_to(
-                (64_usize * 1024).saturating_sub(bytes)));
-            if bytes > 64 * 1024 {
+            let bytes = serialized_request_bytes_up_to(&codex_request, MAX_CONTROL_REQUEST_BYTES);
+            let bytes = bytes.saturating_add(
+                request_context.retained_trace_bytes_up_to(MAX_CONTROL_REQUEST_BYTES.saturating_sub(bytes)),
+            );
+            if bytes > MAX_CONTROL_REQUEST_BYTES {
                 return Err(invalid_request("initialize exceeds the 64 KiB limit"));
             }
             if !self.outgoing.admit_request_work(&mut request_context, bytes, false).await {
@@ -153,6 +154,7 @@ impl MessageProcessor {
                 &codex_request,
                 ClientRequest::TurnStart { .. }
                     | ClientRequest::ThreadCompactStart { .. }
+                    | ClientRequest::TurnCompact { .. }
                     | ClientRequest::ThreadStart { .. }
                     | ClientRequest::ThreadResume { .. }
                     | ClientRequest::ThreadFork { .. }

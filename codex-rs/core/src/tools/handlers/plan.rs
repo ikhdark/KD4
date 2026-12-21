@@ -319,7 +319,7 @@ impl PlanHandler {
                 if session.services.code_mode_service.checked_plan_delivery(cell_id, &turn));
         requested_args.validate_operation().map_err(no_effects)?;
         if requested_args.inventory.as_ref().is_some_and(codex_conversation::plan_store::InventoryUpdate::has_worker_evidence)
-            && turn.session_source.get_agent_path().is_some_and(|path| !path.is_root())
+            && turn.session_source.is_non_root_agent()
         {
             return Err(no_effects("worker evidence inventory is only available on the root thread".into()));
         }

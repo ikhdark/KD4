@@ -9,11 +9,16 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::McpConnectionManager;
+use crate::rmcp_client::ManagedClient;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
+use rmcp::model::ConstString;
+use rmcp::model::ListResourceTemplatesRequestMethod;
 use rmcp::model::ListResourceTemplatesResult;
+use rmcp::model::ListResourcesRequestMethod;
 use rmcp::model::ListResourcesResult;
+use rmcp::model::MetaObject;
 use rmcp::model::PaginatedRequestParams;
 use rmcp::model::ReadResourceRequestParams;
 use rmcp::model::ReadResourceResult;
@@ -25,16 +30,34 @@ const MAX_MCP_SERVER_COLLECTION_ERROR_CHARS: usize = 240;
 const MAX_MCP_COLLECTION_PAGES: usize = 100;
 const MAX_MCP_COLLECTION_ITEMS: usize = 10_000;
 
-// An exhaustive collection returns a retained prefix with its retry cursor on
-// late failure. Metadata travels with the page so single-server callers cannot
-// accidentally drop the incomplete status when extracting a successful prefix.
-async fn collect_resource_pages<T, F, Fut>(
+struct ResourceList {
+    method: &'static str,
+    subject: &'static str,
+    task_failure: &'static str,
+}
+
+const RESOURCES: ResourceList = ResourceList {
+    method: ListResourcesRequestMethod::VALUE,
+    subject: "resources",
+    task_failure: "resource listing task failed",
+};
+
+const RESOURCE_TEMPLATES: ResourceList = ResourceList {
+    method: ListResourceTemplatesRequestMethod::VALUE,
+    subject: "resource templates",
+    task_failure: "resource-template listing task failed",
+};
+
+// A late failure travels with the prefix both as page metadata (for callers
+// extracting one server) and as a diagnostic for the aggregate.
+async fn collect_resource_pages<T, Page, F, Fut>(
     budget: Duration,
     stop_after_page: impl Fn(&[T]) -> bool,
     mut fetch: F,
-) -> Result<(Vec<T>, Option<String>, Option<rmcp::model::MetaObject>)>
+    build_page: impl FnOnce(Vec<T>, Option<String>, Option<MetaObject>) -> Page,
+) -> Result<(Page, Option<String>)>
 where
-    F: FnMut(Option<String>, Duration) -> Fut,
+    F: FnMut(Option<PaginatedRequestParams>, Duration) -> Fut,
     Fut: Future<Output = Result<(Vec<T>, Option<String>)>>,
 {
     let deadline = tokio::time::Instant::now() + budget;
@@ -50,7 +73,10 @@ where
         if remaining.is_zero() {
             break "collection deadline expired".to_string();
         }
-        let page = tokio::time::timeout_at(deadline, fetch(cursor.clone(), remaining)).await;
+        let params = cursor
+            .clone()
+            .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+        let page = tokio::time::timeout_at(deadline, fetch(params, remaining)).await;
         let (page_items, next) = match page {
             Ok(Ok(page)) => page,
             Ok(Err(error)) => break sanitize_server_collection_error(error),
@@ -64,22 +90,25 @@ where
         completed_pages += 1;
         cursor = next;
         let Some(next) = cursor.as_ref() else {
-            return Ok((items, None, None));
+            return Ok((build_page(items, None, None), None));
         };
         if !seen.insert(next.clone()) {
             break "server returned a repeated continuation cursor".to_string();
         }
         if stop {
-            return Ok((items, cursor, None));
+            return Ok((build_page(items, cursor, None), None));
         }
     };
     if completed_pages == 0 {
         return Err(anyhow!(failure));
     }
     let message = format!("incomplete collection after {completed_pages} page(s): {failure}");
-    let mut meta = rmcp::model::MetaObject::new();
-    meta.insert("codex/collectionError".into(), JsonValue::String(message));
-    Ok((items, cursor, Some(meta)))
+    let mut meta = MetaObject::new();
+    meta.insert(
+        "codex/collectionError".into(),
+        JsonValue::String(message.clone()),
+    );
+    Ok((build_page(items, cursor, Some(meta)), Some(message)))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +118,11 @@ pub struct McpServerCollectionError {
 }
 
 impl McpServerCollectionError {
+    /// The bounded form of a partial-page warning in the aggregate error list.
+    pub fn summary(message: &str) -> String {
+        sanitize_server_collection_error(message)
+    }
+
     pub(crate) fn new(server: String, message: impl Display) -> Self {
         Self {
             server,
@@ -186,11 +220,10 @@ impl McpConnectionManager {
             if !client.startup_complete.load(Ordering::Acquire) {
                 continue;
             }
-            if let Ok(managed_client) = client.client().await
-                && managed_client.client.is_healthy().await
-                && managed_client
-                    .current_catalog()
-                    .is_some_and(|catalog| catalog.server_supports_resources_capability)
+            if client
+                .healthy_catalog()
+                .await
+                .is_some_and(|catalog| catalog.server_supports_resources_capability)
             {
                 return true;
             }
@@ -221,114 +254,32 @@ impl McpConnectionManager {
         include_server: impl Fn(&str) -> bool,
         uri_prefix: Option<&str>,
     ) -> McpServerCollection<ListResourcesResult> {
-        let mut join_set = JoinSet::new();
-        let mut collection = McpServerCollection::default();
-        let mut task_servers = HashMap::new();
-
-        let clients_snapshot = &self.clients;
-
-        for (server_name, async_managed_client) in clients_snapshot
-            .iter()
-            .filter(|(server_name, _)| include_server(server_name))
-        {
-            let server_name = server_name.clone();
-            let async_managed_client = async_managed_client.clone();
-            let task_server = server_name.clone();
-            let uri_prefix = uri_prefix.map(str::to_owned);
-            let abort_handle = join_set.spawn(async move {
-                let managed_client = match async_managed_client.client_for_operation().await {
-                    Ok(client) => client,
-                    Err(err) => return (server_name, Err(anyhow!("server unavailable: {err}"))),
-                };
-                let Some(catalog) = managed_client.current_catalog() else {
-                    return (server_name, Err(anyhow!("MCP negotiated catalog is refreshing")));
-                };
-                if !catalog.server_supports_resources_capability {
-                    return (server_name, Ok(None));
-                }
-                let client = &managed_client.client;
-                let result = collect_resource_pages(
-                    managed_client.tool_timeout,
-                    |page: &[rmcp::model::Resource]| {
-                        uri_prefix.as_deref().is_some_and(|prefix| {
-                            page.iter().any(|resource| resource.uri.starts_with(prefix))
-                        })
-                    },
-                    |cursor, remaining| {
-                        async move {
-                            let params = cursor.map(|cursor| {
-                                PaginatedRequestParams::default().with_cursor(Some(cursor))
-                            });
-                            let page = client
-                                .list_resources(params, Some(remaining))
-                                .await?;
-                            Ok((page.resources, page.next_cursor))
-                        }
-                    },
-                )
-                .await
-                .map(|(resources, next_cursor, meta)| {
-                    Some(ListResourcesResult {
-                        result_type: None,
-                        meta,
-                        next_cursor,
-                        ttl_ms: None,
-                        cache_scope: None,
-                        resources,
+        let uri_prefix = uri_prefix.map(std::sync::Arc::<str>::from);
+        self.list_on_resource_servers(include_server, RESOURCES, move |managed| async move {
+            let client = &managed.client;
+            collect_resource_pages(
+                managed.tool_timeout,
+                |page: &[rmcp::model::Resource]| {
+                    uri_prefix.as_deref().is_some_and(|prefix| {
+                        page.iter().any(|resource| resource.uri.starts_with(prefix))
                     })
-                });
-                (server_name, result)
-            });
-            task_servers.insert(abort_handle.id(), task_server);
-        }
-
-        while let Some(join_res) = join_set.join_next_with_id().await {
-            match join_res {
-                Ok((task_id, (_, Ok(None)))) => {
-                    task_servers.remove(&task_id);
-                }
-                Ok((task_id, (server_name, Ok(Some(resources))))) => {
-                    task_servers.remove(&task_id);
-                    if let Some(message) = resources
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta.get("codex/collectionError"))
-                        .and_then(JsonValue::as_str)
-                    {
-                        collection
-                            .errors
-                            .push(McpServerCollectionError::new(server_name.clone(), message));
-                    }
-                    collection.results.insert(server_name, resources);
-                }
-                Ok((task_id, (server_name, Err(err)))) => {
-                    task_servers.remove(&task_id);
-                    warn!(
-                        target: "codex_mcp::connection_manager",
-                        "Failed to list resources for MCP server '{server_name}': {err:#}"
-                    );
-                    collection.errors.push(McpServerCollectionError::new(
-                        server_name,
-                        format!("resources/list failed: {err}"),
-                    ));
-                }
-                Err(err) => {
-                    warn!(
-                        target: "codex_mcp::connection_manager",
-                        "Task panic when listing resources for MCP server: {err:#}"
-                    );
-                    let server_name = task_servers
-                        .remove(&err.id())
-                        .unwrap_or_else(|| "unknown".to_string());
-                    collection.errors.push(McpServerCollectionError::new(
-                        server_name,
-                        "resource listing task failed",
-                    ));
-                }
-            }
-        }
-
-        collection
+                },
+                |params, remaining| async move {
+                    let page = client.list_resources(params, Some(remaining)).await?;
+                    Ok((page.resources, page.next_cursor))
+                },
+                |resources, next_cursor, meta| ListResourcesResult {
+                    result_type: None,
+                    meta,
+                    next_cursor,
+                    ttl_ms: None,
+                    cache_scope: None,
+                    resources,
+                },
+            )
+            .await
+        })
+        .await
     }
 
     /// Returns the first resource page from servers selected by
@@ -338,79 +289,14 @@ impl McpConnectionManager {
         &self,
         include_server: impl Fn(&str) -> bool,
     ) -> McpServerCollection<ListResourcesResult> {
-        let mut join_set = JoinSet::new();
-        let mut collection = McpServerCollection::default();
-        let mut task_servers = HashMap::new();
-
-        for (server_name, async_managed_client) in self
-            .clients
-            .iter()
-            .filter(|(server_name, _)| include_server(server_name))
-        {
-            let server_name = server_name.clone();
-            let async_managed_client = async_managed_client.clone();
-            let task_server = server_name.clone();
-            let abort_handle = join_set.spawn(async move {
-                let managed_client = match async_managed_client.client_for_operation().await {
-                    Ok(client) => client,
-                    Err(err) => return (server_name, Err(anyhow!("server unavailable: {err}"))),
-                };
-                let Some(catalog) = managed_client.current_catalog() else {
-                    return (server_name, Err(anyhow!("MCP negotiated catalog is refreshing")));
-                };
-                if !catalog.server_supports_resources_capability {
-                    return (server_name, Ok(None));
-                }
-                let timeout = Some(managed_client.tool_timeout);
-                let client = managed_client.client.clone();
-                (
-                    server_name,
-                    client
-                        .list_resources(/*params*/ None, timeout)
-                        .await
-                        .map(Some),
-                )
-            });
-            task_servers.insert(abort_handle.id(), task_server);
-        }
-
-        while let Some(join_res) = join_set.join_next_with_id().await {
-            match join_res {
-                Ok((task_id, (_, Ok(None)))) => {
-                    task_servers.remove(&task_id);
-                }
-                Ok((task_id, (server_name, Ok(Some(page))))) => {
-                    task_servers.remove(&task_id);
-                    collection.results.insert(server_name, page);
-                }
-                Ok((task_id, (server_name, Err(err)))) => {
-                    task_servers.remove(&task_id);
-                    warn!(
-                        target: "codex_mcp::connection_manager",
-                        "Failed to list resources for MCP server '{server_name}': {err:#}"
-                    );
-                    collection.errors.push(McpServerCollectionError::new(
-                        server_name,
-                        format!("resources/list failed: {err}"),
-                    ));
-                }
-                Err(err) => {
-                    warn!(
-                        target: "codex_mcp::connection_manager",
-                        "Task panic when listing resources for MCP server: {err:#}"
-                    );
-                    let server_name = task_servers
-                        .remove(&err.id())
-                        .unwrap_or_else(|| "unknown".to_string());
-                    collection.errors.push(McpServerCollectionError::new(
-                        server_name,
-                        "resource listing task failed",
-                    ));
-                }
-            }
-        }
-
-        collection
+        self.list_on_resource_servers(include_server, RESOURCES, |managed| async move {
+            let page = managed
+                .client
+                .list_resources(None, Some(managed.tool_timeout))
+                .await?;
+            Ok((page, None))
+        })
+        .await
     }
 
     /// Returns resource templates and sanitized per-server failures from
@@ -419,109 +305,29 @@ impl McpConnectionManager {
         &self,
         include_server: impl Fn(&str) -> bool,
     ) -> McpServerCollection<ListResourceTemplatesResult> {
-        let mut join_set = JoinSet::new();
-        let mut collection = McpServerCollection::default();
-        let mut task_servers = HashMap::new();
-
-        let clients_snapshot = &self.clients;
-
-        for (server_name, async_managed_client) in clients_snapshot
-            .iter()
-            .filter(|(server_name, _)| include_server(server_name))
-        {
-            let server_name = server_name.clone();
-            let async_managed_client = async_managed_client.clone();
-            let task_server = server_name.clone();
-            let abort_handle = join_set.spawn(async move {
-                let managed_client = match async_managed_client.client_for_operation().await {
-                    Ok(client) => client,
-                    Err(err) => return (server_name, Err(anyhow!("server unavailable: {err}"))),
-                };
-                let Some(catalog) = managed_client.current_catalog() else {
-                    return (server_name, Err(anyhow!("MCP negotiated catalog is refreshing")));
-                };
-                if !catalog.server_supports_resources_capability {
-                    return (server_name, Ok(None));
-                }
-                let client = &managed_client.client;
-                let result = collect_resource_pages(
-                    managed_client.tool_timeout,
-                    |_| false,
-                    |cursor, remaining| {
-                        async move {
-                            let params = cursor.map(|cursor| {
-                                PaginatedRequestParams::default().with_cursor(Some(cursor))
-                            });
-                            let page = client
-                                .list_resource_templates(params, Some(remaining))
-                                .await?;
-                            Ok((page.resource_templates, page.next_cursor))
-                        }
-                    },
-                )
-                .await
-                .map(|(resource_templates, next_cursor, meta)| {
-                    Some(ListResourceTemplatesResult {
-                        result_type: None,
-                        meta,
-                        next_cursor,
-                        ttl_ms: None,
-                        cache_scope: None,
-                        resource_templates,
-                    })
-                });
-                (server_name, result)
-            });
-            task_servers.insert(abort_handle.id(), task_server);
-        }
-
-        while let Some(join_res) = join_set.join_next_with_id().await {
-            match join_res {
-                Ok((task_id, (_, Ok(None)))) => {
-                    task_servers.remove(&task_id);
-                }
-                Ok((task_id, (server_name, Ok(Some(templates))))) => {
-                    task_servers.remove(&task_id);
-                    if let Some(message) = templates
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta.get("codex/collectionError"))
-                        .and_then(JsonValue::as_str)
-                    {
-                        collection
-                            .errors
-                            .push(McpServerCollectionError::new(server_name.clone(), message));
-                    }
-                    collection.results.insert(server_name, templates);
-                }
-                Ok((task_id, (server_name, Err(err)))) => {
-                    task_servers.remove(&task_id);
-                    warn!(
-                        target: "codex_mcp::connection_manager",
-                        "Failed to list resource templates for MCP server '{server_name}': {err:#}"
-                    );
-                    collection.errors.push(McpServerCollectionError::new(
-                        server_name,
-                        format!("resources/templates/list failed: {err}"),
-                    ));
-                }
-                Err(err) => {
-                    warn!(
-                        target: "codex_mcp::connection_manager",
-                        "Task panic when listing resource templates for MCP server: {err:#}"
-                    );
-                    let server_name = task_servers
-                        .remove(&err.id())
-                        .unwrap_or_else(|| "unknown".to_string());
-                    collection.errors.push(McpServerCollectionError::new(
-                        server_name,
-                        "resource-template listing task failed",
-                    ));
-                }
-            }
-        }
-
-        collection
+        self.list_on_resource_servers(include_server, RESOURCE_TEMPLATES, |managed| async move {
+            let client = &managed.client;
+            collect_resource_pages(
+                managed.tool_timeout,
+                |_| false,
+                |params, remaining| async move {
+                    let page = client
+                        .list_resource_templates(params, Some(remaining))
+                        .await?;
+                    Ok((page.resource_templates, page.next_cursor))
+                },
+                |resource_templates, next_cursor, meta| ListResourceTemplatesResult {
+                    result_type: None,
+                    meta,
+                    next_cursor,
+                    ttl_ms: None,
+                    cache_scope: None,
+                    resource_templates,
+                },
+            )
+            .await
+        })
+        .await
     }
 
     /// Returns the first resource-template page from servers selected by
@@ -531,78 +337,92 @@ impl McpConnectionManager {
         &self,
         include_server: impl Fn(&str) -> bool,
     ) -> McpServerCollection<ListResourceTemplatesResult> {
-        let mut join_set = JoinSet::new();
-        let mut collection = McpServerCollection::default();
-        let mut task_servers = HashMap::new();
+        self.list_on_resource_servers(include_server, RESOURCE_TEMPLATES, |managed| async move {
+            let page = managed
+                .client
+                .list_resource_templates(None, Some(managed.tool_timeout))
+                .await?;
+            Ok((page, None))
+        })
+        .await
+    }
 
-        for (server_name, async_managed_client) in self
-            .clients
-            .iter()
-            .filter(|(server_name, _)| include_server(server_name))
-        {
-            let server_name = server_name.clone();
-            let async_managed_client = async_managed_client.clone();
-            let task_server = server_name.clone();
-            let abort_handle = join_set.spawn(async move {
-                let managed_client = match async_managed_client.client_for_operation().await {
-                    Ok(client) => client,
-                    Err(err) => return (server_name, Err(anyhow!("server unavailable: {err}"))),
-                };
-                let Some(catalog) = managed_client.current_catalog() else {
-                    return (server_name, Err(anyhow!("MCP negotiated catalog is refreshing")));
-                };
+    // Only the bounded collector reports partial success. A first page is
+    // returned verbatim, without interpreting server-supplied metadata.
+    async fn list_on_resource_servers<Page, Fut>(
+        &self,
+        include_server: impl Fn(&str) -> bool,
+        operation: ResourceList,
+        list: impl FnOnce(ManagedClient) -> Fut + Clone + Send + 'static,
+    ) -> McpServerCollection<Page>
+    where
+        Page: Send + 'static,
+        Fut: Future<Output = Result<(Page, Option<String>)>> + Send + 'static,
+    {
+        let mut tasks = JoinSet::new();
+        let mut task_servers = HashMap::new();
+        for (server, client) in &self.clients {
+            if !include_server(server) {
+                continue;
+            }
+            let client = client.clone();
+            let list = list.clone();
+            let task = tasks.spawn(async move {
+                let managed = client
+                    .client_for_operation()
+                    .await
+                    .map_err(|err| anyhow!("server unavailable: {err}"))?;
+                let catalog = managed
+                    .current_catalog()
+                    .ok_or_else(|| anyhow!("MCP negotiated catalog is refreshing"))?;
                 if !catalog.server_supports_resources_capability {
-                    return (server_name, Ok(None));
+                    return Ok(None);
                 }
-                let timeout = Some(managed_client.tool_timeout);
-                let client = managed_client.client.clone();
-                (
-                    server_name,
-                    client
-                        .list_resource_templates(None, timeout)
-                        .await
-                        .map(Some),
-                )
+                list(managed).await.map(Some)
             });
-            task_servers.insert(abort_handle.id(), task_server);
+            task_servers.insert(task.id(), server.as_str());
         }
 
-        while let Some(join_res) = join_set.join_next_with_id().await {
-            match join_res {
-                Ok((task_id, (_, Ok(None)))) => {
-                    task_servers.remove(&task_id);
-                }
-                Ok((task_id, (server_name, Ok(Some(page))))) => {
-                    task_servers.remove(&task_id);
-                    collection.results.insert(server_name, page);
-                }
-                Ok((task_id, (server_name, Err(err)))) => {
-                    task_servers.remove(&task_id);
+        let mut collection = McpServerCollection::default();
+        while let Some(joined) = tasks.join_next_with_id().await {
+            let (id, result) = match joined {
+                Ok(pair) => pair,
+                Err(err) => {
                     warn!(
                         target: "codex_mcp::connection_manager",
-                        "Failed to list resource templates for MCP server '{server_name}': {err:#}"
+                        "Task panic when listing {} for MCP server: {err:#}", operation.subject
                     );
+                    let server = task_servers.remove(&err.id()).unwrap_or("unknown");
                     collection.errors.push(McpServerCollectionError::new(
-                        server_name,
-                        format!("resources/templates/list failed: {err}"),
+                        server.to_owned(),
+                        operation.task_failure,
                     ));
+                    continue;
+                }
+            };
+            let server = task_servers.remove(&id).unwrap_or("unknown");
+            match result {
+                Ok(None) => {}
+                Ok(Some((page, warning))) => {
+                    if let Some(message) = warning {
+                        collection
+                            .errors
+                            .push(McpServerCollectionError::new(server.to_owned(), message));
+                    }
+                    collection.results.insert(server.to_owned(), page);
                 }
                 Err(err) => {
                     warn!(
                         target: "codex_mcp::connection_manager",
-                        "Task panic when listing resource templates for MCP server: {err:#}"
+                        "Failed to list {} for MCP server '{server}': {err:#}", operation.subject
                     );
-                    let server_name = task_servers
-                        .remove(&err.id())
-                        .unwrap_or_else(|| "unknown".to_string());
                     collection.errors.push(McpServerCollectionError::new(
-                        server_name,
-                        "resource-template listing task failed",
+                        server.to_owned(),
+                        format!("{} failed: {err}", operation.method),
                     ));
                 }
             }
         }
-
         collection
     }
 

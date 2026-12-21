@@ -120,18 +120,8 @@ impl ConfigManager {
             .await
             .map_err(|err| ConfigManagerError::io("failed to read configuration layers", err))?;
 
-        let effective_config_toml: ConfigToml = layers
-            .effective_config()
-            .try_into()
-            .inspect_err(|_| candidate.reject_loaded_candidate())
-            .map_err(|err| ConfigManagerError::toml("invalid configuration", err))?;
-
-        let mut features = resolve_configured_features(
-            &effective_config_toml,
-            layers.requirements().feature_requirements.as_ref(),
-        )
-        .inspect_err(|_| candidate.reject_loaded_candidate())
-        .map_err(|err| ConfigManagerError::io("failed to resolve configuration features", err))?;
+        let (effective_config_toml, mut features) =
+            resolve_read_config(&layers).inspect_err(|_| candidate.reject_loaded_candidate())?;
         self.apply_runtime_feature_enablement_to_features(&mut features, &layers);
 
         if let Some(explain) = explain {
@@ -209,6 +199,21 @@ impl ConfigManager {
     async fn load_thread_agnostic_config(&self) -> std::io::Result<ConfigLayerStack> {
         self.load_config_layers(/*cwd*/ None).await
     }
+}
+
+// Only invalid layer content should reject the loaded candidate, not a failure
+// to project an otherwise valid configuration into the wire format.
+fn resolve_read_config(
+    layers: &ConfigLayerStack,
+) -> Result<(ConfigToml, Features), ConfigManagerError> {
+    let config: ConfigToml = layers
+        .effective_config()
+        .try_into()
+        .map_err(|err| ConfigManagerError::toml("invalid configuration", err))?;
+    let features =
+        resolve_configured_features(&config, layers.requirements().feature_requirements.as_ref())
+            .map_err(|err| ConfigManagerError::io("failed to resolve configuration features", err))?;
+    Ok((config, features))
 }
 
 pub fn parse_key_path(path: &str) -> Result<Vec<String>, String> {

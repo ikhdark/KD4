@@ -16,6 +16,29 @@ impl CodexThread {
             .map(|task| task.turn_context.sub_id.clone())
     }
 
+    /// Queue work on the exact model turn. Never submit a replacement task
+    /// when the target has finished, changed, or started shutting down.
+    pub async fn request_turn_compaction(&self, expected_turn_id: &str) -> CodexResult<()> {
+        let active = self.codex.session.active_turn.lock().await;
+        let accepted = active.as_ref().is_some_and(|turn| {
+            turn.task.as_ref().is_some_and(|task| {
+                task.turn_context.sub_id == expected_turn_id
+                    && !task.cancellation_token.is_cancelled()
+                    && !task.worker_done.load(std::sync::atomic::Ordering::Acquire)
+                    && !turn.terminal.as_ref().is_some_and(|t| t.interrupt_pending())
+                    && task.turn_context.extension_data
+                        .get::<crate::compact::inline::InlineCompaction>()
+                        .is_some_and(|queue| queue.request())
+            })
+        });
+        if !accepted {
+            return Err(CodexErr::InvalidRequest(
+                "This turn is no longer available for inline compaction.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Wait for and identify an already-finalizing turn without replacing it.
     /// A worker that is still running remains a start/steer precondition.
     /// Timing out or dropping this observer leaves the owner and its fences intact.
@@ -53,9 +76,6 @@ impl CodexThread {
         op: Op,
         trace: Option<W3cTraceContext>,
     ) -> CodexResult<String> {
-        if matches!(&op, Op::Shutdown) {
-            self.out_of_band_elicitations.close();
-        }
         let execution_guard = self.reserve_execution_guard(&op).await?;
         self.submit_op_with_execution_guard(
             op,
@@ -151,10 +171,9 @@ impl CodexThread {
         client_user_message_id: Option<String>,
         cancellation: tokio_util::sync::CancellationToken,
     ) -> CodexResult<()> {
-        if cancellation.is_cancelled() {
-            self.codex.session.reject_unaccepted_start_receipt(&turn_id).await?;
-            return Err(CodexErr::TurnAborted);
-        }
+        // Calls without a client identity have no durable start key. They
+        // must retain their original rejection even without a state database.
+        let has_client_identity = client_user_message_id.is_some();
         debug_assert!(matches!(op, Op::UserInput { .. }));
         let preparation = async {
             let guard = self.reserve_execution_guard(&op).await?;
@@ -168,7 +187,9 @@ impl CodexThread {
         } {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.codex.session.reject_unaccepted_start_receipt(&turn_id).await?;
+                if has_client_identity {
+                    self.codex.session.reject_unaccepted_start_receipt(&turn_id).await?;
+                }
                 return Err(error);
             }
         };
@@ -185,7 +206,9 @@ impl CodexThread {
                 cancellation,
             )
             .await;
-        if matches!(&result, Err(CodexErr::TurnAborted | CodexErr::InvalidRequest(_))) {
+        if has_client_identity
+            && matches!(&result, Err(CodexErr::TurnAborted | CodexErr::InvalidRequest(_)))
+        {
             self.codex.session.reject_unaccepted_start_receipt(&reserved_turn_id).await?;
         }
         result
@@ -375,27 +398,15 @@ impl CodexThread {
         validation_origin: Option<(String, String)>,
         task_message: Option<crate::agent::control::MailboxTaskMessage>,
     ) -> CodexResult<()> {
+        if matches!(&sub.op, Op::Shutdown) {
+            self.out_of_band_elicitations.close();
+        }
         // Keep idle selection out until the receiver owns the pending input.
         // Capacity is reserved by the caller before taking this pin.
         let _residency_pin = self.residency_gate.read().await;
-        let registration = self
-            .codex
-            .session
-            .services
-            .agent_control
-            .register_execution_permit(
-                self.session_configured.thread_id,
-                &sub.id,
-                execution_guard,
-            )?;
-        let admission = self
-            .codex
-            .enqueue_submission(sub, validation_origin, task_message)
-            .await?;
-        // Once queued, cancellation of the sender must not revoke capacity
-        // reserved for the receiver's pending operation.
-        registration.commit();
-        Codex::await_mailbox_admission(admission).await
+        self.codex
+            .submit_with_execution_guard(sub, execution_guard, validation_origin, task_message)
+            .await
     }
 
     /// Record raw Responses API items without starting a new turn.

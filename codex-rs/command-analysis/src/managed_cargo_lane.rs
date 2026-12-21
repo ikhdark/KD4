@@ -14,6 +14,7 @@ use crate::command_syntax::possible_powershell_commands;
 use crate::command_syntax::program_name;
 use codex_shell_command::validation::cargo_option;
 use codex_shell_command::validation::cargo_option_args;
+use codex_shell_command::validation::is_execution_wrapper;
 
 mod configuration;
 mod source_selection;
@@ -119,11 +120,12 @@ pub async fn check_managed_cargo_admission(
     // EncodedCommand can hide even a literal Cargo program from a raw scan.
     if direct_shell_syntax(command).is_none()
         && command.first().is_none_or(|program| {
-            !matches!(
-                program_name(program).to_ascii_lowercase().as_str(),
-                "cargo" | "cargo-real" | "env" | "command" | "time" | "exec" | "call" | "rustup"
-                    | "start-process" | "invoke-expression" | "iex" | "start"
-            )
+            let binary = program_name(program).to_ascii_lowercase();
+            !is_execution_wrapper(&binary)
+                && !matches!(
+                    binary.as_str(),
+                    "cargo" | "cargo-real" | "call" | "start-process" | "invoke-expression" | "iex" | "start"
+                )
         })
     {
         return Ok(());
@@ -256,7 +258,7 @@ fn check(
         return Ok(());
     }
     let binary = program_name(program).to_ascii_lowercase();
-    if matches!(binary.as_str(), "env" | "command" | "time" | "exec" | "rustup") {
+    if is_execution_wrapper(&binary) {
         use codex_shell_command::validation::ExecutionWrapper;
         let start = match codex_shell_command::validation::decode_execution_wrapper(&binary, args) {
             ExecutionWrapper::Child(index) => index,
@@ -740,7 +742,7 @@ fn visibly_builds_argv(argv: &[String], depth: usize) -> bool {
         return false;
     };
     let binary = program_name(program).to_ascii_lowercase();
-    if matches!(binary.as_str(), "env" | "command" | "time" | "exec" | "rustup") {
+    if is_execution_wrapper(&binary) {
         use codex_shell_command::validation::ExecutionWrapper;
         use codex_shell_command::validation::decode_execution_wrapper;
         return match decode_execution_wrapper(&binary, args) {

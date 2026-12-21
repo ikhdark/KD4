@@ -128,6 +128,11 @@ pub(crate) enum SessionStartupPrewarmResolution {
     },
 }
 
+async fn abort_and_drain_startup<T>(task: AbortOnDropHandle<T>) {
+    task.abort();
+    let _ = task.await;
+}
+
 impl SessionStartupPrewarmHandle {
     pub(crate) fn new(
         task: JoinHandle<CodexResult<Option<ModelClientSession>>>,
@@ -140,8 +145,7 @@ impl SessionStartupPrewarmHandle {
     }
 
     pub(crate) async fn abort(self) {
-        self.task.abort();
-        let _ = self.task.await;
+        abort_and_drain_startup(self.task).await;
     }
 
     #[instrument(name = "startup_prewarm.resolve", level = "trace", skip_all)]
@@ -158,8 +162,7 @@ impl SessionStartupPrewarmHandle {
 
         let resolution = if cancellation_token.is_cancelled() {
             startup_timing.cutoff_router_prewarm("cancelled");
-            task.abort();
-            let _ = task.await;
+            abort_and_drain_startup(task).await;
             SessionStartupPrewarmResolution::Cancelled
         } else if task.is_finished() {
             Self::resolution_from_join_result(task.await, started_at)
@@ -175,62 +178,45 @@ impl SessionStartupPrewarmHandle {
                 prewarm_duration: Some(started_at.elapsed()),
             }
         };
-        let status = match &resolution {
-            SessionStartupPrewarmResolution::Cancelled => "cancelled",
-            SessionStartupPrewarmResolution::Ready(_) => "ready",
-            SessionStartupPrewarmResolution::Unavailable { status, .. } => status,
+        let record_resolution = |status: &'static str, age_status: &'static str| {
+            startup_timing.record_prewarm_status(status);
+            session_telemetry.record_startup_phase(
+                "startup_prewarm_resolve",
+                resolve_started_at.elapsed(),
+                Some(status),
+            );
+            session_telemetry.record_duration(
+                STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC,
+                age_at_first_turn,
+                &[("status", age_status)],
+            );
         };
-        startup_timing.record_prewarm_status(status);
-        session_telemetry.record_startup_phase(
-            "startup_prewarm_resolve",
-            resolve_started_at.elapsed(),
-            Some(status),
-        );
-
-        match resolution {
+        let duration_metric = match &resolution {
             SessionStartupPrewarmResolution::Cancelled => {
-                session_telemetry.record_duration(
-                    STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC,
-                    age_at_first_turn,
-                    &[("status", "cancelled")],
-                );
-                session_telemetry.record_duration(
-                    STARTUP_PREWARM_DURATION_METRIC,
-                    started_at.elapsed(),
-                    &[("status", "cancelled")],
-                );
-                SessionStartupPrewarmResolution::Cancelled
+                let status = "cancelled";
+                record_resolution(status, status);
+                Some((status, started_at.elapsed()))
             }
-            SessionStartupPrewarmResolution::Ready(prewarmed_session) => {
-                session_telemetry.record_duration(
-                    STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC,
-                    age_at_first_turn,
-                    &[("status", "consumed")],
-                );
-                SessionStartupPrewarmResolution::Ready(prewarmed_session)
+            SessionStartupPrewarmResolution::Ready(_) => {
+                record_resolution("ready", "consumed");
+                None
             }
             SessionStartupPrewarmResolution::Unavailable {
                 status,
                 prewarm_duration,
             } => {
-                session_telemetry.record_duration(
-                    STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC,
-                    age_at_first_turn,
-                    &[("status", status)],
-                );
-                if let Some(prewarm_duration) = prewarm_duration {
-                    session_telemetry.record_duration(
-                        STARTUP_PREWARM_DURATION_METRIC,
-                        prewarm_duration,
-                        &[("status", status)],
-                    );
-                }
-                SessionStartupPrewarmResolution::Unavailable {
-                    status,
-                    prewarm_duration,
-                }
+                record_resolution(status, status);
+                prewarm_duration.map(|duration| (*status, duration))
             }
+        };
+        if let Some((status, duration)) = duration_metric {
+            session_telemetry.record_duration(
+                STARTUP_PREWARM_DURATION_METRIC,
+                duration,
+                &[("status", status)],
+            );
         }
+        resolution
     }
 
     fn resolution_from_join_result(
@@ -274,8 +260,7 @@ impl SessionStartupTransportHandle {
     }
 
     pub(crate) async fn abort(self) {
-        self.task.abort();
-        let _ = self.task.await;
+        abort_and_drain_startup(self.task).await;
     }
 
     pub(crate) fn into_dial(self) -> AbortOnDropHandle<StartupTransportResult> {
@@ -356,15 +341,16 @@ impl Session {
                 )
                 => result,
             };
-            startup_timing.record_prewarm_status(if result.is_ok() {
-                "transport_ready"
-            } else {
-                "transport_failed"
-            });
-            if let Err(err) = result {
-                return Err(client_session.startup_websocket_preconnect_failure(err));
+            match result {
+                Ok(_) => {
+                    startup_timing.record_prewarm_status("transport_ready");
+                    Ok(client_session)
+                }
+                Err(err) => {
+                    startup_timing.record_prewarm_status("transport_failed");
+                    Err(client_session.startup_websocket_preconnect_failure(err))
+                }
             }
-            Ok(client_session)
         });
         self.set_session_startup_transport(SessionStartupTransportHandle::new(task))
             .await;

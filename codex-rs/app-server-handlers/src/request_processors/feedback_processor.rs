@@ -14,10 +14,10 @@ use super::JSONRPCErrorError;
 use super::LogDbLayer;
 use super::Result;
 use super::StateDbHandle;
-use super::ThreadId;
 use super::ThreadManager;
 use super::internal_error;
 use super::invalid_request;
+use super::thread_access::parse_thread_id_for_request;
 use super::warn;
 
 use codex_feedback::FeedbackCollectionOmissions;
@@ -86,13 +86,10 @@ impl FeedbackRequestProcessor {
         } = params;
         let mut upload_tags = tags.unwrap_or_default();
 
-        let conversation_id = match thread_id.as_deref() {
-            Some(thread_id) => match ThreadId::from_string(thread_id) {
-                Ok(conversation_id) => Some(conversation_id),
-                Err(err) => return Err(invalid_request(format!("invalid thread id: {err}"))),
-            },
-            None => None,
-        };
+        let conversation_id = thread_id
+            .as_deref()
+            .map(parse_thread_id_for_request)
+            .transpose()?;
 
         if let Some(chatgpt_user_id) = self
             .auth_manager

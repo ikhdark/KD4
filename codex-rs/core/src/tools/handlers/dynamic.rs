@@ -9,7 +9,7 @@ use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
-use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::parse_function_argument_value;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::ToolExposure;
@@ -166,7 +166,7 @@ impl DynamicToolHandler {
             }
         };
 
-        let args: Value = parse_arguments(&arguments)?;
+        let args = parse_function_argument_value(&arguments)?;
         let (response, missing_failure_detail, unscreened_images) = request_dynamic_tool(
             &session,
             &turn,
@@ -542,18 +542,18 @@ async fn request_dynamic_tool(
     });
 
     let started_at = Instant::now();
-    let start_item = TurnItem::DynamicToolCall(DynamicToolCallItem {
-        id: call_id.clone(),
-        namespace: namespace.clone(),
-        tool: tool.clone(),
-        arguments: arguments.clone(),
+    let mut item = DynamicToolCallItem {
+        id: call_id,
+        namespace,
+        tool,
+        arguments,
         status: DynamicToolCallStatus::InProgress,
         content_items: None,
         success: None,
         error: None,
         duration: None,
-    });
-    let start_event = session.turn_item_started_event(turn_context, start_item);
+    };
+    let start_event = session.turn_item_started_event(turn_context, TurnItem::DynamicToolCall(item.clone()));
     let append_session = Arc::clone(session);
     let append_event = start_event.clone();
     let append_cancellation = cancellation_token.clone();
@@ -582,40 +582,44 @@ async fn request_dynamic_tool(
         None
     };
     let dispatched = acceptance == Some(true);
-    let outcome = if dispatched {
-        tokio::select! {
-            biased;
-            response = &mut rx_response => response.ok(),
-            () = cancellation_token.cancelled() => None,
+    // Derive the event and the caller's receipt from the same dispatch decision.
+    let outcome = match acceptance {
+        Some(true) => {
+            let outcome = tokio::select! {
+                biased;
+                response = &mut rx_response => response.ok(),
+                () = cancellation_token.cancelled() => None,
+            };
+            let unknown = |message| (
+                DynamicToolCallStatus::Unknown,
+                ToolFailure::new(ToolFailureCode::UncertainEffects, message),
+                "response_missing_after_dispatch",
+            );
+            match outcome {
+                Some(DynamicToolOutcome::Completed(response)) => Ok(response),
+                Some(DynamicToolOutcome::Unknown { message }) => Err(unknown(message)),
+                None => Err(unknown("dynamic tool call was cancelled or disconnected after dispatch; completion unknown; inspect before retrying".to_string())),
+            }
         }
-    } else {
-        None
-    };
-    let (response, missing_response) = match outcome {
-        Some(DynamicToolOutcome::Completed(response)) => (Some(response), String::new()),
-        Some(DynamicToolOutcome::Unknown { message }) => (None, message),
-        None => (None, match acceptance {
-            Some(true) => "dynamic tool call was cancelled or disconnected after dispatch; completion unknown; inspect before retrying",
-            Some(false) => "dynamic tool start was rejected by the event channel; not dispatched",
-            None => "dynamic tool call was cancelled before dispatch; not dispatched",
-        }.to_string()),
-    };
-    let missing_failure = || match acceptance {
-        Some(true) => failure(
-            ToolFailure::new(ToolFailureCode::UncertainEffects, missing_response.clone()),
-            "response_missing_after_dispatch",
-        ),
-        Some(false) => failure(
-            dynamic_not_admitted(ToolFailureCode::Failed, &missing_response),
+        Some(false) => Err((
+            DynamicToolCallStatus::Failed,
+            dynamic_not_admitted(
+                ToolFailureCode::Failed,
+                "dynamic tool start was rejected by the event channel; not dispatched",
+            ),
             "start_rejected",
-        ),
-        None => failure(
-            dynamic_not_admitted(ToolFailureCode::Cancelled, &missing_response),
+        )),
+        None => Err((
+            DynamicToolCallStatus::Cancelled,
+            dynamic_not_admitted(
+                ToolFailureCode::Cancelled,
+                "dynamic tool call was cancelled before dispatch; not dispatched",
+            ),
             "cancelled_before_dispatch",
-        ),
+        )),
     };
-    let response = match response {
-        Some(response) => {
+    let response = match outcome {
+        Ok(response) => {
             // Check client text before adding any host-generated delivery notice.
             let missing_failure_detail = (!response.success
                 && !response.content_items.iter().any(|item| {
@@ -623,42 +627,23 @@ async fn request_dynamic_tool(
                 }))
             .then_some(MISSING_FAILURE_DETAIL);
             let (response, deferred) = validate_dynamic_response(response, &cancellation_token).await;
-            Some((response, missing_failure_detail, deferred))
-        }
-        None => None,
-    };
-    let item = match &response {
-        Some((response, missing_failure_detail, _)) => DynamicToolCallItem {
-            id: call_id,
-            namespace,
-            tool,
-            arguments,
-            status: if response.success {
+            item.status = if response.success {
                 DynamicToolCallStatus::Completed
             } else {
                 DynamicToolCallStatus::Failed
-            },
-            content_items: Some(response.content_items.clone()),
-            success: Some(response.success),
-            error: missing_failure_detail.map(str::to_owned),
-            duration: Some(started_at.elapsed()),
-        },
-        None => DynamicToolCallItem {
-            id: call_id,
-            namespace,
-            tool,
-            arguments,
-            status: match acceptance {
-                Some(true) => DynamicToolCallStatus::Unknown,
-                Some(false) => DynamicToolCallStatus::Failed,
-                None => DynamicToolCallStatus::Cancelled,
-            },
-            content_items: None,
-            success: None,
-            error: Some(missing_response.clone()),
-            duration: Some(started_at.elapsed()),
-        },
+            };
+            item.content_items = Some(response.content_items.clone());
+            item.success = Some(response.success);
+            item.error = missing_failure_detail.map(str::to_owned);
+            Ok((response, missing_failure_detail, deferred))
+        }
+        Err((status, receipt, phase)) => {
+            item.status = status;
+            item.error = Some(receipt.message.clone());
+            Err(failure(receipt, phase))
+        }
     };
+    item.duration = Some(started_at.elapsed());
     // The pending owner is retired before event backpressure can delay return.
     rx_response.close();
     originating_turn_state
@@ -666,7 +651,7 @@ async fn request_dynamic_tool(
         .await
         .remove_closed_pending_dynamic_tool(&event_id);
     if !dispatched && recorded == Some(false) {
-        return Err(missing_failure());
+        return response;
     }
     let terminal_session = Arc::clone(session);
     let terminal_turn = Arc::clone(turn_context);
@@ -699,6 +684,6 @@ async fn request_dynamic_tool(
         _ = cancellation_token.cancelled() => {},
     }
 
-    response.ok_or_else(missing_failure)
+    response
 }
 

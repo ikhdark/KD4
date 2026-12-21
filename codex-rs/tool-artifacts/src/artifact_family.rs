@@ -127,7 +127,7 @@ impl EvictionFamilyInventory {
         let Some(stem) = path.file_stem().and_then(|part| part.to_str()) else {
             return logical_artifact_family_members(path);
         };
-        if stem.parse::<ToolOutputArtifactId>().ok().is_none_or(|id| id.to_string() != stem)
+        if ToolOutputArtifactId::parse_canonical(stem).is_none()
             || !retention_shared_lock_held(&tool_output_root_for_directory(directory))
         {
             return logical_artifact_family_members(path);
@@ -195,7 +195,7 @@ fn visit_windows_artifact_family(
         WIN32_FIND_DATAW,
     };
 
-    if !stem.parse::<ToolOutputArtifactId>().ok().is_some_and(|id| id.to_string() == stem) {
+    if ToolOutputArtifactId::parse_canonical(stem).is_none() {
         // Keep the exact legacy observation for noncanonical names; never
         // reinterpret their literal filesystem characters as wildcards.
         return Ok(false);

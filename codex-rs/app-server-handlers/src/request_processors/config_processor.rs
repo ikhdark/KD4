@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::config_errors::ConfigLoadResultExt;
+use super::load_latest_config;
 use crate::config_manager::ConfigManager;
 use crate::config_manager_service::ConfigManagerError;
 use crate::error_code::internal_error;
@@ -26,7 +27,6 @@ use codex_features::user_settable_feature_for_key;
 use codex_plugin::PluginId;
 use futures::StreamExt;
 use serde_json::json;
-use std::path::PathBuf;
 
 const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &["auth_elicitation"];
 
@@ -152,26 +152,11 @@ impl ConfigRequestProcessor {
         Ok(None)
     }
 
-    fn handle_config_mutation(&self) {
-        // Mutations may bypass ConfigManager writes; publish them to the next read.
-        self.config_manager.invalidate_load_cache();
-        self.refresh_policy_consumers();
-    }
-
+    // ConfigManager publishes the generation under its commit fence.
     fn refresh_policy_consumers(&self) {
         self.config_manager.recheck_remote_policy_after_config_mutation();
         self.thread_manager.plugins_manager().clear_cache();
         self.thread_manager.skills_service().clear_cache();
-    }
-
-    async fn load_latest_config(
-        &self,
-        fallback_cwd: Option<PathBuf>,
-    ) -> Result<codex_core::config::Config, JSONRPCErrorError> {
-        self.config_manager
-            .load_latest_config(fallback_cwd)
-            .await
-            .map_config_load_error()
     }
 
     async fn write_value(
@@ -188,7 +173,7 @@ impl ConfigRequestProcessor {
             .write_value(params)
             .await
             .map_err(map_error)?;
-        self.handle_config_mutation();
+        self.refresh_policy_consumers();
         self.emit_plugin_toggle_events(pending_changes).await;
         self.reload_user_config(&refreshed_features).await?;
         Ok(response)
@@ -212,7 +197,7 @@ impl ConfigRequestProcessor {
             .batch_write(params)
             .await
             .map_err(map_error)?;
-        self.handle_config_mutation();
+        self.refresh_policy_consumers();
         self.emit_plugin_toggle_events(pending_changes).await;
         self.reload_user_config(&refreshed_features).await?;
         Ok(response)
@@ -248,7 +233,7 @@ impl ConfigRequestProcessor {
         // Resolve the fallible base configuration before publishing overrides.
         // The owner rechecks this generation under its publication lock.
         let generation = self.config_manager.policy_generation();
-        self.load_latest_config(/*fallback_cwd*/ None).await?;
+        load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         let changed = self
             .config_manager
             .extend_runtime_feature_enablement_for_generation(
@@ -278,7 +263,7 @@ impl ConfigRequestProcessor {
     async fn reload_user_config(&self, refreshed_features: &[Feature]) -> Result<(), JSONRPCErrorError> {
         let _refresh_guard = self.config_manager.lock_runtime_refresh().await;
         let thread_ids = self.thread_manager.list_thread_ids().await;
-        // handle_config_mutation already invalidated the shared discovery state.
+        // refresh_policy_consumers already invalidated the shared discovery state.
         // Do not let one refreshed thread evict another's newly loaded plugins.
         let failures = futures::stream::iter(thread_ids)
             .map(|thread_id| async move {

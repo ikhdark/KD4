@@ -45,7 +45,7 @@ pub(crate) enum ResponsesStreamRequest {
     RemoteCompactionV2,
 }
 
-/// The interactive wait fence belongs to the operation, not an individual
+/// The recovery wait fence belongs to the operation, not an individual
 /// stream loop. Compaction can change models or formats within one operation.
 #[derive(Debug, Default)]
 pub(crate) struct ResponsesRecoveryWait(Option<tokio::time::Instant>);
@@ -54,13 +54,10 @@ impl ResponsesRecoveryWait {
     /// Every session source shares this bound. Non-interactive callers stop
     /// at provider advice beyond it instead of waiting it out; account and
     /// network waits remain interactive-only.
-    fn interactive_deadline(
-        &mut self,
-        _session_source: &SessionSource,
-    ) -> Option<tokio::time::Instant> {
-        Some(*self.0.get_or_insert_with(|| {
+    fn start_or_reuse_deadline(&mut self) -> tokio::time::Instant {
+        *self.0.get_or_insert_with(|| {
             tokio::time::Instant::now() + INTERACTIVE_RETRY_WAIT_BUDGET
-        }))
+        })
     }
 }
 
@@ -147,13 +144,6 @@ impl<'a> ResponsesStreamRetryState<'a> {
         format!(" Retry owner budget: {}", self.budget(turn))
     }
 
-    fn interactive_wait_deadline(
-        &mut self,
-        session_source: &SessionSource,
-    ) -> Option<tokio::time::Instant> {
-        self.recovery_wait.interactive_deadline(session_source)
-    }
-
     /// Check before another attempt, without starting a timer for the initial request.
     pub(crate) fn check_retry_budget(
         &self,
@@ -162,7 +152,10 @@ impl<'a> ResponsesStreamRetryState<'a> {
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
-        check_retry_wait_budget(tokio::time::Instant::now(), self.recovery_wait.0, false)
+        if let Some(deadline) = self.recovery_wait.0 {
+            check_retry_wait_budget(deadline, None)?;
+        }
+        Ok(())
     }
 }
 
@@ -228,16 +221,10 @@ pub(crate) async fn handle_retryable_response_stream_error(
         client_session.replace_websocket_for_recovery();
     }
 
-    let wait_deadline = retry_state.interactive_wait_deadline(&turn_context.session_source);
+    let wait_deadline = retry_state.recovery_wait.start_or_reuse_deadline();
     retry_state.configured_retries = Some(max_retries);
     retry_state.emit_budget(turn_context, request);
-    check_retry_wait_budget(
-        retry_after
-            .map(RetryAfter::deadline)
-            .unwrap_or_else(tokio::time::Instant::now),
-        wait_deadline,
-        retry_after.is_some(),
-    )?;
+    check_retry_wait_budget(wait_deadline, retry_after.map(RetryAfter::deadline))?;
 
     if let CodexErr::WebsocketRejected { reason, .. } = &err {
         if retry_state.repaired_explicit_rejection {
@@ -305,7 +292,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
                 ),
                 err,
             ),
-            Some(wait_deadline.map_or(retry_at, |deadline| deadline.min(retry_at))),
+            retry_at.min(wait_deadline),
             cancellation_token,
         )
         .await?;
@@ -333,7 +320,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
         *retries += 1;
         let retry_count = *retries;
         retry_state.emit_budget(turn_context, request);
-        let local_delay = response_stream_retry_delay(&err, retry_count);
+        let local_delay = response_stream_retry_delay(server_busy, retry_count);
         let (retry_at, delay) = response_replay_deadline(local_delay, retry_after, wait_deadline);
         let action = if pre_dispatch_connection_failure {
             RetryAction::Reconnect
@@ -356,7 +343,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
                     retry_state.visible_budget(turn_context)),
                 err,
             ),
-            Some(wait_deadline.map_or(retry_at, |deadline| deadline.min(retry_at))),
+            retry_at,
             cancellation_token,
         )
         .await?;
@@ -418,18 +405,14 @@ fn retry_wait_budget_error(reason: &str) -> CodexErr {
 }
 
 fn check_retry_wait_budget(
-    retry_at: tokio::time::Instant,
-    wait_deadline: Option<tokio::time::Instant>,
-    provider_directed: bool,
+    wait_deadline: tokio::time::Instant,
+    provider_deadline: Option<tokio::time::Instant>,
 ) -> Result<(), CodexErr> {
-    let Some(wait_deadline) = wait_deadline else {
-        return Ok(());
-    };
     let now = tokio::time::Instant::now();
     if now >= wait_deadline {
         return Err(retry_wait_budget_error("Automatic retry waiting budget exhausted."));
     }
-    if provider_directed && retry_at > wait_deadline {
+    if let Some(retry_at) = provider_deadline && retry_at > wait_deadline {
         let seconds = retry_at.saturating_duration_since(now).as_millis().div_ceil(1000);
         return Err(retry_wait_budget_error(&format!(
             "The provider requires waiting at least {seconds} seconds before retrying this model. Automatic retry stopped instead of retrying before that deadline."
@@ -440,7 +423,7 @@ fn check_retry_wait_budget(
 
 async fn wait_for_response_retry_deadline(
     retry_at: tokio::time::Instant,
-    wait_deadline: Option<tokio::time::Instant>,
+    wait_deadline: tokio::time::Instant,
     provider_directed: bool,
     sess: &Session,
     turn_context: &TurnContext,
@@ -449,9 +432,9 @@ async fn wait_for_response_retry_deadline(
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    check_retry_wait_budget(retry_at, wait_deadline, provider_directed)?;
+    check_retry_wait_budget(wait_deadline, provider_directed.then_some(retry_at))?;
     let delay = retry_at.saturating_duration_since(tokio::time::Instant::now());
-    let deadline = wait_deadline.map_or(retry_at, |limit| retry_at.min(limit));
+    let deadline = retry_at.min(wait_deadline);
     if provider_directed && delay > MAX_CONNECTION_RETRY_DELAY {
         let seconds = delay.as_millis().div_ceil(1000);
         send_retry_notice_until(
@@ -463,7 +446,7 @@ async fn wait_for_response_retry_deadline(
                     ),
                 }),
             ),
-            Some(deadline),
+            deadline,
             cancellation_token,
         )
         .await?;
@@ -473,13 +456,13 @@ async fn wait_for_response_retry_deadline(
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    check_retry_wait_budget(tokio::time::Instant::now(), wait_deadline, false)
+    check_retry_wait_budget(wait_deadline, None)
 }
 
 /// Retry notices use the normal event path until recovery must move on.
 async fn send_retry_notice_until(
     notice: impl std::future::Future<Output = ()>,
-    cutoff: Option<tokio::time::Instant>,
+    cutoff: tokio::time::Instant,
     cancellation_token: &CancellationToken,
 ) -> Result<(), CodexErr> {
     tokio::select! {
@@ -489,12 +472,8 @@ async fn send_retry_notice_until(
         // Poll the notice once even when retry is immediate, but do not hold
         // retry admission if it cannot be delivered now.
         _ = async {
-            match cutoff {
-                Some(cutoff) if cutoff > tokio::time::Instant::now() => {
-                    tokio::time::sleep_until(cutoff).await;
-                }
-                Some(_) => {}
-                None => std::future::pending().await,
+            if cutoff > tokio::time::Instant::now() {
+                tokio::time::sleep_until(cutoff).await;
             }
         } => Ok(()),
     }
@@ -560,24 +539,24 @@ fn is_server_busy(err: &CodexErr) -> bool {
 fn response_replay_deadline(
     local_delay: Duration,
     retry_after: Option<RetryAfter>,
-    wait_limit: Option<tokio::time::Instant>,
+    wait_limit: tokio::time::Instant,
 ) -> (tokio::time::Instant, Duration) {
     let now = tokio::time::Instant::now();
     let retry_at = codex_client::paced_retry_deadline(
         now,
         local_delay,
         retry_after.map(RetryAfter::deadline),
-        wait_limit,
+        Some(wait_limit),
     );
     // The provider floor was checked separately before this path. If only
     // local pacing exhausts the window, stop at the local budget rather than
     // attributing the longer wait to the provider.
-    let retry_at = wait_limit.map_or(retry_at, |limit| retry_at.min(limit));
+    let retry_at = retry_at.min(wait_limit);
     (retry_at, retry_at.saturating_duration_since(now))
 }
 
-fn response_stream_retry_delay(err: &CodexErr, retry_count: u64) -> Duration {
-    if is_server_busy(err) {
+fn response_stream_retry_delay(server_busy: bool, retry_count: u64) -> Duration {
+    if server_busy {
         // Reuse shared jitter so simultaneous agents do not retry in lockstep
         // after a proven capacity rejection.
         return codex_client::capped_backoff(

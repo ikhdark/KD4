@@ -17,6 +17,7 @@ use crate::parser::MOVE_TO_MARKER;
 use crate::parser::ParseError;
 use crate::parser::UPDATE_FILE_MARKER;
 use crate::parser::UpdateFileChunk;
+use crate::parser::UpdateLineKind;
 use crate::parser::patch_input_limit_error;
 use crate::SourceHashRef;
 
@@ -69,6 +70,54 @@ enum StreamingParserMode {
     EndedPatch,
 }
 
+impl UpdateFileChunk {
+    fn empty(change_context: Option<String>) -> Self {
+        Self {
+            change_context,
+            old_lines: Vec::new(),
+            new_lines: Vec::new(),
+            is_end_of_file: false,
+            line_kinds: Vec::new(),
+        }
+    }
+
+    fn has_lines(&self) -> bool {
+        !self.old_lines.is_empty() || !self.new_lines.is_empty()
+    }
+
+    fn push_line(&mut self, kind: UpdateLineKind, text: &str) {
+        self.line_kinds.push(kind);
+        match kind {
+            UpdateLineKind::Context | UpdateLineKind::BareBlank => {
+                self.old_lines.push(text.to_owned());
+                self.new_lines.push(text.to_owned());
+            }
+            UpdateLineKind::Add => self.new_lines.push(text.to_owned()),
+            UpdateLineKind::Remove => self.old_lines.push(text.to_owned()),
+        }
+    }
+}
+
+fn unexpected_update_line(line: &str, line_number: usize) -> ParseError {
+    InvalidHunkError {
+        message: format!(
+            "Unexpected line found in update hunk: '{}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)",
+            diagnostic_excerpt(line)
+        ),
+        line_number,
+    }
+}
+
+fn expected_context_marker(line: &str, line_number: usize) -> ParseError {
+    InvalidHunkError {
+        message: format!(
+            "Expected update hunk to start with a @@ context marker, got: '{}'",
+            diagnostic_excerpt(line)
+        ),
+        line_number,
+    }
+}
+
 impl StreamingPatchParser {
     fn ensure_update_hunk_is_not_empty(&self, line: &str) -> Result<(), ParseError> {
         if let Some(UpdateFile {
@@ -89,23 +138,14 @@ impl StreamingPatchParser {
                     line_number: hunk_line_number,
                 });
             }
-            if chunks
-                .last()
-                .is_some_and(|chunk| chunk.old_lines.is_empty() && chunk.new_lines.is_empty())
-            {
+            if chunks.last().is_some_and(|chunk| !chunk.has_lines()) {
                 if line == END_PATCH_MARKER {
                     return Err(InvalidHunkError {
                         message: "Update hunk does not contain any lines".to_string(),
                         line_number: self.line_number,
                     });
                 }
-                return Err(InvalidHunkError {
-                    message: format!(
-                        "Unexpected line found in update hunk: '{}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)",
-                        diagnostic_excerpt(line)
-                    ),
-                    line_number: self.line_number,
-                });
+                return Err(unexpected_update_line(line, self.line_number));
             }
         }
         Ok(())
@@ -157,8 +197,7 @@ impl StreamingPatchParser {
         Ok(false)
     }
 
-    /// Extend one patch, retaining its parsed hunks for borrowed access via
-    /// [Self::hunks]. The cumulative byte cap also bounds any unfinished line.
+    /// Extend the patch. The cumulative byte cap also bounds any unfinished line.
     pub(crate) fn push_delta_in_place(&mut self, delta: &str) -> Result<(), ParseError> {
         // Reject the whole fragment before appending even part of it.
         if delta.len() > MAX_PATCH_INPUT_BYTES - self.input_bytes {
@@ -181,8 +220,7 @@ impl StreamingPatchParser {
         Ok(())
     }
 
-    /// Returns an owned snapshot, cloning all hunks parsed so far. Prefer
-    /// [Self::push_delta_in_place] and [Self::hunks] when repeatedly feeding deltas.
+    /// Resolve any pending final line and require the closing patch marker.
     fn finish_in_place(&mut self) -> Result<(), ParseError> {
         if !self.line_buffer.is_empty() {
             let line = std::mem::take(&mut self.line_buffer);
@@ -202,8 +240,6 @@ impl StreamingPatchParser {
         Ok(())
     }
 
-    /// Returns an owned snapshot. Use [Self::finish_in_place] and
-    /// [Self::hunks] to inspect the result without cloning it.
     /// Finalize a batch parse without cloning the completed patch payload.
     pub(crate) fn into_parts(mut self) -> Result<PatchParts, ParseError> {
         self.finish_in_place()?;
@@ -269,51 +305,32 @@ impl StreamingPatchParser {
                 self.state.mode = StreamingParserMode::StartedPatch;
                 Ok(())
             }
-            StreamingParserMode::StartedPatch => {
+            StreamingParserMode::StartedPatch
+            | StreamingParserMode::HeaderOnly
+            | StreamingParserMode::AddFile => {
                 if self.handle_hunk_headers_and_end_patch(trimmed)? {
                     return Ok(());
                 }
-                Err(InvalidHunkError {
-                    message: format!(
-                        "'{}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'",
-                        diagnostic_excerpt(trimmed)
-                    ),
-                    line_number: self.line_number,
-                })
-            }
-            StreamingParserMode::AddFile => {
-                if self.handle_hunk_headers_and_end_patch(trimmed)? {
-                    return Ok(());
-                }
-                if let Some(encoded) = line.strip_prefix("@@ codex-text ")
-                    && let Some(AddFile { contents, .. }) = self.state.hunks.last_mut()
-                    && contents.is_empty()
-                {
-                    *contents = serde_json::from_str::<String>(encoded).map_err(|err| InvalidHunkError {
-                        message: format!("codex-text requires one JSON string: {err}"),
-                        line_number: self.line_number,
-                    })?;
-                    self.state.mode = StreamingParserMode::HeaderOnly;
-                    return Ok(());
-                }
-                if let Some(line_to_add) = line.strip_prefix('+')
+                if matches!(self.state.mode, StreamingParserMode::AddFile)
                     && let Some(AddFile { contents, .. }) = self.state.hunks.last_mut()
                 {
-                    contents.push_str(line_to_add);
-                    contents.push('\n');
-                    return Ok(());
-                }
-                Err(InvalidHunkError {
-                    message: format!(
-                        "'{}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'",
-                        diagnostic_excerpt(trimmed)
-                    ),
-                    line_number: self.line_number,
-                })
-            }
-            StreamingParserMode::HeaderOnly => {
-                if self.handle_hunk_headers_and_end_patch(trimmed)? {
-                    return Ok(());
+                    if let Some(encoded) = line.strip_prefix("@@ codex-text ")
+                        && contents.is_empty()
+                    {
+                        *contents = serde_json::from_str::<String>(encoded).map_err(|err| {
+                            InvalidHunkError {
+                                message: format!("codex-text requires one JSON string: {err}"),
+                                line_number: self.line_number,
+                            }
+                        })?;
+                        self.state.mode = StreamingParserMode::HeaderOnly;
+                        return Ok(());
+                    }
+                    if let Some(line_to_add) = line.strip_prefix('+') {
+                        contents.push_str(line_to_add);
+                        contents.push('\n');
+                        return Ok(());
+                    }
                 }
                 Err(InvalidHunkError {
                     message: format!(
@@ -333,20 +350,14 @@ impl StreamingPatchParser {
                     move_path, chunks, ..
                 }) = self.state.hunks.last_mut()
                 {
+                    let starts_chunk = update_line == EMPTY_CHANGE_CONTEXT_MARKER
+                        || update_line.starts_with(CHANGE_CONTEXT_MARKER);
                     if chunks.last().is_some_and(|chunk| chunk.is_end_of_file) {
                         if update_line.is_empty() {
                             return Ok(());
                         }
-                        if update_line != EMPTY_CHANGE_CONTEXT_MARKER
-                            && !update_line.starts_with(CHANGE_CONTEXT_MARKER)
-                        {
-                            return Err(InvalidHunkError {
-                                message: format!(
-                                    "Expected update hunk to start with a @@ context marker, got: '{}'",
-                                    diagnostic_excerpt(line)
-                                ),
-                                line_number: self.line_number,
-                            });
+                        if !starts_chunk {
+                            return Err(expected_context_marker(line, self.line_number));
                         }
                     }
 
@@ -358,29 +369,12 @@ impl StreamingPatchParser {
                         return Ok(());
                     }
 
-                    if (update_line == EMPTY_CHANGE_CONTEXT_MARKER
-                        || update_line.starts_with(CHANGE_CONTEXT_MARKER))
-                        && chunks.last().is_some_and(|chunk| {
-                            chunk.old_lines.is_empty() && chunk.new_lines.is_empty()
-                        })
-                    {
-                        return Err(InvalidHunkError {
-                            message: format!(
-                                "Unexpected line found in update hunk: '{}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)",
-                                diagnostic_excerpt(line)
-                            ),
-                            line_number: self.line_number,
-                        });
+                    if starts_chunk && chunks.last().is_some_and(|chunk| !chunk.has_lines()) {
+                        return Err(unexpected_update_line(line, self.line_number));
                     }
 
                     if update_line == EMPTY_CHANGE_CONTEXT_MARKER {
-                        chunks.push(UpdateFileChunk {
-                            change_context: None,
-                            old_lines: Vec::new(),
-                            new_lines: Vec::new(),
-                            is_end_of_file: false,
-                            line_kinds: Vec::new(),
-                        });
+                        chunks.push(UpdateFileChunk::empty(None));
                         return Ok(());
                     }
 
@@ -392,20 +386,12 @@ impl StreamingPatchParser {
                                 | "codex-anchor-exact" | "codex-json") => change_context.trim_end(),
                             _ => change_context,
                         };
-                        chunks.push(UpdateFileChunk {
-                            change_context: Some(change_context.to_string()),
-                            old_lines: Vec::new(),
-                            new_lines: Vec::new(),
-                            is_end_of_file: false,
-                            line_kinds: Vec::new(),
-                        });
+                        chunks.push(UpdateFileChunk::empty(Some(change_context.to_owned())));
                         return Ok(());
                     }
 
                     if update_line == EOF_MARKER {
-                        let Some(chunk) = chunks.last_mut().filter(|chunk| {
-                            !chunk.old_lines.is_empty() || !chunk.new_lines.is_empty()
-                        }) else {
+                        let Some(chunk) = chunks.last_mut().filter(|chunk| chunk.has_lines()) else {
                             return Err(InvalidHunkError {
                                 message: "'*** End of File' requires a preceding nonempty update chunk".to_string(),
                                 line_number: self.line_number,
@@ -415,95 +401,29 @@ impl StreamingPatchParser {
                         return Ok(());
                     }
 
-                    if line.is_empty() {
-                        if chunks.is_empty() {
-                            chunks.push(UpdateFileChunk {
-                                change_context: None,
-                                old_lines: Vec::new(),
-                                new_lines: Vec::new(),
-                                is_end_of_file: false,
-                                line_kinds: Vec::new(),
-                            });
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.line_kinds.push(crate::parser::UpdateLineKind::BareBlank);
-                            chunk.old_lines.push(String::new());
-                            chunk.new_lines.push(String::new());
-                        }
-                        return Ok(());
+                    let (kind, text) = if line.is_empty() {
+                        (UpdateLineKind::BareBlank, "")
+                    } else if let Some(text) = line.strip_prefix(' ') {
+                        (UpdateLineKind::Context, text)
+                    } else if let Some(text) = line.strip_prefix('+') {
+                        (UpdateLineKind::Add, text)
+                    } else if let Some(text) = line.strip_prefix('-') {
+                        (UpdateLineKind::Remove, text)
+                    } else if chunks.last().is_some_and(UpdateFileChunk::has_lines) {
+                        return Err(expected_context_marker(line, self.line_number));
+                    } else {
+                        return Err(unexpected_update_line(line, self.line_number));
+                    };
+                    // A first change line may open an implicit chunk without @@.
+                    if chunks.is_empty() {
+                        chunks.push(UpdateFileChunk::empty(None));
                     }
-
-                    if let Some(line_to_add) = line.strip_prefix(' ') {
-                        if chunks.is_empty() {
-                            chunks.push(UpdateFileChunk {
-                                change_context: None,
-                                old_lines: Vec::new(),
-                                new_lines: Vec::new(),
-                                is_end_of_file: false,
-                                line_kinds: Vec::new(),
-                            });
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.line_kinds.push(crate::parser::UpdateLineKind::Context);
-                            chunk.old_lines.push(line_to_add.to_string());
-                            chunk.new_lines.push(line_to_add.to_string());
-                        }
+                    if let Some(chunk) = chunks.last_mut() {
+                        chunk.push_line(kind, text);
                         return Ok(());
-                    }
-
-                    if let Some(line_to_add) = line.strip_prefix('+') {
-                        if chunks.is_empty() {
-                            chunks.push(UpdateFileChunk {
-                                change_context: None,
-                                old_lines: Vec::new(),
-                                new_lines: Vec::new(),
-                                is_end_of_file: false,
-                                line_kinds: Vec::new(),
-                            });
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.line_kinds.push(crate::parser::UpdateLineKind::Add);
-                            chunk.new_lines.push(line_to_add.to_string());
-                        }
-                        return Ok(());
-                    }
-
-                    if let Some(line_to_remove) = line.strip_prefix('-') {
-                        if chunks.is_empty() {
-                            chunks.push(UpdateFileChunk {
-                                change_context: None,
-                                old_lines: Vec::new(),
-                                new_lines: Vec::new(),
-                                is_end_of_file: false,
-                                line_kinds: Vec::new(),
-                            });
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.line_kinds.push(crate::parser::UpdateLineKind::Remove);
-                            chunk.old_lines.push(line_to_remove.to_string());
-                        }
-                        return Ok(());
-                    }
-
-                    if chunks.last().is_some_and(|chunk| {
-                        !chunk.old_lines.is_empty() || !chunk.new_lines.is_empty()
-                    }) {
-                        return Err(InvalidHunkError {
-                            message: format!(
-                                "Expected update hunk to start with a @@ context marker, got: '{}'",
-                                diagnostic_excerpt(line)
-                            ),
-                            line_number: self.line_number,
-                        });
                     }
                 }
-                Err(InvalidHunkError {
-                    message: format!(
-                        "Unexpected line found in update hunk: '{}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)",
-                        diagnostic_excerpt(line)
-                    ),
-                    line_number: self.line_number,
-                })
+                Err(unexpected_update_line(line, self.line_number))
             }
             StreamingParserMode::EndedPatch => {
                 if trimmed.is_empty() {

@@ -147,6 +147,14 @@ impl AnalyticsReducer {
         false
     }
 
+    pub(super) fn retire_thread_when_unreferenced(&mut self, thread_id: &str) {
+        if let Some(thread) = self.threads.get_mut(thread_id) {
+            thread.retire_when_unreferenced = true;
+            self.retirement_pending = true;
+            self.retirement_dirty = true;
+        }
+    }
+
     pub(super) fn ingest_connection_closed(&mut self, connection_id: u64) {
         if let Some(connection) = self.connections.get_mut(&connection_id) {
             connection.closed = true;
@@ -168,11 +176,7 @@ impl AnalyticsReducer {
             self.thread_connection_id(thread_id) == Some(connection_id)
         }).cloned().collect::<Vec<_>>();
         for thread_id in affected_threads {
-            if let Some(thread) = self.threads.get_mut(&thread_id) {
-                thread.retire_when_unreferenced = true;
-                self.retirement_pending = true;
-            self.retirement_dirty = true;
-            }
+            self.retire_thread_when_unreferenced(&thread_id);
         }
     }
 
@@ -315,22 +319,17 @@ impl AnalyticsReducer {
         None
     }
 
-    fn thread_connection_or_warn(
+    pub(super) fn thread_metadata_or_warn(
         &self,
         drop_site: AnalyticsDropSite<'_>,
-    ) -> Option<&ConnectionState> {
-        let Some(connection_id) = self.thread_connection_id(drop_site.thread_id) else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadConnection);
-            return None;
-        };
-        let Some(connection_state) = self.connections.get(&connection_id) else {
-            warn_missing_analytics_context(
-                &drop_site,
-                MissingAnalyticsContext::Connection { connection_id },
-            );
-            return None;
-        };
-        Some(connection_state)
+    ) -> Option<(&ThreadAnalyticsState, &ThreadMetadataState)> {
+        if let Some(thread) = self.threads.get(drop_site.thread_id)
+            && let Some(metadata) = thread.metadata.as_ref()
+        {
+            return Some((thread, metadata));
+        }
+        warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
+        None
     }
 
     pub(super) fn thread_context_or_warn(
@@ -341,12 +340,33 @@ impl AnalyticsReducer {
         &ThreadAnalyticsState,
         &ThreadMetadataState,
     )> {
-        let connection_state = self.thread_connection_or_warn(drop_site)?;
-        let thread_state = self.threads.get(drop_site.thread_id)?;
-        let Some(thread_metadata) = thread_state.metadata.as_ref() else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
+        self.thread_context_with_connection_or_warn(drop_site, None)
+    }
+
+    pub(super) fn thread_context_with_connection_or_warn(
+        &self,
+        drop_site: AnalyticsDropSite<'_>,
+        bound_connection: Option<u64>,
+    ) -> Option<(
+        &ConnectionState,
+        &ThreadAnalyticsState,
+        &ThreadMetadataState,
+    )> {
+        // A turn started by an RPC keeps its original binding, even after a resume.
+        let Some(connection_id) =
+            bound_connection.or_else(|| self.thread_connection_id(drop_site.thread_id))
+        else {
+            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadConnection);
             return None;
         };
+        let Some(connection_state) = self.connections.get(&connection_id) else {
+            warn_missing_analytics_context(
+                &drop_site,
+                MissingAnalyticsContext::Connection { connection_id },
+            );
+            return None;
+        };
+        let (thread_state, thread_metadata) = self.thread_metadata_or_warn(drop_site)?;
         Some((connection_state, thread_state, thread_metadata))
     }
 }

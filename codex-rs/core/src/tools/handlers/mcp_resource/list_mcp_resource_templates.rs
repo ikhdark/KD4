@@ -2,10 +2,8 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use codex_protocol::protocol::McpInvocation;
 
-use super::ListResourceTemplatesPayload;
 use super::ListResourcesArgs;
-use super::canonical_all_list_resource_templates;
-use super::canonical_single_list_resource_templates;
+use super::TEMPLATES;
 use super::execute_resource_call;
 use super::list_mcp_server_page;
 use super::serialize_function_output;
@@ -35,7 +33,7 @@ arguments: Option<serde_json::Value>,
     let invocation = McpInvocation {
         server: server.clone().unwrap_or_else(|| "codex".to_string()),
         tool: tool_name.name,
-        arguments: arguments.clone(),
+        arguments,
     };
 
     let truncation_policy = turn.model_info.truncation_policy.into();
@@ -46,9 +44,9 @@ arguments: Option<serde_json::Value>,
         invocation,
         cancellation_token,
         async {
-            let (payload, canonical) = if let Some(server_name) = server.clone() {
+            let (payload, canonical) = if let Some(server_name) = server {
                 let result = list_mcp_server_page(
-                    cursor.clone(),
+                    cursor,
                     page_only,
                     || async {
                         let collection = manager
@@ -72,24 +70,12 @@ arguments: Option<serde_json::Value>,
                     },
                 )
                 .await?;
-                let canonical =
-                    canonical_single_list_resource_templates(&server_name, &result)?;
-                let payload = ListResourceTemplatesPayload::from_single_server(
-                    server_name,
-                    result,
-                    truncation_policy,
-                )?;
-                (payload, canonical)
+                TEMPLATES.single(&server_name, &result)?
             } else {
                 let collection = manager
                     .list_all_resource_templates(/*all_servers*/ |_| true)
                     .await;
-                let canonical = canonical_all_list_resource_templates(&collection)?;
-                let payload = ListResourceTemplatesPayload::from_all_servers(
-                    collection,
-                    truncation_policy,
-                )?;
-                (payload, canonical)
+                TEMPLATES.all(&collection)?
             };
             serialize_function_output(payload, canonical, truncation_policy)
         },

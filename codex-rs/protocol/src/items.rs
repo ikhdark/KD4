@@ -489,6 +489,14 @@ pub struct McpToolCallError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum ContextCompactionSource {
+    Manual,
+    Automatic,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase")]
@@ -496,6 +504,9 @@ pub struct ContextCompactionItem {
     pub id: String,
     #[serde(default)]
     pub status: ContextCompactionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source: Option<ContextCompactionSource>,
     /// Total active context tokens before this compaction replaced history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -539,6 +550,7 @@ impl ContextCompactionItem {
         Self {
             id: new_item_id(),
             status: ContextCompactionStatus::InProgress,
+            source: None,
             tokens_before: None,
             tokens_after: None,
             omitted_image_count: None,

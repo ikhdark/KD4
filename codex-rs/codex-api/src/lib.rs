@@ -34,6 +34,7 @@ pub use codex_client::TransportError;
 pub use codex_http_client::TransportObserverHealth;
 pub use codex_http_client::transport_observer_health_diagnostics;
 
+pub use crate::api_bridge::extract_x_error_json_code;
 pub use crate::api_bridge::is_http_authentication_failure;
 pub use crate::api_bridge::map_api_error;
 pub use crate::auth::AuthError;

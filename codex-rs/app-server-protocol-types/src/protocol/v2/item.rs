@@ -15,6 +15,7 @@ pub use codex_extension_items::web_search::WebSearchItem;
 use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
 use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
+pub use codex_protocol::items::ContextCompactionSource;
 pub use codex_protocol::items::ContextCompactionStatus;
 use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
 use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
@@ -294,6 +295,9 @@ pub enum ThreadItem {
     ContextCompaction {
         id: String,
         status: ContextCompactionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source: Option<ContextCompactionSource>,
         /// Active context tokens before the replacement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(range(min = 0))]

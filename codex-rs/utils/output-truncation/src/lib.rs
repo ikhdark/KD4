@@ -185,6 +185,12 @@ fn truncate_text_to_token_ceiling_cow(content: &str, max_tokens: usize) -> Cow<'
     Cow::Owned(truncate_over_budget_text(content, max_tokens))
 }
 
+fn truncation_warning(original_tokens: usize, total_lines: usize) -> String {
+    format!(
+        "Warning: truncated output (estimated original tokens: {original_tokens})\nTotal output lines: {total_lines}\n\n"
+    )
+}
+
 pub fn formatted_truncate_text(content: &str, policy: TruncationPolicy) -> String {
     if let TruncationPolicy::Tokens(max_tokens) = policy {
         return formatted_truncate_text_to_token_ceiling(content, max_tokens, false, false)
@@ -198,11 +204,7 @@ pub fn formatted_truncate_text(content: &str, policy: TruncationPolicy) -> Strin
     if budget == 0 {
         return String::new();
     }
-    let warning = format!(
-        "Warning: truncated output (estimated original tokens: {})\nTotal output lines: {}\n\n",
-        approx_token_count(content),
-        content.lines().count(),
-    );
+    let warning = truncation_warning(approx_token_count(content), content.lines().count());
     if warning.len() <= budget / 2 {
         let body = truncate_to_byte_ceiling(content, budget - warning.len());
         return warning + &body;

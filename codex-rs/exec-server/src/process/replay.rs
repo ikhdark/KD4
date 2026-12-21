@@ -58,7 +58,7 @@ impl ReplayState {
             };
             ordered_events.pending_bytes = ordered_events
                 .pending_bytes
-                .saturating_sub(pending_process_event_bytes(&event));
+                .saturating_sub(event.retained_len());
             ordered_events.last_published_seq = next_seq;
             ordered_events.exit_published |= matches!(&event, ExecProcessEvent::Exited { .. });
             let is_closed = matches!(&event, ExecProcessEvent::Closed { .. });
@@ -97,7 +97,7 @@ impl OrderedReplayEvents {
             ));
         }
 
-        let event_bytes = pending_process_event_bytes(&event);
+        let event_bytes = event.retained_len();
         let byte_limit = self
             .pending_byte_limit
             .unwrap_or(MAX_PENDING_REPLAY_EVENT_BYTES);
@@ -118,17 +118,6 @@ impl OrderedReplayEvents {
         Ok(())
     }
 }
-
-fn pending_process_event_bytes(event: &ExecProcessEvent) -> usize {
-    match event {
-        ExecProcessEvent::Output(chunk) => chunk.chunk.0.len(),
-        ExecProcessEvent::Failed(message) => message.len(),
-        ExecProcessEvent::Exited { .. }
-        | ExecProcessEvent::Closed { .. }
-        | ExecProcessEvent::OutputGap { .. } => 0,
-    }
-}
-
 
 /// Validate a retained process read. Nothing is exposed until the complete suffix
 /// has been validated.
@@ -184,7 +173,7 @@ pub fn replay_process_events(
                 .map_err(ExecServerError::Protocol)?;
         }
     }
-    state.recover_events(response)?;
+    state.recover_events(response, target)?;
     if state.last_published_seq() < target {
         return Err(recovery_gap_error(target));
     }
@@ -199,13 +188,19 @@ impl ReplayState {
             .last_published_seq
     }
 
-    fn recover_events(&self, response: ReadResponse) -> Result<bool, ExecServerError> {
+    // Both paths consume the ordered, range-checked chunks and exact target
+    // from replay_process_events. Each checks its own lifecycle conflicts.
+    fn recover_events(
+        &self,
+        response: ReadResponse,
+        target_seq: u64,
+    ) -> Result<bool, ExecServerError> {
         if response.output_gap.is_some() && response.failure.is_none() {
-            return self.recover_output_gap(response);
+            return self.recover_output_gap(response, target_seq);
         }
         let ReadResponse {
             chunks,
-            next_seq,
+            next_seq: _,
             exited,
             exit_code,
             closed,
@@ -219,7 +214,6 @@ impl ReplayState {
             )));
         }
 
-        let target_seq = next_seq.saturating_sub(1);
         let published_closed = {
             let mut ordered_events = self
                 .ordered_events
@@ -263,11 +257,6 @@ impl ReplayState {
             // of retained output and pending notifications before publishing it:
             // retention can also remove output, which must not become a false exit.
             let inferred_exit = if exited && !exit_known {
-                if chunks.windows(2).any(|pair| pair[0].seq >= pair[1].seq)
-                    || chunks.iter().any(|chunk| chunk.seq > target_seq)
-                {
-                    return Err(recovery_gap_error(target_seq));
-                }
                 let first = ordered_events.last_published_seq.saturating_add(1);
                 let mut output = chunks
                     .iter()
@@ -308,12 +297,6 @@ impl ReplayState {
             };
             let mut published_closed = false;
             for chunk in chunks {
-                if chunk.seq > target_seq {
-                    return Err(ExecServerError::Protocol(format!(
-                        "recovered process output sequence {} exceeds target sequence {target_seq}",
-                        chunk.seq
-                    )));
-                }
                 let next_seq = ordered_events.last_published_seq.saturating_add(1);
                 if !exit_known && inferred_exit == Some(next_seq) && chunk.seq > next_seq {
                     let exit_code = exit_code.ok_or_else(|| {
@@ -391,8 +374,11 @@ impl ReplayState {
         Ok(published_closed)
     }
 
-    fn recover_output_gap(&self, response: ReadResponse) -> Result<bool, ExecServerError> {
-        let target = response.next_seq.saturating_sub(1);
+    fn recover_output_gap(
+        &self,
+        response: ReadResponse,
+        target: u64,
+    ) -> Result<bool, ExecServerError> {
         let gap = response
             .output_gap
             .as_ref()
@@ -415,13 +401,8 @@ impl ReplayState {
                 .exit_seq
                 .is_some_and(|seq| seq == 0 || seq > target || response.exit_code.is_none())
             || (response.closed && gap.exit_seq.is_none_or(|seq| seq >= target))
-            || response
-                .chunks
-                .windows(2)
-                .any(|pair| pair[0].seq >= pair[1].seq)
             || response.chunks.iter().any(|chunk| {
-                chunk.seq > target
-                    || Some(chunk.seq) == gap.exit_seq
+                Some(chunk.seq) == gap.exit_seq
                     || (response.closed && chunk.seq == target)
             })
         {
@@ -494,7 +475,7 @@ impl ReplayState {
         ordered.pending_bytes = ordered
             .pending
             .values()
-            .map(pending_process_event_bytes)
+            .map(ExecProcessEvent::retained_len)
             .sum();
         let mut closed = false;
         for (seq, event) in recovered {

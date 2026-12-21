@@ -50,14 +50,12 @@ pub(crate) fn preview_pre(
     request: &PreCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::matching_handlers(
+    dispatcher::preview_handlers(
         handlers,
+        gate,
         HookEventName::PreCompact,
-        Some(request.trigger.as_str()),
+        &[request.trigger.as_str()],
     )
-    .filter(|handler| gate.admits(handler))
-    .map(dispatcher::running_summary)
-    .collect()
 }
 
 pub(crate) async fn run_pre(
@@ -66,33 +64,24 @@ pub(crate) async fn run_pre(
     request: PreCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> StatelessHookOutcome {
-    let matched: Vec<_> = dispatcher::matching_handlers(
+    let matched = dispatcher::claim_handlers(
         handlers,
+        gate,
         HookEventName::PreCompact,
-        Some(request.trigger.as_str()),
-    )
-    .filter_map(|handler| gate.claim(handler))
-    .collect();
+        &[request.trigger.as_str()],
+    );
     if matched.is_empty() {
-        return StatelessHookOutcome {
-            hook_events: Vec::new(),
-            should_stop: false,
-            stop_reason: None,
-        };
+        return no_stop(Vec::new());
     }
 
     let input_json = match pre_command_input_json(&request) {
         Ok(input_json) => input_json,
         Err(error) => {
-            return StatelessHookOutcome {
-                hook_events: common::serialization_failure_hook_events(
-                    matched,
-                    Some(request.turn_id),
-                    format!("failed to serialize pre compact hook input: {error}"),
-                ),
-                should_stop: false,
-                stop_reason: None,
-            };
+            return no_stop(common::serialization_failure_hook_events(
+                matched,
+                Some(request.turn_id),
+                format!("failed to serialize pre compact hook input: {error}"),
+            ));
         }
     };
 
@@ -105,15 +94,7 @@ pub(crate) async fn run_pre(
         parse_pre_completed,
     )
     .await;
-    let should_stop = results.iter().any(|result| result.data.should_stop);
-    let stop_reason = results
-        .iter()
-        .find_map(|result| result.data.stop_reason.clone());
-    StatelessHookOutcome {
-        hook_events: results.into_iter().map(|result| result.completed).collect(),
-        should_stop,
-        stop_reason,
-    }
+    aggregate_results(results)
 }
 
 fn pre_command_input_json(request: &PreCompactRequest) -> Result<String, serde_json::Error> {
@@ -136,14 +117,12 @@ pub(crate) fn preview_post(
     request: &PostCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::matching_handlers(
+    dispatcher::preview_handlers(
         handlers,
+        gate,
         HookEventName::PostCompact,
-        Some(request.trigger.as_str()),
+        &[request.trigger.as_str()],
     )
-    .filter(|handler| gate.admits(handler))
-    .map(dispatcher::running_summary)
-    .collect()
 }
 
 pub(crate) async fn run_post(
@@ -152,33 +131,24 @@ pub(crate) async fn run_post(
     request: PostCompactRequest,
     gate: &ScopedRunGate<'_>,
 ) -> StatelessHookOutcome {
-    let matched: Vec<_> = dispatcher::matching_handlers(
+    let matched = dispatcher::claim_handlers(
         handlers,
+        gate,
         HookEventName::PostCompact,
-        Some(request.trigger.as_str()),
-    )
-    .filter_map(|handler| gate.claim(handler))
-    .collect();
+        &[request.trigger.as_str()],
+    );
     if matched.is_empty() {
-        return StatelessHookOutcome {
-            hook_events: Vec::new(),
-            should_stop: false,
-            stop_reason: None,
-        };
+        return no_stop(Vec::new());
     }
 
     let input_json = match post_command_input_json(&request) {
         Ok(input_json) => input_json,
         Err(error) => {
-            return StatelessHookOutcome {
-                hook_events: common::serialization_failure_hook_events(
-                    matched,
-                    Some(request.turn_id),
-                    format!("failed to serialize post compact hook input: {error}"),
-                ),
-                should_stop: false,
-                stop_reason: None,
-            };
+            return no_stop(common::serialization_failure_hook_events(
+                matched,
+                Some(request.turn_id),
+                format!("failed to serialize post compact hook input: {error}"),
+            ));
         }
     };
 
@@ -191,15 +161,7 @@ pub(crate) async fn run_post(
         parse_post_completed,
     )
     .await;
-    let should_stop = results.iter().any(|result| result.data.should_stop);
-    let stop_reason = results
-        .iter()
-        .find_map(|result| result.data.stop_reason.clone());
-    StatelessHookOutcome {
-        hook_events: results.into_iter().map(|result| result.completed).collect(),
-        should_stop,
-        stop_reason,
-    }
+    aggregate_results(results)
 }
 
 fn post_command_input_json(request: &PostCompactRequest) -> Result<String, serde_json::Error> {
@@ -215,6 +177,28 @@ fn post_command_input_json(request: &PostCompactRequest) -> Result<String, serde
         model: request.model.clone(),
         trigger: request.trigger.clone(),
     })
+}
+
+fn no_stop(hook_events: Vec<HookCompletedEvent>) -> StatelessHookOutcome {
+    StatelessHookOutcome {
+        hook_events,
+        should_stop: false,
+        stop_reason: None,
+    }
+}
+
+fn aggregate_results(
+    results: Vec<dispatcher::ParsedHandler<CompactHandlerData>>,
+) -> StatelessHookOutcome {
+    let should_stop = results.iter().any(|result| result.data.should_stop);
+    let stop_reason = results
+        .iter()
+        .find_map(|result| result.data.stop_reason.clone());
+    StatelessHookOutcome {
+        hook_events: results.into_iter().map(|result| result.completed).collect(),
+        should_stop,
+        stop_reason,
+    }
 }
 
 #[derive(Default)]
@@ -263,70 +247,35 @@ fn parse_completed(
     let mut should_stop = false;
     let mut stop_reason = None;
 
-    match run_result.error.as_deref() {
-        Some(error) => {
-            status = HookRunStatus::Failed;
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(error, &run_result.stderr),
-            });
-        }
-        None => match run_result.exit_code {
-            Some(0) => match parse_output(&run_result.stdout) {
-                Ok(parsed) => {
-                    if let Some(system_message) = parsed.system_message {
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Warning,
-                            text: system_message,
-                        });
-                    }
-                    if !parsed.continue_processing {
-                        status = HookRunStatus::Stopped;
-                        should_stop = true;
-                        stop_reason = parsed.stop_reason.clone();
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Stop,
-                            text: parsed
-                                .stop_reason
-                                .unwrap_or_else(|| format!("{event_label} hook stopped execution")),
-                        });
-                    }
-                }
-                Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
-                Err(error) => {
-                    status = HookRunStatus::Failed;
+    match common::command_output(&run_result) {
+        Err(error) => status = common::record_failure(&mut entries, error),
+        Ok(stdout) => match parse_output(stdout) {
+            Ok(parsed) => {
+                common::append_system_message(&mut entries, parsed.system_message);
+                if !parsed.continue_processing {
+                    status = HookRunStatus::Stopped;
+                    should_stop = true;
+                    stop_reason = parsed.stop_reason.clone();
                     entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: common::output_parse_error_message(event_label, &error),
+                        kind: HookOutputEntryKind::Stop,
+                        text: parsed
+                            .stop_reason
+                            .unwrap_or_else(|| format!("{event_label} hook stopped execution")),
                     });
                 }
-            },
-            Some(code) => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(Some(code), &run_result.stderr),
-                });
             }
-            None => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(None, &run_result.stderr),
-                });
+            Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
+            Err(error) => {
+                status = common::record_parse_failure(&mut entries, handler.event_name, &error);
             }
         },
     }
 
     dispatcher::ParsedHandler {
-        completed: HookCompletedEvent {
-            turn_id,
-            run: dispatcher::completed_summary(handler, &run_result, status, entries),
-        },
+        completed: dispatcher::completed_event(handler, &run_result, turn_id, status, entries),
         data: CompactHandlerData {
             should_stop,
             stop_reason,
         },
-        completion_order: 0,
     }
 }

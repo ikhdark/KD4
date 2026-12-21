@@ -106,12 +106,14 @@ struct PreparedProcessHandles {
 }
 
 impl FailureOutputContext {
-    fn for_stdin(handles: &PreparedProcessHandles) -> Self {
+    fn for_stdin(handles: &PreparedProcessHandles, request: &WriteStdinRequest<'_>) -> Self {
         Self {
             call_id: handles.call_id.clone(),
             hook_command: handles.hook_command.clone(),
             hook_cwd: handles.hook_cwd.clone(),
             tty: handles.tty,
+            truncation_policy: request.truncation_policy,
+            max_output_tokens: request.max_output_tokens,
             executor_cancelled: false,
         }
     }
@@ -344,19 +346,17 @@ impl UnifiedExecProcessManager {
             }
         }
         if request.acknowledge_only && prepared_handles.tty {
-            return Err(UnifiedExecError::process_failed(
-                "acknowledge_only requires piped stdin, not a terminal; input was not delivered".into(),
-            ));
+            return Err(UnifiedExecError::StdinModeRefused {
+                message: "acknowledge_only requires piped stdin, not a terminal; input was not delivered",
+            });
         }
         if request.close_stdin && prepared_handles.tty {
-            return Err(UnifiedExecError::CloseStdin {
-                message: "terminal input cannot be half-closed; use pipe_stdin=true with tty=false, not Ctrl-D".into(),
+            return Err(UnifiedExecError::StdinModeRefused {
+                message: "terminal input cannot be half-closed; use pipe_stdin=true with tty=false, not Ctrl-D",
             });
         }
         if !request.input.is_empty() && locked_process.has_exited() {
-            return Err(UnifiedExecError::process_failed(format!(
-                "process {process_id} has exited; input was not delivered",
-            )));
+            return Err(UnifiedExecError::StdinProcessExited { process_id });
         }
 
         let mut status_after_write = None;
@@ -460,7 +460,7 @@ impl UnifiedExecProcessManager {
                                 process_id,
                                 process,
                                 "stdin delivery was not confirmed before the yield deadline; do not resend automatically".to_string(),
-                                FailureOutputContext::for_stdin(&prepared_handles),
+                                FailureOutputContext::for_stdin(&prepared_handles, &request),
                                 prepared_handles.terminal_tasks.as_ref(),
                                 failure_handback_bound(request.nested_deadline),
                             )
@@ -472,9 +472,12 @@ impl UnifiedExecProcessManager {
                     Err(err) => {
                         let bound = failure_handback_bound(request.nested_deadline);
                         let status = tokio::time::timeout_at(bound, self.refresh_process_state(process_id, process)).await.ok();
-                        if matches!(status, Some(ProcessStatus::Exited { .. })) {
+                        if matches!(status, Some(ProcessStatus::Exited(_))) {
                             input_error = Some(match err {
                                 UnifiedExecError::StdinClosed => "Input was not delivered because stdin closed. The process exit does not acknowledge this interaction.".to_string(),
+                                error @ UnifiedExecError::StdinInputTooLarge { .. } => {
+                                    format!("{error}. The process exit does not acknowledge this interaction.")
+                                }
                                 error => format!("Input delivery was not acknowledged: {error}. Delivery is uncertain; do not resend automatically. The process exit is independent."),
                             });
                             status_after_write = status;
@@ -486,7 +489,7 @@ impl UnifiedExecProcessManager {
             }
         }
 
-        let failure_metadata = FailureOutputContext::for_stdin(&prepared_handles);
+        let failure_metadata = FailureOutputContext::for_stdin(&prepared_handles, &request);
         let PreparedProcessHandles {
             process,
             output_buffer,
@@ -563,39 +566,17 @@ impl UnifiedExecProcessManager {
                 .await);
         }
 
-        // After polling, refresh_process_state tells us whether the PTY is
-        // still alive or has exited and been removed from the store; we thread
-        // that through so the handler can tag or suppress TerminalInteraction
-        // with an appropriate process_id and exit_code.
+        // The interaction owns the original call id. A concurrently retired
+        // process can still provide a final observation, never a live handle.
         let status = if let Some(status) = status_after_write {
             status
         } else {
             self.refresh_process_state(process_id, &process).await
         };
-        let (process_id, exit_code, process_exited, event_call_id) = match status {
-            ProcessStatus::Running {
-                exit_code,
-                call_id,
-                process_id,
-            } => (Some(process_id), exit_code, false, call_id),
-            ProcessStatus::OutputPending {
-                exit_code,
-                call_id,
-                process_id,
-            } => (Some(process_id), exit_code, true, call_id),
-            ProcessStatus::Exited { exit_code, entry } => {
-                let call_id = entry.call_id.clone();
-                (Some(request.process_id), exit_code, true, call_id)
-            }
-            ProcessStatus::Unknown => {
-                if process.has_exited() {
-                    (None, process.exit_code(), true, call_id)
-                } else {
-                    return Err(UnifiedExecError::UnknownProcessId {
-                        process_id: request.process_id,
-                    });
-                }
-            }
+        let (process_id, exit_code, process_exited) = match status.observed_exit() {
+            Some((code, exited)) => (Some(process_id), code, exited),
+            None if process.has_exited() => (None, process.exit_code(), true),
+            None => return Err(UnifiedExecError::UnknownProcessId { process_id }),
         };
         let text = String::from_utf8_lossy(&collected).into_owned();
         let original_token_count = approx_token_count(&text);
@@ -611,7 +592,7 @@ impl UnifiedExecProcessManager {
             sandbox_denied: false,
             environment_receipt: process.environment_receipt(),
             validation: process.validation(),
-            event_call_id,
+            event_call_id: call_id,
             chunk_id,
             wall_time,
             raw_output: collected,

@@ -3,6 +3,7 @@ use super::hydrate_remote_plugin_local_versions;
 use super::load_shared_plugin_ids_by_local_path;
 use super::local_plugin_interface_to_info;
 use super::marketplace_plugin_source_to_info;
+use super::plugin_service_config;
 use super::remote_plugin_catalog_error_ref_to_jsonrpc;
 use super::remote_plugin_catalog_error_to_jsonrpc;
 use super::remote_plugin_summary_to_info;
@@ -41,7 +42,6 @@ use crate::request_processors::PluginSummary;
 use crate::request_processors::RemoteMarketplace;
 use crate::request_processors::RemoteMarketplaceSource;
 use crate::request_processors::RemotePluginCatalogError;
-use crate::request_processors::RemotePluginServiceConfig;
 use crate::request_processors::Result;
 use crate::request_processors::config_errors::ConfigLoadResultExt;
 use crate::request_processors::warn;
@@ -213,10 +213,7 @@ impl PluginRequestProcessor {
             .contains(&PluginListMarketplaceKind::CreatedByMeRemote);
         let include_global_remote = !explicit_marketplace_kinds || include_vertical;
         let use_remote_global_catalog = include_global_remote && auth.is_some();
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         let local = async {
             let outcome = if include_local {
             let scopes_for_marketplace_listing = scopes.clone();

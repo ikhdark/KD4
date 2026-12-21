@@ -181,20 +181,6 @@ impl From<BuildCustomCaTransportError> for io::Error {
     }
 }
 
-pub(crate) fn build_reqwest_client_with_custom_ca_policy(
-    builder: reqwest::ClientBuilder,
-    custom_ca_policy: CustomCaPolicy,
-) -> Result<reqwest::Client, BuildCustomCaTransportError> {
-    build_reqwest_client_with_env_and_policy(&ProcessEnv, builder, custom_ca_policy)
-}
-
-pub(crate) fn build_blocking_reqwest_client_with_custom_ca_policy(
-    builder: reqwest::blocking::ClientBuilder,
-    custom_ca_policy: CustomCaPolicy,
-) -> Result<reqwest::blocking::Client, BuildCustomCaTransportError> {
-    build_blocking_reqwest_client_with_env_and_policy(&ProcessEnv, builder, custom_ca_policy)
-}
-
 /// Builds a rustls client config when a Codex custom CA bundle is configured.
 ///
 /// When
@@ -229,52 +215,32 @@ pub fn build_rustls_client_config_with_custom_ca()
     cached_rustls_client_config(bundle.as_ref())
 }
 
-/// Builds a reqwest client using the process environment and caller's reqwest builder.
-///
-/// This selects the CA bundle, delegates file parsing to
-/// the shared content-keyed certificate cache, preserves the caller's chosen `reqwest` builder
-/// configuration, forces rustls when a custom CA is configured, and finally registers each parsed
-/// certificate with that builder.
-fn build_reqwest_client_with_env_and_policy(
-    env_source: &ProcessEnv,
-    builder: reqwest::ClientBuilder,
-    custom_ca_policy: CustomCaPolicy,
-) -> Result<reqwest::Client, BuildCustomCaTransportError> {
-    finish_reqwest_client_with_env_and_policy(
-        env_source,
-        builder,
-        custom_ca_policy,
-        reqwest::ClientBuilder::build,
-    )
+pub(crate) enum ReqwestClientKind {
+    Async,
+    Blocking,
 }
 
-pub(crate) fn validate_reqwest_client_with_custom_ca_policy(
-    builder: reqwest::ClientBuilder,
-    custom_ca_policy: CustomCaPolicy,
-) -> Result<(), BuildCustomCaTransportError> {
-    finish_reqwest_client_with_env_and_policy(
-        &ProcessEnv,
-        builder,
-        custom_ca_policy,
-        reqwest::ClientBuilder::validate_configuration,
-    )
-}
-
-fn finish_reqwest_client_with_env_and_policy<T>(
-    env_source: &ProcessEnv,
+/// Apply the same CA selection, registration and error mapping to validation
+/// and both transports, before converting to a blocking builder if needed.
+pub(crate) fn finish_reqwest_client<T>(
     mut builder: reqwest::ClientBuilder,
     custom_ca_policy: CustomCaPolicy,
+    kind: ReqwestClientKind,
     finish: impl FnOnce(reqwest::ClientBuilder) -> reqwest::Result<T>,
 ) -> Result<T, BuildCustomCaTransportError> {
+    let prefix = match kind {
+        ReqwestClientKind::Async => "",
+        ReqwestClientKind::Blocking => "blocking ",
+    };
     if let Some(bundle) = matches!(custom_ca_policy, CustomCaPolicy::HonorProcessEnvironment)
-        .then(|| env_source.configured_ca_bundle())
+        .then(|| ProcessEnv.configured_ca_bundle())
         .flatten()
     {
         ensure_rustls_crypto_provider();
         info!(
             source_env = bundle.source_env,
             ca_path = %bundle.path.display(),
-            "building HTTP client with rustls backend for custom CA bundle"
+            "building {prefix}HTTP client with rustls backend for custom CA bundle"
         );
         builder = builder.use_rustls_tls();
 
@@ -289,11 +255,11 @@ fn finish_reqwest_client_with_env_and_policy<T>(
                     source_env = bundle.source_env,
                     ca_path = %bundle.path.display(),
                     error = %source,
-                    "failed to build client after loading custom CA bundle"
+                    "failed to build {prefix}client after loading custom CA bundle"
                 );
                 Err(BuildCustomCaTransportError::BuildClientWithCustomCa {
                     source_env: bundle.source_env,
-                    path: bundle.path.clone(),
+                    path: bundle.path,
                     source,
                 })
             }
@@ -317,7 +283,7 @@ fn finish_reqwest_client_with_env_and_policy<T>(
             CustomCaPolicy::HonorProcessEnvironment => {
                 warn!(
                     error = %source,
-                    "failed to build client while using system root certificates"
+                    "failed to build {prefix}client while using system root certificates"
                 );
                 Err(BuildCustomCaTransportError::BuildClientWithSystemRoots(
                     source,
@@ -326,7 +292,7 @@ fn finish_reqwest_client_with_env_and_policy<T>(
             CustomCaPolicy::ExplicitRootSet => {
                 warn!(
                     error = %source,
-                    "failed to build client while using the explicit root certificate set"
+                    "failed to build {prefix}client while using the explicit root certificate set"
                 );
                 Err(BuildCustomCaTransportError::BuildClientWithExplicitRoots(
                     source,
@@ -334,71 +300,6 @@ fn finish_reqwest_client_with_env_and_policy<T>(
             }
         },
     }
-}
-
-fn build_blocking_reqwest_client_with_env_and_policy(
-    env_source: &ProcessEnv,
-    mut builder: reqwest::blocking::ClientBuilder,
-    custom_ca_policy: CustomCaPolicy,
-) -> Result<reqwest::blocking::Client, BuildCustomCaTransportError> {
-    if let Some(bundle) = matches!(custom_ca_policy, CustomCaPolicy::HonorProcessEnvironment)
-        .then(|| env_source.configured_ca_bundle())
-        .flatten()
-    {
-        ensure_rustls_crypto_provider();
-        info!(
-            source_env = bundle.source_env,
-            ca_path = %bundle.path.display(),
-            "building blocking HTTP client with rustls backend for custom CA bundle"
-        );
-        builder = builder.use_rustls_tls();
-
-        let certificates = cached_reqwest_certificates(&bundle)?;
-        for certificate in certificates.iter().cloned() {
-            builder = builder.add_root_certificate(certificate);
-        }
-
-        return builder.build().map_err(|source| {
-            warn!(
-                source_env = bundle.source_env,
-                ca_path = %bundle.path.display(),
-                error = %source,
-                "failed to build blocking client after loading custom CA bundle"
-            );
-            BuildCustomCaTransportError::BuildClientWithCustomCa {
-                source_env: bundle.source_env,
-                path: bundle.path,
-                source,
-            }
-        });
-    }
-
-    match custom_ca_policy {
-        CustomCaPolicy::HonorProcessEnvironment => info!(
-            codex_ca_certificate_configured = false,
-            ssl_cert_file_configured = false,
-            "using system root certificates because no CA override environment variable was selected"
-        ),
-        CustomCaPolicy::ExplicitRootSet => info!(
-            "using the caller's explicit root certificate set without process custom CA augmentation"
-        ),
-    }
-    builder.build().map_err(|source| match custom_ca_policy {
-        CustomCaPolicy::HonorProcessEnvironment => {
-            warn!(
-                error = %source,
-                "failed to build blocking client while using system root certificates"
-            );
-            BuildCustomCaTransportError::BuildClientWithSystemRoots(source)
-        }
-        CustomCaPolicy::ExplicitRootSet => {
-            warn!(
-                error = %source,
-                "failed to build blocking client while using the explicit root certificate set"
-            );
-            BuildCustomCaTransportError::BuildClientWithExplicitRoots(source)
-        }
-    })
 }
 
 /// Reads environment values without mutating process-wide variables.

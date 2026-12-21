@@ -6,34 +6,21 @@ use super::DirectoryApp;
 use crate::AppInfo;
 use crate::metadata::connector_install_url;
 use crate::metadata::normalize_connector_value;
+use crate::metadata::sort_connectors_by_accessibility_and_name;
 
 pub(super) fn directory_connectors(apps: Vec<DirectoryApp>) -> Vec<AppInfo> {
     let mut connectors = merge_directory_apps(apps)
         .into_iter()
         .map(directory_app_to_app_info)
         .collect::<Vec<_>>();
-    for connector in &mut connectors {
-        let install_url = match connector.install_url.take() {
-            Some(install_url) => install_url,
-            None => connector_install_url(&connector.name, &connector.id),
-        };
-        connector.name = normalize_connector_name(&connector.name, &connector.id);
-        connector.description = normalize_connector_value(connector.description.as_deref());
-        connector.install_url = Some(install_url);
-        connector.is_accessible = false;
-    }
-    connectors.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_connectors_by_accessibility_and_name(&mut connectors);
     connectors
 }
 
 fn merge_directory_apps(apps: Vec<DirectoryApp>) -> Vec<DirectoryApp> {
     let mut merged: HashMap<String, DirectoryApp> = HashMap::new();
     for mut app in apps {
-        let Some(id) = normalize_connector_value(Some(&app.id)) else {
+        let Some(id) = crate::canonical_connector_id(&app.id).map(str::to_owned) else {
             continue;
         };
         app.id = id;
@@ -206,10 +193,12 @@ fn merge_directory_app(existing: &mut DirectoryApp, incoming: DirectoryApp) {
 }
 
 fn directory_app_to_app_info(app: DirectoryApp) -> AppInfo {
+    let name = normalize_connector_value(Some(&app.name)).unwrap_or_else(|| app.id.clone());
+    let install_url = connector_install_url(&name, &app.id);
     AppInfo {
         id: app.id,
-        name: app.name,
-        description: app.description,
+        name,
+        description: normalize_connector_value(app.description.as_deref()),
         logo_url: app.logo_url,
         logo_url_dark: app.logo_url_dark,
         icon_assets: app.icon_assets,
@@ -218,18 +207,9 @@ fn directory_app_to_app_info(app: DirectoryApp) -> AppInfo {
         branding: app.branding,
         app_metadata: app.app_metadata,
         labels: app.labels,
-        install_url: None,
+        install_url: Some(install_url),
         is_accessible: false,
         is_enabled: true,
         plugin_display_names: Vec::new(),
-    }
-}
-
-fn normalize_connector_name(name: &str, connector_id: &str) -> String {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        connector_id.to_string()
-    } else {
-        trimmed.to_string()
     }
 }

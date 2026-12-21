@@ -47,8 +47,7 @@ fn provenance(item: &ResponseItem) -> Option<CompactionProvenance> {
 
 fn is_history_notice(item: &ResponseItem) -> bool {
     codex_rollout::is_rollout_reconstruction_notice(item)
-        || matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-            if role == "developer" && id.as_str().starts_with("msg_plan_reconstruction_gap_"))
+        || crate::session::is_plan_reconstruction_notice(item)
 }
 
 // Hash in place without allocating a second serialized copy of a large history.

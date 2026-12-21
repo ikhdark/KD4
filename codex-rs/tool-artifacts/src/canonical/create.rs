@@ -33,16 +33,14 @@ use crate::canonical::staging::{
 };
 use crate::history_protection::create_new_protection_marker;
 use crate::logical_transaction::{
-    begin_logical_artifact_transaction, finish_logical_artifact_transaction,
-    reconcile_logical_artifact_transaction,
+    begin_logical_artifact_transaction, reconcile_logical_artifact_transaction,
 };
 use crate::retention::enforce_retention_locked_blocking;
 use crate::retention::eviction::retention_usage_locked_blocking;
 use crate::retention::index::{
-    RetentionIndexToken, capture_retention_token, publish_known_record, publish_known_remove,
+    RetentionIndexToken, capture_retention_token, publish_known_remove,
     reject_stale_delta, tool_output_root_for_directory,
 };
-use crate::retention::listing::artifact_retention_record_with_bytes_blocking;
 use crate::retention::locks::{
     record_retention_sweep_permit_failure, retention_shared_lock_held,
     retention_sweep_permit_blocking_with_deadline,
@@ -325,11 +323,10 @@ fn stage_shared_source_backing(owner: &StageOwner, backing: &str, canonical: &Ca
     if id == owner.id { return None; }
     let source = owner.directory.join(format!("{id}.log"));
     let (metadata, bytes, lease) = load_logical_metadata_with_snapshot(&source, id).ok()?;
-    if !metadata.capture_complete || !metadata.complete
+    if !metadata.coverage_complete()
         || metadata.canonical_bytes != canonical.exact_bytes
         || metadata.retained_bytes != canonical.exact_bytes
         || metadata.canonical_sha256 != canonical.sha256
-        || !metadata.unavailable_ranges.is_empty()
         || metadata.segments.len() != 1 || metadata.segments[0].index != 0
         || metadata.segments[0].range != CanonicalByteRange::new(0, canonical.exact_bytes)
         || bytes.is_some()
@@ -369,6 +366,13 @@ fn commit_create_canonical_output_artifact(
     let directory = &staged.directory;
     let id = staged.id;
     let canonical = &staged.canonical;
+    let failed = |error| CanonicalOutputArtifact {
+        id: Some(id),
+        retained_bytes: 0,
+        complete: false,
+        unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
+        error: Some(error),
+    };
     let metadata_budget = staged.prepared.budget;
     let root = tool_output_root_for_directory(directory);
     let lock_started = std::time::Instant::now();
@@ -379,34 +383,15 @@ fn commit_create_canonical_output_artifact(
         Ok(permit) => permit,
         Err(error) => {
             record_retention_sweep_permit_failure(&root, &error);
-            return Ok(CanonicalOutputArtifact {
-                id: Some(id),
-                retained_bytes: 0,
-                complete: false,
-                unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-                error: Some(format!(
-                    "failed to acquire canonical artifact retention lock: {error}"
-                )),
-            });
+            return Ok(failed(format!(
+                "failed to acquire canonical artifact retention lock: {error}"
+            )));
         }
     };
     let path = directory.join(format!("{id}.log"));
     if let Err(err) = reconcile_logical_artifact_transaction(&path) {
-        return Ok(CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: 0,
-            complete: false,
-            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some(format!("failed to reconcile artifact transactions: {err}")),
-        });
+        return Ok(failed(format!("failed to reconcile artifact transactions: {err}")));
     }
-    let collision = |error| CanonicalOutputArtifact {
-        id: Some(id),
-        retained_bytes: 0,
-        complete: false,
-        unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-        error: Some(error),
-    };
     let occupied = if require_vacant {
         logical_artifact_family_exists(&path)
     } else {
@@ -432,7 +417,7 @@ fn commit_create_canonical_output_artifact(
     match occupied {
         Ok(false) => {}
         Ok(true) if require_vacant || protection.is_some() => {
-            return Ok(collision("target artifact namespace is already occupied".into()));
+            return Ok(failed("target artifact namespace is already occupied".into()));
         }
         Ok(true) => {
             // Fixed artifact IDs name an immutable receipt, not an overwrite
@@ -440,7 +425,7 @@ fn commit_create_canonical_output_artifact(
             // it, and do so before charging quota or starting a transaction.
             let (metadata, snapshot, _lease) = match load_logical_metadata_with_snapshot(&path, id) {
                 Ok(value) => value,
-                Err(error) => return Ok(collision(error.for_model())),
+                Err(error) => return Ok(failed(error.for_model())),
             };
             if snapshot.is_some()
                 || metadata.version != LOGICAL_ARTIFACT_METADATA_VERSION
@@ -451,14 +436,14 @@ fn commit_create_canonical_output_artifact(
                 || canonical.json_pointers != metadata.json_pointers
                 || metadata.sections != canonical.sections
             {
-                return Ok(collision("fixed artifact ID already names different evidence".into()));
+                return Ok(failed("fixed artifact ID already names different evidence".into()));
             }
             let stored = match load_validated_logical_snapshot(&path, &metadata) {
                 Ok(stored) => stored,
-                Err(error) => return Ok(collision(error.for_model())),
+                Err(error) => return Ok(failed(error.for_model())),
             };
             if !canonical.bytes.starts_with(&stored) {
-                return Ok(collision("fixed artifact ID already names different retained bytes".into()));
+                return Ok(failed("fixed artifact ID already names different retained bytes".into()));
             }
             return Ok(CanonicalOutputArtifact {
                 id: Some(id),
@@ -468,7 +453,7 @@ fn commit_create_canonical_output_artifact(
                 error: None,
             });
         }
-        Err(error) => return Ok(collision(format!("failed to inspect target artifact namespace: {error}"))),
+        Err(error) => return Ok(failed(format!("failed to inspect target artifact namespace: {error}"))),
     }
     // A complete source is protected in this same transaction, so it adds no
     // evictable cache bytes or entries. Do not scan every other thread (or
@@ -507,13 +492,7 @@ fn commit_create_canonical_output_artifact(
     let usage = match usage {
         Ok(usage) => usage,
         Err(error) => {
-            return Ok(CanonicalOutputArtifact {
-                id: Some(id),
-                retained_bytes: 0,
-                complete: false,
-                unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-                error: Some(error.to_string()),
-            });
+            return Ok(failed(error.to_string()));
         }
     };
     let available = usage.map_or(
@@ -523,13 +502,7 @@ fn commit_create_canonical_output_artifact(
             .min(MAX_RETAINED_ARTIFACT_BYTES_TOTAL.saturating_sub(usage.global_bytes)),
     );
     if available < metadata_budget {
-        return Ok(CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: 0,
-            complete: false,
-            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some("artifact metadata does not fit the retained-family budget".into()),
-        });
+        return Ok(failed("artifact metadata does not fit the retained-family budget".into()));
     }
     let retained_bytes = staged.prepared.retained_bytes
         .min(available.saturating_sub(metadata_budget));
@@ -542,21 +515,9 @@ fn commit_create_canonical_output_artifact(
     }
     let retention_token = capture_retention_token(directory);
     let staged_segments = std::mem::take(&mut staged.segments);
-    let PreparedCanonicalCommit {
-        complete, unavailable_ranges, metadata_bytes, digest_matches_canonical, ..
-    } = &mut staged.prepared;
-    let complete = *complete;
-    let digest_matches_canonical = *digest_matches_canonical;
-    let unavailable_ranges = std::mem::take(unavailable_ranges);
     if let Err(err) = begin_logical_artifact_transaction(&path, false) {
         reject_stale_delta(&retention_token);
-        return Ok(CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: 0,
-            complete: false,
-            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some(format!("failed to begin artifact transaction: {err}")),
-        });
+        return Ok(failed(format!("failed to begin artifact transaction: {err}")));
     }
     match install_staged_logical_segments_blocking(&path, staged_segments, retained_bytes) {
         Ok(_) => {}
@@ -576,24 +537,18 @@ fn commit_create_canonical_output_artifact(
     }
 
     staged._stage_owner.pending_segments_installed = true;
-    if let Err(err) = write_bytes_atomically(&logical_metadata_path(&path), metadata_bytes) {
+    if let Err(err) = write_bytes_atomically(&logical_metadata_path(&path), &staged.prepared.metadata_bytes) {
         rollback_logical_artifact_creation(&retention_token, &path);
-        return Ok(CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: 0,
-            complete: false,
-            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some(format!("failed to write artifact metadata: {err}")),
-        });
+        return Ok(failed(format!("failed to write artifact metadata: {err}")));
     }
     // The installed segments are the bytes this worker just wrote and synced.
     // Do not reacquire the global lock and read/hash them again for protection.
     // Publish the marker only for a complete, internally consistent receipt.
     if let Some(protection) = protection {
-        let protected = if complete
+        let protected = if staged.prepared.complete
             && canonical.complete
-            && unavailable_ranges.is_empty()
-            && digest_matches_canonical
+            && staged.prepared.unavailable_ranges.is_empty()
+            && staged.prepared.digest_matches_canonical
         {
             create_new_protection_marker(&protection.path(&path), protection.marker_bytes())
         } else {
@@ -604,46 +559,10 @@ fn commit_create_canonical_output_artifact(
         };
         if let Err(err) = protected {
             rollback_logical_artifact_creation(&retention_token, &path);
-            return Ok(CanonicalOutputArtifact {
-                id: Some(id),
-                retained_bytes: 0,
-                complete: false,
-                unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-                error: Some(format!("failed to protect new {} artifact: {err}", protection.label())),
-            });
+            return Ok(failed(format!("failed to protect new {} artifact: {err}", protection.label())));
         }
     }
-    if let Err(err) = finish_logical_artifact_transaction(&path) {
-        reject_stale_delta(&retention_token);
-        return Ok(CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes,
-            complete: false,
-            unavailable_ranges,
-            error: Some(format!("failed to commit artifact transaction: {err}")),
-        });
-    }
-    // Segment and sidecar sizes are known from this transaction; a directory
-    // scan would only rediscover them while holding the machine-wide lock.
-    let disk_bytes = retained_bytes.saturating_add(metadata_bytes.len() as u64);
-    match artifact_retention_record_with_bytes_blocking(&path, disk_bytes) {
-        Ok(Some(record)) => {
-            publish_known_record(&retention_token, record)
-        }
-        Ok(None) => publish_known_remove(
-            &retention_token,
-            &path,
-            false,
-        ),
-        Err(_) => reject_stale_delta(&retention_token),
-    }
-    Ok(CanonicalOutputArtifact {
-        id: Some(id),
-        retained_bytes,
-        complete,
-        unavailable_ranges,
-        error: None,
-    })
+    Ok(staged.finish_transaction(&path, &retention_token))
 }
 
 fn rollback_logical_artifact_creation(token: &RetentionIndexToken, path: &Path) {

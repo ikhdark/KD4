@@ -4,10 +4,8 @@ use super::AnalyticsDropSite;
 use super::AnalyticsReducer;
 use super::CompletedTurnState;
 use super::MAX_PENDING_ANALYTICS_ITEMS;
-use super::MissingAnalyticsContext;
 use super::ThreadMetadataState;
 use super::TurnState;
-use super::warn_missing_analytics_context;
 use crate::accepted_lines::AcceptedLineFingerprintEventInput;
 use crate::accepted_lines::accepted_line_fingerprint_event_request;
 use crate::dispatch::DispatchEvents;
@@ -361,24 +359,9 @@ impl AnalyticsReducer {
         };
         let abandoned_tools = terminal.abandoned_tools;
         let drop_site = AnalyticsDropSite::turn(&thread_id, turn_id);
-        let connection_id = turn_state.connection_id.or_else(|| self.thread_connection_id(&thread_id));
-        let Some(connection_id) = connection_id else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadConnection);
-            return false;
-        };
-        let Some(connection_state) = self.connections.get(&connection_id) else {
-            warn_missing_analytics_context(
-                &drop_site,
-                MissingAnalyticsContext::Connection { connection_id },
-            );
-            return false;
-        };
-        let Some(thread_state) = self.threads.get(drop_site.thread_id) else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
-            return false;
-        };
-        let Some(thread_metadata) = thread_state.metadata.as_ref() else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
+        let Some((connection_state, thread_state, thread_metadata)) =
+            self.thread_context_with_connection_or_warn(drop_site, turn_state.connection_id)
+        else {
             return false;
         };
         let app_server_client = thread_state.app_server_client(connection_state);

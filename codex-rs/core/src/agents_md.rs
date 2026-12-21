@@ -27,16 +27,11 @@ use budget::project_doc_omission_notice;
 use budget::project_doc_rendered_max_bytes;
 use budget::read_project_doc;
 use budget::render_project_docs;
-use budget::retained_project_doc_bytes;
 use budget::truncate_project_doc_to_budget;
 
 use crate::config::Config;
 use crate::context::UserInstructions as ContextUserInstructions;
-use codex_config::ConfigLayerSource;
-use codex_config::ConfigLayerStackOrdering;
 use codex_config::default_project_root_markers;
-use codex_config::merge_toml_values;
-use codex_config::project_root_markers_from_config;
 use codex_exec_server::ExecutorFileSystem;
 use codex_extension_api::UserInstructions;
 use codex_file_system::FindUpErrorPolicy;
@@ -51,7 +46,6 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::io;
 use std::sync::Arc;
-use toml::Value as TomlValue;
 
 /// Default filename scanned for AGENTS.md instructions.
 pub const DEFAULT_AGENTS_MD_FILENAME: &str = "AGENTS.md";
@@ -63,6 +57,9 @@ pub const LOCAL_AGENTS_MD_FILENAME: &str = "AGENTS.override.md";
 const AGENTS_MD_SEPARATOR: &str = "\n\n--- project-doc ---\n\n";
 const MAX_CONCURRENT_DIRECTORY_SEARCHES: usize = 8;
 const PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES: usize = 1024;
+const PROJECT_DOC_OMISSION_PREFIX: &str = "Project docs omitted:";
+const RECOVERY_PREFIX: &str = "\nRecover omitted paths with read_tool_output:";
+const RECOVERY_UNAVAILABLE: &str = "\nPath manifest recovery unavailable; inspect the named environments before relying on omitted instructions.";
 
 fn project_instruction_source_header(source_path: &PathUri) -> String {
     format!(
@@ -98,6 +95,17 @@ struct ProjectDocOmission {
     source_bytes: u64,
 }
 
+impl ProjectDocOmission {
+    fn new(environment_id: &str, cwd: &PathUri, path: &PathUri, source_bytes: u64) -> Self {
+        Self {
+            environment_id: environment_id.to_owned(),
+            cwd: cwd.inferred_native_path_string(),
+            path: path.inferred_native_path_string(),
+            source_bytes,
+        }
+    }
+}
+
 /// Reuse the existing artifact owner only when the exact path list overflows.
 /// The refresh gate serializes callers; the cache avoids rewriting an unchanged
 /// manifest (and changing prompt identity) at every sampling boundary.
@@ -129,26 +137,26 @@ impl ProjectDocOmissionRecovery {
         bytes.len() as u64 == receipt.bytes && hex::encode(Sha256::digest(&bytes)) == receipt.hash
     }
 
-    pub(crate) async fn cached_manifest_available(&self) -> bool {
-        let Ok(cached) = Arc::clone(&self.cached).try_lock_owned() else {
-            return false;
-        };
-        if cached.is_none() {
-            return true;
-        }
-        let thread_id = self.thread_id.clone();
+    /// A publication may finish after the refresh that requested it was cancelled.
+    /// Return the exact verified notice, not a verdict about some other cached body.
+    pub(crate) async fn verified_manifest_notice(owner: Option<&Self>) -> Option<String> {
+        let owner = owner?;
+        let cached = Arc::clone(&owner.cached).try_lock_owned().ok()?;
+        cached.as_ref()?;
+        let thread_id = owner.thread_id.clone();
         // Keep the existing cache lock with the I/O owner through an observer
         // timeout. Stalled storage must not block cached consumers forever or
         // allow subsequent consumers to start duplicate validation reads.
         let validation = tokio::spawn(async move {
-            match cached.as_ref() {
-                Some(receipt) => Self::receipt_available(&thread_id, receipt).await,
-                None => true,
-            }
+            let receipt = cached.as_ref()?;
+            Self::receipt_available(&thread_id, receipt)
+                .await
+                .then(|| receipt.notice.clone())
         });
         tokio::time::timeout(std::time::Duration::from_secs(5), validation)
             .await
-            .is_ok_and(|result| result.unwrap_or(false))
+            .ok()?
+            .ok()?
     }
 
     pub(crate) fn new(thread_id: String) -> Self {
@@ -159,7 +167,6 @@ impl ProjectDocOmissionRecovery {
     }
 
     async fn notice(&self, config: &Config, documents: &[ProjectDocOmission]) -> String {
-        const RECOVERY_UNAVAILABLE: &str = "\nPath manifest recovery unavailable; inspect the named environments before relying on omitted instructions.";
         let (notice, overflow) = project_doc_omission_notice(documents, "");
         if !overflow {
             return notice;
@@ -190,7 +197,7 @@ impl ProjectDocOmissionRecovery {
             .await;
             let recovery = if artifact.complete {
                 artifact.artifact_id().map(|id| format!(
-                    "\nRecover omitted paths with read_tool_output: {}",
+                    "{RECOVERY_PREFIX} {}",
                     serde_json::json!({"artifact_id":id,"selectors":[{"kind":"json_pointer","pointer":"/documents"}]}),
                 ))
             } else {
@@ -392,19 +399,8 @@ fn record_project_discovery_reuse(
 }
 
 pub(crate) fn effective_project_root_markers(config: &Config) -> Vec<String> {
-    let mut merged = TomlValue::Table(toml::map::Map::new());
-    for layer in config.config_layer_stack.get_layers(
-        ConfigLayerStackOrdering::LowestPrecedenceFirst,
-        /*include_disabled*/ false,
-    ) {
-        if matches!(layer.name, ConfigLayerSource::Project { .. }) {
-            continue;
-        }
-        merge_toml_values(&mut merged, &layer.config);
-    }
-    match project_root_markers_from_config(&merged) {
-        Ok(Some(markers)) => markers,
-        Ok(None) => default_project_root_markers(),
+    match config.config_layer_stack.non_project_root_markers() {
+        Ok(markers) => markers,
         Err(err) => {
             tracing::warn!("invalid project_root_markers: {err}");
             default_project_root_markers()
@@ -472,11 +468,7 @@ impl LoadedAgentsMd {
                 .collect(),
             sources: sources.to_vec(),
             environment_labels_required: self.environment_labels_required,
-            aggregate_omission_notice: self.entries.iter().find_map(|entry| {
-                (matches!(entry.provenance, InstructionProvenance::Internal)
-                    && entry.contents.starts_with("Project docs omitted:"))
-                .then(|| entry.contents.clone())
-            }),
+            aggregate_omission_notice: self.omission_notice().map(|entry| entry.contents.clone()),
         })
         .unwrap_or(serde_json::Value::Null)
     }
@@ -504,7 +496,7 @@ impl LoadedAgentsMd {
         }
         let mut entries = saved.entries;
         if let Some(contents) = saved.aggregate_omission_notice
-            && contents.starts_with("Project docs omitted:")
+            && contents.starts_with(PROJECT_DOC_OMISSION_PREFIX)
             && ContextUserInstructions::escaped_text_len(&contents) <= PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES
         {
             entries.push(InstructionEntry {
@@ -554,20 +546,22 @@ impl LoadedAgentsMd {
                 .all(|entry| entry.contents.trim().is_empty())
     }
 
+    fn omission_notice(&self) -> Option<&InstructionEntry> {
+        self.entries.iter().find(|entry| entry.is_omission_notice())
+    }
+
+    pub(crate) fn has_unverified_omission_receipt(&self, verified: Option<&str>) -> bool {
+        self.omission_notice().is_some_and(|entry| {
+            entry.contents.contains(RECOVERY_PREFIX) && verified != Some(entry.contents.as_str())
+        })
+    }
+
     /// Cached/timeout consumers must not republish a locator whose artifact
     /// could not be verified. Only host-owned omission notices are rewritten.
     pub(crate) fn without_unverified_omission_receipts(&self) -> Self {
         let mut loaded = self.clone();
         for entry in &mut loaded.entries {
-            if matches!(entry.provenance, InstructionProvenance::Internal)
-                && entry.contents.starts_with("Project docs omitted:")
-                && let Some(start) = entry
-                    .contents
-                    .find("\nRecover omitted paths with read_tool_output:")
-            {
-                entry.contents.truncate(start);
-                entry.contents.push_str("\nPath manifest recovery unavailable; inspect the named environments before relying on omitted instructions.");
-            }
+            entry.strip_omission_receipt();
         }
         loaded
     }
@@ -593,6 +587,22 @@ struct InstructionEntry {
 
     /// Origin of the instruction.
     provenance: InstructionProvenance,
+}
+
+impl InstructionEntry {
+    fn is_omission_notice(&self) -> bool {
+        matches!(self.provenance, InstructionProvenance::Internal)
+            && self.contents.starts_with(PROJECT_DOC_OMISSION_PREFIX)
+    }
+
+    fn strip_omission_receipt(&mut self) {
+        if self.is_omission_notice()
+            && let Some(start) = self.contents.find(RECOVERY_PREFIX)
+        {
+            self.contents.truncate(start);
+            self.contents.push_str(RECOVERY_UNAVAILABLE);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -249,7 +249,10 @@ pub(super) fn tool_result_to_v8<'s>(
                 | "read_tool_output" | "exec_command" | "cargo_workspace" | "write_stdin" | "inspect_files" | "list_files"
                 | "get_agent_task" | "submit_agent_receipt" | "mcp_resources" | "list_mcp_resources"
 | "read_mcp_resource"));
+    let native_owner = tool.namespace.is_none() && scope.get_slot::<RuntimeState>()
+        .is_some_and(|state| state.enabled_tools.native_index(&tool.name).is_some());
     let native = json_to_v8(scope, &serde_json::json!({
+        "nativeOwner": native_owner,
         "presentation": presentation,
         "callId": runtime_tool_call_id,
         "lazyFileResults": lazy_file_results,

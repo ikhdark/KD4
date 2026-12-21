@@ -62,39 +62,14 @@ pub(crate) fn project_exec_output_for_model_with_budget(
     command_text: Option<&str>,
 ) -> FormattedExecOutput {
     let duration_seconds = ((exec_output.duration.as_secs_f32()) * 10.0).round() / 10.0;
-    let raw_content = build_content_with_timeout(exec_output);
-    let limits = resolve_exec_output_limits(
-        exec_output,
-        requested_limit,
-        command_text,
-        &raw_content,
-        truncation_policy,
-    );
     let envelope_header = format!(
         "Exit code: {}\nWall time: {duration_seconds} seconds\nOutput:\n",
         exec_output.exit_code
     );
-    let content_limit = limits
-        .applied_limit
-        .saturating_sub(approx_token_count(&envelope_header));
-    let summarized = approx_token_count_exceeds(&raw_content, content_limit)
-        .then(|| {
-            summarize_shell_output_with_source(
-                &exec_output.aggregated_output.text,
-                exec_output.exit_code,
-                exec_output.timed_out,
-                ShellOutputSummaryOptions {
-                    enabled: true,
-                    applied_token_limit: Some(content_limit),
-                    command_text,
-                },
-                complete_exec_output_streams(exec_output),
-            )
-        })
-        .flatten();
-    let summarized = summarized.map(|summary| with_timeout_notice(exec_output, summary.text, summary.is_structured));
-    let content = summarized.as_deref().unwrap_or(&raw_content);
-    let truncated = truncate_text_with_output_limit(content, limits);
+    let (content, limits, summarized) = exec_output_content(
+        exec_output, truncation_policy, requested_limit, command_text, approx_token_count(&envelope_header),
+    );
+    let truncated = truncate_text_with_output_limit(&content, limits);
     let total_lines = content.lines().count();
 
     let mut sections = vec![
@@ -110,7 +85,7 @@ pub(crate) fn project_exec_output_for_model_with_budget(
     let rendered = sections.join("\n");
     let text = truncate_text_to_token_ceiling(&rendered, limits.applied_limit);
     FormattedExecOutput {
-        reduced: summarized.is_some() || truncated.was_truncated || text != rendered,
+        reduced: summarized || truncated.was_truncated || text != rendered,
         text,
     }
 }
@@ -145,40 +120,56 @@ pub(crate) fn project_exec_output_text_with_budget(
     requested_limit: Option<usize>,
     command_text: Option<&str>,
 ) -> FormattedExecOutput {
+    let (content, limits, summarized) = exec_output_content(
+        exec_output, truncation_policy, requested_limit, command_text, /*reserved_tokens*/ 0,
+    );
+    let truncated = formatted_truncate_text_with_output_limit(&content, limits);
+    FormattedExecOutput {
+        reduced: summarized || truncated.was_truncated,
+        text: truncated.text,
+    }
+}
+
+// Both projections choose the same source and summary. Only the model envelope
+// reserves header space, and each caller retains its own final truncation.
+fn exec_output_content<'a>(
+    exec_output: &'a ExecToolCallOutput,
+    truncation_policy: TruncationPolicy,
+    requested_limit: Option<usize>,
+    command_text: Option<&str>,
+    reserved_tokens: usize,
+) -> (Cow<'a, str>, OutputLimitResolution, bool) {
     let raw_content = build_content_with_timeout(exec_output);
-    let limits = resolve_exec_output_limits(
-        exec_output,
+    let limits = resolve_output_limits(
         requested_limit,
+        OutputOutcome::from_exit_status(Some(exec_output.exit_code), exec_output.timed_out),
         command_text,
         &raw_content,
-        truncation_policy,
+        truncation_policy.token_budget(),
     );
-    let summarized = approx_token_count_exceeds(&raw_content, limits.applied_limit)
+    let content_limit = limits.applied_limit.saturating_sub(reserved_tokens);
+    let summarized = approx_token_count_exceeds(&raw_content, content_limit)
         .then(|| {
-            shell_output_summary::summarize_shell_output_with_source(
+            summarize_shell_output_with_source(
                 &exec_output.aggregated_output.text,
                 exec_output.exit_code,
                 exec_output.timed_out,
                 ShellOutputSummaryOptions {
                     enabled: true,
-                    applied_token_limit: Some(limits.applied_limit),
+                    applied_token_limit: Some(content_limit),
                     command_text,
                 },
                 complete_exec_output_streams(exec_output),
             )
         })
         .flatten();
-    let reduced_by_summary = summarized.is_some();
-    let truncated = match summarized {
-        Some(summary) => {
-            let display_text = with_timeout_notice(exec_output, summary.text, summary.is_structured);
-            formatted_truncate_text_with_output_limit(&display_text, limits)
-        }
-        None => formatted_truncate_text_with_output_limit(&raw_content, limits),
-    };
-    FormattedExecOutput {
-        reduced: reduced_by_summary || truncated.was_truncated,
-        text: truncated.text,
+    match summarized {
+        Some(summary) => (
+            with_timeout_notice(exec_output, Cow::Owned(summary.text), summary.is_structured),
+            limits,
+            true,
+        ),
+        None => (raw_content, limits, false),
     }
 }
 
@@ -196,42 +187,19 @@ fn complete_exec_output_streams(output: &ExecToolCallOutput) -> Option<(&str, &s
     .then_some((output.stdout.text.as_str(), output.stderr.text.as_str()))
 }
 
-fn resolve_exec_output_limits(
+fn with_timeout_notice<'a>(
     exec_output: &ExecToolCallOutput,
-    requested_limit: Option<usize>,
-    command_text: Option<&str>,
-    output_text: &str,
-    truncation_policy: TruncationPolicy,
-) -> OutputLimitResolution {
-    resolve_output_limits(
-        requested_limit,
-        OutputOutcome::from_exit_status(Some(exec_output.exit_code), exec_output.timed_out),
-        command_text,
-        output_text,
-        truncation_policy.token_budget(),
-    )
-}
-
-/// Extracts exec output content and prepends a timeout message if the command timed out.
-fn with_timeout_notice(exec_output: &ExecToolCallOutput, text: String, is_structured: bool) -> String {
+    text: Cow<'a, str>,
+    is_structured: bool,
+) -> Cow<'a, str> {
     // Compiler JSON carries its own timed_out field and must remain parseable.
     if exec_output.timed_out && !is_structured {
-        format!("command timed out after {} milliseconds\n{text}", exec_output.duration.as_millis())
+        Cow::Owned(format!("command timed out after {} milliseconds\n{text}", exec_output.duration.as_millis()))
     } else {
         text
     }
 }
 
 fn build_content_with_timeout(exec_output: &ExecToolCallOutput) -> Cow<'_, str> {
-    if exec_output.timed_out {
-        Cow::Owned(format!(
-            "command timed out after {} milliseconds\n{}",
-            exec_output.duration.as_millis(),
-            exec_output.aggregated_output.text
-        ))
-    } else {
-        Cow::Borrowed(&exec_output.aggregated_output.text)
-    }
+    with_timeout_notice(exec_output, Cow::Borrowed(&exec_output.aggregated_output.text), false)
 }
-
-

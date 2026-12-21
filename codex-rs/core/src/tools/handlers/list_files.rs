@@ -339,11 +339,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                             message.push_str(&suggestions.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", "));
                         }
                     }
-                    return Err(FunctionCallError::structured(
-                        codex_protocol::tool_failure::ToolFailure::no_effects(
-                            codex_protocol::tool_failure::ToolFailureCode::Failed, message,
-                        ).with_completed_execution(),
-                    ));
+                    return Err(FunctionCallError::RespondToModel(message));
                 }
             };
             // read_file and list_files take native paths, not URIs. Keep
@@ -487,7 +483,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 JsonToolOutput::new(value).with_sampling_request_signal(evidence),
             ))
         };
-        // As for the walk failure above, this owner only reads the filesystem.
+        // Settle walk and argument errors alike; this owner only reads the filesystem.
         Box::pin(async move {
             listed
                 .await

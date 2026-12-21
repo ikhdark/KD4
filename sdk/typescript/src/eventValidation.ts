@@ -4,11 +4,13 @@ type ObjectValue = Record<string, unknown>;
 const object = (value: unknown): value is ObjectValue =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): value is string => typeof value === "string";
+const envelope = (value: unknown): value is ObjectValue & { type: string } =>
+  object(value) && text(value.type);
 const oneOf = (value: unknown, options: readonly string[]) =>
   text(value) && options.includes(value);
 const nullableNumber = (value: unknown) =>
   value === null || (typeof value === "number" && Number.isFinite(value));
-const identity = (value: unknown) => text(value) && value.trim().length > 0;
+const identity = (value: unknown): value is string => text(value) && value.trim().length > 0;
 const count = (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const optionalText = (value: unknown) => value === undefined || text(value);
@@ -62,8 +64,7 @@ const surfaced = (value: unknown) =>
     optionalText(value.sourceCallId) &&
     optionalText(value.canonicalMessage));
 
-function validItem(value: unknown): boolean | "unknown" {
-  if (!object(value) || !identity(value.id) || !text(value.type)) return false;
+function validItemFields(value: ObjectValue): boolean | "unknown" {
   switch (value.type) {
     case "context_compaction":
       return oneOf(value.status, ["inProgress", "completed", "failed", "cancelled", "unknown"]);
@@ -182,12 +183,9 @@ function validItem(value: unknown): boolean | "unknown" {
     case "web_search":
       return (
         text(value.query) &&
-        object(value.action) &&
-        text(value.action.type) &&
         optionalText(value.call_id) &&
         optionalText(value.status) &&
-        optionalText(value.error) &&
-        validWebSearchAction(value.action)
+        optionalText(value.error)
       );
     case "todo_list":
       return (
@@ -201,7 +199,7 @@ function validItem(value: unknown): boolean | "unknown" {
   }
 }
 
-function validWebSearchAction(action: ObjectValue): boolean {
+function validWebSearchAction(action: ObjectValue): boolean | "unknown" {
   switch (action.type) {
     case "search":
       return (
@@ -212,15 +210,23 @@ function validWebSearchAction(action: ObjectValue): boolean {
       return optionalText(action.url);
     case "find_in_page":
       return optionalText(action.url) && optionalText(action.pattern);
-    default:
+    case "other":
       return true;
+    default:
+      return "unknown";
   }
+}
+
+export function isTerminalEvent<T extends { type: string }>(
+  event: T,
+): event is T & { type: "turn.completed" | "turn.failed" } {
+  return event.type === "turn.completed" || event.type === "turn.failed";
 }
 
 /** Validate known critical envelopes, without rejecting future event names. */
 export function validateThreadEvent(value: unknown): ThreadEvent {
-  let valid = object(value) && text(value.type);
-  if (object(value) && text(value.type)) {
+  if (envelope(value)) {
+    let valid = true;
     switch (value.type) {
       case "thread.started":
         valid = identity(value.thread_id);
@@ -244,8 +250,8 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
       case "item.updated":
       case "item.completed": {
         const item = value.item;
-        if (object(item) && text(item.id) && identity(item.id) && text(item.type)) {
-          const verdict = validItem(item);
+        if (envelope(item) && identity(item.id)) {
+          const verdict = validItemFields(item);
           if (verdict === "unknown") {
             return {
               ...value,
@@ -263,22 +269,25 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
               item: { ...item, status: "in_progress" },
             } as ThreadEvent;
           }
-          // A new nested action must not escape as one of the known action variants.
-          if (
-            valid &&
-            item.type === "web_search" &&
-            object(item.action) &&
-            text(item.action.type) &&
-            !oneOf(item.action.type, ["search", "open_page", "find_in_page", "other"])
-          ) {
-            return {
-              ...value,
-              type: value.type,
-              item: {
-                ...item,
-                action: { type: "unknown", raw: { ...item.action, type: item.action.type } },
-              },
-            } as ThreadEvent;
+          if (valid && item.type === "web_search") {
+            const action = item.action;
+            if (!envelope(action)) {
+              valid = false;
+              break;
+            }
+            const actionVerdict = validWebSearchAction(action);
+            // A new nested action must not escape as one of the known action variants.
+            if (actionVerdict === "unknown") {
+              return {
+                ...value,
+                type: value.type,
+                item: {
+                  ...item,
+                  action: { type: "unknown", raw: { ...action, type: action.type } },
+                },
+              } as ThreadEvent;
+            }
+            valid = actionVerdict;
           }
         } else {
           valid = false;
@@ -286,9 +295,7 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
         break;
       }
       case "item.progress":
-        if (!text(value.item_id) || !identity(value.item_id) ||
-            !text(value.call_id) || !identity(value.call_id) ||
-            !text(value.kind) || !identity(value.kind)) {
+        if (!identity(value.item_id) || !identity(value.call_id) || !identity(value.kind)) {
           valid = false;
           break;
         }
@@ -318,7 +325,7 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
       default:
         return { type: "unknown", raw: { ...value, type: value.type } };
     }
-    if (value.type === "turn.completed" || value.type === "turn.failed") {
+    if (isTerminalEvent(value)) {
       const timing = value.timing;
       if (timing !== undefined && timing !== null) {
         valid &&= object(timing);
@@ -335,9 +342,9 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
         }
       }
     }
+    if (valid) return value as ThreadEvent;
   }
-  if (!valid) throw new Error("Invalid turn stream: malformed known event envelope");
-  return value as ThreadEvent;
+  throw new Error("Invalid turn stream: malformed known event envelope");
 }
 
 /** Match the equivalent UUID spellings accepted by the CLI, or an opaque name. */

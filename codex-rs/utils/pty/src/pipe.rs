@@ -26,7 +26,6 @@ use crate::WINDOWS_PROCESS_OPERATION_TIMEOUT;
 use crate::configure_windows_command_args;
 use crate::process::ChildTerminator;
 use crate::process::ProcessHandle;
-use crate::process::ProcessSignal;
 use crate::process::SpawnedProcess;
 use crate::process::exit_code_from_status;
 use crate::process::publish_exit_status;
@@ -61,14 +60,6 @@ impl ChildTerminator for PipeChildTerminator {
     #[cfg(windows)]
     fn replay_control(&self) -> Option<Box<dyn ChildTerminator>> {
         Some(Box::new(self.managed.replay_job()))
-    }
-
-    fn signal(&mut self, signal: ProcessSignal) -> io::Result<()> {
-        match signal {
-            ProcessSignal::Interrupt => {
-                Err(crate::process::unsupported_signal(signal))
-            }
-        }
     }
 
     fn kill(&mut self) -> io::Result<()> {
@@ -200,9 +191,7 @@ async fn spawn_process_with_stdin_mode(
     // std::process::Command implicitly invokes CMD for batch files. Native argv
     // must not acquire shell semantics; match ConPTY's explicit-shell boundary.
     #[cfg(windows)]
-    if Path::new(program).extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-    }) {
+    if Path::new(program).extension().is_some_and(crate::win::is_batch_extension) {
         anyhow::bail!(
             "Pipe spawn cannot execute batch argv directly; invoke cmd.exe /d /c with an explicit shell script"
         );

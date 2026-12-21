@@ -47,7 +47,7 @@ pub(in crate::client) struct ModelAttemptGuard {
     emitted: bool,
     terminal_usage: Option<TokenUsage>,
     response_id: Option<String>,
-    pub(super) provider_completed: bool,
+    provider_completed: bool,
     provider_success_recorded: bool,
 }
 
@@ -106,12 +106,12 @@ impl ModelAttemptGuard {
         }
     }
 
-    pub(super) fn mark_fresh_response_id_established(&mut self, response_id: &str) {
+    fn mark_fresh_response_id_established(&mut self, response_id: &str) {
         self.fresh_response_id_established = !response_id.is_empty()
             && self.measurements.provider_baseline == ModelAttemptProviderBaseline::FreshFullReplay;
     }
 
-    pub(super) fn observe_terminal_usage(&mut self, response_id: Option<&str>, usage: Option<&TokenUsage>) {
+    fn observe_terminal_usage(&mut self, response_id: Option<&str>, usage: Option<&TokenUsage>) {
         if self.emitted {
             return;
         }
@@ -138,11 +138,7 @@ impl ModelAttemptGuard {
         physical_identity: &ResponseAttemptIdentity,
     ) {
         if let Some(timing) = &self.turn_timing {
-            let outcome = match outcome {
-                ModelAttemptOutcome::Success => "success",
-                ModelAttemptOutcome::Failed => "failed",
-                ModelAttemptOutcome::Cancelled => "cancelled",
-            };
+            let outcome = outcome.as_str();
             let progress = self.clock.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .first_actionable_output_us.is_some();
             timing.record_model_attempt_outcome(
@@ -157,11 +153,10 @@ impl ModelAttemptGuard {
         }
     }
 
-    pub(super) fn finish(
+    fn finish(
         &mut self,
         outcome: ModelAttemptOutcome,
-        input_tokens: Option<i64>,
-        cached_input_tokens: Option<i64>,
+        usage: Option<&TokenUsage>,
         selected_tools: &SelectedOutputTools,
     ) {
         if self.emitted {
@@ -180,6 +175,8 @@ impl ModelAttemptGuard {
         if !self.provider_success_recorded {
             self.record_terminal_outcome(outcome, &physical_identity);
         }
+        let input_tokens = usage.and_then(TokenUsage::known_input);
+        let cached_input_tokens = usage.and_then(TokenUsage::known_cached_input);
         let uncached_input_tokens = self
             .terminal_usage
             .as_ref()
@@ -298,7 +295,7 @@ impl ModelAttemptGuard {
         self.session_telemetry
             .model_attempt_completed(&ModelAttemptTelemetry {
                 details_only: self.details_only,
-                diagnostics_available: !self.measurements.prompt_context_categories.is_empty(),
+                diagnostics_available,
                 clock_id: codex_protocol::timing::process_clock_domain_id().to_string(),
                 attempt_started_us: self.clock.started_at_us,
                 turn_id: self.turn_id.clone(),
@@ -494,15 +491,12 @@ fn model_attempt_phase_durations(offsets: &ModelAttemptOffsets) -> (u64, u64, Op
 
 impl Drop for ModelAttemptGuard {
     fn drop(&mut self) {
-        self.finish(ModelAttemptOutcome::Cancelled, None, None, &SelectedOutputTools::default());
+        self.finish(ModelAttemptOutcome::Cancelled, None, &SelectedOutputTools::default());
     }
 }
 
 pub(in crate::client) struct ModelAttemptState {
     pub(super) essential: Box<ModelAttemptGuard>,
-    turn_timing: Option<Arc<TurnTimingState>>,
-    identity: ResponseAttemptIdentity,
-    clock: ModelAttemptClock,
     task: AbortOnDropHandle<ModelAttemptGuard>,
     measurement_cancellation: CancellationToken,
 }
@@ -510,18 +504,22 @@ pub(in crate::client) struct ModelAttemptState {
 impl Drop for ModelAttemptState {
     fn drop(&mut self) {
         self.measurement_cancellation.cancel();
-        if !self.task.is_finished()
-            && let Some(timing) = &self.turn_timing
-        {
-            timing.record_model_request_diagnostics_unavailable(
-                &self.identity.sampling_request_id,
-                &self.identity.physical_attempt_id,
-            );
+        if !self.task.is_finished() {
+            self.record_diagnostics_unavailable();
         }
     }
 }
 
 impl ModelAttemptState {
+    fn record_diagnostics_unavailable(&self) {
+        if let Some(timing) = &self.essential.turn_timing {
+            timing.record_model_request_diagnostics_unavailable(
+                &self.essential.sampling_request_id,
+                &self.essential.attempt_id,
+            );
+        }
+    }
+
     pub(super) fn observe_response_queue<E>(
         &self,
         receiver: &mut codex_api::response_event_channel::ResponseEventReceiver<E>,
@@ -580,23 +578,20 @@ impl ModelAttemptState {
         measurement_cancellation: CancellationToken,
         turn_timing: Option<Arc<TurnTimingState>>,
     ) -> Self {
-        essential.turn_timing = turn_timing.clone();
+        essential.turn_timing = turn_timing;
         Self {
-            identity: essential.response_identity(),
-            clock: essential.clock(),
             essential: Box::new(essential),
-            turn_timing,
             task: AbortOnDropHandle::new(task),
             measurement_cancellation,
         }
     }
 
     pub(in crate::client) fn response_identity(&self) -> ResponseAttemptIdentity {
-        self.identity.clone()
+        self.essential.response_identity()
     }
 
     pub(super) fn clock(&self) -> ModelAttemptClock {
-        self.clock.clone()
+        self.essential.clock()
     }
 
     async fn resolve(mut self) -> Option<ModelAttemptGuard> {
@@ -609,12 +604,7 @@ impl ModelAttemptState {
             }
             Err(err) => {
                 warn!(target: "codex_core::client", error = %err, "model attempt diagnostics task failed after dispatch");
-                if let Some(timing) = self.turn_timing.as_ref() {
-                    timing.record_model_request_diagnostics_unavailable(
-                        &self.identity.sampling_request_id,
-                        &self.identity.physical_attempt_id,
-                    );
-                }
+                self.record_diagnostics_unavailable();
                 None
             }
         }
@@ -628,84 +618,58 @@ impl ModelAttemptState {
         guard.provider_success_recorded = true;
     }
 
-    pub(super) fn finish_essential(
-        &mut self,
+    // Record the essential result synchronously. Only joining diagnostics
+    // may be deferred when the transport needs to recover.
+    pub(super) fn finish(
+        mut self,
         outcome: ModelAttemptOutcome,
-        response_id: Option<&str>,
-        usage: Option<&TokenUsage>,
-        selected_tools: &SelectedOutputTools,
-    ) {
+        response_id: Option<String>,
+        usage: Option<TokenUsage>,
+        selected_tools: SelectedOutputTools,
+    ) -> impl std::future::Future<Output = ()> {
         let guard = self.essential.as_mut();
         if !guard.provider_success_recorded {
-            guard.observe_terminal_usage(response_id, usage);
+            guard.observe_terminal_usage(response_id.as_deref(), usage.as_ref());
         }
-        guard.finish(
-            outcome,
-            usage.and_then(TokenUsage::known_input),
-            usage.and_then(TokenUsage::known_cached_input),
-            selected_tools,
-        );
-    }
-}
+        guard.finish(outcome, usage.as_ref(), &selected_tools);
 
-pub(super) async fn resolve_model_attempt(
-    attempt: &mut Option<ModelAttemptState>,
-) -> Option<ModelAttemptGuard> {
-    attempt.take()?.resolve().await
+        async move {
+            if let Some(mut diagnostics) = self.resolve().await {
+                // An abandoned completion still counts as provider success,
+                // but only a delivered response establishes fresh ancestry.
+                if outcome == ModelAttemptOutcome::Success && let Some(id) = response_id.as_deref() {
+                    diagnostics.mark_fresh_response_id_established(id);
+                }
+                diagnostics.observe_terminal_usage(response_id.as_deref(), usage.as_ref());
+                diagnostics.finish(outcome, usage.as_ref(), &selected_tools);
+            }
+        }
+    }
 }
 
 pub(in crate::client) fn finish_failed_model_attempt(
     attempt: &mut Option<ModelAttemptState>,
     selected_tools: SelectedOutputTools,
 ) {
-    finish_failed_model_attempt_with_usage(attempt, selected_tools, None, None);
-}
-
-pub(super) fn finish_failed_model_attempt_with_usage(
-    attempt: &mut Option<ModelAttemptState>,
-    selected_tools: SelectedOutputTools,
-    response_id: Option<String>,
-    usage: Option<TokenUsage>,
-) {
-    finish_model_attempt_with_usage(
+    finish_with_deferred_diagnostics(
         attempt,
         selected_tools,
-        response_id,
-        usage,
+        None,
+        None,
         ModelAttemptOutcome::Failed,
     );
 }
 
-pub(super) fn finish_model_attempt_with_usage(
+pub(super) fn finish_with_deferred_diagnostics(
     attempt: &mut Option<ModelAttemptState>,
     selected_tools: SelectedOutputTools,
     response_id: Option<String>,
     usage: Option<TokenUsage>,
     outcome: ModelAttemptOutcome,
 ) {
-    if let Some(mut attempt) = attempt.take() {
-        attempt.clock().mark_completed();
-        attempt.finish_essential(
-            outcome,
-            response_id.as_deref(),
-            usage.as_ref(),
-            &selected_tools,
-        );
-        // Diagnostics own their lifetime, but never delay transport recovery.
-        tokio::spawn(
-            async move {
-                if let Some(mut attempt) = attempt.resolve().await {
-                    attempt.observe_terminal_usage(response_id.as_deref(), usage.as_ref());
-                    attempt.finish(
-                        outcome,
-                        usage.as_ref().and_then(TokenUsage::known_input),
-                        usage.as_ref().and_then(TokenUsage::known_cached_input),
-                        &selected_tools,
-                    );
-                }
-            }
-            .in_current_span(),
-        );
+    if let Some(attempt) = attempt.take() {
+        let diagnostics = attempt.finish(outcome, response_id, usage, selected_tools);
+        tokio::spawn(diagnostics.in_current_span());
     }
 }
 

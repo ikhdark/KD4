@@ -1,6 +1,21 @@
 use super::*;
 
 impl Session {
+    /// The caller holds the reconciliation permit. Queue refusal must leave
+    /// live history untouched, and cancellation cannot split the two writes.
+    pub(super) async fn publish_required_tool_history_mutation(
+        &self,
+        (command, retained_bytes): (session::ToolHistoryPersistenceCommand, usize),
+        description: &'static str,
+    ) -> Result<(), session::ToolHistoryPersistenceEnqueueError> {
+        let mutation = command.as_mutation().clone();
+        let mut writer = self.tool_history_persistence.writer().await;
+        let mut state = self.state.lock().await;
+        writer.enqueue_prepared_mutation(command, retained_bytes, description)?;
+        state.apply_tool_history_mutation(&mutation);
+        Ok(())
+    }
+
     pub(crate) async fn bind_source_inspection_origin(
         &self,
         artifact_id: String,
@@ -19,20 +34,10 @@ impl Session {
             sha256,
             source,
         };
-        let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
-        let mut writer = self.tool_history_persistence.writer().await;
-        writer
-            .enqueue_prepared_mutation(command, retained_bytes, "source inspection origin")
-            .map_err(|error| {
-                CodexErr::Fatal(format!(
-                    "failed to enqueue source inspection origin: {error}"
-                ))
-            })?;
-        self.state
-            .lock()
+        let prepared = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
+        self.publish_required_tool_history_mutation(prepared, "source inspection origin")
             .await
-            .apply_tool_history_mutation(&mutation);
-        Ok(())
+            .map_err(|error| CodexErr::Fatal(format!("failed to enqueue source inspection origin: {error}")))
     }
 
     pub(crate) async fn completed_source_inspection(
@@ -149,9 +154,7 @@ impl Session {
             candidate: Box::new(candidate),
         };
         let (command, retained_bytes) = match tokio::task::spawn_blocking(move || {
-            let command = session::ToolHistoryPersistenceCommand::Mutation(Box::new(mutation));
-            let retained_bytes = command.retained_bytes();
-            (command, retained_bytes)
+            session::ToolHistoryPersistenceCommand::charge_mutation(mutation)
         }).await {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -164,9 +167,7 @@ impl Session {
             unreachable!("session-owned tool-history reconciliation semaphore is never closed");
         };
         let mut persistence_writer = self.tool_history_persistence.writer().await;
-        let session::ToolHistoryPersistenceCommand::Mutation(mutation) = &command else {
-            unreachable!("only a mutation was prepared");
-        };
+        let mutation = command.as_mutation();
         let mut state = self.state.lock().await;
         state.apply_tool_history_mutation(mutation);
         if let Err(err) =
@@ -254,9 +255,7 @@ impl Session {
             output,
         };
         let (command, retained_bytes) = match tokio::task::spawn_blocking(move || {
-            let command = session::ToolHistoryPersistenceCommand::Mutation(Box::new(mutation));
-            let retained_bytes = command.retained_bytes();
-            (command, retained_bytes)
+            session::ToolHistoryPersistenceCommand::charge_mutation(mutation)
         }).await {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -268,9 +267,7 @@ impl Session {
             unreachable!("session-owned tool-history reconciliation semaphore is never closed");
         };
         let mut persistence_writer = self.tool_history_persistence.writer().await;
-        let session::ToolHistoryPersistenceCommand::Mutation(mutation) = &command else {
-            unreachable!("only a mutation was prepared");
-        };
+        let mutation = command.as_mutation();
         let mut state = self.state.lock().await;
         if !state.apply_tool_history_mutation(mutation) {
             return;

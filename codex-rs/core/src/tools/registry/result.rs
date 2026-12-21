@@ -105,14 +105,13 @@ pub(crate) fn record_tool_result_measurement(
     turn: &TurnContext,
     execution_id: &str,
     call_id: &str,
-    tool_name: &str,
+    native_name: Option<&str>,
     owner_history: Option<&Value>,
     result: &Result<AnyToolResult, FunctionCallError>,
 ) {
     use sha2::Digest;
     let timing = &turn.turn_timing_state;
-    let name = tool_name.strip_prefix("functions.").unwrap_or(tool_name);
-    if matches!(name, "read_file" | "read_tool_output" | "exec_command") {
+    if let Some(name @ ("read_file" | "read_tool_output" | "exec_command")) = native_name {
         let signal = result.as_ref().ok().and_then(|result| result.result.sampling_request_signal());
         // Success often has no model-facing advisory. Use owner settlement;
         // a synthetic cancellation can instead carry its own current history.
@@ -248,7 +247,7 @@ pub(crate) fn record_tool_result_measurement(
         measurement["outputBodySha256"] = hash.into();
         measurement["outputBodyJsonBytes"] = bytes.into();
     }
-    if name == "apply_patch"
+    if native_name == Some("apply_patch")
         && let Ok(result) = result
         && let Some(patch) = result.result.patch_measurement()
     {

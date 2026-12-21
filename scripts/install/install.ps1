@@ -18,8 +18,106 @@ install.lock so concurrent installs continue to use the same lock.
 param(
     [string]$Release = $env:CODEX_RELEASE,
     [string]$ReleaseRepository = $env:CODEX_RELEASE_REPOSITORY,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [Parameter(DontShow)]
+    [switch]$ImportSharedHelpersOnly
 )
+
+# The Windows updater downloads this file alone. The local publisher imports
+# only these definitions, before any installer configuration or side effects.
+function Get-PeMachine {
+    param([string]$Path)
+
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        $reader = [IO.BinaryReader]::new($stream)
+        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
+            return $null
+        }
+        $stream.Position = 0x3C
+        $peOffset = $reader.ReadUInt32()
+        if ($peOffset -gt $stream.Length - 6) {
+            return -1
+        }
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x00004550) {
+            return -1
+        }
+        return [int]$reader.ReadUInt16()
+    }
+    catch {
+        return -1
+    }
+    finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        elseif ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
+function ConvertTo-BundleIdentityJsonString {
+    param([string]$Value)
+
+    # Match the package producer's json.dumps(..., ensure_ascii=True), not
+    # PowerShell's version-dependent Unicode/HTML escaping. UTF-16 surrogate
+    # pairs deliberately become two \u escapes, as Python serializes them.
+    $encoded = [Text.StringBuilder]::new()
+    [void]$encoded.Append('"')
+    foreach ($character in $Value.ToCharArray()) {
+        $code = [int]$character
+        $escaped = switch ($code) {
+            8 { '\b' }
+            9 { '\t' }
+            10 { '\n' }
+            12 { '\f' }
+            13 { '\r' }
+            34 { '\"' }
+            92 { '\\' }
+            default {
+                if ($code -lt 32 -or $code -gt 126) { '\u' + $code.ToString('x4') }
+                else { [string]$character }
+            }
+        }
+        [void]$encoded.Append($escaped)
+    }
+    [void]$encoded.Append('"')
+    return $encoded.ToString()
+}
+
+function ConvertTo-BundleInventoryEntry {
+    param([string]$Path, [string]$Role, [string]$Sha256, [long]$Size)
+
+    # Both callers have verified the lowercase hex digest against the file.
+    return '{{"path":{0},"role":{1},"sha256":"{2}","size":{3}}}' -f
+        (ConvertTo-BundleIdentityJsonString $Path), (ConvertTo-BundleIdentityJsonString $Role),
+        $Sha256, $Size.ToString([Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-BundleInventoryId {
+    param([string[]]$CanonicalInventory)
+
+    $canonicalJson = '[' + ($CanonicalInventory -join ',') + ']'
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bundleBytes = [Text.Encoding]::UTF8.GetBytes($canonicalJson)
+        return ([BitConverter]::ToString($sha256.ComputeHash($bundleBytes))).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
+function Get-CodexUserActivationMutexName {
+    # Installer and publisher serialize User PATH changes across Windows sessions.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        return 'Global\OpenAI.Codex.StandaloneInstaller.' + $identity.User.Value
+    } finally {
+        $identity.Dispose()
+    }
+}
+
+if ($ImportSharedHelpersOnly) { return }
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -356,14 +454,7 @@ function Invoke-WithSharedActivationLock {
 
     # User PATH is shared across CODEX_HOME values, output directories and
     # Windows sessions. Retain the home lock; always acquire it first.
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    try {
-        # The local publisher also takes this mutex for User PATH transactions.
-        # Keep the name and SID format in sync with publish-local-codex.ps1.
-        $name = 'Global\OpenAI.Codex.StandaloneInstaller.' + $identity.User.Value
-    } finally {
-        $identity.Dispose()
-    }
+    $name = Get-CodexUserActivationMutexName
     $mutex = [Threading.Mutex]::new($false, $name)
     $acquired = $false
     try {
@@ -1138,66 +1229,6 @@ function Restore-JunctionSnapshot {
     }
 }
 
-function Get-PeMachine {
-    param([string]$Path)
-
-    $stream = $null
-    $reader = $null
-    try {
-        $stream = [IO.File]::OpenRead($Path)
-        $reader = [IO.BinaryReader]::new($stream)
-        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
-            return $null
-        }
-        $stream.Position = 0x3C
-        $peOffset = $reader.ReadUInt32()
-        if ($peOffset -gt $stream.Length - 6) {
-            return -1
-        }
-        $stream.Position = $peOffset
-        if ($reader.ReadUInt32() -ne 0x00004550) {
-            return -1
-        }
-        return [int]$reader.ReadUInt16()
-    }
-    catch {
-        return -1
-    }
-    finally {
-        if ($null -ne $reader) { $reader.Dispose() }
-        elseif ($null -ne $stream) { $stream.Dispose() }
-    }
-}
-
-function ConvertTo-BundleIdentityJsonString {
-    param([string]$Value)
-
-    # Match the package producer's json.dumps(..., ensure_ascii=True), not
-    # PowerShell's version-dependent Unicode/HTML escaping. UTF-16 surrogate
-    # pairs deliberately become two \u escapes, as Python serializes them.
-    $encoded = [Text.StringBuilder]::new()
-    [void]$encoded.Append('"')
-    foreach ($character in $Value.ToCharArray()) {
-        $code = [int]$character
-        $escaped = switch ($code) {
-            8 { '\b' }
-            9 { '\t' }
-            10 { '\n' }
-            12 { '\f' }
-            13 { '\r' }
-            34 { '\"' }
-            92 { '\\' }
-            default {
-                if ($code -lt 32 -or $code -gt 126) { '\u' + $code.ToString('x4') }
-                else { [string]$character }
-            }
-        }
-        [void]$encoded.Append($escaped)
-    }
-    [void]$encoded.Append('"')
-    return $encoded.ToString()
-}
-
 function Test-PackageContentsAreComplete {
     param(
         [string]$PackageDir,
@@ -1305,20 +1336,11 @@ function Test-PackageContentsAreComplete {
             }
         }
         $declared[$relative] = $true
-        $canonicalEntry = '{{"path":{0},"role":{1},"sha256":"{2}","size":{3}}}' -f
-            (ConvertTo-BundleIdentityJsonString $relative), (ConvertTo-BundleIdentityJsonString $file.role),
-            $file.sha256, $size.ToString([Globalization.CultureInfo]::InvariantCulture)
+        $canonicalEntry = ConvertTo-BundleInventoryEntry $relative $file.role $file.sha256 $size
         $canonicalInventory.Add($canonicalEntry)
     }
 
-    $canonicalJson = '[' + ($canonicalInventory -join ',') + ']'
-    $sha256 = [Security.Cryptography.SHA256]::Create()
-    try {
-        $bundleBytes = [Text.Encoding]::UTF8.GetBytes($canonicalJson)
-        $expectedBundleId = ([BitConverter]::ToString($sha256.ComputeHash($bundleBytes))).Replace("-", "").ToLowerInvariant()
-    } finally {
-        $sha256.Dispose()
-    }
+    $expectedBundleId = Get-BundleInventoryId $canonicalInventory
     if ([string]$metadata.bundleId -cne $expectedBundleId) {
         return $false
     }

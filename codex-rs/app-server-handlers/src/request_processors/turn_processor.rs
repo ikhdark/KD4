@@ -16,7 +16,6 @@ use super::Arc;
 use super::CancellationToken;
 use super::ClientResponsePayload;
 use super::CodexErrorInfo;
-use super::CodexResult;
 use super::CodexThread;
 use super::Config;
 use super::ConfigManager;
@@ -24,7 +23,6 @@ use super::ConnectionRequestId;
 use super::CoreInputItem;
 use super::InputError;
 use super::JSONRPCErrorError;
-use super::Op;
 use super::OutgoingMessageSender;
 use super::Personality;
 use super::ReasoningEffort;
@@ -35,6 +33,8 @@ use super::TaskTracker;
 use super::ThreadManager;
 use super::ThreadStateManager;
 use super::TurnError;
+use super::TurnCompactParams;
+use super::TurnCompactResponse;
 use super::TurnInterruptParams;
 use super::TurnInterruptResponse;
 use super::TurnStatus;
@@ -44,6 +44,8 @@ use super::TurnSteerResponse;
 use super::V2UserInput;
 use super::internal_error;
 use super::invalid_request;
+use super::thread_access::load_thread;
+use super::thread_access::parse_thread_id_for_request;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
 use indexmap::IndexMap;
@@ -209,8 +211,7 @@ impl TurnRequestProcessor {
         &self,
         thread_id: &str,
     ) -> Result<CancellationToken, JSONRPCErrorError> {
-        let thread_id = ThreadId::from_string(thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_id = parse_thread_id_for_request(thread_id)?;
         self.thread_manager.get_thread(thread_id).await
             .map_err(|err| invalid_request(format!("thread not loaded: {err}")))?;
         Ok(self.thread_state_manager.turn_start_cancellation(thread_id).await)
@@ -269,73 +270,20 @@ impl TurnRequestProcessor {
         );
     }
 
-    async fn load_thread(
+    async fn load_direct_input_thread(
         &self,
         thread_id: &str,
     ) -> Result<(ThreadId, Arc<CodexThread>), JSONRPCErrorError> {
-        // Resolve the core conversation handle from a v2 thread id string.
-        let thread_id = ThreadId::from_string(thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-
-        let thread = self
-            .thread_manager
-            .get_thread(thread_id)
-            .await
-            .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
-
-        Ok((thread_id, thread))
-    }
-
-    async fn ensure_direct_input_allowed(
-        &self,
-        request_id: &ConnectionRequestId,
-        thread: &CodexThread,
-    ) -> Result<(), JSONRPCErrorError> {
+        let (thread_id, thread) = load_thread(&self.thread_manager, thread_id).await?;
         if !thread
             .config_snapshot()
             .await
             .session_source
             .accepts_direct_user_input()
         {
-            let error = invalid_request(DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR);
-            self.track_error_response(request_id, /*error_type*/ None);
-            return Err(error);
+            return Err(invalid_request(DIRECT_INPUT_TO_SPAWNED_WORKER_ERROR));
         }
-
-        Ok(())
-    }
-
-    async fn request_trace_context(
-        &self,
-        request_id: &ConnectionRequestId,
-    ) -> Option<codex_protocol::protocol::W3cTraceContext> {
-        self.outgoing.request_trace_context(request_id).await
-    }
-
-    async fn submit_core_op(
-        &self,
-        request_id: &ConnectionRequestId,
-        thread: &CodexThread,
-        op: Op,
-    ) -> CodexResult<String> {
-        thread
-            .submit_with_trace(op, self.request_trace_context(request_id).await)
-            .await
-    }
-
-    async fn set_app_server_client_info(
-        thread: &CodexThread,
-        app_server_client_name: Option<String>,
-        app_server_client_version: Option<String>,
-    ) -> Result<(), JSONRPCErrorError> {
-        thread
-            .set_app_server_client_info(
-                app_server_client_name,
-                app_server_client_version,
-                MCP_ELICITATIONS_AUTO_DENY,
-            )
-            .await
-            .map_err(|err| internal_error(format!("failed to set app server client info: {err}")))
+        Ok((thread_id, thread))
     }
 
     async fn turn_steer_inner(
@@ -344,11 +292,12 @@ impl TurnRequestProcessor {
         params: TurnSteerParams,
         additional_context: IndexMap<String, CoreAdditionalContextEntry>,
     ) -> Result<TurnSteerResponse, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await.inspect_err(|_| {
-            self.track_error_response(request_id, /*error_type*/ None);
-        })?;
-        self.ensure_direct_input_allowed(request_id, thread.as_ref())
-            .await?;
+        let (_, thread) = self
+            .load_direct_input_thread(&params.thread_id)
+            .await
+            .inspect_err(|_| {
+                self.track_error_response(request_id, /*error_type*/ None);
+            })?;
 
         if params.expected_turn_id.is_empty() {
             self.track_error_response(request_id, /*error_type*/ None);
@@ -387,6 +336,20 @@ impl TurnRequestProcessor {
         Ok(TurnSteerResponse { turn_id })
     }
 
+    pub(crate) async fn turn_compact(
+        &self,
+        params: TurnCompactParams,
+    ) -> Result<TurnCompactResponse, JSONRPCErrorError> {
+        let (_, thread) = self.load_direct_input_thread(&params.thread_id).await?;
+        thread
+            .request_turn_compaction(&params.expected_turn_id)
+            .await
+            .map_err(|err| invalid_request(err.to_string()))?;
+        Ok(TurnCompactResponse {
+            turn_id: params.expected_turn_id,
+        })
+    }
+
     pub(crate) async fn turn_interrupt(
         &self,
         request_id: &ConnectionRequestId,
@@ -396,7 +359,7 @@ impl TurnRequestProcessor {
         let TurnInterruptParams { thread_id, turn_id } = params;
         let is_startup_interrupt = turn_id.is_empty();
 
-        let (thread_uuid, thread) = self.load_thread(&thread_id).await?;
+        let (thread_uuid, thread) = load_thread(&self.thread_manager, &thread_id).await?;
 
         if is_startup_interrupt {
             let thread_state_manager = self.thread_state_manager.clone();
@@ -552,5 +515,3 @@ impl TurnRequestProcessor {
         Ok(needs_response.then_some(TurnInterruptResponse {}))
     }
 }
-
-const MCP_ELICITATIONS_AUTO_DENY: bool = false;

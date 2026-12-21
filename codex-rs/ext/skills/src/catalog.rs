@@ -255,6 +255,10 @@ impl SkillCatalogEntry {
         self
     }
 
+    pub(crate) fn with_implicit_invocation(self, allowed: bool) -> Self {
+        if allowed { self } else { self.hidden_from_prompt() }
+    }
+
     pub fn hidden_from_prompt(mut self) -> Self {
         self.prompt_visible = false;
         self
@@ -409,6 +413,11 @@ pub(crate) struct SharedSkillCatalog {
 }
 
 impl SharedSkillCatalog {
+    /// Explicit selection checks enablement only, not automatic prompt visibility.
+    pub(crate) fn prompt_entries(&self) -> impl Iterator<Item = &SkillCatalogEntry> {
+        self.entries.iter().filter(|entry| entry.enabled && entry.prompt_visible)
+    }
+
     pub(crate) fn is_complete(&self) -> bool {
         !self.discovery_incomplete && self.continuation.is_none()
     }

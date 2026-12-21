@@ -177,7 +177,7 @@ impl Policy {
             .iter()
             .map(|token| PatternToken::single(token.clone()))
             .collect::<Result<Vec<_>>>()?;
-        PatternToken::single(first_token.clone())?.validate_program()?;
+        crate::rule::validate_program_name(first_token)?;
         let first_token = first_token.clone();
         let rule: RuleRef = Arc::new(PrefixRule {
             pattern: PrefixPattern {
@@ -217,7 +217,8 @@ impl Policy {
         self.merge(overlay, /*overlay_is_managed*/ false)
     }
 
-    /// Requirements retain their own executable authority, independent of user mappings.
+    /// Managed forbidden basename rules apply independently of user host mappings.
+    /// Prompt rules keep the ordinary host-path gate for resolved executable paths.
     pub fn merge_requirements(&self, requirements: &Policy) -> Policy {
         self.merge(requirements, /*overlay_is_managed*/ true)
     }
@@ -289,12 +290,7 @@ impl Policy {
     where
         F: Fn(&[String]) -> Decision,
     {
-        let matched_rules = self.matches_for_command_with_options(
-            cmd,
-            Some(heuristics_fallback),
-            &MatchOptions::default(),
-        );
-        Evaluation::from_matches(matched_rules)
+        self.check_with_options(cmd, heuristics_fallback, &MatchOptions::default())
     }
 
     pub fn check_with_options<F>(
@@ -498,9 +494,39 @@ impl Evaluation {
             .any(|rule_match| !matches!(rule_match, RuleMatch::HeuristicsRuleMatch { .. }))
     }
 
+    /// Each command contributes its explicit matches or one heuristic fallback.
+    /// An aggregate allow is explicit only if no segment needed that fallback.
+    pub fn is_explicitly_allowed(&self) -> bool {
+        self.decision == Decision::Allow
+            && !self.matched_rules.is_empty()
+            && self.matched_rules.iter().all(|rule_match| {
+                matches!(rule_match, RuleMatch::PrefixRuleMatch { decision: Decision::Allow, .. })
+            })
+    }
+
+    /// An explicit rule for the aggregate decision takes precedence over heuristics.
+    /// Return its prefix and optional justification, preferring the longest prefix
+    /// and the last match on ties, including when the justification is absent.
+    pub fn decisive_prefix(&self) -> Option<(&[String], Option<&str>)> {
+        self.matched_rules
+            .iter()
+            .filter_map(|rule_match| match rule_match {
+                RuleMatch::PrefixRuleMatch {
+                    matched_prefix,
+                    decision,
+                    justification,
+                    ..
+                } if *decision == self.decision => {
+                    Some((matched_prefix.as_slice(), justification.as_deref()))
+                }
+                _ => None,
+            })
+            .max_by_key(|(prefix, _)| prefix.len())
+    }
+
     /// Caller is responsible for ensuring that `matched_rules` is non-empty.
     fn from_matches(matched_rules: Vec<RuleMatch>) -> Self {
-        let decision = matched_rules.iter().map(RuleMatch::decision).max();
+        let decision = RuleMatch::most_restrictive_decision(&matched_rules);
         #[expect(clippy::expect_used)]
         let decision = decision.expect("invariant failed: matched_rules must be non-empty");
 

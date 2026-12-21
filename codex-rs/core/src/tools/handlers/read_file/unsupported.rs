@@ -169,10 +169,7 @@ pub(super) async fn unsupported_text_output(
         && !invocation.cancellation_token.is_cancelled()
     {
         let canonical = std::sync::Arc::new(codex_tools::CanonicalToolResult::bytes(bytes));
-        let backing = invocation.session.source_snapshot_backing(canonical.exact_bytes, &canonical.sha256).await;
-        let artifact = invocation.session.create_source_snapshot_artifact(
-            invocation.call_id.clone(), std::sync::Arc::clone(&canonical), backing,
-        ).await;
+        let artifact = super::create_backed_snapshot(invocation, &canonical).await;
         if artifact.complete && let Some(id) = artifact.artifact_id() {
             output["artifact_id"] = json!(id);
             output["source_sha256"] = json!(canonical.sha256);

@@ -63,7 +63,7 @@ impl PendingApproval {
     }
 }
 
-fn interactive_approval_owner(
+pub(super) fn interactive_approval_owner(
     active: Option<&crate::state::ActiveTurn>,
     turn_id: &str,
 ) -> Option<CancellationToken> {
@@ -138,8 +138,8 @@ impl Session {
 
     /// Emit an exec approval request event and await the user's decision.
     ///
-    /// The request is keyed by `call_id` + `approval_id` so matching responses
-    /// are delivered to the correct in-flight turn. If the pending approval is
+    /// The request uses the event's effective approval ID (explicit ID or call ID).
+    /// If the pending approval is
     /// cleared before a response arrives, treat it as an abort so interrupted
     /// turns do not continue on a synthetic denial.
     ///
@@ -147,10 +147,6 @@ impl Session {
     /// be used to derive the available decisions via
     /// [ExecApprovalRequestEvent::default_available_decisions].
     #[allow(clippy::too_many_arguments)]
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub async fn request_command_approval<Cwd>(
         &self,
         turn_context: &TurnContext,
@@ -169,9 +165,6 @@ impl Session {
         Cwd: Into<PathUri>,
     {
         let _elicitation = self.services.elicitations.register();
-        //  command-level approvals use `call_id`.
-        // `approval_id` is only present for subcommand callbacks (execve intercept)
-        let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
         let proposed_network_policy_amendments = network_approval_context.as_ref().map(|context| {
             vec![
                 NetworkPolicyAmendment {
@@ -214,56 +207,19 @@ impl Session {
             available_decisions: Some(available_decisions),
             parsed_cmd,
         };
-        // Add the tx_approve callback to the map before sending the request.
-        let cleanup = CancellationToken::new();
-        let _cleanup_on_drop = cleanup.clone().drop_guard();
-        let (tx_approve, rx_approve) = oneshot::channel();
-        let (owner, turn_state, prev_entry) = {
-            let active = self.active_turn.lock().await;
-            let Some(owner) = interactive_approval_owner(active.as_ref(), &turn_context.sub_id) else {
-                return ReviewDecision::Abort;
-            };
-            let Some(at) = active.as_ref() else {
-                return ReviewDecision::Abort;
-            };
-            let mut ts = at.turn_state.lock().await;
-            let pending = PendingApproval::Command {
-                offered_decisions: event.effective_available_decisions(),
-                sender: tx_approve,
-            };
-            let previous = ts.insert_pending_approval(effective_approval_id.clone(), pending);
-            (owner, Arc::clone(&at.turn_state), previous)
-        };
-        let key = effective_approval_id.clone();
-        self.terminal_tasks.spawn(async move {
-            cleanup.cancelled().await;
-            // A stale requester must preserve a replacement with a live receiver.
-            turn_state.lock().await.remove_closed_pending_approval(&key);
-        });
-        if prev_entry.is_some() {
-            warn!(target: "codex_core::session", "Overwriting existing pending approval for call_id: {effective_approval_id}");
-        }
-        drop(prev_entry);
-
-        tokio::select! {
-            biased;
-            _ = owner.cancelled() => return ReviewDecision::Abort,
-            () = self.send_event(turn_context, EventMsg::ExecApprovalRequest(event)) => {}
-        }
-        let _interactive_wait_guard = turn_context
-            .turn_timing_state
-            .begin_interactive_wait(InteractiveWaitKind::Approval);
-        tokio::select! {
-            biased;
-            _ = owner.cancelled() => ReviewDecision::Abort,
-            response = rx_approve => response.unwrap_or(ReviewDecision::Abort),
-        }
+        let offered_decisions = event.effective_available_decisions();
+        self.request_approval(
+            turn_context,
+            event.effective_approval_id(),
+            |sender| PendingApproval::Command {
+                offered_decisions,
+                sender,
+            },
+            || EventMsg::ExecApprovalRequest(event),
+        )
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub async fn request_patch_approval(
         &self,
         turn_context: &TurnContext,
@@ -273,8 +229,37 @@ impl Session {
         grant_root: Option<PathBuf>,
     ) -> ReviewDecision {
         let _elicitation = self.services.elicitations.register();
-        // Add the tx_approve callback to the map before sending the request.
-        let approval_id = call_id.clone();
+        self.request_approval(
+            turn_context,
+            call_id.clone(),
+            PendingApproval::Patch,
+            || {
+                EventMsg::ApplyPatchApprovalRequest(ApplyPatchApprovalRequestEvent {
+                    call_id,
+                    turn_id: turn_context.sub_id.clone(),
+                    started_at_ms: now_unix_timestamp_ms(),
+                    changes,
+                    reason,
+                    grant_root,
+                })
+            },
+        )
+        .await
+    }
+
+    // Register before dispatch, keeping each request's admission and event
+    // payload specific to the tool. Both waits belong to the same active turn.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "active turn checks and turn state updates must remain atomic"
+    )]
+    async fn request_approval(
+        &self,
+        turn_context: &TurnContext,
+        approval_id: String,
+        pending: impl FnOnce(oneshot::Sender<ReviewDecision>) -> PendingApproval,
+        event: impl FnOnce() -> EventMsg,
+    ) -> ReviewDecision {
         let cleanup = CancellationToken::new();
         let _cleanup_on_drop = cleanup.clone().drop_guard();
         let (tx_approve, rx_approve) = oneshot::channel();
@@ -287,8 +272,7 @@ impl Session {
                 return ReviewDecision::Abort;
             };
             let mut ts = at.turn_state.lock().await;
-            let previous =
-                ts.insert_pending_approval(approval_id.clone(), PendingApproval::Patch(tx_approve));
+            let previous = ts.insert_pending_approval(approval_id.clone(), pending(tx_approve));
             (owner, Arc::clone(&at.turn_state), previous)
         };
         let key = approval_id.clone();
@@ -302,14 +286,7 @@ impl Session {
         }
         drop(prev_entry);
 
-        let event = EventMsg::ApplyPatchApprovalRequest(ApplyPatchApprovalRequestEvent {
-            call_id,
-            turn_id: turn_context.sub_id.clone(),
-            started_at_ms: now_unix_timestamp_ms(),
-            changes,
-            reason,
-            grant_root,
-        });
+        let event = event();
         tokio::select! {
             biased;
             _ = owner.cancelled() => return ReviewDecision::Abort,

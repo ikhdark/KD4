@@ -366,8 +366,11 @@ async fn run_owned_command(
         )?;
         Ok::<_, CommandRunError>(())
     };
-    match timeout_at(timeout_deadline, wait_for_output).await {
-        Ok(Ok(())) => {
+    let completion = timeout_at(timeout_deadline, wait_for_output)
+        .await
+        .unwrap_or(Err(CommandRunError::Timeout));
+    match completion {
+        Ok(()) => {
             process.reaped();
             finish_captured_command(
                 started_at,
@@ -378,7 +381,7 @@ async fn run_owned_command(
                 /*overflow*/ false,
             )
         }
-        Ok(Err(CommandRunError::OutputLimit)) => {
+        Err(CommandRunError::OutputLimit) => {
             let cleaned_status = process.cleanup().await;
             let status = root_status.or(cleaned_status);
             if terminal {
@@ -404,7 +407,7 @@ async fn run_owned_command(
                 /*overflow*/ true,
             )
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             let cleaned_status = process.cleanup().await;
             let status = root_status.or(cleaned_status);
             if !terminal && status.as_ref().and_then(ExitStatus::code) == Some(2) {
@@ -422,6 +425,13 @@ async fn run_owned_command(
                     (format!("failed to write hook stdin: {err}"), "stdin_error")
                 }
                 CommandRunError::Wait(err) => (err.to_string(), "wait_error"),
+                CommandRunError::Timeout => {
+                    let mut result = finish_timeout(started_at, started, timeout_sec);
+                    result.exit_code = status.and_then(|status| status.code());
+                    result.stdout = stdout_capture.into_diagnostic();
+                    result.stderr = stderr_capture.into_diagnostic();
+                    return result;
+                }
                 CommandRunError::OutputLimit => unreachable!("handled above"),
             };
             finish_command_run(
@@ -436,25 +446,6 @@ async fn run_owned_command(
                     ..Default::default()
                 },
             )
-        }
-        Err(_) => {
-            let cleaned_status = process.cleanup().await;
-            let status = root_status.or(cleaned_status);
-            if !terminal && status.as_ref().and_then(ExitStatus::code) == Some(2) {
-                return finish_captured_command(
-                    started_at,
-                    started,
-                    status,
-                    stdout_capture,
-                    stderr_capture,
-                    /*overflow*/ false,
-                );
-            }
-            let mut result = finish_timeout(started_at, started, timeout_sec);
-            result.exit_code = status.and_then(|status| status.code());
-            result.stdout = stdout_capture.into_diagnostic();
-            result.stderr = stderr_capture.into_diagnostic();
-            result
         }
     }
 }
@@ -693,6 +684,7 @@ enum CommandRunError {
     Stdin(io::Error),
     Wait(io::Error),
     OutputLimit,
+    Timeout,
 }
 
 #[derive(Default)]

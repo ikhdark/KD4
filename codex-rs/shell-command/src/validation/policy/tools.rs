@@ -217,7 +217,7 @@ pub(super) fn policy_cargo(args: &[String]) -> ValidationPolicyClassification {
     match args[index].as_str() {
         "check" | "c" | "bench" => {
             let benchmark = args[index] == "bench";
-            if benchmark && !benchmark_only(&classify_argv("cargo", args)) {
+            if benchmark && !benchmark_only(&classification) {
                 return Policy::Restricted;
             }
             let mut targeted = false;

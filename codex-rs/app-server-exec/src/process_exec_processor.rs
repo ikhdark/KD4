@@ -22,8 +22,8 @@ use crate::admission::validate_command_argv;
 use crate::environment::EnvironmentOverrides;
 use crate::native_process::terminal_size_from_protocol;
 use crate::sessions::ConnectionSessionMap;
-use crate::sessions::EXEC_SESSIONS_PER_CONNECTION;
-use crate::sessions::EXEC_SESSIONS_PER_SERVER;
+use crate::sessions::ExecRunTasks;
+use crate::sessions::SessionReservation;
 use crate::stdin::MAX_PENDING_STDIN_WRITES;
 use crate::stdin::StdinWriteRequest;
 use codex_app_server_rpc::connection_rpc_gate::ConnectionRpcGate;
@@ -81,7 +81,7 @@ fn log_process_spawn_request(params: &ProcessSpawnParams) {
 pub struct ProcessExecRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
     sessions: Arc<Mutex<ProcessSessions>>,
-    run_tasks: tokio_util::task::TaskTracker,
+    run_tasks: ExecRunTasks,
 }
 
 impl ProcessExecRequestProcessor {
@@ -91,7 +91,7 @@ impl ProcessExecRequestProcessor {
         Self {
             outgoing,
             sessions: Arc::default(),
-            run_tasks: tokio_util::task::TaskTracker::new(),
+            run_tasks: ExecRunTasks::new(),
         }
     }
 
@@ -179,8 +179,7 @@ impl ProcessExecRequestProcessor {
     }
 
     pub async fn drain_run_tasks(&self) {
-        self.run_tasks.close();
-        self.run_tasks.wait().await;
+        self.run_tasks.drain().await;
     }
 
 }
@@ -192,7 +191,24 @@ struct ConnectionProcessHandle {
 }
 
 impl crate::sessions::ConnectionSessionKey for ConnectionProcessHandle {
-    fn connection_id(&self) -> ConnectionId { self.connection_id }
+    fn connection_id(&self) -> ConnectionId {
+        self.connection_id
+    }
+
+    fn duplicate_error(&self) -> JSONRPCErrorError {
+        invalid_request(format!(
+            "duplicate active process handle: {:?}",
+            self.process_handle,
+        ))
+    }
+
+    fn capacity_error(scope: &'static str) -> JSONRPCErrorError {
+        capacity_error(
+            "processSpawnCapacity",
+            scope,
+            "process capacity reached; wait for a process to exit or kill one before retrying",
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -203,8 +219,7 @@ struct ProcessSession {
     tty: bool,
 }
 
-// Closing a connection detaches controls without returning the reservation.
-type ProcessSessions = ConnectionSessionMap<ConnectionProcessHandle, Option<ProcessSession>>;
+type ProcessSessions = ConnectionSessionMap<ConnectionProcessHandle, ProcessSession>;
 
 enum ProcessControl {
     Resize { size: TerminalSize },
@@ -243,13 +258,8 @@ struct RunProcessParams {
     expiration: ExecExpiration,
     output_bytes_cap: Option<usize>,
     connection_cancellation: CancellationToken,
-    terminal_cleanup: ProcessTerminalCleanup,
+    terminal_cleanup: SessionReservation<ConnectionProcessHandle, ProcessSession>,
     response_publication: oneshot::Receiver<Option<RoutePublicationFence>>,
-}
-
-struct ProcessTerminalCleanup {
-    sessions: Arc<Mutex<ProcessSessions>>,
-    process_key: ConnectionProcessHandle,
 }
 
 impl ProcessExecRequestProcessor {
@@ -272,10 +282,7 @@ impl ProcessExecRequestProcessor {
             output_bytes_cap,
             size,
         } = params;
-        let connection_cancellation = rpc_gate.cancellation_token().child_token();
-        let run_owner = rpc_gate
-            .try_commit(|| self.run_tasks.token())
-            .ok_or_else(|| invalid_request("connection is closed"))?;
+        let (connection_cancellation, run_owner) = self.run_tasks.register(rpc_gate)?;
 
         let stream_stdin = tty || stream_stdin;
         let stream_stdout_stderr = tty || stream_stdout_stderr;
@@ -290,47 +297,22 @@ impl ProcessExecRequestProcessor {
             process_handle: process_handle.clone(),
         };
 
-        {
-            let mut sessions = self.sessions.lock().await;
-            rpc_gate
-                .try_commit(|| {
-                    if sessions.get(&process_key).is_some() {
-                        return Err(invalid_request(format!(
-                            "duplicate active process handle: {process_handle:?}",
-                        )));
-                    }
-                    // Count retained sessions, including exited processes whose
-                    // terminal cleanup is pending. Refuse before creating a bucket.
-                    if let Some(scope) = sessions.admission_limit(
-                        process_key.connection_id,
-                        EXEC_SESSIONS_PER_CONNECTION,
-                        EXEC_SESSIONS_PER_SERVER,
-                    ) {
-                        return Err(capacity_error(
-                            "processSpawnCapacity",
-                            scope,
-                            "process capacity reached; wait for a process to exit or kill one before retrying",
-                        ));
-                    }
-                    sessions.insert(
-                        process_key.clone(),
-                        Some(ProcessSession {
-                            control_tx,
-                            write_tx,
-                            write_slots,
-                            tty,
-                        }),
-                    );
-                    Ok(())
-                })
-                .ok_or_else(|| invalid_request("connection is closed"))??;
-        }
-
-        let sessions = Arc::clone(&self.sessions);
+        let terminal_cleanup = SessionReservation::acquire(
+            &self.sessions,
+            rpc_gate,
+            process_key,
+            ProcessSession {
+                control_tx,
+                write_tx,
+                write_slots,
+                tty,
+            },
+        )
+        .await?;
         // An RPC cancellation drops only the waiter, never the reservation owner.
         let spawn_owner = tokio::spawn(async move {
         let Some((program, args)) = command.split_first() else {
-            sessions.lock().await.remove(&process_key);
+            terminal_cleanup.release().await;
             return Err(internal_error("validated process command unexpectedly empty"));
         };
         let spawned = if tty {
@@ -352,7 +334,7 @@ impl ProcessExecRequestProcessor {
         let spawned = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {
-                sessions.lock().await.remove(&process_key);
+                terminal_cleanup.release().await;
                 return Err(internal_error(format!("failed to spawn process: {err}")));
             }
         };
@@ -374,10 +356,7 @@ impl ProcessExecRequestProcessor {
                 expiration,
                 output_bytes_cap,
                 connection_cancellation,
-                terminal_cleanup: ProcessTerminalCleanup {
-                    sessions,
-                    process_key,
-                },
+                terminal_cleanup,
                 response_publication: response_publication_rx,
             })
             .await;

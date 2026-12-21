@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Write;
 
 use codex_tools::JsonToolOutput;
 use codex_tools::LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME;
@@ -13,6 +12,7 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
+use crate::tools::context::encoded_size_at_most;
 use codex_tools::builtin_specs::create_list_available_plugins_to_install_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -149,11 +149,11 @@ fn catalog_preview(tools: &[Value]) -> Option<Value> {
         // Measure escaped JSON through a bounded counter before cloning a
         // row; even a single enormous field cannot inflate the preview.
         let separator = usize::from(!preview.is_empty());
-        let mut budget = PreviewBudget(remaining.saturating_sub(separator));
-        if serde_json::to_writer(&mut budget, &candidate).is_err() {
+        let available = remaining.saturating_sub(separator);
+        let Some(bytes) = encoded_size_at_most(&candidate, available) else {
             break;
-        }
-        remaining = budget.0;
+        };
+        remaining = available - bytes;
         descriptions_shortened += usize::from(description.is_some());
         preview.push((fields, description));
     }
@@ -199,20 +199,3 @@ fn shortened_description(description: &str) -> Option<Value> {
     description[end..].chars().nth(TRUNCATION_MARKER.len())?;
     Some(format!("{}{TRUNCATION_MARKER}", &description[..end]).into())
 }
-
-struct PreviewBudget(usize);
-
-impl Write for PreviewBudget {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(buf.len())
-            .ok_or(std::io::ErrorKind::FileTooLarge)?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-

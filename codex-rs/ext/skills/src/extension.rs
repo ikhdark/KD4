@@ -94,6 +94,12 @@ where
     }
 }
 
+// Estimates project the same catalogs without publishing warnings or adopting executor state.
+enum CatalogPhase {
+    Estimate,
+    Contribute,
+}
+
 impl<C> ContextContributor for SkillsExtension<C>
 where
     C: Send + Sync + 'static,
@@ -106,6 +112,38 @@ where
         &'a self,
         _session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
+    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
+        self.thread_context(thread_store, CatalogPhase::Estimate)
+    }
+
+    fn contribute_thread_context<'a>(
+        &'a self,
+        _session_store: &'a ExtensionData,
+        thread_store: &'a ExtensionData,
+    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
+        self.thread_context(thread_store, CatalogPhase::Contribute)
+    }
+
+    fn estimate_world_state<'a>(
+        &'a self,
+        input: WorldStateContributionInput<'a>,
+    ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
+        self.world_state(input, CatalogPhase::Estimate)
+    }
+
+    fn contribute_world_state<'a>(
+        &'a self,
+        input: WorldStateContributionInput<'a>,
+    ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
+        self.world_state(input, CatalogPhase::Contribute)
+    }
+}
+
+impl<C> SkillsExtension<C> {
+    fn thread_context<'a>(
+        &'a self,
+        thread_store: &'a ExtensionData,
+        phase: CatalogPhase,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(async move {
             let Some(thread_state) = thread_store.get::<SkillsThreadState>() else {
@@ -131,92 +169,22 @@ where
                     None,
                 )
                 .await;
-            thread_skill_catalog_fragments(&catalog)
-        })
-    }
-
-    fn contribute_thread_context<'a>(
-        &'a self,
-        _session_store: &'a ExtensionData,
-        thread_store: &'a ExtensionData,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<PromptFragment>> + Send + 'a>> {
-        Box::pin(async move {
-            let Some(thread_state) = thread_store.get::<SkillsThreadState>() else {
-                return Vec::new();
-            };
-            let config = thread_state.config();
-            if !config.include_instructions {
-                return Vec::new();
-            }
-            let catalog = self
-                .providers
-                .list_for_turn(
-                    SkillListQuery {
-                        continuation: None,
-                        turn_id: thread_store.level_id().to_string(),
-                        bound_executor_roots: Vec::new(),
-                        executor_roots: Vec::new(),
-                        local_file_system_sandbox: None,
-                        host_snapshot: None,
-                        include_host_skills: false,
-                        include_bundled_skills: config.bundled_skills_enabled,
-                    },
-                    None,
-                )
-                .await;
-            for warning in &catalog.warnings {
-                self.emit_warning(thread_store, thread_store.level_id(), warning.clone());
+            match phase {
+                CatalogPhase::Estimate => {}
+                CatalogPhase::Contribute => {
+                    for warning in &catalog.warnings {
+                        self.emit_warning(thread_store, thread_store.level_id(), warning.clone());
+                    }
+                }
             }
             thread_skill_catalog_fragments(&catalog)
         })
     }
 
-    fn estimate_world_state<'a>(
+    fn world_state<'a>(
         &'a self,
         input: WorldStateContributionInput<'a>,
-    ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
-        let settlement_deadline = executor_catalog_settlement_deadline(
-            input.contribution_deadline,
-            WORLD_STATE_CATALOG_SETTLEMENT_MARGIN,
-        );
-        Box::pin(async move {
-            let Some(thread_state) = input.thread_store.get::<SkillsThreadState>() else {
-                return Vec::new();
-            };
-            let config = thread_state.config();
-            if !config.include_instructions {
-                return executor_skills_world_state_sections(
-                    &SharedSkillCatalog::default(),
-                    false,
-                );
-            }
-            let mut catalog = thread_state
-                .estimate_executor_catalog_snapshot(
-                    &self.providers,
-                    SkillListQuery {
-                        continuation: None,
-                        turn_id: input.turn_id.to_string(),
-                        bound_executor_roots: input.bound_selected_capability_roots.to_vec(),
-                        executor_roots: input.ready_selected_capability_roots.to_vec(),
-                        local_file_system_sandbox: input
-                            .local_environment
-                            .and_then(current_local_sandbox)
-                            .cloned(),
-                        host_snapshot: None,
-                        include_host_skills: false,
-                        include_bundled_skills: config.bundled_skills_enabled,
-                    },
-                    settlement_deadline,
-                )
-                .await;
-            catalog.discovery_incomplete |= !input.selected_capability_roots_complete;
-            executor_skills_world_state_sections(&catalog, true)
-        })
-    }
-
-    fn contribute_world_state<'a>(
-        &'a self,
-        input: WorldStateContributionInput<'a>,
+        phase: CatalogPhase,
     ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
         let settlement_deadline = executor_catalog_settlement_deadline(
             input.contribution_deadline,
@@ -230,29 +198,44 @@ where
             if !config.include_instructions {
                 return executor_skills_world_state_sections(&SharedSkillCatalog::default(), false);
             }
-            let mut catalog = thread_state
-                .executor_catalog_snapshot(
-                    &self.providers,
-                    SkillListQuery {
-                        continuation: None,
-                        turn_id: input.turn_id.to_string(),
-                        bound_executor_roots: input.bound_selected_capability_roots.to_vec(),
-                        executor_roots: input.ready_selected_capability_roots.to_vec(),
-                        local_file_system_sandbox: input
-                            .local_environment
-                            .and_then(current_local_sandbox)
-                            .cloned(),
-                        host_snapshot: None,
-                        include_host_skills: false,
-                        include_bundled_skills: config.bundled_skills_enabled,
-                    },
-                    settlement_deadline,
-                )
-                .await
-                .catalog;
+            let query = executor_skill_query(
+                input.turn_id,
+                input.bound_selected_capability_roots,
+                input.ready_selected_capability_roots,
+                input.local_environment,
+                config.bundled_skills_enabled,
+            );
+            let mut catalog = match phase {
+                CatalogPhase::Estimate => thread_state
+                    .estimate_executor_catalog_snapshot(&self.providers, query, settlement_deadline)
+                    .await,
+                CatalogPhase::Contribute => thread_state
+                    .executor_catalog_snapshot(&self.providers, query, settlement_deadline)
+                    .await
+                    .catalog,
+            };
             catalog.discovery_incomplete |= !input.selected_capability_roots_complete;
             executor_skills_world_state_sections(&catalog, true)
         })
+    }
+}
+
+fn executor_skill_query(
+    turn_id: &str,
+    bound_roots: &[codex_exec_server::ResolvedSelectedCapabilityRoot],
+    ready_roots: &[codex_protocol::capabilities::SelectedCapabilityRoot],
+    local_environment: Option<&codex_extension_api::TurnInputEnvironment>,
+    include_bundled_skills: bool,
+) -> SkillListQuery {
+    SkillListQuery {
+        continuation: None,
+        turn_id: turn_id.to_string(),
+        bound_executor_roots: bound_roots.to_vec(),
+        executor_roots: ready_roots.to_vec(),
+        local_file_system_sandbox: local_environment.and_then(current_local_sandbox).cloned(),
+        host_snapshot: None,
+        include_host_skills: false,
+        include_bundled_skills,
     }
 }
 

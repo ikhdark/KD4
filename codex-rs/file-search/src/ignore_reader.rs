@@ -1,18 +1,16 @@
+use super::SearchStop;
 use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 const MAX_IGNORE_FILE_BYTES: usize = 512 * 1024;
 const MAX_IGNORE_SESSION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IGNORE_SESSION_LINES: usize = 100_000;
 
 pub(super) struct SearchIgnoreReader {
-    cancelled: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    stop: Arc<SearchStop>,
     usage: Mutex<(usize, usize)>,
 }
 
@@ -23,10 +21,9 @@ impl fmt::Debug for SearchIgnoreReader {
 }
 
 impl SearchIgnoreReader {
-    pub(super) fn new(cancelled: Arc<AtomicBool>, shutdown: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(stop: Arc<SearchStop>) -> Self {
         Self {
-            cancelled,
-            shutdown,
+            stop,
             usage: Mutex::new((0, 0)),
         }
     }
@@ -78,7 +75,7 @@ impl ignore::gitignore::IgnoreFileReader for SearchIgnoreReader {
     }
 
     fn check(&self) -> io::Result<()> {
-        if self.cancelled.load(Ordering::Relaxed) || self.shutdown.load(Ordering::Relaxed) {
+        if self.stop.requested() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "ignore loading was cancelled",

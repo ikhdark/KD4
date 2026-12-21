@@ -99,6 +99,14 @@ pub(crate) fn shell_approval_surface(turn_context: &TurnContext) -> bool {
     allows_inline_sandbox_approval(turn_context.approval_policy.value())
 }
 
+fn searchable_exposure(turn_context: &TurnContext) -> ToolExposure {
+    if search_tool_enabled(turn_context) {
+        ToolExposure::Deferred
+    } else {
+        ToolExposure::Direct
+    }
+}
+
 #[instrument(target = "codex_core::tools::spec_plan", level = "trace", skip_all)]
 fn add_unified_exec_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
     let turn_context = context.step_context.turn.as_ref();
@@ -116,11 +124,7 @@ fn add_unified_exec_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     );
     planned_tools.add_with_exposure_and_authorization_class(
         CargoWorkspaceHandler,
-        if search_tool_enabled(turn_context) {
-            ToolExposure::Deferred
-        } else {
-            ToolExposure::Direct
-        },
+        searchable_exposure(turn_context),
         TypedToolClass::Shell,
     );
     let terminal_timeout = turn_context.config.background_terminal_max_timeout;
@@ -137,11 +141,7 @@ fn add_unified_exec_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
 #[instrument(target = "codex_core::tools::spec_plan", level = "trace", skip_all)]
 fn add_mcp_resource_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
     if context.mcp_tools.is_some() && context.exposure_identity.mcp_resources_available {
-        let exposure = if search_tool_enabled(context.step_context.turn.as_ref()) {
-            ToolExposure::Deferred
-        } else {
-            ToolExposure::Direct
-        };
+        let exposure = searchable_exposure(context.step_context.turn.as_ref());
         planned_tools.add_with_exposure_and_authorization_class(
             ListMcpResourcesHandler,
             exposure,
@@ -160,15 +160,16 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     let turn_context = context.step_context.turn.as_ref();
     let environments = &context.step_context.environments;
     let local_ready = environments.primary().is_some();
+    let searchable = searchable_exposure(turn_context);
     planned_tools.add_with_authorization_class(ReadToolOutputHandler, TypedToolClass::ReadSearch);
     planned_tools.add_with_exposure_and_authorization_class(
         CompareArtifactsHandler,
-        if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+        searchable,
         TypedToolClass::ReadSearch,
     );
     planned_tools.add_with_exposure_and_authorization_class(
         LineMapHandler,
-        if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+        searchable,
         TypedToolClass::ReadSearch,
     );
     // Host skill locators remain readable even when no execution environment exists.
@@ -177,37 +178,37 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     if local_ready || environments.starting().is_some() {
         planned_tools.add_with_exposure_and_authorization_class(
             LookupExecutableHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             crate::tools::handlers::BackendCapabilitiesHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             CanonicalPathsHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             crate::tools::handlers::StructuredQueryHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             ChecksumFileHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             LineEndingDiagnosticsHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             crate::tools::handlers::CheckSnapshotFreshnessHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_authorization_class(
@@ -216,7 +217,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         );
         planned_tools.add_with_exposure_and_authorization_class(
             crate::tools::handlers::WaitForFileHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::ReadSearch,
         );
     }
@@ -235,27 +236,27 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             }
             planned_tools.add_with_exposure_and_authorization_class(
                 crate::tools::handlers::GitInspectionHandler,
-                if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+                searchable,
                 TypedToolClass::ReadSearch,
             );
             planned_tools.add_with_exposure_and_authorization_class(
                 crate::tools::handlers::GitStatusHandler,
-                if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+                searchable,
                 TypedToolClass::ReadSearch,
             );
             planned_tools.add_with_exposure_and_authorization_class(
                 crate::tools::handlers::GitConflictsHandler,
-                if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+                searchable,
                 TypedToolClass::ReadSearch,
             );
             planned_tools.add_with_exposure_and_authorization_class(
                 ClassifyPathsHandler,
-                if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+                searchable,
                 TypedToolClass::ReadSearch,
             );
             planned_tools.add_with_exposure_and_authorization_class(
                 GitBlameHandler,
-                if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+                searchable,
                 TypedToolClass::ReadSearch,
             );
             // Host-side readers, gated like Git: they read local files or
@@ -263,7 +264,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
             if cfg!(windows) {
                 planned_tools.add_with_exposure_and_authorization_class(
                     crate::tools::handlers::ListProcessesHandler,
-                    if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+                    searchable,
                     TypedToolClass::ReadSearch,
                 );
             }
@@ -297,11 +298,6 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     // KD4 has no sandbox: commands and file tools already run with full access,
     // so the legacy `request_permissions` tool is not offered.
 
-    let plugin_install_exposure = if search_tool_enabled(turn_context) {
-        ToolExposure::Deferred
-    } else {
-        ToolExposure::Direct
-    };
     if let Some(candidates) = context
             .tool_suggest_candidates
             .filter(|candidates| !candidates.tools.is_empty())
@@ -311,24 +307,24 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
                 ListAvailablePluginsToInstallHandler::new(collect_request_plugin_install_entries(
                     &candidates.tools,
                 )),
-                plugin_install_exposure,
+                searchable,
                 TypedToolClass::ReadSearch,
             );
         }
         planned_tools.add_with_exposure_and_authorization_class(
             RequestPluginInstallHandler::new(candidates.tools.clone(), candidates.presentation),
-            plugin_install_exposure,
+            searchable,
             TypedToolClass::DynamicExternal,
         );
     } else if context.tool_suggest_candidates.is_none() {
         planned_tools.add_with_exposure_and_authorization_class(
             ListAvailablePluginsToInstallHandler::on_demand(),
-            plugin_install_exposure,
+            searchable,
             TypedToolClass::ReadSearch,
         );
         planned_tools.add_with_exposure_and_authorization_class(
             RequestPluginInstallHandler::on_demand(),
-            plugin_install_exposure,
+            searchable,
             TypedToolClass::DynamicExternal,
         );
     }
@@ -341,7 +337,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         );
         planned_tools.add_with_exposure_and_authorization_class(
             crate::tools::handlers::workspace::WorkspaceHandler,
-            if search_tool_enabled(turn_context) { ToolExposure::Deferred } else { ToolExposure::Direct },
+            searchable,
             TypedToolClass::StructuredEdit,
         );
     }
@@ -506,15 +502,18 @@ fn append_extension_tool_executors(
         }
         // Top-level model tools are a fixed core-owned set; an extension
         // cannot add one. Its tools run only inside Code Mode.
-        if executor.exposure() == ToolExposure::DirectModelOnly {
+        // Register the exact exposure checked here, even for a stateful contributor.
+        let exposure = executor.exposure();
+        if exposure == ToolExposure::DirectModelOnly {
             planned_tools.reject_tool(
                 &tool_name,
                 &"extension tools run only inside Code Mode `exec` and cannot be top-level model tools",
             );
             continue;
         }
-        planned_tools.add_with_authorization_class(
+        planned_tools.add_with_exposure_and_authorization_class(
             ExtensionToolAdapter::with_registered_spec(executor, spec),
+            exposure,
             TypedToolClass::DynamicExternal,
         );
     }

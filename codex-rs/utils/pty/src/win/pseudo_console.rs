@@ -20,6 +20,8 @@
 // SOFTWARE.
 
 use super::WinChild;
+use super::is_batch_extension;
+use super::system_export;
 use crate::win::job::JobObject;
 use crate::win::procthreadattr::ProcThreadAttributeList;
 use anyhow::Error;
@@ -47,8 +49,6 @@ use winapi::shared::minwindef::FARPROC;
 use winapi::shared::winerror::HRESULT;
 use winapi::shared::winerror::S_OK;
 use winapi::um::handleapi::*;
-use winapi::um::libloaderapi::GetModuleHandleW;
-use winapi::um::libloaderapi::GetProcAddress;
 use winapi::um::processthreadsapi::*;
 use winapi::um::winbase::CREATE_UNICODE_ENVIRONMENT;
 use winapi::um::winbase::EXTENDED_STARTUPINFO_PRESENT;
@@ -70,19 +70,6 @@ struct ConPtyFuncs {
     create: CreatePseudoConsole,
     resize: ResizePseudoConsole,
     close: ClosePseudoConsole,
-}
-
-// Kernel32 and ntdll are process-lifetime modules. Resolve exports from the
-// loaded system modules without performing a DLL search or loading a library.
-fn system_export(module: &str, name: &'static std::ffi::CStr) -> Option<FARPROC> {
-    let wide: Vec<u16> = module.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: wide is NUL-terminated and name is a C string.
-    let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
-    if module.is_null() {
-        return None;
-    }
-    let address = unsafe { GetProcAddress(module, name.as_ptr()) };
-    (!address.is_null()).then_some(address)
 }
 
 static CONPTY: LazyLock<Result<ConPtyFuncs, String>> = LazyLock::new(|| {
@@ -422,9 +409,7 @@ fn build_cmdline(exe_os: &OsStr, args: &[impl AsRef<OsStr>]) -> anyhow::Result<V
     // Refuse before dispatch instead of launching an invalid image or interpolating
     // caller arguments into an unsafe shell script.
     ensure!(
-        !Path::new(&exe_os).extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
-        }),
+        !Path::new(exe_os).extension().is_some_and(is_batch_extension),
         "ConPTY cannot execute batch argv directly; invoke cmd.exe /d /c with an explicit shell script"
     );
     let cmd_payload_index = crate::windows_cmd_payload_index(exe_os, args);
@@ -470,8 +455,7 @@ fn search_path(
                 return false;
             };
             !suffix.is_empty()
-                && !ext.eq_ignore_ascii_case(".bat")
-                && !ext.eq_ignore_ascii_case(".cmd")
+                && !is_batch_extension(OsStr::new(suffix))
                 && suffix.chars().all(|ch| {
                     !ch.is_control()
                         && !matches!(ch, '.' | ' ' | '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')

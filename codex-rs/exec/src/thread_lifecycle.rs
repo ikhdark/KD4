@@ -1,8 +1,7 @@
-use std::path::PathBuf;
-
 use codex_app_server_client::ThreadLifecycleOverrides;
 use codex_app_server_client::thread_resume_params_from_config as build_thread_resume_params;
 use codex_app_server_client::thread_start_params_from_config as build_thread_start_params;
+use codex_app_server_protocol::Thread as AppServerThread;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartParams;
@@ -62,12 +61,7 @@ pub(super) fn session_configured_from_thread_start_response(
     response: &ThreadStartResponse,
 ) -> Result<SessionConfiguredEvent, String> {
     session_configured_from_thread_response(
-        &response.thread.session_id,
-        &response.thread.id,
-        response.thread.parent_thread_id.as_deref(),
-        response.thread.thread_source.clone(),
-        response.thread.name.clone(),
-        response.thread.path.clone(),
+        &response.thread,
         response.model.clone(),
         response.model_provider.clone(),
         response.service_tier.clone(),
@@ -83,12 +77,7 @@ pub(super) fn session_configured_from_thread_resume_response(
     response: &ThreadResumeResponse,
 ) -> Result<SessionConfiguredEvent, String> {
     session_configured_from_thread_response(
-        &response.thread.session_id,
-        &response.thread.id,
-        response.thread.parent_thread_id.as_deref(),
-        response.thread.thread_source.clone(),
-        response.thread.name.clone(),
-        response.thread.path.clone(),
+        &response.thread,
         response.model.clone(),
         response.model_provider.clone(),
         response.service_tier.clone(),
@@ -105,12 +94,7 @@ pub(super) fn session_configured_from_thread_resume_response(
     reason = "session mapping keeps explicit fields"
 )]
 fn session_configured_from_thread_response(
-    session_id: &str,
-    thread_id: &str,
-    parent_thread_id: Option<&str>,
-    thread_source: Option<codex_protocol::protocol::ThreadSource>,
-    thread_name: Option<String>,
-    rollout_path: Option<PathBuf>,
+    thread: &AppServerThread,
     model: String,
     model_provider_id: String,
     service_tier: Option<String>,
@@ -120,11 +104,13 @@ fn session_configured_from_thread_response(
     cwd: AbsolutePathBuf,
     reasoning_effort: Option<codex_protocol::openai_models::ReasoningEffort>,
 ) -> Result<SessionConfiguredEvent, String> {
-    let session_id = SessionId::from_string(session_id)
-        .map_err(|err| format!("session id `{session_id}` is invalid: {err}"))?;
-    let thread_id = ThreadId::from_string(thread_id)
-        .map_err(|err| format!("thread id `{thread_id}` is invalid: {err}"))?;
-    let parent_thread_id = parent_thread_id
+    let session_id = SessionId::from_string(&thread.session_id)
+        .map_err(|err| format!("session id `{}` is invalid: {err}", thread.session_id))?;
+    let thread_id = ThreadId::from_string(&thread.id)
+        .map_err(|err| format!("thread id `{}` is invalid: {err}", thread.id))?;
+    let parent_thread_id = thread
+        .parent_thread_id
+        .as_deref()
         .map(ThreadId::from_string)
         .transpose()
         .map_err(|err| format!("parent thread id is invalid: {err}"))?;
@@ -134,8 +120,8 @@ fn session_configured_from_thread_response(
         thread_id,
         forked_from_id: None,
         parent_thread_id,
-        thread_source,
-        thread_name,
+        thread_source: thread.thread_source.clone(),
+        thread_name: thread.name.clone(),
         model,
         model_provider_id,
         service_tier,
@@ -145,6 +131,6 @@ fn session_configured_from_thread_response(
         cwd,
         reasoning_effort,
         initial_messages: None,
-        rollout_path,
+        rollout_path: thread.path.clone(),
     })
 }

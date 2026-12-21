@@ -12,7 +12,7 @@ import { ThreadItem } from "./items";
 import { ThreadOptions } from "./threadOptions";
 import { TurnOptions } from "./turnOptions";
 import { createOutputSchemaFile } from "./outputSchemaFile";
-import { canonicalThreadId, validateThreadEvent } from "./eventValidation";
+import { canonicalThreadId, isTerminalEvent, validateThreadEvent } from "./eventValidation";
 
 /** Completed turn. */
 export type Turn = {
@@ -174,7 +174,7 @@ export class Thread {
         let terminalSeen = false;
         let threadStarted = false;
         let turnStarted = false;
-        let establishedId = this._id === null ? null : canonicalThreadId(this._id);
+        const establishedId = this._id === null ? null : canonicalThreadId(this._id);
         for await (const item of generator) {
           let parsed: ThreadEvent;
           try {
@@ -182,19 +182,10 @@ export class Thread {
           } catch (error) {
             throw new Error(`Failed to parse item: ${item}`, { cause: error });
           }
-          if (
-            terminalSeen &&
-            (parsed.type === "thread.started" ||
-              parsed.type === "turn.started" ||
-              parsed.type === "item.started" ||
-              parsed.type === "item.updated" ||
-              parsed.type === "item.completed" ||
-              parsed.type === "item.progress" ||
-              parsed.type === "turn.completed" ||
-              parsed.type === "turn.failed")
-          ) {
+          const isTerminal = isTerminalEvent(parsed);
+          if (terminalSeen && parsed.type !== "error" && parsed.type !== "unknown") {
             throw new Error(
-              parsed.type === "turn.completed" || parsed.type === "turn.failed"
+              isTerminal
                 ? "Invalid turn stream: multiple terminal events received"
                 : "Invalid turn stream: lifecycle mutation after terminal",
             );
@@ -208,7 +199,6 @@ export class Thread {
             if (establishedId !== null && establishedId !== identity) {
               throw new Error("Invalid turn stream: thread identity changed");
             }
-            establishedId = identity;
             this._id = parsed.thread_id;
           }
           if (parsed.type === "turn.started") {
@@ -220,7 +210,7 @@ export class Thread {
           if (parsed.type === "turn.completed" && (!threadStarted || !turnStarted)) {
             throw new Error("Invalid turn stream: thread.started and turn.started required before completion");
           }
-          terminalSeen ||= parsed.type === "turn.completed" || parsed.type === "turn.failed";
+          terminalSeen ||= isTerminal;
           throwIfAborted(turnOptions.signal);
           yield parsed;
         }
@@ -273,7 +263,7 @@ export class Thread {
     };
     try {
       for await (const event of generator) {
-        const isTerminal = event.type === "turn.completed" || event.type === "turn.failed";
+        const isTerminal = isTerminalEvent(event);
         // At the bound, retain a terminal that has already been decoded;
         // do not read past a nonterminal trailer to look for one.
         if (failureTimer && ++trailingEvents > 128 && !isTerminal) {
@@ -314,50 +304,50 @@ export class Thread {
           }
           partialItems.set(event.item.id, { item: event.item, order });
         }
-        if (event.type === "item.progress") {
+        if (event.type === "item.progress" && event.kind !== "unknown") {
           const { type, kind, item_id, call_id } = event;
+          const text = kind === "mcp" ? event.message : event.delta;
+          const preview = text.slice(-PROGRESS_TEXT_LIMIT);
+          const truncated = event.truncated || preview.length < text.length;
           switch (kind) {
             case "agent_message": {
-              const delta = event.delta.slice(-PROGRESS_TEXT_LIMIT);
               otherProgress.push({
                 type,
                 kind,
                 item_id,
                 call_id,
-                delta,
+                delta: preview,
                 order,
-                truncated: event.truncated || delta.length < event.delta.length,
+                truncated,
               });
               partialResponseItemId = item_id;
               break;
             }
             case "mcp": {
-              const message = event.message.slice(-PROGRESS_TEXT_LIMIT);
               otherProgress.push({
                 type,
                 kind,
                 item_id,
                 call_id,
-                message,
+                message: preview,
                 order,
                 progress: event.progress,
                 total: event.total,
-                truncated: event.truncated || message.length < event.message.length,
+                truncated,
               });
               break;
             }
             case "command_output": {
-              const delta = event.delta.slice(-PROGRESS_TEXT_LIMIT);
               // Keep command output in its own tail so agent/MCP chatter cannot evict it.
               const record = {
                 type,
                 kind,
                 item_id,
                 call_id,
-                delta,
+                delta: preview,
                 stream: event.stream,
                 decoding_lossy: event.decoding_lossy,
-                truncated: event.truncated || delta.length < event.delta.length,
+                truncated,
               };
               commandProgress.push(record);
               break;
@@ -379,11 +369,9 @@ export class Thread {
             partialResponseItemId = undefined;
             partialPlan = event.item.text;
           }
-        } else if (event.type === "turn.completed") {
+        } else if (isTerminal) {
           terminal = event;
-        } else if (event.type === "turn.failed") {
-          terminal = event;
-          boundFailureDrain();
+          if (event.type === "turn.failed") boundFailureDrain();
         } else if (event.type === "error") {
           const { type: _type, ...error } = event;
           if (error.code === "item_tracking_limit") {

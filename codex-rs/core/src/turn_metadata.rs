@@ -32,7 +32,6 @@ pub(crate) struct McpTurnMetadataContext<'a> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TurnMetadataState {
-    repo_root: Option<String>,
     git_metadata_source: Option<GitWorkspaceMetadataSource>,
     session_id: String,
     thread_id: String,
@@ -62,12 +61,8 @@ impl TurnMetadataState {
         turn_id: String,
         git_metadata_source: Option<GitWorkspaceMetadataSource>,
     ) -> Self {
-        let repo_root = git_metadata_source
-            .as_ref()
-            .map(|source| source.repo_root().to_string_lossy().into_owned());
         let sandbox = Some("none".to_string());
         Self {
-            repo_root,
             git_metadata_source,
             session_id,
             thread_id,
@@ -214,7 +209,7 @@ impl TurnMetadataState {
     }
 
     pub(crate) fn spawn_git_enrichment_task(&self) {
-        let (Some(repo_root), Some(source)) = (&self.repo_root, &self.git_metadata_source) else {
+        let Some(source) = &self.git_metadata_source else {
             return;
         };
 
@@ -226,7 +221,7 @@ impl TurnMetadataState {
             return;
         }
 
-        let repo_root = repo_root.clone();
+        let repo_root = source.repo_root().to_string_lossy().into_owned();
         let source = source.clone();
         // The worker must not keep the turn or its abort-on-drop handle alive.
         let enriched_workspaces = Arc::downgrade(&self.enriched_workspaces);

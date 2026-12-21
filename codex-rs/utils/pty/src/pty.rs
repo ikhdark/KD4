@@ -17,7 +17,6 @@ use tokio::task::JoinHandle;
 
 use crate::process::ChildTerminator;
 use crate::process::ProcessHandle;
-use crate::process::ProcessSignal;
 use crate::process::PtyHandles;
 use crate::process::PtyMasterHandle;
 use crate::process::SharedPtyHandles;
@@ -65,10 +64,6 @@ impl ChildTerminator for PtyChildTerminator {
             Some(job) => job.active_process_count().map(|count| count == 0),
             None => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "tree accounting unavailable")),
         }
-    }
-
-    fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()> {
-        Err(crate::process::unsupported_signal(signal))
     }
 
     fn kill(&mut self) -> std::io::Result<()> {

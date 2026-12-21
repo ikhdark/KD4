@@ -7,7 +7,6 @@ impl AgentRegistry {
     pub(crate) fn reserve_spawn(self: &Arc<Self>) -> SpawnReservation {
         SpawnReservation {
             state: Arc::clone(self),
-            active: true,
             reserved_agent_path: None,
             parent_thread_id: None,
         }
@@ -77,11 +76,7 @@ impl AgentRegistry {
         // Latch here, matching the non-root filter `has_live_agents` applies, so
         // the agent tool surface survives a child that finishes before the next
         // turn assembles its prompt.
-        if !agent_metadata
-            .agent_path
-            .as_ref()
-            .is_some_and(AgentPath::is_root)
-        {
+        if agent_metadata.is_live_child() {
             self.ever_had_live_agents.store(true, Ordering::Release);
         }
         if let Some(parent) = parent_thread_id
@@ -321,24 +316,18 @@ impl SpawnReservation {
                 .release_parent_spawn_reservation(parent_thread_id);
         }
         self.reserved_agent_path = None;
-        self.active = false;
         Ok(())
     }
 }
 
 impl Drop for SpawnReservation {
     fn drop(&mut self) {
-        if self.active {
-            if let Some(parent_thread_id) = self.parent_thread_id.take() {
-                self.state
-                    .release_parent_spawn_reservation(parent_thread_id);
-            }
-            if let Some(agent_path) = self.reserved_agent_path.take() {
-                self.state.release_reserved_agent_path(&agent_path);
-            }
+        if let Some(parent_thread_id) = self.parent_thread_id.take() {
             self.state
-                .capacity_updates
-                .send_modify(|generation| *generation = generation.wrapping_add(1));
+                .release_parent_spawn_reservation(parent_thread_id);
+        }
+        if let Some(agent_path) = self.reserved_agent_path.take() {
+            self.state.release_reserved_agent_path(&agent_path);
         }
     }
 }

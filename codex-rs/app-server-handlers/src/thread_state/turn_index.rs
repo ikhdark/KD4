@@ -9,6 +9,7 @@ use codex_app_server_protocol_types::ThreadItem;
 use codex_app_server_protocol_types::Turn;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnStatus;
+use codex_thread_store::history_page_indexes;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -222,17 +223,13 @@ impl ThreadTurnIndex {
         }
         let anchor_index =
             anchor.and_then(|(turn_id, _)| self.turn_positions.get(turn_id).copied());
-        if anchor.is_some() && anchor_index.is_none() {
-            return Err(());
-        }
-
-        let (start, end) = page_bounds(
+        let indexes = history_page_indexes(
             self.order.len(),
             anchor_index,
             anchor.map(|(_, include)| include),
-            sort_direction,
-        );
-        let indexes = ordered_indexes(start, end, sort_direction);
+            sort_direction == SortDirection::Desc,
+        )
+        .ok_or(())?;
         let mut turns_iter = indexes.filter_map(|index| self.turns.get(&self.order[index]));
         let turns = turns_iter
             .by_ref()
@@ -270,20 +267,14 @@ impl ThreadTurnIndex {
                     })
                     .flatten()
             });
-            if anchor.is_some() && anchor_index.is_none() {
-                return Err(());
-            }
-
-            let (start, end) = page_bounds(
+            let indexes = history_page_indexes(
                 turn.map_or(0, |turn| turn.items.len()),
                 anchor_index,
                 anchor.map(|(_, _, include)| include),
-                sort_direction,
-            );
-            let mut item_refs = turn.into_iter().flat_map(|turn| {
-                ordered_indexes(start, end, sort_direction)
-                    .filter_map(move |index| turn.items.get(index))
-            });
+                sort_direction == SortDirection::Desc,
+            )
+            .ok_or(())?;
+            let mut item_refs = indexes.filter_map(|index| turn?.items.get(index));
             let items = item_refs
                 .by_ref()
                 .take(page_size)
@@ -308,19 +299,16 @@ impl ThreadTurnIndex {
                 .get(&key)
                 .map(|location| location.position)
         });
-        if anchor.is_some() && anchor_index.is_none() {
-            return Err(());
-        }
-
-        let (start, end) = page_bounds(
+        let indexes = history_page_indexes(
             self.item_order.len(),
             anchor_index,
             anchor.map(|(_, _, include)| include),
-            sort_direction,
-        );
+            sort_direction == SortDirection::Desc,
+        )
+        .ok_or(())?;
         let mut items = Vec::new();
         let mut more_items_available = false;
-        for index in ordered_indexes(start, end, sort_direction) {
+        for index in indexes {
             let key = &self.item_order[index];
             let Some(offset) = self.item_locations.get(key).map(|location| location.offset) else {
                 continue;
@@ -375,22 +363,13 @@ impl ThreadTurnIndex {
     }
 }
 
-pub(crate) fn turn_summary_item_indices(items: &[ThreadItem]) -> (Option<usize>, Option<usize>) {
-    let user = items
-        .iter()
-        .position(|item| matches!(item, ThreadItem::UserMessage { .. }));
-    let agent = items
-        .iter()
-        .rposition(|item| matches!(item, ThreadItem::AgentMessage { interruption: None, .. }))
-        .filter(|&index| user.is_none_or(|user| items[user].id() != items[index].id()));
-    (user, agent)
-}
-
 pub(crate) fn clone_turn_with_items_view(turn: &Turn, items_view: TurnItemsView) -> Turn {
     let items = match items_view {
         TurnItemsView::NotLoaded => Vec::new(),
         TurnItemsView::Summary => {
-            let (user, agent) = turn_summary_item_indices(&turn.items);
+            let (user, agent) = codex_app_server_protocol_projection::turn_summary_item_indices(
+                &turn.items, |item| item,
+            );
             user.into_iter()
                 .chain(agent)
                 .map(|index| turn.items[index].clone())
@@ -413,33 +392,6 @@ pub(crate) fn clone_turn_with_items_view(turn: &Turn, items_view: TurnItemsView)
             None
         },
         surfaced_result: turn.surfaced_result.clone(),
-    }
-}
-
-fn page_bounds(
-    len: usize,
-    anchor_index: Option<usize>,
-    include_anchor: Option<bool>,
-    sort_direction: SortDirection,
-) -> (usize, usize) {
-    match (sort_direction, anchor_index, include_anchor) {
-        (SortDirection::Asc, Some(anchor), Some(true)) => (anchor, len),
-        (SortDirection::Asc, Some(anchor), _) => (anchor.saturating_add(1), len),
-        (SortDirection::Asc, None, _) => (0, len),
-        (SortDirection::Desc, Some(anchor), Some(true)) => (0, anchor.saturating_add(1)),
-        (SortDirection::Desc, Some(anchor), _) => (0, anchor),
-        (SortDirection::Desc, None, _) => (0, len),
-    }
-}
-
-fn ordered_indexes(
-    start: usize,
-    end: usize,
-    sort_direction: SortDirection,
-) -> Box<dyn Iterator<Item = usize>> {
-    match sort_direction {
-        SortDirection::Asc => Box::new(start..end),
-        SortDirection::Desc => Box::new((start..end).rev()),
     }
 }
 

@@ -54,6 +54,9 @@ pub use payload::WireWaitRequest;
 
 /// Operation requests a V1 host runs at once; it rejects requests beyond this.
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 256;
+/// Pre-admission refusal. An automatic termination can retry this exact V1
+/// response; a refused session close instead reports SESSION_SHUTDOWN_PENDING.
+pub const REQUEST_CAPACITY: &str = "code-mode host has too many in-flight requests";
 /// Additional operation capacity for termination and session shutdown.
 pub const MAX_CONTROL_REQUESTS: usize = 16;
 /// Delegate requests a V1 host leaves awaiting client responses at once;
@@ -70,6 +73,29 @@ pub const RECEIPT_RECOVERY_CAPABILITY: &str = "terminal-receipt-recovery-v1";
 pub const CAUSAL_INPUTS_CAPABILITY: &str = "causal-tool-inputs-v1";
 pub const NESTED_PARENT_JOIN_CAPABILITY: &str = "nested-parent-join-v1";
 pub const TIMEOUT_PAUSE_CAPABILITY: &str = "human-wait-timeout-pause-v1";
+
+impl CapabilitySet {
+    /// Features implemented by both V1 peers. The client offers them as
+    /// optional; the host acknowledges only the intersection with its peer.
+    pub fn supported_v1() -> Result<Self, String> {
+        let feature = |name: &str| Capability::new(name).map_err(|err| err.to_string());
+        Self::try_new([
+            feature(TOOL_CATALOG_CAPABILITY)?,
+            feature(NAMED_STATE_CAPABILITY)?,
+            feature(RECEIPT_RECOVERY_CAPABILITY)?,
+            feature(CAUSAL_INPUTS_CAPABILITY)?,
+            feature(NESTED_PARENT_JOIN_CAPABILITY)?,
+            feature(HostRequest::INTERRUPT_CAUSE_CAPABILITY)?,
+            feature(crate::OUTPUT_ATTRIBUTION_CAPABILITY)?,
+            feature(TIMEOUT_PAUSE_CAPABILITY)?,
+        ])
+        .map_err(|err| err.to_string())
+    }
+
+    pub fn contains_name(&self, name: &str) -> Result<bool, InvalidIdentifier> {
+        Ok(self.contains(&Capability::new(name)?))
+    }
+}
 
 /// A close observation expired while storage remains owned. Unlike a terminal
 /// host error, this response permits observing the same session's close again.

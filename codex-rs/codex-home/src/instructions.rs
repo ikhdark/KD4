@@ -60,15 +60,13 @@ impl CodexHomeUserInstructionsProvider {
     }
 
     async fn refresh(&self) -> (Option<Arc<Instructions>>, Vec<String>) {
-        let cached_source = self
+        let cached = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_successful_instructions
-            .as_ref()
-            .map(|instructions| instructions.source.clone());
-        let (mut instructions, mut warnings, cached_source_failed) =
-            self.load_from_codex_home(cached_source.as_ref()).await;
+            .clone();
+        let (instructions, mut warnings) = self.load_from_codex_home(cached).await;
 
         // Only the flight initializer can commit. Retire the flight with the
         // commit, so a later caller cannot reuse this snapshot, even if older
@@ -77,13 +75,7 @@ impl CodexHomeUserInstructionsProvider {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cached_source_failed {
-            state
-                .last_successful_instructions
-                .clone_from(&instructions);
-        } else {
-            instructions = state.last_successful_instructions.clone();
-        }
+        state.last_successful_instructions.clone_from(&instructions);
         let previous_warnings = std::mem::take(&mut state.active_warnings);
         warnings.retain(|warning| {
             state.active_warnings.insert(warning.clone()) && !previous_warnings.contains(warning)
@@ -95,40 +87,23 @@ impl CodexHomeUserInstructionsProvider {
     #[tracing::instrument(name = "instructions.load", skip_all, fields(provider = "global"))]
     async fn load_from_codex_home(
         &self,
-        cached_source: Option<&AbsolutePathBuf>,
-    ) -> (Option<Arc<Instructions>>, Vec<String>, bool) {
+        cached: Option<Arc<Instructions>>,
+    ) -> (Option<Arc<Instructions>>, Vec<String>) {
         let mut warnings = Vec::new();
-        // Once the cached source fails, the caller retains it instead of falling back.
-        let mut cached_source_failed = false;
         for candidate in [LOCAL_AGENTS_MD_FILENAME, DEFAULT_AGENTS_MD_FILENAME] {
             let path = self.codex_home.join(candidate);
-            let metadata = match tokio::fs::metadata(path.as_path()).await {
-                Ok(metadata) if !metadata.is_file() => continue,
-                Ok(metadata) => metadata,
+            let data = match read_bounded_instructions(&path).await {
+                Ok(Some(data)) => data,
+                Ok(None) => continue,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => {
                     warnings.push(format!(
                         "Failed to read global AGENTS.md instructions from `{}`: {err}",
                         path.display()
                     ));
-                    if cached_source == Some(&path) {
-                        cached_source_failed = true;
-                        break;
-                    }
-                    continue;
-                }
-            };
-            let data = match read_bounded_instructions(&path, metadata.len()).await {
-                Ok(data) => data,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Failed to read global AGENTS.md instructions from `{}`: {err}",
-                        path.display()
-                    ));
-                    if cached_source == Some(&path) {
-                        cached_source_failed = true;
-                        break;
+                    // Never replace a temporarily unreadable source with a lower priority file.
+                    if cached.as_ref().is_some_and(|last| last.source == path) {
+                        return (cached, warnings);
                     }
                     continue;
                 }
@@ -142,22 +117,25 @@ impl CodexHomeUserInstructionsProvider {
                         source: path,
                     })),
                     warnings,
-                    false,
                 );
             }
         }
-        (None, warnings, cached_source_failed)
+        (None, warnings)
     }
 }
 
-async fn read_bounded_instructions(path: &AbsolutePathBuf, size: u64) -> io::Result<Vec<u8>> {
+async fn read_bounded_instructions(path: &AbsolutePathBuf) -> io::Result<Option<Vec<u8>>> {
+    let metadata = tokio::fs::metadata(path.as_path()).await?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
     let too_large = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("file exceeds the {MAX_GLOBAL_INSTRUCTIONS_BYTES}-byte instruction limit"),
         )
     };
-    if size > MAX_GLOBAL_INSTRUCTIONS_BYTES {
+    if metadata.len() > MAX_GLOBAL_INSTRUCTIONS_BYTES {
         return Err(too_large());
     }
     let file = tokio::fs::File::open(path.as_path()).await?;
@@ -168,7 +146,7 @@ async fn read_bounded_instructions(path: &AbsolutePathBuf, size: u64) -> io::Res
     if data.len() as u64 > MAX_GLOBAL_INSTRUCTIONS_BYTES {
         return Err(too_large());
     }
-    Ok(data)
+    Ok(Some(data))
 }
 
 impl UserInstructionsProvider for CodexHomeUserInstructionsProvider {

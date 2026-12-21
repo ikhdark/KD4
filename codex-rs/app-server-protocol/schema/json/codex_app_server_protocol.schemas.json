@@ -1976,6 +1976,30 @@
             },
             "method": {
               "enum": [
+                "turn/compact"
+              ],
+              "title": "Turn/compactRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/TurnCompactParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Turn/compactRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
                 "turn/interrupt"
               ],
               "title": "Turn/interruptRequestMethod",
@@ -9821,6 +9845,13 @@
             "type": "object"
           }
         ]
+      },
+      "ContextCompactionSource": {
+        "enum": [
+          "manual",
+          "automatic"
+        ],
+        "type": "string"
       },
       "ContextCompactionStatus": {
         "enum": [
@@ -20982,6 +21013,16 @@
                   "null"
                 ]
               },
+              "source": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/v2/ContextCompactionSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "status": {
                 "$ref": "#/definitions/v2/ContextCompactionStatus"
               },
@@ -23977,6 +24018,39 @@
           "items",
           "status"
         ],
+        "type": "object"
+      },
+      "TurnCompactParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "expectedTurnId": {
+            "description": "Only compact this running turn. Never start or replace a turn.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedTurnId",
+          "threadId"
+        ],
+        "title": "TurnCompactParams",
+        "type": "object"
+      },
+      "TurnCompactResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "turnId": {
+            "description": "The existing turn that accepted the request, not a new turn.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "turnId"
+        ],
+        "title": "TurnCompactResponse",
         "type": "object"
       },
       "TurnCompletedNotification": {

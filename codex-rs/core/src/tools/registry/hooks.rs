@@ -1,4 +1,3 @@
-use codex_extension_api::ToolCallOutcome;
 use codex_protocol::protocol::HookEventName;
 use codex_tools::ToolName;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
@@ -14,31 +13,6 @@ use std::time::Instant;
 use super::record_lifecycle_phase;
 use super::tool_not_registered_failure;
 use super::ToolRegistry;
-
-tokio::task_local! {
-    pub(super) static PREPARED_HOOK_INPUT: Option<String>;
-}
-
-pub(crate) async fn with_prepared_hook_input<F: std::future::Future>(
-    notice: Option<String>,
-    future: F,
-) -> F::Output {
-    PREPARED_HOOK_INPUT.scope(notice, future).await
-}
-
-pub(super) struct HookInputError {
-    pub(super) error: FunctionCallError,
-    pub(super) outcome: ToolCallOutcome,
-}
-
-impl From<FunctionCallError> for HookInputError {
-    fn from(error: FunctionCallError) -> Self {
-        Self {
-            error,
-            outcome: ToolCallOutcome::Blocked,
-        }
-    }
-}
 
 impl ToolRegistry {
     pub(crate) fn post_tool_use_hook_may_run(&self, invocation: &ToolInvocation) -> bool {
@@ -85,22 +59,12 @@ impl ToolRegistry {
 impl ToolRegistry {
     pub(crate) async fn prepare_hook_input(
         &self,
-        invocation: ToolInvocation,
-    ) -> Result<(ToolInvocation, Option<String>), FunctionCallError> {
-        self.prepare_hook_input_with_outcome(invocation)
-            .await
-            .map_err(|failure| failure.error)
-    }
-
-    pub(super) async fn prepare_hook_input_with_outcome(
-        &self,
         mut invocation: ToolInvocation,
-    ) -> Result<(ToolInvocation, Option<String>), HookInputError> {
+    ) -> Result<(ToolInvocation, Option<String>), FunctionCallError> {
         if let Some(reason) = invocation.step_context.turn.post_tool_stop_reason.get() {
             return Err(FunctionCallError::RespondToModel(format!(
                 "Tool call not run: a PostToolUse hook stopped this turn: {reason}"
-            ))
-            .into());
+            )));
         }
         let original_name = invocation.tool_name.clone();
         if let Some(registered) = self.tools.get(&invocation.tool_name) {
@@ -109,8 +73,7 @@ impl ToolRegistry {
                 return Err(tool_not_registered_failure(
                     "expanded tool operation is not available in this session".into(),
                     codex_protocol::tool_failure::ToolFailureCode::Failed,
-                )
-                .into());
+                ));
             }
         }
         let expansion_notice = (invocation.tool_name != original_name).then(|| {
@@ -175,22 +138,16 @@ impl ToolRegistry {
                     message,
                     "pre_tool_use_hook",
                     "tool_call",
-                )
-                .into(),
+                ),
             ),
             PreToolUseHookResult::ContextRecordingFailed(message) => {
                 use codex_protocol::tool_failure::ToolFailure;
                 use codex_protocol::tool_failure::ToolFailureCode;
 
-                Err(HookInputError {
-                    error: FunctionCallError::structured(ToolFailure::new(
-                        ToolFailureCode::UncertainEffects,
-                        message,
-                    )),
-                    outcome: ToolCallOutcome::Failed {
-                        handler_executed: false,
-                    },
-                })
+                Err(FunctionCallError::structured(ToolFailure::new(
+                    ToolFailureCode::UncertainEffects,
+                    message,
+                )))
             }
             PreToolUseHookResult::Continue {
                 updated_input: None,

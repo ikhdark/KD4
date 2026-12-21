@@ -20,8 +20,9 @@ use sha2::Sha256;
 use sha2::Digest;
 
 use super::absent;
+use super::accept_messages;
 use super::bounded_entries;
-use super::CargoMessage;
+use super::check_dlls;
 use super::frame;
 use super::Hash;
 use super::inventory;
@@ -29,15 +30,15 @@ use super::is_absent;
 use super::LOCKFILE;
 use super::MANIFEST;
 use super::MAX_METADATA;
-use super::MAX_RECORDS;
 use super::metadata_path;
-use super::no_cargo_directory_config;
+use super::no_local_overrides;
 use super::ordinary;
 use super::package_id;
 use super::plain_name;
 use super::plain_version;
 use super::same_path;
 use super::TargetUnit;
+use super::valid_edition;
 use targets::activated_optional;
 use targets::features;
 use targets::targets;
@@ -333,9 +334,7 @@ impl Source {
                 return None;
             }
             for ancestor in dir.ancestors().take_while(|ancestor| *ancestor != root) {
-                no_cargo_directory_config(ancestor)?;
-                absent(&ancestor.join("rust-toolchain"))?;
-                absent(&ancestor.join("rust-toolchain.toml"))?;
+                no_local_overrides(ancestor)?;
             }
             check_dlls(&dir)?;
             let member = if same_path(&dir, root) {
@@ -582,55 +581,19 @@ impl Source {
     pub(super) fn accept(&self, root: &Path, stdout: &str) -> bool {
         let mut seen = BTreeSet::new();
         let mut output_paths = BTreeSet::new();
-        let mut finished = false;
-        for (index, line) in stdout.lines().enumerate() {
-            if index >= MAX_RECORDS || finished {
-                return false;
-            }
-            let Ok(record) = serde_json::from_str::<CargoMessage>(line) else {
-                return false;
-            };
-            match record {
-                CargoMessage::CompilerArtifact {
-                    unit,
-                    profile,
-                    features,
-                    filenames,
-                    executable: (),
-                    fresh,
-                } => {
-                    let Some((dir, package, target)) = self.target(root, &unit) else {
-                        return false;
-                    };
-                    let active_features: BTreeSet<_> = features.iter().cloned().collect();
-                    if (fresh && self.required_fresh.contains(dir))
-                        || profile.test
-                        || active_features.len() != features.len()
-                        || !active_features.iter().eq(package.features.keys())
-                        || filenames.len() != 1
-                        || !metadata_path(root, &filenames[0], target.kind == Kind::Example)
-                        || !output_paths.insert(filenames[0].to_ascii_lowercase())
-                        || !seen.insert((dir, target.kind, target.name.as_str()))
-                    {
-                        return false;
-                    }
-                }
-                CargoMessage::CompilerMessage { unit, message } => {
-                    if self.target(root, &unit).is_none()
-                        || !matches!(message.level.as_str(), "warning" | "note" | "help")
-                    {
-                        return false;
-                    }
-                }
-                CargoMessage::BuildFinished { success } => {
-                    if !success {
-                        return false;
-                    }
-                    finished = true;
-                }
-            }
-        }
-        finished
+        accept_messages(
+            stdout,
+            |unit| self.target(root, unit),
+            |(dir, package, target), fresh, features, filename| {
+                let active_features: BTreeSet<_> = features.iter().cloned().collect();
+                !(fresh && self.required_fresh.contains(dir))
+                    && active_features.len() == features.len()
+                    && active_features.iter().eq(package.features.keys())
+                    && metadata_path(root, filename, target.kind == Kind::Example)
+                    && output_paths.insert(filename.to_ascii_lowercase())
+                    && seen.insert((dir, target.kind, target.name.as_str()))
+            },
+        )
             && seen.len()
                 == self
                     .packages
@@ -697,9 +660,7 @@ impl Inputs {
 fn check_root(root: &Path) -> Option<()> {
     ordinary(root, true)?;
     for ancestor in root.ancestors() {
-        no_cargo_directory_config(ancestor)?;
-        absent(&ancestor.join("rust-toolchain"))?;
-        absent(&ancestor.join("rust-toolchain.toml"))?;
+        no_local_overrides(ancestor)?;
     }
     for path in [
         "target",
@@ -713,21 +674,6 @@ fn check_root(root: &Path) -> Option<()> {
         }
     }
     check_dlls(root)
-}
-
-fn check_dlls(dir: &Path) -> Option<()> {
-    bounded_entries(dir)?
-        .iter()
-        .all(|entry| {
-            !entry
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
-        })
-        .then_some(())
-}
-
-fn valid_edition(edition: &str) -> bool {
-    matches!(edition, "2015" | "2018" | "2021" | "2024")
 }
 
 fn within(root: &Path, path: &Path) -> bool {

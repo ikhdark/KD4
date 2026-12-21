@@ -5,16 +5,19 @@ use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
+use codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY;
+use codex_code_mode_protocol::host::CAUSAL_INPUTS_CAPABILITY;
 use codex_code_mode_protocol::host::CapabilitySet;
 use codex_code_mode_protocol::host::ClientToHost;
 use codex_code_mode_protocol::host::FramedReader;
 use codex_code_mode_protocol::host::FramedWriter;
 use codex_code_mode_protocol::host::HandshakeRejectReason;
 use codex_code_mode_protocol::host::HostHello;
-use codex_code_mode_protocol::host::HostRequest;
 use codex_code_mode_protocol::host::HostToClient;
+use codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY;
 use codex_code_mode_protocol::host::ProtocolVersion;
 use codex_code_mode_protocol::host::SupportedProtocolVersions;
+use codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -40,20 +43,12 @@ where
 
     let (outgoing_tx, mut outgoing_rx) =
         mpsc::channel::<peer::OutgoingFrame>(OUTGOING_FRAME_CAPACITY);
-    let causal_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::CAUSAL_INPUTS_CAPABILITY,
-    )?;
-    let join_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY,
-    )?;
-    let output_attribution = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY,
-    )?;
+    let timeout_pause = capabilities.contains_name(TIMEOUT_PAUSE_CAPABILITY)?;
     let peer = Arc::new(HostPeer::new(
         outgoing_tx,
-        capabilities.contains(&causal_capability),
-        capabilities.contains(&join_capability),
-        capabilities.contains(&output_attribution),
+        capabilities.contains_name(CAUSAL_INPUTS_CAPABILITY)?,
+        capabilities.contains_name(NESTED_PARENT_JOIN_CAPABILITY)?,
+        capabilities.contains_name(OUTPUT_ATTRIBUTION_CAPABILITY)?,
     ));
     let state = Arc::new(HostState::new(Arc::clone(&peer)));
     let writer_disconnected = peer.disconnection_token();
@@ -121,10 +116,7 @@ where
                     peer.complete(id, result.into_result()).await;
                 }
                 ClientToHost::DelegateTimeoutPause { id, paused } => {
-                    let capability = codex_code_mode_protocol::host::Capability::new(
-                        codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
-                    )?;
-                    anyhow::ensure!(capabilities.contains(&capability), "unnegotiated timeout pause");
+                    anyhow::ensure!(timeout_pause, "unnegotiated timeout pause");
                     peer.pause_delegate_timeout(id, paused);
                 }
             }
@@ -198,31 +190,7 @@ where
         return Ok(None);
     }
 
-    let catalog_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::TOOL_CATALOG_CAPABILITY,
-    )?;
-    let state_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::NAMED_STATE_CAPABILITY,
-    )?;
-    let receipt_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::RECEIPT_RECOVERY_CAPABILITY,
-    )?;
-    let causal_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::CAUSAL_INPUTS_CAPABILITY,
-    )?;
-    let supported_capabilities = CapabilitySet::try_new([
-        catalog_capability, state_capability, receipt_capability, causal_capability,
-        codex_code_mode_protocol::host::Capability::new(
-            codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY,
-        )?,
-        codex_code_mode_protocol::host::Capability::new(HostRequest::INTERRUPT_CAUSE_CAPABILITY)?,
-        codex_code_mode_protocol::host::Capability::new(
-            codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY,
-        )?,
-        codex_code_mode_protocol::host::Capability::new(
-            codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
-        )?,
-    ])?;
+    let supported_capabilities = CapabilitySet::supported_v1().map_err(anyhow::Error::msg)?;
     if let Some(capability) = client_hello
         .required_capabilities()
         .iter()

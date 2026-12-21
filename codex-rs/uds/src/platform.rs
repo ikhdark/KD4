@@ -160,10 +160,14 @@ impl BindRollback {
         Ok(())
     }
 
-    fn fail(&mut self, path: &Path, stage: &str, original: io::Error) -> io::Error {
+    fn rollback(&mut self) -> IoResult<()> {
         // Retry once through the same captured generation: closing the
         // Winsock socket or a transient sharing conflict can unblock pinning.
-        match self.clean().or_else(|_| self.clean()) {
+        self.clean().or_else(|_| self.clean())
+    }
+
+    fn fail(&mut self, path: &Path, stage: &str, original: io::Error) -> io::Error {
+        match self.rollback() {
             Ok(()) => original,
             Err(cleanup) => {
                 self.0 = None;
@@ -177,7 +181,7 @@ impl Drop for BindRollback {
     fn drop(&mut self) {
         // A cancelled observer cannot receive an error. Record any residual
         // failure while the blocking worker still owns admission.
-        if let Err(error) = self.clean().or_else(|_| self.clean()) {
+        if let Err(error) = self.rollback() {
             tracing::warn!(%error, "could not roll back abandoned AF_UNIX socket generation");
         }
     }

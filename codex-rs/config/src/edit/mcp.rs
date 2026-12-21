@@ -16,11 +16,11 @@ use toml_edit::Table as TomlTable;
 use toml_edit::TableLike;
 use toml_edit::value;
 
-use crate::AppToolApproval;
 use crate::CONFIG_TOML_FILE;
 use crate::McpServerConfig;
 use crate::McpServerEnvVar;
 use crate::RawMcpServerConfig;
+use super::new_implicit_table;
 use super::read_or_create_config_document;
 
 /// Load the standalone servers in the user file. Partial entries are overlays
@@ -157,9 +157,7 @@ fn merge_mcp_servers(
     // Even an empty merge rejects malformed existing entries. Read only this
     // section, never round-trip the rest of the document while holding the lock.
     if validate_existing && let Some(table) = current {
-        for (name, entry) in table.iter() {
-            decode_mcp_server(name, entry.clone())?;
-        }
+        validate_mcp_entries(table)?;
     }
 
     let mut additions = Vec::new();
@@ -185,9 +183,14 @@ fn merge_mcp_servers(
 /// before either operation if it would discard a configuration we cannot decode.
 pub fn validate_mcp_replacement(doc: &DocumentMut) -> std::io::Result<()> {
     if let Some(table) = mcp_servers_table(doc)? {
-        for (name, entry) in table.iter() {
-            decode_mcp_server(name, entry.clone())?;
-        }
+        validate_mcp_entries(table)?;
+    }
+    Ok(())
+}
+
+fn validate_mcp_entries(table: &dyn TableLike) -> std::io::Result<()> {
+    for (name, entry) in table.iter() {
+        decode_mcp_server(name, entry.clone())?;
     }
     Ok(())
 }
@@ -254,9 +257,7 @@ pub fn replace_mcp_servers(
 fn mcp_servers_table_for_write(doc: &mut DocumentMut) -> &mut dyn TableLike {
     let item = &mut doc["mcp_servers"];
     if item.is_none() {
-        let mut table = TomlTable::new();
-        table.set_implicit(true);
-        *item = TomlItem::Table(table);
+        *item = TomlItem::Table(new_implicit_table());
     }
     item.as_table_like_mut().unwrap_or_else(|| unreachable!("preflighted MCP server table"))
 }
@@ -296,12 +297,7 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> TomlTable {
         entry["tool_timeout_sec"] = value(timeout.as_secs_f64());
     }
     if let Some(approval_mode) = config.default_tools_approval_mode {
-        entry["default_tools_approval_mode"] = value(match approval_mode {
-            AppToolApproval::Auto => "auto",
-            AppToolApproval::Prompt => "prompt",
-            AppToolApproval::Writes => "writes",
-            AppToolApproval::Approve => "approve",
-        });
+        entry["default_tools_approval_mode"] = value(approval_mode.as_str());
     }
     if let Some(enabled_tools) = &config.enabled_tools {
         entry["enabled_tools"] = array_from_strings(enabled_tools);
@@ -318,12 +314,7 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> TomlTable {
             let mut tool_entry = TomlTable::new();
             tool_entry.set_implicit(false);
             if let Some(approval_mode) = tool_config.approval_mode {
-                tool_entry["approval_mode"] = value(match approval_mode {
-                    AppToolApproval::Auto => "auto",
-                    AppToolApproval::Prompt => "prompt",
-                    AppToolApproval::Writes => "writes",
-                    AppToolApproval::Approve => "approve",
-                });
+                tool_entry["approval_mode"] = value(approval_mode.as_str());
             }
             tools.insert(name, TomlItem::Table(tool_entry));
         }

@@ -70,8 +70,8 @@ function installStructuredReads({fail, integer, capability, nativeIsArray, array
         }
         ++pageCount;
         if (!consume) arrayPush(evidence.pages, page);
-        if (page.artifact_id !== artifact_id || page.canonical_sha256 !== canonical_sha256 ||
-            page.canonical_bytes !== canonical_bytes || page.historical_authenticity !== "authenticated" ||
+        if (!sameSnapshotPage(page, artifact_id, canonical_sha256, canonical_bytes) ||
+            page.historical_authenticity !== "authenticated" ||
             page.retained_artifact_complete !== true || page.delivered_selection_complete !== true)
           reject("retained page identity or coverage changed");
       }

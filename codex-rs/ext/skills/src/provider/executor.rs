@@ -189,7 +189,7 @@ fn catalog_entry_from_skill(
         "skill://{selected_root_id}/{}",
         normalized_path.trim_start_matches('/')
     );
-    let entry = SkillCatalogEntry::new(
+    SkillCatalogEntry::new(
         SkillPackageId(display_path.clone()),
         authority,
         skill.name.clone(),
@@ -203,11 +203,6 @@ fn catalog_entry_from_skill(
     )
     .with_short_description(skill.short_description.clone())
     .with_display_path(display_path)
-    .with_dependencies(skill.dependencies.clone());
-
-    if skill.allows_implicit_invocation() {
-        entry
-    } else {
-        entry.hidden_from_prompt()
-    }
+    .with_dependencies(skill.dependencies.clone())
+    .with_implicit_invocation(skill.allows_implicit_invocation())
 }

@@ -5,6 +5,7 @@ use super::history::TaskInputCheckpoint;
 use super::history::bind_omission_receipts_to_recovery;
 use super::history::build_task_input_checkpoint_with_details;
 use super::history::compaction_context_message;
+use super::history::is_recovery_message;
 use super::history::new_omission_receipt_ids;
 use super::history::omission_receipt_envelope_tokens;
 use super::history::source_observations;
@@ -162,15 +163,13 @@ Later update_plan results replace it. Original remaining requirements and pinned
         );
         body.push_str(&recovery);
     }
-    let mut item = compaction_context_message(
+    Ok(Some(compaction_context_message(
         InternalModelContextFragment::new(
             InternalContextSource::from_static("compaction_plan"),
             body,
         )
         .render(),
-    );
-    crate::stable_context::mark_trusted_stable_context_item(&mut item);
-    Ok(Some(item))
+    )))
 }
 
 /// Unread outputs must survive compaction, but need not remain inline at an
@@ -232,25 +231,7 @@ pub(crate) async fn bound_compaction_tool_outputs(
         match &mut items[index] {
             ResponseItem::FunctionCallOutput { output, .. }
             | ResponseItem::CustomToolCallOutput { output, .. } => {
-                match &mut output.body {
-                    FunctionCallOutputBody::Text(text) => *text = pin,
-                    FunctionCallOutputBody::ContentItems(parts) => {
-                        // Archive all parts, but replace only text. Images and
-                        // opaque content retain their original order and bytes.
-                        let mut pin = Some(pin);
-                        parts.retain_mut(|part| match part {
-                            FunctionCallOutputContentItem::InputText { text } => {
-                                if let Some(pin) = pin.take() {
-                                    *text = pin;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            _ => true,
-                        });
-                    }
-                }
+                crate::tool_history::replace_model_visible_output_text(&mut output.body, pin);
             }
             _ => unreachable!("selected a textual tool output"),
         }
@@ -330,12 +311,7 @@ fn compaction_text_recovery_with_source(
 ) -> CanonicalToolResult {
     let exact_items = items
         .into_iter()
-        .filter(|item| {
-            matches!(
-                item,
-                ResponseItem::Message { .. } | ResponseItem::AgentMessage { .. }
-            )
-        })
+        .filter(is_recovery_message)
         .collect::<Vec<_>>();
     let mut value = serde_json::json!({
         "version": 1,

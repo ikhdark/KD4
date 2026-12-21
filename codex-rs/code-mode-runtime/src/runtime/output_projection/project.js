@@ -16,7 +16,8 @@ function project(value, original, projected, sourceFragments) {
     }
     if (arguments.length === 5 || arguments.length === 6) {
       const native = arguments[5];
-      setSource(value, {serialized: original, tool: {namespace: projected, name: sourceFragments}, callId: native?.callId});
+      setSource(value, {serialized: original, tool: {namespace: projected, name: sourceFragments},
+        callId: native?.callId, nativeOwner: native?.nativeOwner === true});
       if (native && !native.presentation) return;
       // Retain the transport string as an immutable mutation baseline. The
       // extra object graphs and display projection exist only when observed.
@@ -87,7 +88,8 @@ function project(value, original, projected, sourceFragments) {
         }
         const source = sourceOf(item);
         if (source && same(item, sourceSnapshot(source)))
-          records.push({path, extractionTool: source.tool, extractionCallId: source.callId});
+          records.push({path, extractionTool: source.tool, extractionCallId: source.callId,
+            nativeOwner: source.nativeOwner});
         const entry = get(item);
         const unchanged = entry && same(item, entry.original) && (!entry.root || same(entry.root, entry.rootOriginal));
         if (unchanged && entry.windowDisplay) return;
@@ -145,7 +147,7 @@ function project(value, original, projected, sourceFragments) {
         }
         if (record.extractionTool) {
           setSource(target, {serialized: project(target, 'serialize'), tool: record.extractionTool,
-            callId: record.extractionCallId});
+            callId: record.extractionCallId, nativeOwner: hasOwn(record, 'nativeOwner') && record.nativeOwner === true});
           continue;
         }
         let display = clone(target);

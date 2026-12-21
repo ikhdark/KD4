@@ -98,9 +98,9 @@ pub(crate) enum RequestLogging {
     Disabled,
 }
 
-// Query parameters are provider-defined, so no value is presumed non-secret.
-// Only diagnostics use this projection; transport retains the complete URL.
-fn diagnostic_url(raw: &str) -> String {
+/// Strip userinfo, query parameters and fragments for diagnostics only.
+/// The transport must retain the original URL.
+pub fn diagnostic_url(raw: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(raw) else {
         return "<invalid URL>".to_string();
     };
@@ -133,7 +133,8 @@ fn diagnostic_response_headers(headers: &HeaderMap) -> HeaderMap {
     redacted
 }
 
-pub(crate) fn apply_default_headers(headers: &mut HeaderMap, defaults: &HeaderMap) {
+/// Add every value of each default header absent from the request.
+pub fn apply_default_headers(headers: &mut HeaderMap, defaults: &HeaderMap) {
     for name in defaults.keys() {
         if !headers.contains_key(name) {
             for value in defaults.get_all(name) {

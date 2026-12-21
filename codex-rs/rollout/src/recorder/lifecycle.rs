@@ -23,7 +23,7 @@ pub(super) struct RolloutWriterTask {
     pub(super) shutdown_confirmed: std::sync::atomic::AtomicBool,
     /// Serializes the lifecycle check with command enqueue across recorder
     /// clones so no command can be accepted behind Shutdown.
-    pub(super) enqueue_gate: Arc<tokio::sync::Semaphore>,
+    enqueue_gate: Arc<tokio::sync::Semaphore>,
     pub(super) pending_bytes: Arc<tokio::sync::Semaphore>,
 }
 
@@ -151,7 +151,27 @@ impl RolloutWriterTask {
         guard.as_ref().map(share_io_error)
     }
 
-    pub(super) fn ensure_active(&self, operation: &str) -> std::io::Result<()> {
+    async fn acquire_gate(&self) -> std::io::Result<tokio::sync::SemaphorePermit<'_>> {
+        self.enqueue_gate
+            .acquire()
+            .await
+            .map_err(|_| IoError::other("rollout enqueue gate is closed"))
+    }
+
+    // Blocking staging and maintenance must keep custody after caller cancellation.
+    pub(super) async fn acquire_owned_active_gate(
+        &self,
+        operation: &str,
+    ) -> std::io::Result<tokio::sync::OwnedSemaphorePermit> {
+        let guard = Arc::clone(&self.enqueue_gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
+        self.ensure_active(operation)?;
+        Ok(guard)
+    }
+
+    fn ensure_active(&self, operation: &str) -> std::io::Result<()> {
         match self.lifecycle.load(Ordering::Acquire) {
             WRITER_ACTIVE => Ok(()),
             WRITER_SHUTTING_DOWN => Err(IoError::other(format!(
@@ -280,11 +300,10 @@ impl RolloutRecorder {
         publication_order: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
     ) -> std::io::Result<RolloutMaintenanceGuard> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let enqueue_guard = Arc::clone(&self.writer_task.enqueue_gate)
-                .acquire_owned()
-                .await
-                .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
-            self.writer_task.ensure_active("pause for maintenance")?;
+            let enqueue_guard = self
+                .writer_task
+                .acquire_owned_active_gate("pause for maintenance")
+                .await?;
             let permit = self.tx.reserve().await.map_err(|_| {
                 self.writer_task
                     .writer_task_failure("pause for maintenance")
@@ -323,12 +342,7 @@ impl RolloutRecorder {
     /// This is idempotent. If materialization fails, the recorder keeps all pending items in memory
     /// and a later `persist()` or `flush()` can retry opening and writing the rollout file.
     pub async fn persist(&self) -> std::io::Result<()> {
-        let enqueue_guard = self
-            .writer_task
-            .enqueue_gate
-            .acquire()
-            .await
-            .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
+        let enqueue_guard = self.writer_task.acquire_gate().await?;
         self.writer_task.ensure_active("persist the rollout")?;
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -365,12 +379,7 @@ impl RolloutRecorder {
     async fn flush_with_durability(&self, durable: bool) -> std::io::Result<()> {
         let requested_at = (durable && codex_protocol::timing::observations::runtime_async_enabled())
             .then(std::time::Instant::now);
-        let enqueue_guard = self
-            .writer_task
-            .enqueue_gate
-            .acquire()
-            .await
-            .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
+        let enqueue_guard = self.writer_task.acquire_gate().await?;
         self.writer_task.ensure_active("flush the rollout")?;
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -406,12 +415,7 @@ impl RolloutRecorder {
     /// Await actual terminal settlement from an independently owned lifecycle
     /// task. Its observer may time out, but must not cancel registry cleanup.
     pub async fn discard_owned(&self) -> std::io::Result<()> {
-        let enqueue_guard = self
-            .writer_task
-            .enqueue_gate
-            .acquire()
-            .await
-            .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
+        let enqueue_guard = self.writer_task.acquire_gate().await?;
         if self.writer_task.lifecycle.load(Ordering::Acquire) == WRITER_SHUT_DOWN {
             return Ok(());
         }
@@ -458,12 +462,7 @@ impl RolloutRecorder {
     ///
     /// If draining fails, the writer stays alive so callers can continue retrying flush/shutdown.
     pub async fn shutdown(&self) -> std::io::Result<()> {
-        let enqueue_guard = self
-            .writer_task
-            .enqueue_gate
-            .acquire()
-            .await
-            .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
+        let enqueue_guard = self.writer_task.acquire_gate().await?;
         if self.writer_task.shutdown_confirmed.load(Ordering::Acquire) {
             return Ok(());
         }

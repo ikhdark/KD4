@@ -106,24 +106,4 @@ pub(crate) struct InterruptAgentResult {
     pub(crate) previous_status: AgentStatus,
 }
 
-impl ToolOutput for InterruptAgentResult {
-    fn log_preview(&self) -> String {
-        tool_output_json_text(self, "interrupt_agent")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
-
-    fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(self, true)
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, Some(true), "interrupt_agent")
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, "interrupt_agent")
-    }
-}
+impl_json_output!(InterruptAgentResult, "interrupt_agent");

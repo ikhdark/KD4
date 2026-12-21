@@ -1,4 +1,5 @@
 //! Bounded recovery over an authenticated immutable snapshot. Callers provide delivery limits.
+use crate::selector::pricing::selector_envelope_cost;
 use crate::{ReadToolOutputError, ReadToolOutputResult, ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus};
 use codex_utils_string::TokenCountEstimate;
 use serde::Serialize;
@@ -9,9 +10,9 @@ mod reconstruction;
 
 pub use drain::drain_recovery_snapshot_with_byte_limit;
 use reconstruction::{
-    merge_adjacent_recovery_pages, missing_search_context, next_owner_continuation,
-    pending_search_context, push_uncovered_bytes, reconstruct_selection, selection_has_coverage,
-    selection_has_coverage_from, selector_stop_reason, shortened_search_cursor,
+    direct_page_index, merge_adjacent_recovery_pages, missing_search_context, next_owner_continuation,
+    pending_search_context, push_uncovered_bytes, reconstruct_selection, selector_stop_reason,
+    shortened_search_cursor,
 };
 
 #[derive(Debug)]
@@ -90,6 +91,11 @@ impl RecoveryResultCost {
             payload_tokens,
         }
     }
+}
+
+fn recovery_complete(result: &ToolOutputSelectorResult) -> bool {
+    // A paged selector can satisfy this request while advertising another page.
+    result.is_complete() && (result.selector.is_paged() || result.continuation.is_none())
 }
 
 struct ReconstructedSelection {
@@ -196,6 +202,43 @@ impl RecoveryContinuationState {
                 | ContinuationStopReason::PageLimit
                 | ContinuationStopReason::Cancelled
         );
+        let message = match reason {
+            ContinuationStopReason::Budget => "Recovery reached its output budget. Continue with the unconsumed selector in a new call.",
+            ContinuationStopReason::PageLimit => "Recovery reached its automatic page limit. Continue with the unconsumed selector in a new call.",
+            ContinuationStopReason::Cancelled => "Recovery was cancelled. Already recovered pages are retained; the unconsumed selector can be retried.",
+            ContinuationStopReason::IdentityDrift => "The artifact identity or continuation changed. Re-identify the artifact and start a new recovery; do not combine pages from different identities.",
+            ContinuationStopReason::EnrichmentUnavailable => "This snapshot has no complete enclosing enrichment. Ordinary search evidence was retained; repeating this selector cannot add the missing enrichment.",
+            ContinuationStopReason::IncompleteOwnerResult => "The artifact has unavailable ranges or returned an incomplete continuation result. Inspect the retained evidence and obtain the missing source before claiming complete recovery.",
+            ContinuationStopReason::InvalidSelector => "The selector is invalid. Correct it using the selector result message and the read_tool_output schema.",
+            ContinuationStopReason::SelectorNotFound => "The selector did not find the requested content. Inspect the artifact structure or revise the selector.",
+            ContinuationStopReason::RepeatedSelector => "The continuation repeated an already consumed selector. Stop this traversal and choose a different selector.",
+            ContinuationStopReason::NoProgress => "The continuation did not advance within the original selection. Preserve recovered pages and inspect the remaining selectors; do not rerun the producer.",
+            ContinuationStopReason::PageReadError => "The continuation page could not be read.",
+        };
+        self.set_stop(reason, selector, resumable, message.to_string());
+    }
+
+    fn record_page_read_error(
+        &mut self,
+        error: &ReadToolOutputError,
+        selector: ToolOutputSelector,
+    ) {
+        let resumable = matches!(error, ReadToolOutputError::StillWriting);
+        self.set_stop(
+            ContinuationStopReason::PageReadError,
+            Some(selector),
+            resumable,
+            error.for_model(),
+        );
+    }
+
+    fn set_stop(
+        &mut self,
+        reason: ContinuationStopReason,
+        selector: Option<ToolOutputSelector>,
+        resumable: bool,
+        message: String,
+    ) {
         let selector = selector.map(|selector| {
             if resumable {
                 self.remaining_owner_selector(selector)
@@ -210,41 +253,7 @@ impl RecoveryContinuationState {
             reason,
             selector,
             resumable,
-            message: Some(match reason {
-                ContinuationStopReason::Budget => "Recovery reached its output budget. Continue with the unconsumed selector in a new call.",
-                ContinuationStopReason::PageLimit => "Recovery reached its automatic page limit. Continue with the unconsumed selector in a new call.",
-                ContinuationStopReason::Cancelled => "Recovery was cancelled. Already recovered pages are retained; the unconsumed selector can be retried.",
-                ContinuationStopReason::IdentityDrift => "The artifact identity or continuation changed. Re-identify the artifact and start a new recovery; do not combine pages from different identities.",
-                ContinuationStopReason::EnrichmentUnavailable => "This snapshot has no complete enclosing enrichment. Ordinary search evidence was retained; repeating this selector cannot add the missing enrichment.",
-                ContinuationStopReason::IncompleteOwnerResult => "The artifact has unavailable ranges or returned an incomplete continuation result. Inspect the retained evidence and obtain the missing source before claiming complete recovery.",
-                ContinuationStopReason::InvalidSelector => "The selector is invalid. Correct it using the selector result message and the read_tool_output schema.",
-                ContinuationStopReason::SelectorNotFound => "The selector did not find the requested content. Inspect the artifact structure or revise the selector.",
-                ContinuationStopReason::RepeatedSelector => "The continuation repeated an already consumed selector. Stop this traversal and choose a different selector.",
-                ContinuationStopReason::NoProgress => "The continuation did not advance within the original selection. Preserve recovered pages and inspect the remaining selectors; do not rerun the producer.",
-                ContinuationStopReason::PageReadError => "The continuation page could not be read.",
-            }.to_string()),
-        });
-    }
-
-    fn record_page_read_error(
-        &mut self,
-        error: &ReadToolOutputError,
-        selector: ToolOutputSelector,
-    ) {
-        let resumable = matches!(error, ReadToolOutputError::StillWriting);
-        let selector = if resumable {
-            self.remaining_owner_selector(selector)
-        } else {
-            selector
-        };
-        self.continuation_stop = Some(RecoveryContinuationStopV1 {
-            page_selectors: Vec::new(),
-            remaining_selectors: self.remaining_selectors(),
-            version: 1,
-            reason: ContinuationStopReason::PageReadError,
-            selector: Some(selector),
-            resumable,
-            message: Some(error.for_model()),
+            message: Some(message),
         });
     }
 
@@ -460,11 +469,7 @@ impl RecoveryContinuationState {
             page.results.len(),
         ));
         self.output.results.extend(page.results);
-        self.output.complete = self.output.results.iter().all(|result| {
-            result.status == ToolOutputSelectorStatus::Ok
-                && result.complete
-                && (result.selector.is_paged() || result.continuation.is_none())
-        });
+        self.output.complete = self.output.results.iter().all(recovery_complete);
         self.refresh_reconstruction();
         if self.projected_size(None).tokens() > self.token_ceiling {
             // Roll back only this page rather than copying every accumulated
@@ -532,10 +537,9 @@ impl RecoveryContinuationState {
             subdivision_plan: None, child_selectors: Vec::new(),
             continuation: None, message: None,
         };
-        if !selection_has_coverage(&owner, &self.output.results) {
-            return None;
-        }
-        let exact = reconstruct_selection(&owner, &self.output.results)?;
+        let direct = direct_page_index(&owner, &self.output.results);
+        let mut cursor = owner.canonical_range.map_or(0, |range| range.start);
+        let exact = reconstruct_selection(&owner, &self.output.results, direct, &mut cursor)?;
         Some(ReadToolOutputResult {
             artifact_id: self.output.artifact_id.clone(),
             canonical_sha256: self.output.canonical_sha256.clone(),
@@ -693,24 +697,16 @@ impl RecoveryContinuationState {
                 }
                 continue;
             }
-            let direct_index = self.output.results.iter().position(|page| {
-                page.selector == owner.selector
-                    && page.status == ToolOutputSelectorStatus::Ok
-                    && page.complete
-                    && page.continuation.is_none()
-            });
+            let direct_index = direct_page_index(owner, &self.output.results);
             if self.reconstructed[index]
                 .as_ref()
                 .is_some_and(|cached| cached.direct_index == direct_index)
-                || !selection_has_coverage_from(
-                    owner,
-                    &self.output.results,
-                    &mut self.covered_until[index],
-                )
             {
                 continue;
             }
-            if let Some(result) = reconstruct_selection(owner, &self.output.results) {
+            if let Some(result) = reconstruct_selection(
+                owner, &self.output.results, direct_index, &mut self.covered_until[index],
+            ) {
                 self.reconstructed[index] = Some(ReconstructedSelection {
                     cost: RecoveryResultCost::new(&result),
                     result,
@@ -759,27 +755,15 @@ impl RecoveryContinuationState {
             size = size.add_delimited(cost.serialized);
             count += 1;
             any_success |= result.status == ToolOutputSelectorStatus::Ok;
-            all_selections_complete &=
-                result.status == ToolOutputSelectorStatus::Ok && result.complete;
-            complete &= result.status == ToolOutputSelectorStatus::Ok
-                && result.complete
-                && (result.selector.is_paged() || result.continuation.is_none());
+            all_selections_complete &= result.is_complete();
+            complete &= recovery_complete(result);
         }
         if !self.reconstructed.iter().any(Option::is_some) {
             complete = self.output.complete;
         }
-        size = size.add_delimited(self.envelope_costs[usize::from(complete)]);
-        // Cached envelopes have no results and therefore a "failed" status.
-        let status = if complete && any_success && all_selections_complete {
-            "\"complete\""
-        } else if any_success {
-            "\"partial\""
-        } else {
-            "\"failed\""
-        };
-        size = size
-            .subtract_delimited(TokenCountEstimate::new("\"failed\""))
-            .add_delimited(TokenCountEstimate::new(status));
+        size = size.add_delimited(selector_envelope_cost(
+            &self.envelope_costs, complete, any_success, all_selections_complete,
+        ));
         if let Some(stop) = stop {
             size = size
                 .add_delimited(TokenCountEstimate::new(",\"continuation_stop\":"))
@@ -807,11 +791,7 @@ impl RecoveryContinuationState {
                 })
             })
             .collect();
-        self.output.complete = self.output.results.iter().all(|result| {
-            result.status == ToolOutputSelectorStatus::Ok
-                && result.complete
-                && (result.selector.is_paged() || result.continuation.is_none())
-        });
+        self.output.complete = self.output.results.iter().all(recovery_complete);
     }
 }
 

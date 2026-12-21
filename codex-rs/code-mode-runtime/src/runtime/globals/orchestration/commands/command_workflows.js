@@ -14,7 +14,7 @@
       return (request, options) => {
         if (!record(request) || "environment_id" in request)
           throw new TypeError("expected local exec_command arguments");
-        return resolve_tool("exec_command")({ ...scoped, ...request }, options);
+        return capability("exec_command")({ ...scoped, ...request }, options);
       };
     },
   });
@@ -36,7 +36,8 @@
           (files.max_entries !== undefined &&
             (!Number.isInteger(files.max_entries) || files.max_entries < 1 || files.max_entries > 128)))
         throw new TypeError("exec_glob requires path, include_paths and at most 128 matching files");
-      const listing = await resolve_tool("inspect_files")({
+      const launch = capability("exec_command");
+      const listing = await capability("inspect_files")({
         operation: "list", arguments: {
           max_entries: 128, ...files,
         },
@@ -57,7 +58,7 @@
         /^[-@]/.test(entry.path) ? "./" + entry.path : entry.path).sort();
       // The listing's default spellings and the command's default workdir
       // share the local session cwd. Neither request can override it here.
-      return resolve_tool("exec_command")({ ...request, args: [...request.args, ...paths] });
+      return launch({ ...request, args: [...request.args, ...paths] });
     },
   });
 })();

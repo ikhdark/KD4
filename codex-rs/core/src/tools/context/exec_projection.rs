@@ -24,6 +24,23 @@ use super::ToolOutput;
 use super::windows_abnormal_exit_notice;
 
 impl ExecCommandToolOutput {
+    // A terminal poll can contain only the last chunk. Neither projection
+    // may summarize previously delivered cumulative streams in that case.
+    fn exact_projection_streams(&self) -> Option<(&str, &str)> {
+        let snapshot = self.process_output.as_ref()?;
+        if !self.process_exited
+            || !snapshot.streams_are_exact
+            || !snapshot.aggregated_output_is_exact
+            || snapshot.aggregated_output != self.raw_output
+        {
+            return None;
+        }
+        Some((
+            std::str::from_utf8(&snapshot.stdout).ok()?,
+            std::str::from_utf8(&snapshot.stderr).ok()?,
+        ))
+    }
+
     pub(super) fn projection_metadata_from_raw(&self, raw_output: &str) -> ToolOutputProjectionMetadata {
         let (raw_output_artifact_id, raw_output_artifact_bytes, raw_output_artifact_error) = self
             .raw_output_artifact
@@ -88,18 +105,8 @@ impl ExecCommandToolOutput {
             output_fragment.shell_output = Some(codex_tools::ShellOutputProjectionSource {
                 exit_code,
                 command_text: self.hook_command.clone(),
-                streams: self.process_output.as_ref().and_then(|snapshot| {
-                    if !snapshot.streams_are_exact
-                        || !snapshot.aggregated_output_is_exact
-                        || snapshot.aggregated_output != self.raw_output
-                    {
-                        return None;
-                    }
-                    Some((
-                        std::str::from_utf8(&snapshot.stdout).ok()?.to_string(),
-                        std::str::from_utf8(&snapshot.stderr).ok()?.to_string(),
-                    ))
-                }),
+                streams: self.exact_projection_streams()
+                    .map(|(stdout, stderr)| (stdout.to_owned(), stderr.to_owned())),
             });
             if self
                 .validation
@@ -279,21 +286,7 @@ impl ExecCommandToolOutput {
                     applied_token_limit: Some(token_limit),
                     command_text: self.hook_command.as_deref(),
                 },
-                self.process_output.as_ref().and_then(|snapshot| {
-                    // A terminal poll can contain only the last chunk. Never
-                    // summarize previously delivered cumulative output again.
-                    if !self.process_exited
-                        || !snapshot.streams_are_exact
-                        || !snapshot.aggregated_output_is_exact
-                        || snapshot.aggregated_output != self.raw_output
-                    {
-                        return None;
-                    }
-                    Some((
-                        std::str::from_utf8(&snapshot.stdout).ok()?,
-                        std::str::from_utf8(&snapshot.stderr).ok()?,
-                    ))
-                }),
+                self.exact_projection_streams(),
             ),
             _ => None,
         }

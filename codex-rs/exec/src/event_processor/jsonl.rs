@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadTokenUsage;
+use codex_app_server_protocol::TurnTiming;
 use codex_core::config::Config;
 use codex_protocol::protocol::SessionConfiguredEvent;
 
@@ -26,6 +27,7 @@ use crate::exec_events::ThreadStartedEvent;
 use crate::exec_events::TodoItem;
 use crate::exec_events::TodoListItem;
 use crate::exec_events::TurnFailedEvent;
+use crate::exec_events::TurnFailureDisposition;
 use crate::exec_events::Usage;
 
 pub struct EventProcessorWithJsonOutput {
@@ -174,23 +176,25 @@ impl EventProcessorWithJsonOutput {
         if let Err(error) = result {
             self.stdout_failed = true;
             self.output_error = Some(error);
-            self.final_message = None;
-            self.streamed_final_message = Default::default();
-            self.emit_final_message_on_shutdown = false;
+            self.clear_final_message();
         }
     }
 
-    fn usage_from_last_total(&self) -> Usage {
-        let Some(usage) = self.last_total_token_usage.as_ref() else {
-            return Usage::default();
-        };
-        Usage {
+    fn clear_final_message(&mut self) {
+        self.final_message = None;
+        self.streamed_final_message = Default::default();
+        self.emit_final_message_on_shutdown = false;
+    }
+
+    fn usage_from_last_total(&self) -> Option<Usage> {
+        let usage = self.last_total_token_usage.as_ref()?;
+        Some(Usage {
             coverage: usage.total.coverage,
             input_tokens: usage.total.input_tokens,
             cached_input_tokens: usage.total.cached_input_tokens,
             output_tokens: usage.total.output_tokens,
             reasoning_output_tokens: usage.total.reasoning_output_tokens,
-        }
+        })
     }
 
     pub fn map_todo_items(plan: &[codex_app_server_protocol::TurnPlanStep]) -> Vec<TodoItem> {
@@ -236,40 +240,47 @@ impl EventProcessorWithJsonOutput {
         })
     }
 
+    fn take_todo_completion(&mut self) -> Option<ThreadEvent> {
+        let running = self.running_todo_list.take()?;
+        Some(ThreadEvent::ItemCompleted(ItemCompletedEvent {
+            item: ExecThreadItem {
+                id: running.item_id,
+                details: ThreadItemDetails::TodoList(TodoListItem {
+                    items: running.items,
+                }),
+            },
+        }))
+    }
+
+    fn failed_turn_event(
+        &mut self,
+        error: ThreadErrorEvent,
+        disposition: TurnFailureDisposition,
+        timing: Option<TurnTiming>,
+    ) -> ThreadEvent {
+        self.clear_final_message();
+        ThreadEvent::TurnFailed(Box::new(TurnFailedEvent {
+            error,
+            disposition,
+            usage: self.usage_from_last_total(),
+            timing,
+        }))
+    }
+
     pub fn collect_event_stream_error(&mut self, message: String) -> Vec<ThreadEvent> {
         if self.terminal_emitted {
             return Vec::new();
         }
         self.terminal_emitted = true;
-        self.final_message = None;
-        self.streamed_final_message = Default::default();
-        self.emit_final_message_on_shutdown = false;
         let mut events = Vec::new();
-        if let Some(running) = self.running_todo_list.take() {
-            events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                item: ExecThreadItem {
-                    id: running.item_id,
-                    details: ThreadItemDetails::TodoList(TodoListItem {
-                        items: running.items,
-                    }),
-                },
-            }));
-        }
+        events.extend(self.take_todo_completion());
         let error = ThreadErrorEvent {
             message,
             ..Default::default()
         };
         self.last_critical_error = Some(error.clone());
         events.push(ThreadEvent::Error(error.clone()));
-        events.push(ThreadEvent::TurnFailed(Box::new(TurnFailedEvent {
-            error,
-            disposition: crate::exec_events::TurnFailureDisposition::TransportLost,
-            usage: self
-                .last_total_token_usage
-                .as_ref()
-                .map(|_| self.usage_from_last_total()),
-            timing: None,
-        })));
+        events.push(self.failed_turn_event(error, TurnFailureDisposition::TransportLost, None));
         events
     }
 

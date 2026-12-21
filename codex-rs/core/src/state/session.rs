@@ -2,7 +2,6 @@
 
 use codex_protocol::models::ResponseItem;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
-use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -11,6 +10,7 @@ use super::AdditionalContextStore;
 use super::auto_compact_window::AutoCompactWindow;
 use super::auto_compact_window::AutoCompactWindowIds;
 use super::auto_compact_window::AutoCompactWindowSnapshot;
+use super::permission_grants::PermissionGrants;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
@@ -215,7 +215,7 @@ pub(crate) struct SessionState {
     pub(crate) workflow_checkpoint: WorkflowCheckpointState,
     pending_initial_session_start_source: Option<codex_hooks::SessionStartSource>,
     pending_compact_session_starts: u64,
-    granted_permissions_by_approval_scope_id: HashMap<String, UriAdditionalPermissionProfile>,
+    permission_grants: PermissionGrants,
     next_turn_is_first: bool,
     pending_context_baseline: Option<ContextBaselineCandidate>,
     /// CLAUDE-S02: generations counted for the session's current typed worker
@@ -253,7 +253,7 @@ impl SessionState {
             workflow_checkpoint: WorkflowCheckpointState::default(),
             pending_initial_session_start_source: None,
             pending_compact_session_starts: 0,
-            granted_permissions_by_approval_scope_id: HashMap::new(),
+            permission_grants: PermissionGrants::default(),
             next_turn_is_first: true,
             pending_context_baseline: None,
             periodic_partial_generations: None,
@@ -505,18 +505,20 @@ impl SessionState {
     pub(crate) fn set_rate_limits(&mut self, mut snapshot: RateLimitSnapshot) {
         // A provider update with untrusted bucket identity can still carry
         // account data. Update credits without selecting an unrelated bucket.
-        if snapshot.limit_id.is_none()
+        let account_only = snapshot.limit_id.is_none()
             && snapshot.limit_name.is_none()
             && snapshot.primary.is_none()
             && snapshot.secondary.is_none()
             && snapshot.individual_limit.is_none()
             && snapshot.spend_control_reached.is_none()
             && snapshot.rate_limit_reached_type.is_none()
-            && (snapshot.credits.is_some() || snapshot.plan_type.is_some())
-        {
-            let account = self.account_only_rate_limits.as_ref();
-            snapshot.credits = snapshot.credits.or_else(|| self.active_rate_limit_credits().cloned());
-            snapshot.plan_type = snapshot.plan_type.or_else(|| account.and_then(|prior| prior.plan_type));
+            && (snapshot.credits.is_some() || snapshot.plan_type.is_some());
+        // Classify the original event before inheriting account-wide fields.
+        snapshot.credits = snapshot.credits.or_else(|| self.active_rate_limit_credits().cloned());
+        snapshot.plan_type = snapshot.plan_type.or_else(|| {
+            self.account_only_rate_limits.as_ref().and_then(|prior| prior.plan_type)
+        });
+        if account_only {
             for prior in self.rate_limits.values_mut() {
                 if let Some(credits) = &snapshot.credits {
                     prior.credits = Some(credits.clone());
@@ -531,15 +533,9 @@ impl SessionState {
         let limit_id = snapshot.limit_id.as_deref().map(str::trim)
             .filter(|id| !id.is_empty()).unwrap_or("codex").to_ascii_lowercase().replace('-', "_");
         snapshot.limit_id = Some(limit_id.clone());
-        // Credits are account-wide; bucket windows and policy fields are not.
-        let credits = snapshot.credits.clone().or_else(|| self.active_rate_limit_credits().cloned());
-        if snapshot.plan_type.is_none() {
-            snapshot.plan_type = self.account_only_rate_limits.as_ref().and_then(|prior| prior.plan_type);
-        }
-        let mut snapshot = merge_rate_limit_fields(self.rate_limits.get(&limit_id), snapshot);
-        snapshot.credits = credits.clone();
+        let snapshot = merge_rate_limit_fields(self.rate_limits.get(&limit_id), snapshot);
         for prior in self.rate_limits.values_mut() {
-            prior.credits = credits.clone();
+            prior.credits = snapshot.credits.clone();
         }
         self.rate_limits.insert(limit_id.clone(), snapshot);
         self.active_rate_limit_id = Some(limit_id);
@@ -648,37 +644,22 @@ impl SessionState {
         approval_scope_id: &str,
         permissions: UriAdditionalPermissionProfile,
     ) {
-        let granted_permissions = merge_uri_permission_profiles(
-            self.granted_permissions_by_approval_scope_id
-                .get(approval_scope_id),
-            Some(&permissions),
-        );
-        if let Some(granted_permissions) = granted_permissions {
-            self.granted_permissions_by_approval_scope_id
-                .insert(approval_scope_id.to_string(), granted_permissions);
-        }
+        self.permission_grants.record(approval_scope_id, &permissions);
     }
 
     pub(crate) fn granted_permissions(
         &self,
         approval_scope_id: &str,
     ) -> Option<UriAdditionalPermissionProfile> {
-        self.granted_permissions_by_approval_scope_id
-            .get(approval_scope_id)
-            .cloned()
+        self.permission_grants.get(approval_scope_id)
     }
 }
 
-// Sometimes new snapshots don't include credits or plan information.
-// Preserve those from the previous snapshot when missing. For `limit_id`, treat
-// missing values as the default `"codex"` bucket.
+// Account fields and the default bucket ID are resolved before the bucket-specific merge.
 fn merge_rate_limit_fields(
     previous: Option<&RateLimitSnapshot>,
     mut snapshot: RateLimitSnapshot,
 ) -> RateLimitSnapshot {
-    if snapshot.limit_id.is_none() {
-        snapshot.limit_id = Some("codex".to_string());
-    }
     // Missing optional windows do not revoke an independently reported window.
     if let Some(prior) = previous.filter(|prior| prior.limit_id == snapshot.limit_id) {
         if snapshot.primary.is_none() {
@@ -687,9 +668,6 @@ fn merge_rate_limit_fields(
         if snapshot.secondary.is_none() {
             snapshot.secondary = prior.secondary.clone();
         }
-    }
-    if snapshot.credits.is_none() {
-        snapshot.credits = previous.and_then(|prior| prior.credits.clone());
     }
     if snapshot.individual_limit.is_none() {
         snapshot.individual_limit = previous.and_then(|prior| prior.individual_limit.clone());

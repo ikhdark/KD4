@@ -65,6 +65,8 @@ pub(super) fn process_status_output_schema() -> Value {
             "status":{"enum":["running","exited","uncertain","unavailable"]},
             "exit_code":{"type":["integer","null"]},
             "error":{"type":["string","null"],"maxLength":1024},
+            "tool_failure":{"type":"object","additionalProperties":true},
+            "durable_evidence_error":{"type":"string"},
             "shutdown":{"enum":["cancellation_requested","shutdown_confirmed","shutdown_uncertain",null]},
             "shutdown_error":{"type":["string","null"]},
             "completion_provenance":{"type":"object","additionalProperties":true},
@@ -118,13 +120,17 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "type": ["string", "null"],
                 "description": "Command failure, including watchdog or cleanup failure. Inspect execution_state and session_id; do not replay uncertain effects."
             },
+            "tool_failure": {"type":"object","additionalProperties":true},
+            "output_encoding": {"enum":super::OUTPUT_ENCODINGS, "description":"Requested separate-stream decoding. Ranges count original bytes, not decoded characters."},
+            "stream_decode_error": {"type":"string"},
+            "stream_recovery_status": {"type":"string"},
             "stdout": {
                 "type": "string",
-                "description": "Exact UTF-8 stdout for this receipt's stream_ranges[0] when stream_chunks_complete is true. Earlier ranges are not repeated unless recover_streams is requested. Whole-command data only when streams_complete is true. Independent of display budget; both slices must fit 1 MiB."
+                "description": "Exact stdout (UTF-8 unless output_encoding is supplied) for this receipt's stream_ranges[0] when stream_chunks_complete is true. Earlier ranges are not repeated unless recover_streams is requested. Whole-command data only when streams_complete is true. Independent of display budget; both slices must fit 1 MiB."
             },
             "stderr": {
                 "type": "string",
-                "description": "Exact UTF-8 stderr for this receipt's stream_ranges[1] when stream_chunks_complete is true. Earlier ranges are not repeated unless recover_streams is requested. Whole-command data only when streams_complete is true."
+                "description": "Exact stderr (UTF-8 unless output_encoding is supplied) for this receipt's stream_ranges[1] when stream_chunks_complete is true. Earlier ranges are not repeated unless recover_streams is requested. Whole-command data only when streams_complete is true."
             },
             "retained_output": {
                 "type": "string",
@@ -141,11 +147,11 @@ pub(super) fn unified_exec_output_schema() -> Value {
             },
             "stream_chunks_complete": {
                 "type": "boolean",
-                "description": "Both exact UTF-8 slices for this receipt's stream_ranges are present as stdout/stderr. Earlier polls' ranges are not replayed unless recover_streams is requested. False for unavailable, merged, oversized or non-UTF-8 streams."
+                "description": "Both exact slices for this receipt's stream_ranges are present as stdout/stderr. Earlier polls' ranges are not replayed unless recover_streams is requested. False for unavailable, merged, oversized or undecodable streams."
             },
             "streams_complete": {
                 "type": "boolean",
-                "description": "True only when both entire streams are available separately without loss, including pipe-backed exec-server commands. False means merged (for example PTY), partial, oversized, or non-UTF-8 streams; never parse output as a substitute for exact stdout."
+                "description": "True only when both entire streams are available separately without loss, including pipe-backed exec-server commands. False means merged (for example PTY), partial, oversized, or undecodable streams; never parse output as a substitute for exact stdout."
             },
             "session_capabilities": {
                 "type": "object",
@@ -199,7 +205,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "additionalProperties": true
             },
             "search_no_match": { "type": "boolean" },
-            "outcome": {"enum":["no_match","differences_found","format_differences","partial_paths"],
+            "outcome": {"enum":["no_match","differences_found","format_differences","partial_paths",null],
                 "description":"Direct result with original exit code. Formatting check failures and partial paths are not successes; see mixed_search.missing_operands for identified gaps."},
             "mixed_search": {
                 "type": "object",
@@ -210,6 +216,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "type": "boolean",
                 "description": "True only when explicitly requested quiet-on-success presentation was applied; terminal success and complete retained output are established."
             },
+            "quiet_on_success_applied": {"type":"boolean", "description":"Quiet presentation on a recovered completion receipt."},
             "output_complete": { "type": "boolean" },
             "output_reduced": { "type": "boolean" },
             "delivered_view_bytes": { "type": "integer", "minimum": 0, "description": "Verbatim UTF-8 bytes in this receipt's output view after CRLF normalization, excluding generated notices. Not retained or cumulative bytes, or proof of model consumption. Absent when not established." },
@@ -302,7 +309,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "original_evidence": {"type":"object", "description":"Original successful command call_id, exact command context and output_reference, unchanged by reuse.", "additionalProperties":true},
             "success": {
                 "type": ["boolean", "null"],
-                "description": "Present on a quiet-success or recovered terminal receipt; true only when terminal facts establish success. Null means unresolved, not failure or success."
+                "description": "Terminal command outcome when known, including ordinary, quiet and recovered receipts. Absent or null means unresolved, not failure or success."
             },
             "terminal_facts_available": {
                 "type": "boolean",

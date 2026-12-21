@@ -183,11 +183,17 @@ impl<'de> Deserialize<'de> for ValidationResult {
     }
 }
 
-fn validate_direct_validation_values(
+/// Empty positional arguments are valid; only the executable must be nonblank.
+pub fn has_nonblank_executable(argv: &[String]) -> bool {
+    argv.first().is_some_and(|program| !program.trim().is_empty())
+}
+
+/// Shared command and coverage rules, independent of call identity and freshness.
+pub fn validate_direct_validation_values(
     argv: &[String],
     covered_paths: &[String],
 ) -> Result<(), String> {
-    if argv.first().is_none_or(|value| value.trim().is_empty()) {
+    if !has_nonblank_executable(argv) {
         return Err("validation argv must contain a non-empty executable".to_string());
     }
     validate_covered_paths(covered_paths)
@@ -215,7 +221,8 @@ fn validate_covered_paths(covered_paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn is_normalized_repository_relative_scope(path: &str) -> bool {
+/// Check lexical wire spelling only. A lone dot names the repository root.
+pub fn is_normalized_repository_relative_scope(path: &str) -> bool {
     if path == "." {
         return true;
     }

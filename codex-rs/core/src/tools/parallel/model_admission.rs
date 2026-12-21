@@ -273,8 +273,6 @@ impl ToolCallRuntime {
                 cancellation_token,
                 timing,
                 ToolCallWorkspaceEvidenceContext {
-
-                    projection_source_dependencies: None,
                     workspace_admission_hint: Some((workspace_call_classification.clone(), read_only)),
                     direct_workspace_classifications: direct_workspace_classifications.clone(),
                     baseline_slot: workspace_evidence_baseline_slot.clone(),
@@ -303,17 +301,17 @@ impl ToolCallRuntime {
                 captured_workspace_baseline.unzip();
             evidence_timing.record_outcome(tool_dispatch_outcome_label(&result));
             evidence_timing.mark_output_collected();
+            let fatal = matches!(&result, Err(FunctionCallError::Fatal(_)));
+            let mutation_advanced = match (fatal, mutation_revision_before) {
+                (true, _) | (_, None) => false,
+                (false, Some(before)) => crate::tools::tool_dispatch_trace::observe_resource_wait(
+                    "resource:diff_tracker",
+                    mutation_tracker.lock(),
+                ).await.current_mutation_revision() > before,
+            };
             match result {
                 Ok(mut response) => {
                     let captured_current = !response.workspace_source_invalidated;
-                    let mutation_advanced = if let Some(before) = mutation_revision_before {
-                        crate::tools::tool_dispatch_trace::observe_resource_wait(
-                            "resource:diff_tracker",
-                            mutation_tracker.lock(),
-                        ).await.current_mutation_revision() > before
-                    } else {
-                        false
-                    };
                     let outcome_context = response.outcome_context();
                     let mut original_signal = response.sampling_request_signal();
                     if let Some(revision) = mutation_revision_before {
@@ -484,20 +482,20 @@ impl ToolCallRuntime {
                             )
                         };
 
-                    let workspace_evidence_deferred = handler_started && if passive_poll {
-                        Self::register_passive_poll_evidence(
-                            &self.session, &self.step_context.turn, &response, workspace_revision_before,
-                        ).await
-                    } else { self.register_workspace_evidence_for_response(
-                        &response,
-                        workspace_revision_before,
-                        (mutation_advanced, captured_current),
-                        history_gate.take(),
-                        source_dependencies_override,
-                        &evidence_classification,
-                    )
-                    .await };
-                    if evidence_classification.observes_workspace && !workspace_evidence_deferred {
+                    if handler_started && !passive_poll {
+                        self.register_workspace_evidence_for_response(
+                            WorkspaceEvidenceAfterCall {
+                                response: &response,
+                                captured_current,
+                                baseline: workspace_revision_before,
+                                source_dependencies_override,
+                                classification: &evidence_classification,
+                                workspace_gate_guard: history_gate.take(),
+                            },
+                            mutation_advanced,
+                        ).await;
+                    }
+                    if evidence_classification.observes_workspace {
                         evidence_timing
                             .record_workspace_evidence_after(evidence_capture_started.elapsed());
                     }
@@ -549,14 +547,6 @@ impl ToolCallRuntime {
                             ToolOutputOutcome::Failure,
                             !crate::tools::code_mode::is_orchestration_tool_name(&owner_tool_name),
                         );
-                    let mutation_advanced = if let Some(before) = mutation_revision_before {
-                        crate::tools::tool_dispatch_trace::observe_resource_wait(
-                            "resource:diff_tracker",
-                            mutation_tracker.lock(),
-                        ).await.current_mutation_revision() > before
-                    } else {
-                        false
-                    };
                     if let (Some(collector), Some(ordinal)) = (&signal_collector, signal_ordinal) {
                         let owner_failure = other.failure();
                         collector.record_failure(
@@ -571,20 +561,20 @@ impl ToolCallRuntime {
                     let terminal_reason = other.failure().message;
                     let response = Self::failure_response(error_call.clone(), other);
                     let evidence_capture_started = Instant::now();
-                    let workspace_evidence_deferred = handler_started && if passive_poll {
-                        Self::register_passive_poll_evidence(
-                            &self.session, &self.step_context.turn, &response, workspace_revision_before,
-                        ).await
-                    } else { self.register_workspace_evidence_for_response(
-                        &response,
-                        workspace_revision_before,
-                        (mutation_advanced, false),
-                        history_gate.take(),
-                        None,
-                        &workspace_call_classification,
-                    )
-                    .await };
-                    if observes_workspace && !workspace_evidence_deferred {
+                    if handler_started && !passive_poll {
+                        self.register_workspace_evidence_for_response(
+                            WorkspaceEvidenceAfterCall {
+                                response: &response,
+                                captured_current: false,
+                                baseline: workspace_revision_before,
+                                source_dependencies_override: None,
+                                classification: &workspace_call_classification,
+                                workspace_gate_guard: history_gate.take(),
+                            },
+                            mutation_advanced,
+                        ).await;
+                    }
+                    if observes_workspace {
                         evidence_timing
                             .record_workspace_evidence_after(evidence_capture_started.elapsed());
                     }

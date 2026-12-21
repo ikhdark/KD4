@@ -20,15 +20,13 @@ pub(super) struct AgentExecutionLimiter {
     pending: Mutex<HashMap<ExecutionPermitKey, AgentExecutionGuard>>,
 }
 
+/// The semaphore owns both admission and the FIFO wakeup on release.
 pub(crate) struct AgentExecutionGuard {
-    permit: Option<OwnedSemaphorePermit>,
-    registry: Arc<crate::agent::AgentRegistry>,
+    _permit: OwnedSemaphorePermit,
 }
 
-pub(crate) struct AgentExecutionPermitRegistration {
-    limiter: Arc<AgentExecutionLimiter>,
-    key: Option<ExecutionPermitKey>,
-}
+/// Only the sender may disarm cleanup after queue ownership transfers.
+pub(crate) struct AgentExecutionPermitRegistration(AgentExecutionPermitCleanup);
 
 pub(crate) struct AgentExecutionPermitCleanup {
     limiter: Arc<AgentExecutionLimiter>,
@@ -40,24 +38,9 @@ pub(crate) struct AgentExecutionPermitThreadCleanup {
     thread_id: ThreadId,
 }
 
-impl Drop for AgentExecutionGuard {
-    fn drop(&mut self) {
-        drop(self.permit.take());
-        self.registry.notify_execution_capacity_released();
-    }
-}
-
 impl AgentExecutionPermitRegistration {
     pub(crate) fn commit(mut self) {
-        self.key = None;
-    }
-}
-
-impl Drop for AgentExecutionPermitRegistration {
-    fn drop(&mut self) {
-        if let Some(key) = self.key.take() {
-            self.limiter.remove_pending(&key);
-        }
+        self.0.key = None;
     }
 }
 
@@ -107,7 +90,7 @@ impl AgentControl {
         &self,
         session_source: &SessionSource,
     ) -> CodexResult<()> {
-        if is_execution_limited(session_source)
+        if super::is_thread_spawn(session_source)
             && self.agent_execution_limiter.permits().available_permits() == 0
         {
             return Err(CodexErr::AgentLimitReached {
@@ -121,12 +104,10 @@ impl AgentControl {
         &self,
         session_source: &SessionSource,
     ) -> CodexResult<Option<AgentExecutionGuard>> {
-        if !is_execution_limited(session_source) {
+        if !super::is_thread_spawn(session_source) {
             return Ok(None);
         }
-        Arc::clone(&self.agent_execution_limiter)
-            .try_guard(Arc::clone(&self.state))
-            .map(Some)
+        self.agent_execution_limiter.try_guard().map(Some)
     }
 
     pub(crate) fn register_execution_permit(
@@ -136,16 +117,17 @@ impl AgentControl {
         guard: Option<AgentExecutionGuard>,
     ) -> CodexResult<AgentExecutionPermitRegistration> {
         let limiter = Arc::clone(&self.agent_execution_limiter);
-        let key = guard.map(|guard| {
+        let key = if let Some(guard) = guard {
             let key = (thread_id, submission_id.to_string());
             limiter.insert_pending(key.clone(), guard)?;
-            Ok::<_, CodexErr>(key)
-        });
-        let key = match key {
-            Some(key) => Some(key?),
-            None => None,
+            Some(key)
+        } else {
+            None
         };
-        Ok(AgentExecutionPermitRegistration { limiter, key })
+        Ok(AgentExecutionPermitRegistration(AgentExecutionPermitCleanup {
+            limiter,
+            key,
+        }))
     }
 
     /// Accepted work queues on the same FIFO admission owner as new arrivals.
@@ -154,7 +136,7 @@ impl AgentControl {
         &self,
         session_source: &SessionSource,
     ) -> Option<AgentExecutionGuard> {
-        if !is_execution_limited(session_source) {
+        if !super::is_thread_spawn(session_source) {
             return None;
         }
         #[expect(
@@ -167,10 +149,7 @@ impl AgentControl {
             .acquire_owned()
             .await
             .expect("execution semaphore is never closed");
-        Some(AgentExecutionGuard {
-            permit: Some(permit),
-            registry: Arc::clone(&self.state),
-        })
+        Some(AgentExecutionGuard { _permit: permit })
     }
 
     pub(crate) fn execution_permit_cleanup(
@@ -231,19 +210,13 @@ impl AgentExecutionLimiter {
         }))
     }
 
-    fn try_guard(
-        self: Arc<Self>,
-        registry: Arc<crate::agent::AgentRegistry>,
-    ) -> CodexResult<AgentExecutionGuard> {
+    fn try_guard(&self) -> CodexResult<AgentExecutionGuard> {
         let max_threads = self.max_threads();
         let permit = self
             .permits()
             .try_acquire_owned()
             .map_err(|_| CodexErr::AgentLimitReached { max_threads })?;
-        Ok(AgentExecutionGuard {
-            permit: Some(permit),
-            registry,
-        })
+        Ok(AgentExecutionGuard { _permit: permit })
     }
 
     fn insert_pending(
@@ -294,9 +267,5 @@ impl AgentExecutionLimiter {
 fn op_starts_turn(op: &Op) -> bool {
     matches!(op, Op::UserInput { .. })
         || matches!(op, Op::InterAgentCommunication { communication } if communication.trigger_turn)
-}
-
-fn is_execution_limited(session_source: &SessionSource) -> bool {
-    matches!(session_source, SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. }))
 }
 

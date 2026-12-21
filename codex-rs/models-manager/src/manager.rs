@@ -9,7 +9,6 @@ use crate::catalog::build_available_models;
 use crate::catalog::default_model_from_available;
 use crate::catalog::prepare_catalog;
 use crate::catalog::require_model;
-use crate::catalog::select_model_info_with_rejections;
 use crate::catalog::validate_catalog_capabilities;
 use crate::model_info::construct_model_info_from_selected;
 use codex_http_client::HttpClientFactory;
@@ -194,9 +193,8 @@ impl ModelState {
         self.fresh_until = fresh_until;
     }
 
-    fn select_model_info(&self, model: &str) -> Result<Option<ModelInfo>, ()> {
-        select_model_info_with_rejections(model, &self.remote_models, &self.rejected_slugs)
-            .map(Option::<&ModelInfo>::cloned)
+    fn select_model_info(&self, model: &str) -> CoreResult<&ModelInfo> {
+        require_model(model, &self.remote_models, &self.rejected_slugs)
     }
 
     fn replace_catalog(&mut self, normalized: NormalizedModelCatalog) {
@@ -318,7 +316,7 @@ impl OpenAiModelsManager {
         let scope = self.catalog_for_consumer(&http_client_factory).await?;
         self.with_fresh_snapshot(&scope, |state| match model {
             Some(model) => {
-                require_model(model, state.select_model_info(model))?;
+                state.select_model_info(model)?;
                 Ok(model.clone())
             }
             None => default_model_from_available(state.available_models.as_slice()),
@@ -347,11 +345,13 @@ impl OpenAiModelsManager {
         let scope = self.catalog_for_consumer(&http_client_factory).await?;
         let (selected, available_models) = self
             .with_fresh_snapshot(&scope, |state| {
-                (state.select_model_info(model), Arc::clone(&state.available_models))
+                (
+                    state.select_model_info(model).cloned(),
+                    Arc::clone(&state.available_models),
+                )
             })
             .await?;
-        let mut model_info =
-            construct_model_info_from_selected(require_model(model, selected)?, config).await?;
+        let mut model_info = construct_model_info_from_selected(selected?, config).await?;
         // Local prompt preparation may yield across a new catalog publication.
         let unchanged = self
             .with_fresh_snapshot(&scope, |state| {
@@ -527,10 +527,18 @@ impl OpenAiModelsManager {
         }
 
         let result = async {
-            match self.fetch_models(http_client_factory, current_etag.as_deref(), &scope.identity)
-                .await?
-            {
+            let fetched = self
+                .endpoint_client
+                .list_models_for_identity(
+                    &client_version,
+                    http_client_factory.clone(),
+                    current_etag.as_deref(),
+                    &scope.identity,
+                )
+                .await?;
+            match fetched {
                 ModelsFetchResult::Modified { models, etag } => {
+                    validate_catalog_capabilities(&models).map_err(CodexErr::InvalidRequest)?;
                     let catalog = prepare_catalog(models.clone())?;
                     if !self.publish_catalog(
                         &scope,
@@ -688,35 +696,6 @@ impl OpenAiModelsManager {
                 None
             }
         }
-    }
-
-    async fn fetch_models(
-        &self,
-        http_client_factory: &HttpClientFactory,
-        etag: Option<&str>,
-        expected_identity: &str,
-    ) -> CoreResult<ModelsFetchResult> {
-        let result = self
-            .endpoint_client
-            .list_models_for_identity(
-                &crate::client_version_to_whole(),
-                http_client_factory.clone(),
-                etag,
-                expected_identity,
-            )
-            .await?;
-        match &result {
-            ModelsFetchResult::Modified { models, .. } => {
-                validate_catalog_capabilities(models).map_err(CodexErr::InvalidRequest)?;
-            }
-            ModelsFetchResult::NotModified if etag.is_none() => {
-                return Err(CodexErr::InvalidRequest(
-                    "model discovery returned Not Modified without a request validator".into(),
-                ));
-            }
-            ModelsFetchResult::NotModified => {}
-        }
-        Ok(result)
     }
 
     async fn current_snapshot<T>(&self, snapshot: impl Fn(&ModelState) -> T) -> T {

@@ -18,7 +18,6 @@ use super::MCP_TOOLS_FETCH_UNCACHED_ATTEMPT_DURATION_METRIC;
 use super::MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC;
 use super::McpDuration;
 use crate::connection_manager::LiveDeferredCatalog;
-use crate::mcp::ToolPluginProvenance;
 use crate::runtime::emit_duration;
 use crate::tools::ToolFilter;
 use crate::tools::ToolInfo;
@@ -225,17 +224,28 @@ fn mcp_server_info_from_implementation(server_info: Implementation) -> McpServer
 }
 
 impl AsyncManagedClient {
+    // Callers decide whether to use a deferred snapshot or wait for startup.
+    // A live catalog is only available while its transport is healthy.
+    pub(crate) async fn healthy_catalog(&self) -> Option<Arc<NegotiatedCatalog>> {
+        let client = self.client().await.ok()?;
+        if !client.client.is_healthy().await {
+            return None;
+        }
+        client.current_catalog()
+    }
+
     pub(crate) async fn listed_tools(&self) -> Option<Vec<ToolInfo>> {
         let tools = if let Some(catalog) = self.deferred_snapshot() {
             filter_tools(catalog.tools.clone(), &self.tool_filter)
         } else {
-            let client = self.client().await.ok()?;
-            if !client.client.is_healthy().await {
-                return None;
-            }
-            client.current_catalog()?.tools.clone()
+            self.healthy_catalog().await?.tools.clone()
         };
-        Some(prepare_regular_mcp_tools_for_model(tools, &self.tool_plugin_provenance))
+        Some(
+            tools
+                .into_iter()
+                .map(|tool| self.prepare_tool_for_model(tool))
+                .collect(),
+        )
     }
 
     pub(crate) async fn tool_info(&self, tool_name: &str) -> Option<ToolInfo> {
@@ -245,11 +255,12 @@ impl AsyncManagedClient {
             }
             catalog.tools.iter().find(|tool| tool.tool.name == tool_name)?.clone()
         } else {
-            let client = self.client().await.ok()?;
-            if !client.client.is_healthy().await {
-                return None;
-            }
-            client.current_catalog()?.tools.iter().find(|tool| tool.tool.name == tool_name)?.clone()
+            self.healthy_catalog()
+                .await?
+                .tools
+                .iter()
+                .find(|tool| tool.tool.name == tool_name)?
+                .clone()
         };
         Some(self.prepare_tool_for_model(tool))
     }
@@ -404,19 +415,6 @@ fn add_plugin_provenance_to_tool(tool: &mut ToolInfo, plugin_names: &[String]) {
         format!("{description}. {plugin_source_note}")
     };
     tool.tool.description = Some(Cow::Owned(annotated_description));
-}
-
-/// Adds server-scoped plugin names to regular MCP tools without changing their input schemas.
-fn prepare_regular_mcp_tools_for_model(
-    mut tools: Vec<ToolInfo>,
-    tool_plugin_provenance: &ToolPluginProvenance,
-) -> Vec<ToolInfo> {
-    for tool in &mut tools {
-        let plugin_names = tool_plugin_provenance
-            .plugin_display_names_for_mcp_server_name(tool.server_name.as_str());
-        add_plugin_provenance_to_tool(tool, plugin_names);
-    }
-    tools
 }
 
 fn tool_info_from_listed_tool(

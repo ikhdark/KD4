@@ -6,6 +6,7 @@ use codex_code_mode_protocol::host::EncodedFrame;
 use codex_code_mode_protocol::host::HostRequest;
 use codex_code_mode_protocol::host::HostResponse;
 use codex_code_mode_protocol::host::HostToClient;
+use codex_code_mode_protocol::host::REQUEST_CAPACITY;
 use codex_code_mode_protocol::host::RequestId;
 use codex_code_mode_protocol::host::WireCellId;
 use tokio::sync::mpsc;
@@ -67,7 +68,7 @@ impl ConnectionDriver {
                 runtime_tool_call_id,
                 observation,
             } => {
-                if self.nested_parent_join
+                if self.capabilities.nested_parent_join
                     && !runtime_tool_call_id.is_empty()
                     && runtime_tool_call_id.len() <= 256
                     && let Ok(target) = self.sessions.delegate_target(&session_id, &cell_id)
@@ -143,17 +144,15 @@ impl ConnectionDriver {
                 mut cancellation,
             } => match result {
                 Ok(HostResponse::ExecutionStarted { cell_id }) => {
-                    if let Some(revision) = catalog_registration
-                        && let Some(catalog) = self.catalogs.get_mut(&session.id)
-                        && catalog.revision == revision
-                    {
-                        catalog.confirmed = true;
-                    }
                     on_possible_execution();
                     // The host owns a checked, never-reused ID sequence. Retain only live
                     // IDs so client memory scales with concurrency, not session lifetime.
                     let remote_cell_id = cell_id.clone();
-                    let public_id = match self.sessions.admit_cell(&session, cell_id) {
+                    let public_id = match self.sessions.admit_cell(
+                        &session,
+                        cell_id,
+                        catalog_registration,
+                    ) {
                         Ok(public_id) => public_id,
                         Err(CellAdmissionError::MissingSession) => {
                             let _ = response_tx
@@ -180,21 +179,15 @@ impl ConnectionDriver {
                         },
                     );
                     let started = StartedCell::from_result_receiver(public_id, initial_response_rx);
-                    if cancellation.is_cancelled() || response_tx.is_closed() {
-                        // The token can fire before its watcher event arrives.
-                        if cancellation.is_cancelled()
-                            && cancellation.mark_reported()
-                            && !self.send_cancel_request(id)
-                        {
-                            return false;
-                        }
-                        return self.terminate_abandoned_cell(session, remote_cell_id);
-                    }
                     let delivered = DeliveredExecute {
                         request_id: id,
                         started,
                     };
-                    if response_tx.send(Ok(delivered)).is_err() {
+                    if cancellation.is_cancelled()
+                        || response_tx.is_closed()
+                        || response_tx.send(Ok(delivered)).is_err()
+                    {
+                        // The token can fire before its watcher event arrives.
                         if cancellation.is_cancelled()
                             && cancellation.mark_reported()
                             && !self.send_cancel_request(id)
@@ -303,7 +296,7 @@ impl ConnectionDriver {
                             // The V1 host reports this only before admission.
                             // The host's last permit may still be unwinding
                             // after its response reached us, so retry cleanup.
-                            if err == "code-mode host has too many in-flight requests" {
+                            if err == REQUEST_CAPACITY {
                                 self.requests.schedule_abandoned_termination(
                                     session,
                                     cell_id,
@@ -326,9 +319,7 @@ impl ConnectionDriver {
                 let retry_delay = self.requests.finish_abandoned_shutdown(id, &session);
                 match result {
                     Ok(HostResponse::SessionClosed { session_id }) if session_id == session.id => {
-                        if !self.close_session_locally(&session.id) {
-                            return false;
-                        }
+                        self.close_session_locally(&session.id);
                         let _ = response_tx.send(Ok(()));
                     }
                     Err(err) if err == codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING => {
@@ -396,7 +387,7 @@ impl ConnectionDriver {
     }
 
     fn shutdown_abandoned_session(&mut self, session: RemoteSession) -> bool {
-        let Some(should_shutdown) = self.sessions.begin_abandoned_shutdown(&session.id) else {
+        let Ok(should_shutdown) = self.sessions.begin_shutdown(&session) else {
             self.fail(format!(
                 "code-mode host committed abandoned session {} without local state",
                 session.id
@@ -406,7 +397,6 @@ impl ConnectionDriver {
         if !should_shutdown {
             return true;
         }
-        self.catalogs.remove(&session.id);
         self.requests.schedule_abandoned_shutdown(session, Duration::from_millis(100), true);
         true
     }

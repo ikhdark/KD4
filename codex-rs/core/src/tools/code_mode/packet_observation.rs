@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use codex_code_mode::CellId;
+use codex_code_mode::WaitOutcome;
 
 use super::CodeModePacketReceipt;
 use super::CodeModeService;
@@ -32,10 +33,27 @@ impl CellDispatchLease {
         }
     }
 
-    pub(super) fn keep_open(&self) {
-        self.state
-            .keep_open
-            .store(true, std::sync::atomic::Ordering::Release);
+    /// Decide custody before fallible presentation. Missing cells have no
+    /// live dispatch, but neither a miss nor an observation error proves that
+    /// the script never ran. A transport error leaves the cell recoverable.
+    pub(super) fn observe(&self, result: Result<WaitOutcome, String>) -> (WaitOutcome, bool) {
+        let (outcome, observation_failed) = match result {
+            Ok(outcome @ WaitOutcome::LiveCell(_)) => (outcome, false),
+            Ok(outcome @ WaitOutcome::MissingCell(_)) => (outcome, true),
+            Err(error) => {
+                let response = super::runtime_response::observation_error_response(
+                    &self.state.cell_id,
+                    error,
+                );
+                (WaitOutcome::LiveCell(response), true)
+            }
+        };
+        if let WaitOutcome::LiveCell(response) = &outcome
+            && (observation_failed || !super::runtime_response::runtime_response_is_terminal(response))
+        {
+            self.state.keep_open.store(true, std::sync::atomic::Ordering::Release);
+        }
+        (outcome, observation_failed)
     }
 }
 
@@ -69,29 +87,19 @@ impl CodeModeService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .metrics_mut(cell_id.as_str())
         {
+            metrics.parent_call_id = Some(call_id.to_string());
             metrics.edit_draft = draft;
         }
-        self.cell_parent_call_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(cell_id.to_string(), call_id.to_string());
     }
 
     pub(super) fn seal_completed_cells(&self) {
         for cell_id in self.dispatch_broker.take_closed_cells() {
-            // Hold admission through the handoff so a parent lookup cannot
-            // see both the active and terminal identities absent.
+            // Move the packet and its parent together under the admission guard.
             let mut admission = self
                 .packet_admission
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let parent = self
-                .cell_parent_call_ids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(cell_id.as_str());
-            if let Some(mut packet) = admission.cells.remove(cell_id.as_str()) {
-                packet.terminal_parent_call_id = parent;
+            if let Some(packet) = admission.cells.remove(cell_id.as_str()) {
                 admission.terminal_cells.insert(cell_id.to_string(), packet);
             }
         }
@@ -160,27 +168,15 @@ impl CodeModeService {
         let admission = self.packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        admission.cells.get(cell_id).or_else(|| admission.terminal_cells.get(cell_id)).and_then(|metrics| metrics.output_budget)
+        admission.metrics(cell_id).and_then(|metrics| metrics.output_budget)
     }
 
     pub(crate) fn cell_parent_call_id(&self, cell_id: &CellId) -> Option<String> {
-        let active = self
-            .cell_parent_call_ids
+        self.packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(cell_id.as_str())
-            .cloned();
-        active.or_else(|| {
-            let admission = self
-                .packet_admission
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            admission
-                .cells
-                .get(cell_id.as_str())
-                .or_else(|| admission.terminal_cells.get(cell_id.as_str()))
-                .and_then(|metrics| metrics.terminal_parent_call_id.clone())
-        })
+            .metrics(cell_id.as_str())
+            .and_then(|metrics| metrics.parent_call_id.clone())
     }
 
     pub(crate) fn finish_cell_dispatch(&self, cell_id: &CellId) {
@@ -229,10 +225,6 @@ impl CodeModeService {
                 }
             }
         }
-        self.cell_parent_call_ids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(cell_id.as_str());
     }
 
     async fn flush_packet_retention(&self, cell_id: &CellId) {
@@ -300,7 +292,7 @@ impl CodeModeService {
                 let next_nested_ordinal = metrics.next_nested_ordinal;
                 let mut packet = std::mem::take(metrics);
                 metrics.receipt_permit = packet.receipt_permit.take();
-                metrics.terminal_parent_call_id = packet.terminal_parent_call_id.take();
+                metrics.parent_call_id = packet.parent_call_id.take();
                 // Preserve a candidate through intermediate yields, including
                 // a guard awaiting read-only lookups. Only the terminal packet
                 // can prove that every admitted operation was effect-free.

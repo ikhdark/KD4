@@ -186,24 +186,18 @@ impl TurnExecutionControl {
 
         self.input_revision = self.input_revision.saturating_add(1);
         // New input is progress; advisories re-arm for the new request.
-        self.no_progress_streak = 0;
-        self.continuations_without_progress = 0;
-        self.source_actions_since_progress = 0;
+        self.reset_assessment(NO_PROGRESS_ASSESSMENT_THRESHOLD);
         // What follows new input is not attributable to an earlier notice.
         self.guard_notice_pending = None;
-        self.next_assessment_at = NO_PROGRESS_ASSESSMENT_THRESHOLD;
         self.serial_single_action_streak = 0;
         self.tool_free_exec_streak = 0;
         self.unproductive_wait_streak = 0;
-        if instructions_changed {
-            self.batching_advice_issued = false;
-            self.wait_advice_issued = false;
-        }
         // A report from a child or peer is new information, not a new instruction.
         // New instructions reset passive cycle identity, not durable recovery debt.
         if instructions_changed {
+            self.batching_advice_issued = false;
+            self.wait_advice_issued = false;
             self.instruction_revision = self.instruction_revision.saturating_add(1);
-
             self.reset_convergence();
         }
         let mut ledger = self
@@ -286,8 +280,7 @@ impl TurnExecutionControl {
 
 
     pub(crate) fn settled_revision_key(&self, settled: &SamplingRequestSettledState) -> String {
-        format!(
-            "mutation={};plan={};input={};tool_exposure={}",
+        super::dispatch_revision_key(
             settled.mutation_revision,
             self.plan_revision,
             self.input_revision,

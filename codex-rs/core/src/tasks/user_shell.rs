@@ -27,7 +27,6 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
-use codex_protocol::protocol::TurnStartedEvent;
 use codex_shell_command::parse_command::parse_command;
 use codex_shell_command::powershell::extract_powershell_command;
 use codex_shell_command::powershell::preserve_powershell_native_exit_code;
@@ -113,13 +112,7 @@ pub(crate) async fn execute_user_shell_command(
         // `/compact` is an intentional exception to this standalone context path because
         // compaction requests should not include freshly reinjected context before the
         // summary/replacement history is applied.
-        let event = EventMsg::TurnStarted(TurnStartedEvent {
-            turn_id: turn_context.sub_id.clone(),
-            trace_id: turn_context.trace_id.clone(),
-            started_at: turn_context.turn_timing_state.started_at_unix_secs().await,
-            model_context_window: turn_context.model_context_window(),
-        });
-        session.send_event(turn_context.as_ref(), event).await;
+        session.emit_turn_started(&turn_context).await;
 
         // Standalone shell turns bypass model sampling, but their rollout still
         // needs the same model-visible context baseline as a regular turn. Stage
@@ -187,31 +180,32 @@ pub(crate) async fn execute_user_shell_command(
     let raw_command = command;
 
     let parsed_cmd = parse_command(&display_command);
+    let command_item = CommandExecutionItem {
+        environment: Some(turn_environment.provenance()),
+        output_metadata: None,
+        id: call_id,
+        process_id: None,
+        parent_call_id: None,
+        parent_cell_id: None,
+        runtime_tool_call_id: None,
+        execution_id: None,
+        command: display_command,
+        cwd,
+        parsed_cmd,
+        source: ExecCommandSource::UserShell,
+        interaction_input: None,
+        status: CommandExecutionStatus::InProgress,
+        stdout: None,
+        stderr: None,
+        aggregated_output: None,
+        exit_code: None,
+        duration: None,
+        formatted_output: None,
+    };
     session
         .emit_turn_item_started(
             turn_context.as_ref(),
-            &TurnItem::CommandExecution(CommandExecutionItem {
-                environment: Some(turn_environment.provenance()),
-                output_metadata: None,
-                id: call_id.clone(),
-                process_id: None,
-                parent_call_id: None,
-                parent_cell_id: None,
-                runtime_tool_call_id: None,
-                execution_id: None,
-                command: display_command.clone(),
-                cwd: cwd.clone(),
-                parsed_cmd: parsed_cmd.clone(),
-                source: ExecCommandSource::UserShell,
-                interaction_input: None,
-                status: CommandExecutionStatus::InProgress,
-                stdout: None,
-                stderr: None,
-                aggregated_output: None,
-                exit_code: None,
-                duration: None,
-                formatted_output: None,
-            }),
+            &TurnItem::CommandExecution(command_item.clone()),
         )
         .await;
 
@@ -221,177 +215,88 @@ pub(crate) async fn execute_user_shell_command(
         &session,
         turn_context.as_ref(),
         turn_environment,
-        &display_command,
-        &call_id,
+        &command_item.command,
+        &command_item.id,
         &cancellation_token,
         exec_started_at + Duration::from_millis(USER_SHELL_TIMEOUT_MS),
     )
     .await;
     drop(standalone_work_guard);
 
-    match exec_result {
+    let (output, cancelled, verbatim) = match exec_result {
+        Ok(UserShellOutput { output, cancelled }) => (output, cancelled, None),
         Err(UserShellExecError::Cancelled) => {
             let duration = exec_started_at.elapsed();
-            let aborted_message = "command aborted by user".to_string();
-            persist_user_shell_output(
-                &session,
-                &turn_context,
-                &raw_command,
-                -1,
-                duration,
-                aborted_message.clone(),
-                mode,
-            )
-            .await;
-            session
-                .emit_turn_item_completed(
-                    turn_context.as_ref(),
-                    TurnItem::CommandExecution(CommandExecutionItem {
-                        environment: Some(turn_environment.provenance()),
-                        output_metadata: None,
-                        id: call_id,
-                        process_id: None,
-                        parent_call_id: None,
-                        parent_cell_id: None,
-                        runtime_tool_call_id: None,
-                        execution_id: None,
-                        command: display_command.clone(),
-                        cwd: cwd.clone(),
-                        parsed_cmd: parsed_cmd.clone(),
-                        source: ExecCommandSource::UserShell,
-                        interaction_input: None,
-                        status: CommandExecutionStatus::Failed,
-                        stdout: Some(String::new()),
-                        stderr: Some(aborted_message.clone()),
-                        aggregated_output: Some(aborted_message.clone()),
-                        exit_code: Some(-1),
-                        duration: Some(duration),
-                        formatted_output: Some(aborted_message),
-                    }),
-                )
-                .await;
+            let message = "command aborted by user".to_string();
+            let output = failed_shell_output(message.clone(), duration, /*timed_out*/ false);
+            // Cancellation before launch uses the plain message, not an exec report.
+            (output, true, Some(message))
         }
-        Ok(UserShellOutput { output, cancelled }) => {
-            let formatted_output = format_exec_output_str(
-                &output,
-                turn_context.model_info.truncation_policy.into(),
+        Err(UserShellExecError::TimedOut) => {
+            let output = failed_shell_output(
+                "command timed out before starting".to_string(),
+                exec_started_at.elapsed(),
+                /*timed_out*/ true,
             );
-            let persist = || {
-                persist_user_shell_output(
-                    &session,
-                    &turn_context,
-                    &raw_command,
-                    output.exit_code,
-                    output.duration,
-                    formatted_output.clone(),
-                    mode,
-                )
-            };
-            if cancelled {
-                // Publish the model record before cancellation can interrupt
-                // live completion delivery, as for cancellation before startup.
-                persist().await;
-            }
-            session
-                .emit_turn_item_completed(
-                    turn_context.as_ref(),
-                    TurnItem::CommandExecution(CommandExecutionItem {
-                        environment: Some(turn_environment.provenance()),
-                        output_metadata: None,
-                        id: call_id.clone(),
-                        process_id: None,
-                        parent_call_id: None,
-                        parent_cell_id: None,
-                        runtime_tool_call_id: None,
-                        execution_id: None,
-                        command: display_command.clone(),
-                        cwd: cwd.clone(),
-                        parsed_cmd: parsed_cmd.clone(),
-                        source: ExecCommandSource::UserShell,
-                        interaction_input: None,
-                        status: if output.exit_code == 0 {
-                            CommandExecutionStatus::Completed
-                        } else {
-                            CommandExecutionStatus::Failed
-                        },
-                        stdout: Some(output.stdout.text.clone()),
-                        stderr: Some(output.stderr.text.clone()),
-                        aggregated_output: Some(output.aggregated_output.text.clone()),
-                        exit_code: Some(output.exit_code),
-                        duration: Some(output.duration),
-                        formatted_output: Some(formatted_output.clone()),
-                    }),
-                )
-                .await;
+            (output, false, None)
+        }
+        Err(UserShellExecError::Failed(err)) => {
+            error!("user shell command failed: {err}");
+            let output = failed_shell_output(
+                format!("execution error: {err}"),
+                Duration::ZERO,
+                /*timed_out*/ false,
+            );
+            (output, false, None)
+        }
+    };
+    let formatted_output = verbatim.unwrap_or_else(|| {
+        format_exec_output_str(&output, turn_context.model_info.truncation_policy.into())
+    });
+    let persist = persist_user_shell_output(
+        &session,
+        &turn_context,
+        &raw_command,
+        output.exit_code,
+        output.duration,
+        formatted_output.clone(),
+        mode,
+    );
+    let publish = session.emit_turn_item_completed(
+        turn_context.as_ref(),
+        TurnItem::CommandExecution(CommandExecutionItem {
+            status: if output.exit_code == 0 {
+                CommandExecutionStatus::Completed
+            } else {
+                CommandExecutionStatus::Failed
+            },
+            stdout: Some(output.stdout.text),
+            stderr: Some(output.stderr.text),
+            aggregated_output: Some(output.aggregated_output.text),
+            exit_code: Some(output.exit_code),
+            duration: Some(output.duration),
+            formatted_output: Some(formatted_output),
+            ..command_item
+        }),
+    );
+    if cancelled {
+        // Publish the model record before cancellation can interrupt live delivery.
+        persist.await;
+        publish.await;
+    } else {
+        publish.await;
+        persist.await;
+    }
+}
 
-            if !cancelled {
-                persist().await;
-            }
-        }
-        Err(failure) => {
-            let timed_out = matches!(failure, UserShellExecError::TimedOut);
-            let message = match failure {
-                UserShellExecError::TimedOut => "command timed out before starting".to_string(),
-                UserShellExecError::Failed(err) => {
-                    error!("user shell command failed: {err}");
-                    format!("execution error: {err}")
-                }
-                UserShellExecError::Cancelled => unreachable!("cancellation is handled above"),
-            };
-            let exec_output = ExecToolCallOutput {
-                exit_code: -1,
-                stdout: StreamOutput::new(String::new()),
-                stderr: StreamOutput::new(message.clone()),
-                aggregated_output: StreamOutput::new(message.clone()),
-                duration: if timed_out {
-                    exec_started_at.elapsed()
-                } else {
-                    Duration::ZERO
-                },
-                timed_out,
-            };
-            let formatted_output = format_exec_output_str(
-                &exec_output,
-                turn_context.model_info.truncation_policy.into(),
-            );
-            session
-                .emit_turn_item_completed(
-                    turn_context.as_ref(),
-                    TurnItem::CommandExecution(CommandExecutionItem {
-                        environment: Some(turn_environment.provenance()),
-                        output_metadata: None,
-                        id: call_id,
-                        process_id: None,
-                        parent_call_id: None,
-                        parent_cell_id: None,
-                        runtime_tool_call_id: None,
-                        execution_id: None,
-                        command: display_command,
-                        cwd,
-                        parsed_cmd,
-                        source: ExecCommandSource::UserShell,
-                        interaction_input: None,
-                        status: CommandExecutionStatus::Failed,
-                        stdout: Some(exec_output.stdout.text.clone()),
-                        stderr: Some(exec_output.stderr.text.clone()),
-                        aggregated_output: Some(exec_output.aggregated_output.text.clone()),
-                        exit_code: Some(exec_output.exit_code),
-                        duration: Some(exec_output.duration),
-                        formatted_output: Some(formatted_output.clone()),
-                    }),
-                )
-                .await;
-            persist_user_shell_output(
-                &session,
-                &turn_context,
-                &raw_command,
-                exec_output.exit_code,
-                exec_output.duration,
-                formatted_output,
-                mode,
-            )
-            .await;
-        }
+fn failed_shell_output(message: String, duration: Duration, timed_out: bool) -> ExecToolCallOutput {
+    ExecToolCallOutput {
+        exit_code: -1,
+        stdout: StreamOutput::new(String::new()),
+        stderr: StreamOutput::new(message.clone()),
+        aggregated_output: StreamOutput::new(message),
+        duration,
+        timed_out,
     }
 }
 

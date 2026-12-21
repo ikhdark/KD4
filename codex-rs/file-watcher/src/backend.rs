@@ -18,6 +18,31 @@ use super::FileWatcherInner;
 use super::TRACE_TARGET;
 use super::WatchState;
 use super::ingress::create_backend;
+use super::paths::path_namespaces_overlap;
+
+impl FileWatcherInner {
+    pub(super) fn observer_live(&self) -> bool {
+        self.raw_tx.upgrade().is_some_and(|tx| !tx.is_closed())
+    }
+
+    // Acquisition and post-rescan probes must agree about native coverage.
+    // Pending logical requests are scoped separately by each caller.
+    pub(super) fn coverage_needs_refresh<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        self.needs_rebuild
+            || paths.into_iter().any(|path| {
+                #[cfg(windows)]
+                if self.native_reattach.iter().any(|root| path.starts_with(root)) {
+                    return true;
+                }
+                self.degraded_paths
+                    .iter()
+                    .any(|root| path_namespaces_overlap(root, path))
+            })
+    }
+}
 
 impl FileWatcher {
     pub(super) fn reconfigure_watch_inner<'a>(
@@ -210,19 +235,6 @@ impl FileWatcher {
     }
 
     #[cfg(windows)]
-    pub(super) fn native_reattach_overlaps(guard: &FileWatcherInner, path: &Path) -> bool {
-        guard
-            .native_reattach
-            .iter()
-            .any(|root| path.starts_with(root))
-    }
-
-    #[cfg(not(windows))]
-    pub(super) fn native_reattach_overlaps(_: &FileWatcherInner, _: &Path) -> bool {
-        false
-    }
-
-    #[cfg(windows)]
     pub(super) fn queue_native_reattach(
         guard: &mut FileWatcherInner,
         lost_roots: &HashSet<&Path>,
@@ -348,6 +360,15 @@ impl FileWatcher {
         if let Some(guard) = inner_guard.as_mut() {
             guard.degraded_paths.insert(path.to_path_buf());
         }
+    }
+
+    pub(super) fn degrade_watch_and_rescan(
+        state: &WatchState,
+        path: &Path,
+        inner_guard: &mut Option<std::sync::MutexGuard<'_, FileWatcherInner>>,
+    ) {
+        Self::mark_watch_degraded(path, inner_guard);
+        Self::mark_subscribers_rescan_for_path(state, path);
     }
 
     pub(super) fn mark_subscribers_rescan_for_path(state: &WatchState, path: &Path) {

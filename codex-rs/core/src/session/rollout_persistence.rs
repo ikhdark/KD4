@@ -109,11 +109,7 @@ impl Session {
     /// Keep accepted tool commits ahead of turn terminalization even if their
     /// caller disappears before cooperative cancellation finishes.
     pub(crate) fn retain_tool_dispatch_commit(self: &Arc<Self>) -> DurableHistoryCommitInFlight {
-        self.durable_history_commits_in_flight
-            .fetch_add(1, Ordering::AcqRel);
-        DurableHistoryCommitInFlight {
-            session: Arc::clone(self),
-        }
+        DurableHistoryCommitInFlight::begin(self)
     }
 
     pub(crate) async fn wait_for_ordered_history_commits(&self) {

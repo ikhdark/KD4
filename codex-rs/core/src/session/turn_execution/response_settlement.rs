@@ -3,7 +3,6 @@
 use codex_config::schema::canonicalize as canonicalize_json;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::ToolExecutor;
-use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
 use serde_json::Value;
 
@@ -11,16 +10,41 @@ use crate::tools::context::ToolDispatchSettlement;
 
 use super::ExplicitCompletion;
 use super::SamplingRequestSignalCollector;
+use super::SamplingRequestSignalState;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
 use super::StructuredActionIdentity;
 use super::tool_outcomes::bounded_validation_detail;
+use super::tool_outcomes::is_validation_policy_refusal;
 use super::tool_outcomes::response_evidence_identity;
 use super::tool_outcomes::response_output_text;
 use super::tool_outcomes::sampling_plan;
 use super::tool_outcomes::serialized_evidence_identity;
 use super::tool_outcomes::unstructured_failure_recovery;
 use super::tool_outcomes::validation_failure_excerpt;
+
+impl SamplingRequestSignalState {
+    pub(super) fn record_response_outcome(
+        &mut self,
+        outcome: SamplingToolOutcome,
+        signal: Option<&Value>,
+        evidence_identity: Option<String>,
+    ) {
+        let ordinal = outcome.ordinal;
+        if is_validation_policy_refusal(signal) {
+            // A denied launch is neither an execution nor new validation
+            // evidence for a completion repair, including inside Code Mode.
+            self.validation_ordinals.remove(&ordinal);
+        } else {
+            self.observe_command_validation(ordinal, signal);
+            self.saw_canonical_artifact_requirement |= outcome.canonical_artifact_required;
+            if let Some(identity) = evidence_identity {
+                self.evidence_items.insert(ordinal, identity);
+            }
+        }
+        self.outcomes.push(outcome);
+    }
+}
 
 impl SamplingRequestSignalCollector {
     pub(super) fn failure_recovery_evidence(&self) -> Vec<Value> {
@@ -198,18 +222,6 @@ impl SamplingRequestSignalCollector {
         canonical_artifact_required: bool,
         settlement: Option<&ToolDispatchSettlement>,
     ) {
-        if signal.as_ref().is_some_and(|signal| signal["validation_policy_refusal"] == true) {
-            // Policy denial did not execute. It is neither a failed check nor
-            // busy admission, and cannot create repair or replay authority.
-            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.validation_ordinals.remove(&ordinal);
-            let mut outcome = SamplingToolOutcome::from_signal(
-                ordinal, ToolOutputOutcomeContext::new(ToolOutputOutcome::Skipped), None, None,
-            );
-            outcome.kind = SamplingToolOutcomeKind::Skipped;
-            state.outcomes.push(outcome);
-            return;
-        }
         let plan = sampling_plan(signal.as_ref());
         let mut outcome =
             SamplingToolOutcome::from_signal(ordinal, outcome_context, plan, signal.as_ref());
@@ -247,7 +259,6 @@ impl SamplingRequestSignalCollector {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.observe_command_validation(ordinal, signal.as_ref());
         if outcome.kind == SamplingToolOutcomeKind::Success
             && (state
                 .code_mode_call_ordinals
@@ -304,11 +315,7 @@ impl SamplingRequestSignalCollector {
             state.artifact_handoff_completion = Some((ordinal, message.to_owned()));
         }
 
-        state.saw_canonical_artifact_requirement |= canonical_artifact_required;
-        state.outcomes.push(outcome);
-        if let Some(evidence_identity) = evidence_identity {
-            state.evidence_items.insert(ordinal, evidence_identity);
-        }
+        state.record_response_outcome(outcome, signal.as_ref(), evidence_identity);
     }
 }
 

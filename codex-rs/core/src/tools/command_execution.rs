@@ -86,7 +86,76 @@ struct CommandProcessState {
     terminal_stream_bytes: usize,
 }
 
+struct CommandObservationMut<'a> {
+    execution_id: CommandExecutionId,
+    terminal_facts: &'a mut Option<CommandTerminalFacts>,
+    artifact: &'a mut RawOutputArtifact,
+}
+
+impl CommandObservationMut<'_> {
+    fn update_artifact(self, incoming: RawOutputArtifact) {
+        use RawOutputArtifact::{Empty, Failed, Pending, Stored};
+        // Polls snapshot the writer before entering the ledger. A delayed
+        // poll cannot demote EOF, a capture failure, or a later live prefix.
+        let publish = match &incoming {
+            Pending { .. } => false,
+            Empty | Failed { .. } | Stored { finalized: true, .. } => true,
+            Stored { id, bytes, truncated, ceiling_gap, finalized: false, .. } => match &*self.artifact {
+                Pending { .. } => true,
+                Stored {
+                    id: previous_id, bytes: previous_bytes, truncated: previous_truncated,
+                    ceiling_gap: previous_gap, finalized: false, ..
+                } => id == previous_id && bytes >= previous_bytes
+                    && (!*previous_truncated || *truncated)
+                    && previous_gap.is_none_or(|old| ceiling_gap.is_some_and(|new| {
+                        new.omitted_bytes >= old.omitted_bytes && (!old.other_loss || new.other_loss)
+                    })),
+                Empty | Failed { .. } | Stored { finalized: true, .. } => false,
+            },
+        };
+        if publish {
+            *self.artifact = incoming;
+        }
+    }
+}
+
 impl CommandProcessState {
+    // The watcher can publish before or after exit and retirement. Terminal
+    // facts and validation signals also require the spawning tool identity.
+    fn observation_mut(
+        &mut self,
+        process_id: u32,
+        incarnation: uuid::Uuid,
+        parent: Option<&str>,
+    ) -> Option<CommandObservationMut<'_>> {
+        let matches = |created: uuid::Uuid, owner: &ToolExecutionId| {
+            created == incarnation && parent.is_none_or(|id| owner.0 == id)
+        };
+        let command = self.running.get_mut(&process_id)
+            .filter(|running| matches(running.incarnation, &running.parent_tool_execution_id))
+            .or_else(|| self.pending_by_execution_id.values_mut()
+                .find(|pending| pending.process_id == process_id && matches(
+                    pending.command.incarnation, &pending.command.parent_tool_execution_id,
+                ))
+                .map(|pending| &mut pending.command));
+        if let Some(command) = command {
+            return Some(CommandObservationMut {
+                execution_id: command.execution_id,
+                terminal_facts: &mut command.terminal_facts,
+                artifact: &mut command.artifact,
+            });
+        }
+        let (id, receipt) = self.completion_receipts.iter_mut().find(|(_, receipt)| {
+            receipt.process_id == process_id
+                && matches(receipt.incarnation, &receipt.parent_tool_execution_id)
+        })?;
+        Some(CommandObservationMut {
+            execution_id: *id,
+            terminal_facts: &mut receipt.terminal_facts,
+            artifact: &mut receipt.artifact,
+        })
+    }
+
     fn retain_exact_streams(&mut self, execution_id: CommandExecutionId, streams: [String; 2]) {
         let bytes = streams[0].len() + streams[1].len();
         if self.terminal_streams.contains_key(&execution_id) || bytes > MAX_RETAINED_STREAM_BYTES {
@@ -166,32 +235,9 @@ impl CommandExecutionLedger {
         };
         let mut state = self.state.lock().await;
         let process = &mut state.process;
-        let slot = if let Some(running) = process.running.get_mut(&process_id).filter(|command| {
-            command.parent_tool_execution_id.0 == parent && command.incarnation == incarnation
-        }) {
-            Some((running.execution_id, &mut running.terminal_facts))
-        } else if let Some(pending) = process
-            .pending_by_execution_id
-            .values_mut()
-            .find(|pending| {
-                pending.process_id == process_id
-                    && pending.command.parent_tool_execution_id.0 == parent
-                    && pending.command.incarnation == incarnation
-            })
+        if let Some(CommandObservationMut { execution_id, terminal_facts: slot, .. }) =
+            process.observation_mut(process_id, incarnation, Some(parent))
         {
-            Some((pending.command.execution_id, &mut pending.command.terminal_facts))
-        } else {
-            process
-                .completion_receipts
-                .iter_mut()
-                .find(|(_, receipt)| {
-                    receipt.process_id == process_id
-                        && receipt.parent_tool_execution_id.0 == parent
-                        && receipt.incarnation == incarnation
-                })
-                .map(|(id, receipt)| (*id, &mut receipt.terminal_facts))
-        };
-        if let Some((execution_id, slot)) = slot {
             if let Some(previous) = slot.as_ref() {
                 facts.process_exited |= previous.process_exited;
                 facts.output_drained |= previous.output_drained;
@@ -360,8 +406,9 @@ impl CommandExecutionLedger {
         };
         let process_exited = exit_observed || facts.is_some_and(|facts| facts.process_exited);
         let (artifact_id, bytes, error) = artifact.model_projection();
+        let output_reference = RawOutputArtifact::output_reference(Some(artifact));
         let mut result = serde_json::json!({
-            "output_reference": RawOutputArtifact::output_reference(Some(artifact)),
+            "output_reference": output_reference,
             "polled_session_id": process_id, "incarnation": incarnation,
             "completion_provenance": {
                 "source": "command_execution_ledger",
@@ -382,7 +429,7 @@ impl CommandExecutionLedger {
                 facts.is_none().then_some("Terminal outcome details were not retained; do not infer successful execution from the exit code or replay the command.")
             }),
             "terminal_facts_available": facts.is_some(),
-            "retained_artifact_complete": RawOutputArtifact::output_reference(Some(artifact))["capture_complete"],
+            "retained_artifact_complete": process_exited && output_reference["capture_complete"] == true,
             "notice": "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. Output is not replayed; use the retained output reference. Do not restart the command.",
         });
         if facts.is_some_and(|facts| facts.sandbox_denied) {
@@ -401,11 +448,11 @@ impl CommandExecutionLedger {
             result["raw_output_artifact_error"] = error.into();
         }
         if let (Some(id), Some(bytes)) = (artifact_id, bytes) {
-            result["recovery_selector"] =
-                serde_json::json!({"kind":"bytes", "start":0, "end":bytes.min(4096)});
+            let selector = serde_json::json!({"kind":"bytes", "start":0, "end":bytes.min(4096)});
             result["recovery"] = serde_json::json!({"tool":"read_tool_output", "arguments": {
-                "artifact_id":id.to_string(), "selectors":[{"kind":"bytes", "start":0, "end":bytes.min(4096)}]
+                "artifact_id":id.to_string(), "selectors":[selector]
             }});
+            result["recovery_selector"] = selector;
         }
         let streams = if recover_streams && process_exited
             && facts.is_some_and(|facts| facts.output_drained)
@@ -439,21 +486,11 @@ impl CommandExecutionLedger {
         signal: serde_json::Value,
     ) {
         let mut state = self.state.lock().await;
-        let process = &mut state.process;
-        let slot = if let Some(command) = process.running.get_mut(&process_id)
-            .filter(|command| command.incarnation == incarnation && command.parent_tool_execution_id.0 == parent) {
-            command.terminal_facts.as_mut()
-        } else if let Some(pending) = process.pending_by_execution_id.values_mut().find(|pending|
-            pending.process_id == process_id && pending.command.incarnation == incarnation
-                && pending.command.parent_tool_execution_id.0 == parent) {
-            pending.command.terminal_facts.as_mut()
-        } else {
-            process.completion_receipts.values_mut().find(|receipt|
-                receipt.process_id == process_id && receipt.incarnation == incarnation
-                    && receipt.parent_tool_execution_id.0 == parent)
-                .and_then(|receipt| receipt.terminal_facts.as_mut())
-        };
-        if let Some(facts) = slot { facts.sampling_signal = Some(signal); }
+        if let Some(observation) = state.process.observation_mut(process_id, incarnation, Some(parent))
+            && let Some(facts) = observation.terminal_facts.as_mut()
+        {
+            facts.sampling_signal = Some(signal);
+        }
     }
 
     pub(crate) async fn process_execution_identity(
@@ -494,19 +531,8 @@ impl CommandExecutionLedger {
     ) {
         let mut state = self.state.lock().await;
         debug_assert_command_execution_invariants(&state);
-        let process = &mut state.process;
-        if let Some(running) = process.running.get_mut(&process_id)
-            .filter(|running| running.incarnation == incarnation)
-        {
-            running.artifact = artifact;
-        } else if let Some(pending) = process.pending_by_execution_id.values_mut()
-            .find(|pending| pending.process_id == process_id && pending.command.incarnation == incarnation)
-        {
-            pending.command.artifact = artifact;
-        } else if let Some(receipt) = process.completion_receipts.values_mut()
-            .find(|receipt| receipt.process_id == process_id && receipt.incarnation == incarnation)
-        {
-            receipt.artifact = artifact;
+        if let Some(observation) = state.process.observation_mut(process_id, incarnation, None) {
+            observation.update_artifact(artifact);
         }
         debug_assert_command_execution_invariants(&state);
     }

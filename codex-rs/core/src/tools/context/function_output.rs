@@ -103,18 +103,7 @@ pub struct FunctionToolOutput {
 
 impl FunctionToolOutput {
     pub fn from_text(text: String, success: Option<bool>) -> Self {
-        Self {
-            essential_inline: Default::default(),
-            body: vec![FunctionCallOutputContentItem::InputText { text }],
-            canonical_body: None,
-            success,
-            outcome: None,
-            post_tool_use_response: None,
-            sampling_request_signal: None,
-            deterministic_continuation_receipts: Vec::new(),
-            deterministic_continuation_owner_key: None,
-            skip_disposition: None,
-        }
+        Self::from_content(vec![FunctionCallOutputContentItem::InputText { text }], success)
     }
 
     pub fn from_content(

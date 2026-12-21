@@ -57,7 +57,10 @@ impl RawEventAdmission {
         self.suspended.store(true, Ordering::Release);
     }
 
-    pub(super) fn resume(&self) {
+    pub(super) fn finish_update(&self, state: &WatchState, filter_changed: bool) {
+        if filter_changed {
+            self.refresh(state);
+        }
         self.suspended.store(false, Ordering::Release);
     }
 
@@ -81,7 +84,7 @@ impl RawEventAdmission {
         })
     }
 
-    pub(super) fn refresh(&self, state: &WatchState) {
+    fn refresh(&self, state: &WatchState) {
         let snapshot = state.pending_requests.is_empty().then(|| {
             let mut namespaces = RawEventNamespaces::default();
             for actual in state.path_ref_counts.keys() {
@@ -129,7 +132,6 @@ impl RawEventAdmission {
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
-        self.resume();
     }
 }
 

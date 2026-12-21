@@ -58,18 +58,15 @@ impl PlanType {
     }
 
     pub fn is_workspace_account(self) -> bool {
-        matches!(
-            self,
-            Self::Team
-                | Self::SelfServeBusinessProLite
-                | Self::SelfServeBusinessUsageBased
-                | Self::Business
-                | Self::Ent26
-                | Self::EnterpriseCbpAutomation
-                | Self::EnterpriseCbpUsageBased
-                | Self::Enterprise
-                | Self::Edu
-        )
+        self.is_business_like()
+            || matches!(
+                self,
+                Self::Team
+                    | Self::SelfServeBusinessProLite
+                    | Self::SelfServeBusinessUsageBased
+                    | Self::Enterprise
+                    | Self::Edu
+            )
     }
 }
 

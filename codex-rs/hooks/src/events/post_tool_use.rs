@@ -13,6 +13,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value;
 
 use super::common;
+use super::common::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
 use crate::engine::OncePerLimit;
@@ -21,6 +22,7 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::BlockDecision;
 use crate::engine::output_parser::OutputParseError;
 use crate::schema::PostToolUseCommandInput;
 use crate::schema::SubagentCommandInputFields;
@@ -57,6 +59,14 @@ pub struct PostToolUsePlan {
 impl PostToolUsePlan {
     pub fn is_empty(&self) -> bool {
         self.matched.is_empty()
+    }
+
+    fn matched_handlers(&self) -> impl Iterator<Item = &ConfiguredHandler> {
+        self.matched.iter().map(|index| &self.handlers[*index])
+    }
+
+    fn gate(&self, request: &PostToolUseRequest) -> ScopedRunGate<'_> {
+        ScopedRunGate::new(&self.once_per, &self.scoped_runs, request.session_id, &request.turn_id)
     }
 }
 
@@ -98,12 +108,7 @@ pub(crate) fn plan(
 }
 
 pub(crate) fn preview(plan: &PostToolUsePlan, request: &PostToolUseRequest) -> Vec<HookRunSummary> {
-    let gate = ScopedRunGate::new(&plan.once_per, &plan.scoped_runs, request.session_id, &request.turn_id);
-    plan.matched.iter()
-        .map(|index| &plan.handlers[*index])
-        .filter(|handler| gate.admits(handler))
-        .map(|handler| common::hook_run_for_tool_use(dispatcher::running_summary(handler), &request.tool_use_id))
-        .collect()
+    common::preview_tool_handlers(plan.matched_handlers(), &plan.gate(request), &request.tool_use_id)
 }
 
 pub(crate) async fn run(
@@ -111,18 +116,10 @@ pub(crate) async fn run(
     shell: &CommandShell,
     request: PostToolUseRequest,
 ) -> PostToolUseOutcome {
-    let gate = ScopedRunGate::new(&plan.once_per, &plan.scoped_runs, request.session_id, &request.turn_id);
-    let matched: Vec<_> = plan.matched.iter()
-        .filter_map(|index| gate.claim(&plan.handlers[*index]))
-        .collect();
+    let gate = plan.gate(&request);
+    let matched = dispatcher::claim_selected(plan.matched_handlers(), &gate);
     if matched.is_empty() {
-        return PostToolUseOutcome {
-            hook_events: Vec::new(),
-            should_block: false,
-            stop_reason: None,
-            additional_contexts: Vec::new(),
-            feedback_message: None,
-        };
+        return outcome_without_execution(Vec::new());
     }
 
     let cwd = request.cwd.clone();
@@ -137,7 +134,7 @@ pub(crate) async fn run(
                 format!("failed to serialize post tool use hook input: {error}"),
                 &tool_use_id,
             );
-            return serialization_failure_outcome(hook_events);
+            return outcome_without_execution(hook_events);
         }
     };
 
@@ -213,133 +210,96 @@ fn parse_completed(
     let mut additional_contexts_for_model = Vec::new();
     let mut feedback_messages_for_model = Vec::new();
 
-    match (run_result.output_failure, run_result.error.as_deref()) {
-        (Some(failure), _) => {
+    match common::decision_output(&run_result) {
+        Err(error) => status = common::record_failure(&mut entries, error),
+        Ok(DecisionOutput::Unusable { message, entry }) => {
             status = HookRunStatus::Blocked;
             should_block = true;
             feedback_messages_for_model.push(format!(
-                "PostToolUse hook output could not be used: {}",
-                failure.message()
+                "PostToolUse hook output could not be used: {message}"
             ));
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(failure.message(), &run_result.stderr),
-            });
+            entries.push(entry);
         }
-        (_, Some(error)) => {
-            status = HookRunStatus::Failed;
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(error, &run_result.stderr),
-            });
-        }
-        (_, None) => match run_result.exit_code {
-            Some(0) => match output_parser::parse_post_tool_use(&run_result.stdout) {
-                Ok(parsed) => {
-                    if let Some(system_message) = parsed.universal.system_message {
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Warning,
-                            text: system_message,
-                        });
-                    }
-                    if parsed.invalid_reason.is_none()
-                        && parsed.invalid_block_reason.is_none()
-                        && let Some(additional_context) = parsed.additional_context
-                    {
-                        common::append_additional_context(
-                            &mut entries,
-                            &mut additional_contexts_for_model,
-                            additional_context,
-                        );
-                    }
-                    if !parsed.universal.continue_processing {
-                        status = HookRunStatus::Stopped;
-                        let stop_text = parsed
-                            .universal
-                            .stop_reason
-                            .unwrap_or_else(|| "PostToolUse hook stopped execution".to_string());
-                        stop_reason = Some(stop_text.clone());
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Stop,
-                            text: stop_text.clone(),
-                        });
-                        let model_feedback = parsed
-                            .reason
-                            .as_deref()
-                            .and_then(common::trimmed_non_empty)
-                            .unwrap_or(stop_text);
-                        feedback_messages_for_model.push(model_feedback);
-                    } else {
-                        for diagnostic in [parsed.invalid_reason, parsed.invalid_block_reason].into_iter().flatten() {
-                            status = HookRunStatus::Failed;
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Error,
-                                text: diagnostic,
-                            });
+        Ok(DecisionOutput::Stdout(stdout)) => match output_parser::parse_post_tool_use(stdout) {
+            Ok(parsed) => {
+                common::append_system_message(&mut entries, parsed.universal.system_message);
+                if parsed.invalid_reason.is_none()
+                    && !matches!(parsed.decision, BlockDecision::Invalid(_))
+                    && let Some(additional_context) = parsed.additional_context
+                {
+                    common::append_additional_context(
+                        &mut entries,
+                        &mut additional_contexts_for_model,
+                        additional_context,
+                    );
+                }
+                if !parsed.universal.continue_processing {
+                    status = HookRunStatus::Stopped;
+                    let stop_text = parsed
+                        .universal
+                        .stop_reason
+                        .unwrap_or_else(|| "PostToolUse hook stopped execution".to_string());
+                    stop_reason = Some(stop_text.clone());
+                    entries.push(HookOutputEntry {
+                        kind: HookOutputEntryKind::Stop,
+                        text: stop_text.clone(),
+                    });
+                    let model_feedback = match parsed.decision {
+                        BlockDecision::Block(reason) | BlockDecision::NoDecision(Some(reason)) => {
+                            common::trimmed_non_empty(&reason)
                         }
-                        // A valid independent block still takes effect. Do not
-                        // apply the unsupported output options or context.
-                        if parsed.should_block {
+                        BlockDecision::NoDecision(None) | BlockDecision::Invalid(_) => None,
+                    };
+                    feedback_messages_for_model.push(model_feedback.unwrap_or(stop_text));
+                } else {
+                    if let Some(reason) = parsed.invalid_reason {
+                        status = common::record_failure(&mut entries, reason);
+                    }
+                    // A valid independent block still takes effect. Do not
+                    // apply the unsupported output options or context.
+                    match parsed.decision {
+                        BlockDecision::NoDecision(_) => {}
+                        BlockDecision::Invalid(reason) => {
+                            status = common::record_failure(&mut entries, reason);
+                        }
+                        BlockDecision::Block(reason) => {
                             status = HookRunStatus::Blocked;
                             should_block = true;
-                            if let Some(reason) = parsed.reason {
-                                entries.push(HookOutputEntry {
-                                    kind: HookOutputEntryKind::Feedback,
-                                    text: reason.clone(),
-                                });
-                                feedback_messages_for_model.push(reason);
-                            }
+                            entries.push(HookOutputEntry {
+                                kind: HookOutputEntryKind::Feedback,
+                                text: reason.clone(),
+                            });
+                            feedback_messages_for_model.push(reason);
                         }
                     }
                 }
-                Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
-                Err(error) => {
-                    status = HookRunStatus::Failed;
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: common::output_parse_error_message("PostToolUse", &error),
-                    });
-                }
-            },
-            Some(2) => {
-                status = HookRunStatus::Blocked;
-                should_block = true;
-                if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Feedback,
-                        text: reason.clone(),
-                    });
-                    feedback_messages_for_model.push(reason);
-                } else {
-                    let reason = "PostToolUse hook exited with code 2 but did not write feedback to stderr".to_string();
-                    feedback_messages_for_model.push(reason.clone());
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: reason,
-                    });
-                }
             }
-            Some(exit_code) => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
-                });
-            }
-            None => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(None, &run_result.stderr),
-                });
+            Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
+            Err(error) => {
+                status = common::record_parse_failure(&mut entries, handler.event_name, &error);
             }
         },
+        Ok(DecisionOutput::Block(reason)) => {
+            status = HookRunStatus::Blocked;
+            should_block = true;
+            if let Some(reason) = reason {
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Feedback,
+                    text: reason.clone(),
+                });
+                feedback_messages_for_model.push(reason);
+            } else {
+                let reason = "PostToolUse hook exited with code 2 but did not write feedback to stderr".to_string();
+                feedback_messages_for_model.push(reason.clone());
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Error,
+                    text: reason,
+                });
+            }
+        }
     }
 
-    let completed = HookCompletedEvent {
-        turn_id,
-        run: dispatcher::completed_summary(handler, &run_result, status, entries),
-    };
+    let completed = dispatcher::completed_event(handler, &run_result, turn_id, status, entries);
 
     dispatcher::ParsedHandler {
         completed,
@@ -349,11 +309,10 @@ fn parse_completed(
             additional_contexts_for_model,
             feedback_messages_for_model,
         },
-        completion_order: 0,
     }
 }
 
-fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> PostToolUseOutcome {
+fn outcome_without_execution(hook_events: Vec<HookCompletedEvent>) -> PostToolUseOutcome {
     PostToolUseOutcome {
         hook_events,
         should_block: false,

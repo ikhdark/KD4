@@ -56,6 +56,20 @@ pub(crate) fn selector_serialized_cost(value: &ToolOutputSelectorResult) -> Sele
     }
 }
 
+/// Empty result envelopes say "failed". The quotes remain in place when
+/// replacing that ASCII label in both selection and recovery estimates.
+pub(crate) fn selector_envelope_cost(
+    envelopes: &[TokenCountEstimate; 2],
+    complete: bool,
+    any_success: bool,
+    all_complete: bool,
+) -> TokenCountEstimate {
+    let status = super::selection_status_from_outcomes(complete, any_success, all_complete);
+    envelopes[usize::from(complete)]
+        .subtract_delimited(TokenCountEstimate::new("failed"))
+        .add_delimited(TokenCountEstimate::new(status))
+}
+
 impl SelectorResponseCost {
     #[expect(
         clippy::expect_used,
@@ -100,17 +114,7 @@ impl SelectorResponseCost {
         let mut parts = self.parts.iter().copied().chain(next);
         let any_success = parts.clone().any(|part| part.successful);
         let all_complete = parts.all(|part| part.successful && part.complete);
-        let status = if complete && any_success && all_complete {
-            "\"complete\""
-        } else if any_success {
-            "\"partial\""
-        } else {
-            "\"failed\""
-        };
-        // Empty-result envelopes serialize selection_status as "failed".
-        self.envelopes[usize::from(complete)]
-            .subtract_delimited(TokenCountEstimate::new("\"failed\""))
-            .add_delimited(TokenCountEstimate::new(status))
+        selector_envelope_cost(&self.envelopes, complete, any_success, all_complete)
     }
 
     pub(crate) fn with_next(&self, next: SelectorPartCost, complete: bool) -> TokenCountEstimate {

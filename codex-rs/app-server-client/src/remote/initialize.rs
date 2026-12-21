@@ -1,10 +1,9 @@
 //! Initialize the remote session and verify its advertised identity before handing off the socket.
 
-use super::INVALID_PARAMS_ERROR_CODE;
-use super::METHOD_NOT_FOUND_ERROR_CODE;
 use super::events::BudgetedRemoteEvent;
 use super::events::PendingRemoteEvents;
 use super::events::app_server_event_from_notification;
+use super::invalid_server_request;
 use super::jsonrpc_notification_from_client_notification;
 use super::jsonrpc_request_from_client_request;
 use std::io::Error as IoError;
@@ -163,30 +162,23 @@ where
                         JSONRPCMessage::Request(request) => {
                             let request_id = request.id.clone();
                             let method = request.method.clone();
-                            let (code, message) = match ServerRequest::try_from(request) {
-                                Ok(_) => (
-                                    INVALID_REQUEST_ERROR_CODE,
-                                    format!(
+                            let error = match ServerRequest::try_from(request) {
+                                Ok(_) => JSONRPCErrorError {
+                                    code: INVALID_REQUEST_ERROR_CODE,
+                                    message: format!(
                                         "remote app-server request `{method}` is not supported before initialization completes"
                                     ),
-                                ),
+                                    data: None,
+                                },
                                 Err(err) => {
                                     warn!(target: super::REMOTE_LOG_TARGET, %err, method, "rejecting unknown remote app-server request during initialize");
-                                    (
-                                        if ServerRequest::is_known_method(&method) { INVALID_PARAMS_ERROR_CODE } else { METHOD_NOT_FOUND_ERROR_CODE },
-                                        if ServerRequest::is_known_method(&method) { format!("invalid parameters for remote app-server request `{method}`: {err}") }
-                                        else { format!("unsupported remote app-server request `{method}`") },
-                                    )
+                                    invalid_server_request(&method, &err)
                                 }
                             };
                             write_jsonrpc_message(
                                 stream,
                                 JSONRPCMessage::Error(JSONRPCError {
-                                    error: JSONRPCErrorError {
-                                        code,
-                                        message,
-                                        data: None,
-                                    },
+                                    error,
                                     id: request_id,
                                 }),
                                 endpoint,

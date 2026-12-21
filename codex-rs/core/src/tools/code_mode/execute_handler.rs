@@ -7,6 +7,8 @@ use crate::tools::context::boxed_tool_output;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
+use codex_code_mode::RuntimeResponse;
+use codex_code_mode::WaitOutcome;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use std::collections::HashMap;
@@ -22,14 +24,13 @@ use super::is_exec_tool_name;
 use super::packet_observation::CellDispatchLease;
 use super::runtime_response::emit_failed_code_mode_cell_item;
 use super::runtime_response::handle_runtime_response;
-use super::wait_handler::OwnerHeldCodeModeExit;
+use super::service::CANCELLED_BEFORE_CELL_START;
 use super::wait_handler::attach_drained_wait_evidence;
 use super::wait_handler::hold_until_state_change;
-use super::wait_handler::input_activity_response;
 use super::wait_handler::terminate_interrupted_cell;
 
 fn cancelled_before_cell_start() -> FunctionCallError {
-    FunctionCallError::RespondToModel("Code Mode execution was cancelled; no cell was started.".into())
+    FunctionCallError::RespondToModel(CANCELLED_BEFORE_CELL_START.into())
 }
 
 type NestedCatalogRender = Box<dyn FnOnce() -> Arc<[codex_code_mode::ToolDefinition]> + Send>;
@@ -78,21 +79,23 @@ fn extended_nested_tool_timeout_ms(tool_timeout_ms: u64) -> u64 {
 }
 
 fn nested_tool_timeout_override(
-    tool: &ToolName,
-    tool_timeouts: &HashMap<ToolName, u64>,
+    tool: &codex_code_mode::ToolDefinition,
     terminal_poll_ms: u64,
 ) -> Option<u64> {
-    tool_timeouts.get(tool).copied().or_else(|| {
-        if tool == &ToolName::plain("exec_command") || tool == &ToolName::plain("cargo_workspace") {
-            Some(extended_nested_tool_timeout_ms(
-                crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
-            ))
-        } else if tool == &ToolName::plain("manage_process") {
-            Some(extended_nested_tool_timeout_ms(terminal_poll_ms))
-        } else {
-            None
-        }
-    })
+    let name = tool.input_schema.as_ref()?
+        .get(codex_code_mode::ToolDefinition::NATIVE_OWNER_KEY)?.as_str()?;
+    if tool.tool_name.namespace.is_some() || tool.tool_name.name != name {
+        return None;
+    }
+    let timeout_ms = match name {
+        "exec_command" | "cargo_workspace" => crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
+        "manage_process" => terminal_poll_ms,
+        // A status watch adds its requested notification period to this allowance.
+        "inspect_git" => codex_git_utils::WATCH_CAPTURE_ALLOWANCE.as_millis() as u64,
+        "inspect_files" => crate::tools::handlers::FILE_SEARCH_TIMEOUT.as_millis() as u64,
+        _ => return None,
+    };
+    Some(extended_nested_tool_timeout_ms(timeout_ms))
 }
 
 impl CodeModeExecuteHandler {
@@ -104,23 +107,24 @@ impl CodeModeExecuteHandler {
         effective_contract_revisions: HashMap<codex_tools::ToolName, String>,
         registered: &[crate::tools::registry::RegisteredTool],
     ) -> Self {
-        let native_read_file = registered.iter().any(|tool| {
-            tool.authorization_class() != TypedToolClass::DynamicExternal
-                && tool.tool_name().namespace.is_none()
-                && tool.tool_name().name == "read_file"
-        });
-        let mut native_routing = registered
+        // Build fresh annotations from the registry. External schemas (including
+        // identically spelled extension keys) never become runtime authority.
+        let mut runtime_metadata = registered
             .iter()
             .filter_map(|tool| {
                 let operations = tool.runtime().operation_routes();
-                (!operations.is_empty()).then(|| {
-                    (
-                        tool.tool_name().clone(),
-                        serde_json::json!({
-                            "x-codex-native-routing-v1": { "operations": operations }
-                        }),
-                    )
-                })
+                let owner = tool.native_name();
+                if operations.is_empty() && owner.is_none() {
+                    return None;
+                }
+                let mut metadata = serde_json::json!({});
+                if let Some(name) = owner {
+                    metadata[codex_code_mode::ToolDefinition::NATIVE_OWNER_KEY] = name.into();
+                }
+                if !operations.is_empty() {
+                    metadata["x-codex-native-routing-v1"] = serde_json::json!({ "operations": operations });
+                }
+                Some((tool.tool_name().clone(), metadata))
             })
             .collect::<HashMap<_, _>>();
         let render: NestedCatalogRender = Box::new(move || {
@@ -156,19 +160,17 @@ impl CodeModeExecuteHandler {
                 // the schema trees already rendered into the description. The
                 // native read capability must survive that projection; hosts use
                 // it to avoid preview custody without probing an older producer.
-                let full_snapshot = native_read_file
-                    && definition.tool_name.namespace.is_none()
-                    && definition.tool_name.name == "read_file"
+                let mut metadata = runtime_metadata.remove(&definition.tool_name);
+                if let Some(metadata) = &mut metadata
+                    && metadata[codex_code_mode::ToolDefinition::NATIVE_OWNER_KEY] == "read_file"
                     && definition.input_schema.as_ref().is_some_and(|schema| {
                         schema
                             .pointer("/properties/full_snapshot/type")
                             .and_then(serde_json::Value::as_str)
                             == Some("boolean")
-                    });
-                let mut metadata = native_routing.remove(&definition.tool_name);
-                if full_snapshot {
-                    metadata
-                        .get_or_insert_with(|| serde_json::json!({}))["properties"] =
+                    })
+                {
+                    metadata["properties"] =
                         serde_json::json!({ "full_snapshot": { "type": "boolean" } });
                 }
                 definition.input_schema = metadata;
@@ -269,23 +271,17 @@ impl CodeModeExecuteHandler {
                     Some(0)
                 } else if let Some(&timeout) = tool_timeouts.get(&tool.tool_name) {
                     Some(timeout)
-                } else if tool.tool_name == ToolName::plain("inspect_git") {
-                    // A native status watch adds its requested notification
-                    // period to the producer's fixed setup/capture allowance.
-                    Some(extended_nested_tool_timeout_ms(
-                        codex_git_utils::WATCH_CAPTURE_ALLOWANCE.as_millis() as u64,
-                    ))
-                } else if tool.tool_name == ToolName::plain("inspect_files") {
-                    Some(extended_nested_tool_timeout_ms(
-                        crate::tools::handlers::FILE_SEARCH_TIMEOUT.as_millis() as u64,
-                    ))
-                } else if tool.tool_name == ToolName::plain("mcp_resources") {
+                } else if tool.tool_name == ToolName::plain("mcp_resources")
+                    && tool.input_schema.as_ref().is_some_and(|schema| {
+                        schema.get("x-codex-native-routing-v1").is_some()
+                    })
+                {
                     Some(extended_nested_tool_timeout_ms(u64::try_from(resource_timeout.as_millis()).unwrap_or(u64::MAX)))
                 } else if tool.tool_name == ToolName::namespaced("web", "run") {
                     // Web operation plus terminal event settlement.
                     Some(extended_nested_tool_timeout_ms(60_000 + 10_000))
                 } else {
-                    nested_tool_timeout_override(&tool.tool_name, &tool_timeouts, terminal_poll_ms)
+                    nested_tool_timeout_override(&tool, terminal_poll_ms)
                 };
                 tool
             })
@@ -472,84 +468,28 @@ impl CodeModeExecuteHandler {
                 response.map(codex_code_mode::WaitOutcome::LiveCell)
             }
         };
-        let (mut initial_response, initially_live, initial_observation_failed) = match initial {
-            Ok(codex_code_mode::WaitOutcome::LiveCell(response)) => (response, true, false),
-            Ok(codex_code_mode::WaitOutcome::MissingCell(response)) => (response, false, true),
-            Err(error) => (super::runtime_response::observation_error_response(&cell_id, error), true, true),
-        };
-        let initial_is_automatic_yield = matches!(
-            &initial_response,
-            codex_code_mode::RuntimeResponse::Yielded { .. }
-        );
-        let mut initial_output = match &mut initial_response {
-            codex_code_mode::RuntimeResponse::Yielded { content_items, .. } => {
-                std::mem::take(content_items)
-            }
-            _ => Vec::new(),
-        };
-        let (mut response, live_cell, observation_failed, drained_observations) = if initial_is_automatic_yield {
-            let held = hold_until_state_change(
-                || {
-                    exec.session
-                        .services
-                        .code_mode_service
-                        .wait_for_decision(cell_id.clone())
-                },
-                &cancellation_token,
-                super::wait_handler::queued_input_activity(
+        // Only exec drains an automatic initial yield. Its buffered output
+        // precedes the held observation, including steering and failure.
+        let (observation, mut initial_output, drained_observations) = match initial {
+            Ok(
+                WaitOutcome::LiveCell(RuntimeResponse::Yielded { content_items, .. })
+                | WaitOutcome::MissingCell(RuntimeResponse::Yielded { content_items, .. }),
+            ) => {
+                let observation = hold_until_state_change(
                     &exec,
-                    turn_state.as_deref(),
-                    activity_rx.clone(),
-                ),
-                super::wait_handler::queued_steering_activity(
-                    &exec,
+                    &cell_id,
                     turn_state.as_deref(),
                     activity_rx,
-                ),
-                "exec cancelled",
-            )
-            .await;
-            let held = match held {
-                Ok(held) => held,
-                Err(error) if cancellation_token.is_cancelled() => {
-                    super::wait_handler::OwnerHeldCodeModeWait {
-                        exit: terminate_interrupted_cell(&exec, &cell_id).await
-                            .map(OwnerHeldCodeModeExit::Runtime)
-                            .unwrap_or_else(OwnerHeldCodeModeExit::ObservationFailure),
-                        drained_observations: error.drained_observations,
-                    }
-                }
-                Err(error) => {
-                    super::wait_handler::OwnerHeldCodeModeWait {
-                        exit: OwnerHeldCodeModeExit::ObservationFailure(error.message),
-                        drained_observations: error.drained_observations,
-                    }
-                }
-            };
-            let drained_observations = held.drained_observations.saturating_add(1);
-            match held.exit {
-                OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::LiveCell(
-                    response,
-                )) => (response, true, false, drained_observations),
-                OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::MissingCell(
-                    response,
-                )) => (response, false, true, drained_observations),
-                OwnerHeldCodeModeExit::ObservationFailure(error) => (
-                    super::runtime_response::observation_error_response(&cell_id, error),
-                    true,
-                    true,
-                    drained_observations,
-                ),
-                OwnerHeldCodeModeExit::InputActivity(activity) => (
-                    input_activity_response(&cell_id, activity),
-                    true,
-                    false,
-                    drained_observations,
-                ),
+                    &cancellation_token,
+                    "exec cancelled",
+                )
+                .await;
+                (observation, content_items, 1)
             }
-        } else {
-            (initial_response, initially_live, initial_observation_failed, 0)
+            other => (other, Vec::new(), 0),
         };
+        let (outcome, observation_failed) = dispatch_lease.observe(observation);
+        let mut response = RuntimeResponse::from(outcome);
         if !initial_output.is_empty() {
             let tail = match &mut response {
                 codex_code_mode::RuntimeResponse::Yielded { content_items, .. }
@@ -559,12 +499,6 @@ impl CodeModeExecuteHandler {
             };
             initial_output.append(tail);
             *tail = initial_output;
-        }
-        // Observation failure is not terminal evidence. Transfer ownership
-        // before fallible delivery/packaging so those failures cannot retire
-        // a cell whose runtime may still be dispatching nested work.
-        if live_cell && (observation_failed || !super::runtime_response::runtime_response_is_terminal(&response)) {
-            dispatch_lease.keep_open();
         }
         // Approval stays with the nested operation awaiting it. Packaging this
         // captured observation must not depend on other dialogs in the session.

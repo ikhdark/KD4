@@ -82,7 +82,7 @@ static GRAPH: BootstrapScript = BootstrapScript::new(
 // separators stable: installers share bindings and V8 caches the combined source.
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes) => {\n",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, resolveNativeTool) => {\n",
         include_str!("globals/orchestration/search/search_pagination.js"), "\n",
         include_str!("globals/orchestration/sources/batch_workflows.js"), "\n",
         include_str!("globals/orchestration/files/guarded_line.js"), "\n",
@@ -284,10 +284,12 @@ pub(super) fn install_globals<'s>(
     let expired_search_keys = helper_function(scope, "expiredSearchKeys",
         super::storage_callbacks::expired_search_keys_callback)?;
     let snapshot_bytes = helper_function(scope, "snapshotBytes", super::storage_callbacks::snapshot_bytes)?;
+    let resolve_native = helper_function(scope, "resolveNativeTool",
+        tool_bindings::resolve_native_tool_callback)?;
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
         callback_capacity.into(), expired_search_keys.into(),
-        snapshot_bytes.into(),
+        snapshot_bytes.into(), resolve_native.into(),
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())

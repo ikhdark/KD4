@@ -70,7 +70,6 @@ use workspace_evidence::native_file_classification;
 use workspace_evidence::native_footprint_custody;
 pub(crate) use workspace_evidence::native_workspace_analysis_cwd;
 use workspace_evidence::workspace_evidence_baseline_is_compatible;
-use workspace_evidence::workspace_tool_call_classifications_for_dispatch;
 use workspace_evidence::WorkspaceEvidenceAfterCall;
 pub(crate) use workspace_evidence::WorkspaceEvidenceBaseline;
 pub(crate) use workspace_evidence::WorkspaceEvidenceBaselineSlot;
@@ -166,9 +165,6 @@ type DirectWorkspaceClassifications = Arc<Mutex<Option<(
 
 #[derive(Default)]
 struct ToolCallWorkspaceEvidenceContext {
-
-    projection_source_dependencies:
-        Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>>,
     workspace_admission_hint: Option<(crate::tool_history::WorkspaceCallClassification, bool)>,
     direct_workspace_classifications: Option<DirectWorkspaceClassifications>,
     baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
@@ -248,8 +244,6 @@ impl ToolCallRuntime {
         workspace_evidence: ToolCallWorkspaceEvidenceContext,
     ) -> impl std::future::Future<Output = Result<AnyToolResult, FunctionCallError>> {
         let ToolCallWorkspaceEvidenceContext {
-
-            projection_source_dependencies,
             workspace_admission_hint,
             direct_workspace_classifications,
             baseline_slot: workspace_evidence_baseline_slot,
@@ -351,7 +345,7 @@ impl ToolCallRuntime {
         let measurement_timing = Arc::clone(&timing);
         let measurement_turn = Arc::clone(&turn);
         let measurement_call_id = call.call_id.clone();
-        let measurement_tool_name = call.tool_name.to_string();
+        let measurement_tool_name = router.native_name(&call.tool_name).map(str::to_owned);
         let hook_effects = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let dispatch_hook_effects = Arc::clone(&hook_effects);
         let mut dispatch_handle: AbortOnDropHandle<Result<AnyToolResult, FunctionCallError>> =
@@ -374,30 +368,17 @@ impl ToolCallRuntime {
                         ))
                     })?,
                 };
-                let admission = native_file_classification(
+                let mut workspace_admission_classification = native_file_classification(
                     admission,
                     admission_tool_name.name.as_str(),
                     &dispatch_call.payload,
                     &step_context,
                     reused_admission_hint,
                 ).await?;
-                let (workspace_admission_classification, workspace_call_classification) =
-                    workspace_tool_call_classifications_for_dispatch(
-                        &source,
-                        admission_tool_name.name.as_str(),
-                        &dispatch_call.payload,
-                        &step_context,
-                        Some(admission),
-                    );
                 if let Some(slot) = &direct_workspace_classifications {
                     *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some((workspace_admission_classification.clone(), None));
                 }
-                let projection_source_dependencies = projection_source_dependencies.or_else(|| {
-                    workspace_admission_classification.observes_workspace.then(|| {
-                        workspace_admission_classification.source_dependencies.clone()
-                    })
-                });
                 let (dispatch_call, hook_notice) = PRE_HOOK_DISPATCH.scope((), HOOK_USER_INTENT
                     .scope(
                         code_mode_user_intent.clone(),
@@ -422,56 +403,43 @@ impl ToolCallRuntime {
                 let hook_rewrote_input = hook_notice.is_some();
                 let evidence_call = dispatch_call.clone();
                 let admission_tool_name = router.semantic_tool_name(&dispatch_call.tool_name);
-                let (workspace_admission_classification, workspace_call_classification) =
-                    if hook_rewrote_input {
-                        let (classification, rewritten_read_only) =
-                            classify_workspace_call_at_admission(
-                                admission_tool_name.name.to_string(),
-                                dispatch_call.payload.clone(),
-                                &step_context,
-                            )
-                            .await
-                            .map_err(|error| {
-                                FunctionCallError::Fatal(format!(
-                                    "rewritten workspace admission analysis failed: {error}"
-                                ))
-                            })?;
-                        // A hook may turn a read into a writer. Never retain
-                        // the original payload's admission proof after rewriting.
-                        read_only = rewritten_read_only;
-                        let classification = native_file_classification(
-                            classification,
-                            admission_tool_name.name.as_str(),
-                            &dispatch_call.payload,
+                if hook_rewrote_input {
+                    let (classification, rewritten_read_only) =
+                        classify_workspace_call_at_admission(
+                            admission_tool_name.name.to_string(),
+                            dispatch_call.payload.clone(),
                             &step_context,
-                            false,
-                        ).await?;
-                        workspace_tool_call_classifications_for_dispatch(
-                            &source,
-                            admission_tool_name.name.as_str(),
-                            &dispatch_call.payload,
-                            &step_context,
-                            Some(classification),
                         )
-                    } else {
-                        (
-                            workspace_admission_classification,
-                            workspace_call_classification,
-                        )
-                    };
-                let projection_source_dependencies = if hook_rewrote_input {
+                        .await
+                        .map_err(|error| {
+                            FunctionCallError::Fatal(format!(
+                                "rewritten workspace admission analysis failed: {error}"
+                            ))
+                        })?;
+                    // A hook may turn a read into a writer. Never retain
+                    // the original payload's admission proof after rewriting.
+                    read_only = rewritten_read_only;
+                    workspace_admission_classification = native_file_classification(
+                        classification,
+                        admission_tool_name.name.as_str(),
+                        &dispatch_call.payload,
+                        &step_context,
+                        false,
+                    ).await?;
                     if let Some(slot) = &direct_workspace_classifications
                         && let Some((_, rewritten)) =
                             slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
                     {
                         *rewritten = Some(workspace_admission_classification.clone());
                     }
-                    workspace_admission_classification.observes_workspace.then(|| {
-                        workspace_admission_classification.source_dependencies.clone()
-                    })
-                } else {
-                    projection_source_dependencies
-                };
+                }
+                // Direct responses register in the outer owner. Both paths project
+                // dependencies only from the final, possibly rewritten invocation.
+                let workspace_call_classification =
+                    (!model_issued).then_some(&workspace_admission_classification);
+                let projection_source_dependencies = workspace_admission_classification
+                    .observes_workspace
+                    .then(|| workspace_admission_classification.source_dependencies.clone());
                 let native_additions = if hook_rewrote_input {
                     router.native_addition_paths(&evidence_call)
                 } else {
@@ -548,7 +516,6 @@ impl ToolCallRuntime {
                     && router.semantic_capabilities(&evidence_call.tool_name).native_command;
                 let shared_observation = router.permits_shared_workspace_observation(&evidence_call);
                 let mut workspace_admission = workspace_admission_plan(
-                    bypass_outer_gate,
                     shared_observation
                         // Reuse the shell-aware proof already needed for eager
                         // dispatch. A public name alone cannot opt a custom
@@ -594,27 +561,18 @@ impl ToolCallRuntime {
                     drop(guard);
                     timing.record_boundary_with_live_gate(ToolLifecycleBoundary::DiffTrackerWaitEnd, waits);
                 }
-                let enters_workspace_gate = hook_lease.is_none() && !workspace_admission.bypass_outer_gate;
+                let enters_workspace_gate = hook_lease.is_none() && !bypass_outer_gate;
                 timing.record_boundary_with_live_gate(ToolLifecycleBoundary::WorkspaceGateWaitStart, enters_workspace_gate);
                 let mut gate_guard = if let Some(lease) = &hook_lease {
                     Some(WorkspaceGateGuard::HookExclusive {
                         _guard: Arc::clone(lease),
                     })
-                } else if workspace_admission.bypass_outer_gate {
+                } else if bypass_outer_gate {
                     None
                 } else {
                     // If a hold interrupts a queued scoped acquisition, retry
                     // conservatively under the global gate after release. The
                     // hook has already run and must never be replayed.
-                    let fallback_admission = WorkspaceAdmissionPlan {
-                        native_additions: None,
-                        native_read_cohort: false,
-                        bypass_outer_gate: false,
-                        resource_key: None,
-                        shared_resource: false,
-                        supports_parallel: false,
-                        workspace_capable: true,
-                    };
                     let mut first_admission = Some(workspace_admission);
                     Some(
                         match session.services.elicitations.acquire_while_dispatch_clear(
@@ -622,15 +580,7 @@ impl ToolCallRuntime {
                             || acquire_workspace_gate_for_call(
                                 Arc::clone(&lock),
                                 Arc::clone(&workspace_execution),
-                                first_admission.take().unwrap_or(WorkspaceAdmissionPlan {
-                                    native_additions: None,
-                                    native_read_cohort: fallback_admission.native_read_cohort,
-                                    bypass_outer_gate: fallback_admission.bypass_outer_gate,
-                                    resource_key: None,
-                                    shared_resource: fallback_admission.shared_resource,
-                                    supports_parallel: fallback_admission.supports_parallel,
-                                    workspace_capable: fallback_admission.workspace_capable,
-                                }),
+                                first_admission.take().unwrap_or_else(WorkspaceAdmissionPlan::exclusive),
                                 &turn.turn_timing_state,
                                 &global_gate_holders,
                                 &dispatch_call,
@@ -701,22 +651,14 @@ impl ToolCallRuntime {
                     LifecycleCounter::ActiveTool,
                 );
 
-                let evidence_capture_classification = workspace_call_classification
-                    .as_ref()
-                    .or_else(|| {
-                        workspace_evidence_baseline_slot
-                            .as_ref()
-                            .map(|_| &workspace_admission_classification)
-                    })
-                    .filter(|classification| classification.observes_workspace);
+                let capture_workspace_baseline = workspace_admission_classification.observes_workspace
+                    && (!model_issued || workspace_evidence_baseline_slot.is_some());
                 let baseline_ready = CancellationToken::new();
                 let overlap_baseline = router.prepares_during_workspace_baseline(&dispatch_call);
                 let baseline_capture = async {
                     let prefetched_workspace_evidence =
-                        if evidence_capture_classification.is_some() {
-                            // The repository lease must precede baseline work. A queued
-                            // call must neither spend Git/disk resources nor carry an
-                            // observation made before its execution boundary.
+                        if capture_workspace_baseline {
+                            // Read the revision only after admission, never while queued.
                             let immediate = evidence_tracker.try_lock();
                             let waits = immediate.is_err();
                             timing.record_boundary_with_live_gate(ToolLifecycleBoundary::EvidenceTrackerWaitStart, waits);
@@ -760,18 +702,6 @@ impl ToolCallRuntime {
                     prefetched_workspace_evidence
                 };
 
-                let projection_source_dependencies = projection_source_dependencies
-                    .or_else(|| {
-                        workspace_call_classification
-                            .as_ref()
-                            .filter(|classification| classification.observes_workspace)
-                            .map(|classification| classification.source_dependencies.clone())
-                    })
-                    .or_else(|| {
-                        evidence_capture_classification
-                            .map(|classification| classification.source_dependencies.clone())
-                    });
-
                 // Keep the handler future out of every task-local/join wrapper's
                 // inline state; large handler variants otherwise exhaust a worker stack.
                 let Some(pending_dispatch) = pending_dispatch else {
@@ -785,15 +715,13 @@ impl ToolCallRuntime {
                         invocation_cancellation_token,
                         tracker,
                         dispatch_call,
+                        hook_notice,
                         deferred_name,
                         source,
                         router_dispatch_state,
                     ),
                 ))
                 .instrument(dispatch_span.clone());
-                let dispatch =
-                    crate::tools::registry::with_prepared_hook_input(hook_notice, dispatch);
-
                 let dispatch = HOOK_WORKSPACE_LEASE.scope(hook_lease, dispatch);
                 let dispatch = WORKSPACE_BASELINE_READY.scope(
                     baseline_ready.clone(),
@@ -831,7 +759,7 @@ impl ToolCallRuntime {
                 });
                 turn.turn_timing_state
                     .record_tool_completion(dispatch_tool_name.as_str(), successful);
-                let evidence_classification = match workspace_call_classification.as_ref() {
+                let evidence_classification = match workspace_call_classification {
                     Some(classification) => Some(
                         executed_workspace_classification(
                             classification,
@@ -864,7 +792,6 @@ impl ToolCallRuntime {
                 let captured_current = result.as_ref().is_ok_and(|result| !result.workspace_source_invalidated);
                 let evidence_revision_before = evidence_revision_before.filter(|_| {
                     workspace_call_classification
-                        .as_ref()
                         .zip(evidence_classification.as_ref())
                         .is_some_and(|(original, executed)| {
                             workspace_evidence_baseline_is_compatible(original, executed)
@@ -890,16 +817,7 @@ impl ToolCallRuntime {
                         return result;
                     };
                     let evidence_capture_started = Instant::now();
-                    let workspace_evidence_deferred = if passive_poll {
-                        drop(gate_guard);
-                        Self::register_passive_poll_evidence(
-                            &session,
-                            &turn,
-                            response,
-                            evidence_revision_before,
-                        )
-                        .await
-                    } else {
+                    if !passive_poll {
                         Self::register_workspace_evidence_after_call(
                             session.as_ref(),
                             turn.as_ref(),
@@ -912,11 +830,9 @@ impl ToolCallRuntime {
                                 workspace_gate_guard: gate_guard,
                             },
                         )
-                        .await
-                    };
-                    if !workspace_evidence_deferred {
-                        timing.record_workspace_evidence_after(evidence_capture_started.elapsed());
+                        .await;
                     }
+                    timing.record_workspace_evidence_after(evidence_capture_started.elapsed());
                 } else {
                     if let Some(slot) = history_gate_slot {
                         *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = gate_guard;
@@ -1064,7 +980,7 @@ impl ToolCallRuntime {
                     &measurement_turn,
                     measurement_timing.execution_id().0.as_str(),
                     &measurement_call_id,
-                    &measurement_tool_name,
+                    measurement_tool_name.as_deref(),
                     dispatch_state.settled_history(&measurement_call_id),
                     &result,
                 );

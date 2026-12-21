@@ -22,8 +22,6 @@ use http::HeaderValue;
 
 use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
 use crate::custom_ca::BuildCustomCaTransportError;
-use crate::custom_ca::CustomCaPolicy;
-use crate::custom_ca::build_reqwest_client_with_custom_ca_policy;
 use thiserror::Error;
 
 mod cache;
@@ -272,17 +270,6 @@ impl HttpClientFactory {
         check_resolution_deadline(deadline)?;
         route_from_system_decision(resolved).map_err(resolution_error)
     }
-
-    pub(crate) fn build_reqwest_client_for_resolved_route(
-        &self,
-        builder: reqwest::ClientBuilder,
-        route_class: ClientRouteClass,
-        route: &OutboundProxyRoute,
-        custom_ca_policy: CustomCaPolicy,
-    ) -> Result<reqwest::Client, BuildRouteAwareHttpClientError> {
-        let builder = configure_builder_for_resolved_route(builder, route_class, route)?;
-        build_reqwest_client_with_custom_ca_policy(builder, custom_ca_policy).map_err(Into::into)
-    }
 }
 
 fn route_from_system_decision(
@@ -339,7 +326,7 @@ impl From<BuildRouteAwareHttpClientError> for io::Error {
     }
 }
 
-fn configure_builder_for_resolved_route(
+pub(crate) fn configure_builder_for_resolved_route(
     builder: reqwest::ClientBuilder,
     route_class: ClientRouteClass,
     route: &OutboundProxyRoute,
@@ -351,7 +338,7 @@ fn configure_builder_for_resolved_route(
     }
 }
 
-pub(crate) fn build_proxy(
+fn build_proxy(
     url: &str,
     route_class: ClientRouteClass,
 ) -> Result<reqwest::Proxy, BuildRouteAwareHttpClientError> {

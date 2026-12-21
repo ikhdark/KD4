@@ -280,30 +280,14 @@ struct PartialResultOutput {
 // Use the existing complete JSON retention/projection path for both direct
 // and Code Mode calls. Parents acquire their own recoverable artifact on read.
 impl ToolOutput for PartialResultOutput {
-    fn log_preview(&self) -> String {
-        tool_output_json_text(self, GET_TOOL)
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
+    json_output_methods!(GET_TOOL, Some(true));
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
         crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(self, true)
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
-        serde_json::to_value(self)
-            .ok()
-            .map(codex_tools::CanonicalToolResult::json)
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, self, Some(true), GET_TOOL)
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, GET_TOOL)
+        canonical_task_json(self)
     }
 }
 

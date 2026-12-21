@@ -12,6 +12,8 @@ use crate::request_processors::ServerNotification;
 use crate::request_processors::ThreadRollbackParams;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
+use crate::request_processors::thread_access::load_thread;
+use crate::request_processors::thread_access::submit_core_op;
 
 const CODEX_TUI_CLIENT_NAME: &str = "codex-tui";
 const THREAD_ROLLBACK_DEPRECATION_SUMMARY: &str =
@@ -59,7 +61,7 @@ impl ThreadRequestProcessor {
             return Err(invalid_request("numTurns must be >= 1"));
         }
 
-        let (thread_id, thread) = self.load_thread(&thread_id).await?;
+        let (thread_id, thread) = load_thread(&self.thread_manager, &thread_id).await?;
 
         let reservation = {
             let thread_state = self.thread_state_manager.thread_state(thread_id).await;
@@ -74,7 +76,8 @@ impl ThreadRequestProcessor {
             ));
         };
 
-        self.submit_core_op(
+        submit_core_op(
+            &self.outgoing,
             request_id,
             thread.as_ref(),
             Op::ThreadRollback { num_turns },

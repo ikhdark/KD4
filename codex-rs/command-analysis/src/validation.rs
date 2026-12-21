@@ -3,8 +3,6 @@ use crate::command_shape::CommandInvocation;
 pub use codex_shell_command::validation::ValidationClassification;
 pub use codex_shell_command::validation::ValidationOperation;
 pub use codex_shell_command::validation::ValidationPolicyClassification;
-use codex_shell_command::validation::classify_argv;
-use codex_shell_command::validation::classify_powershell_script;
 use codex_shell_command::validation::combine_validation_classifications;
 
 mod compilation_inputs;
@@ -142,12 +140,8 @@ pub async fn resolve_command_launch_analysis(
     let cwd = cwd.map(std::path::Path::to_path_buf);
     crate::run_blocking_command_analysis(move || {
         let runners = cwd.as_deref().map(repository_runners).unwrap_or_default();
-        let argv = match &invocation {
-            CommandInvocation::Argv { program, args } => Some(
-                std::iter::once(program.clone())
-                    .chain(args.iter().cloned())
-                    .collect::<Vec<_>>(),
-            ),
+        let script_argv = match &invocation {
+            CommandInvocation::Argv { .. } => None,
             CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
                 codex_shell_command::validation::standalone_powershell_argv(script).or_else(|| {
                     // Canonical numeric --set values are not direct-execution
@@ -169,9 +163,7 @@ pub async fn resolve_command_launch_analysis(
         };
         // Classification and receipt matching must describe the same literal
         // PowerShell argv; POSIX shlex removes unquoted Windows backslashes.
-        let classification = if !invocation.is_argv()
-            && let Some((program, args)) = argv.as_ref().and_then(|argv| argv.split_first())
-        {
+        let classification = if let Some((program, args)) = script_argv.as_ref().and_then(|argv| argv.split_first()) {
             codex_shell_command::validation::classify_argv_with_runners(program, args, &runners)
         } else {
             classify_with_runners(&invocation, &runners)
@@ -198,9 +190,8 @@ pub async fn resolve_command_launch_analysis(
                 && let (ValidationPolicyClassification::TargetedCompilation, selection) =
                     analyze_policy_with_runners(&invocation, &runners)
             {
-                let command = std::iter::once(program.clone()).chain(args.iter().cloned())
-                    .collect::<Vec<_>>();
                 compilation_completion_args(args, managed_lane).and_then(|(args, locked)| {
+                    let command = invocation.direct_argv()?;
                     let launch = std::iter::once(program.clone()).chain(args).collect::<Vec<_>>();
                     serde_json::to_string(&(launch, compilation_source_selection(&selection))).ok()
                         .map(|identity| (command, CompilationCheckScope { identity, locked }))
@@ -313,12 +304,7 @@ fn analyze_policy_with_runner_lookup<R: AsRef<[codex_shell_command::validation::
 }
 
 pub fn classify_validation(invocation: &CommandInvocation) -> ValidationClassification {
-    match invocation {
-        CommandInvocation::Argv { program, args } => classify_argv(program, args),
-        CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
-            classify_powershell_script(script)
-        }
-    }
+    classify_with_runners(invocation, &[])
 }
 
 pub fn classify_validation_script(script: &str) -> ValidationClassification {

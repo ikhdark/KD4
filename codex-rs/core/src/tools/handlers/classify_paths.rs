@@ -12,8 +12,9 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
+use crate::tools::handlers::git_inspection::GitRead;
+use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::handlers::parse_arguments;
-use crate::tools::handlers::wait_for_tool_environment;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
@@ -57,34 +58,11 @@ impl ToolExecutor<ToolInvocation> for ClassifyPathsHandler {
                 ));
             };
             let args: Arguments = parse_arguments(arguments)?;
-            let environment = wait_for_tool_environment(
-                &invocation.step_context.environments,
-                &invocation.cancellation_token,
+            let (environment, cwd) = prepare_git_read(
+                &invocation,
+                GitRead::Classify(args.repository.as_deref().unwrap_or(".")),
             )
-            .await?
-            .ok_or_else(|| {
-                FunctionCallError::RespondToModel(
-                    "classify_paths requires a selected local environment".into(),
-                )
-            })?;
-            if !invocation
-                    .step_context
-                    .turn
-                    .file_system_sandbox_policy()
-                    .has_full_disk_read_access()
-            {
-                return Err(FunctionCallError::RespondToModel(
-                    "classify_paths requires a local environment with full disk read access".into(),
-                ));
-            }
-            crate::tools::parallel::wait_for_workspace_baseline().await;
-            let cwd = environment
-                .cwd()
-                .join(args.repository.as_deref().unwrap_or("."))
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
-                .to_abs_path()
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
-                .to_path_buf();
+            .await?;
             let result = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("Path classification cancelled; no repository writes were requested".into())),
                 result = codex_git_utils::classify_paths(cwd, args.paths) => result.map_err(FunctionCallError::RespondToModel)?,

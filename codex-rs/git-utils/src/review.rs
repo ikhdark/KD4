@@ -28,6 +28,34 @@ const MAX_GIT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_UNTRACKED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNTRACKED_PATHS: usize = 16_384;
 
+// Untracked snapshots and current-file locations both read a pinned file.
+// Keep cancellation checks between chunks and observe one extra byte for growth.
+fn read_review_file(
+    file: &std::fs::File,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+    check: impl Fn() -> Result<(), String>,
+    read_error: impl FnOnce(std::io::Error) -> String,
+    too_large: impl FnOnce() -> String,
+) -> Result<(), String> {
+    let mut file = file.take(limit as u64 + 1);
+    bytes.clear();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        check()?;
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(read_error(error)),
+        }
+    }
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum UntrackedReviewSource {
     Nonregular,
@@ -154,25 +182,11 @@ impl ReviewSourceScope {
                 }
                 // Git's path inventory and the read are separate operations;
                 // never follow a substituted symlink or read a special file.
-                let file = codex_file_system::open_regular_file_no_follow(&path)
-                    .map_err(|error| format!("cannot read untracked review source {name}: {error}"))?;
+                let read_error = |error| format!("cannot read untracked review source {name}: {error}");
+                let file = codex_file_system::open_regular_file_no_follow(&path).map_err(read_error)?;
                 let metadata = file.metadata().map_err(|error| error.to_string())?;
                 let executable = track_file_mode && crate::historical::worktree_is_executable(&metadata);
-                let mut file = file.take(limit as u64 + 1);
-                bytes.clear();
-                let mut chunk = [0; 16 * 1024];
-                loop {
-                    check()?;
-                    match file.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(count) => bytes.extend_from_slice(&chunk[..count]),
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => return Err(format!("cannot read untracked review source {name}: {error}")),
-                    }
-                }
-                if bytes.len() > limit {
-                    return Err(too_large());
-                }
+                read_review_file(&file, &mut bytes, limit, check, read_error, too_large)?;
                 remaining -= bytes.len();
                 UntrackedReviewSource::Regular {
                     digest: Sha256::digest(&bytes).into(),

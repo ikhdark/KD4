@@ -73,9 +73,7 @@ async fn load_source(
     .await?;
     let meta = &snapshot.metadata;
     if snapshot.historical_authenticity() != "authenticated"
-        || !meta.capture_complete
-        || !meta.complete
-        || !meta.unavailable_ranges.is_empty()
+        || !meta.coverage_complete()
         || meta.canonical_bytes != meta.retained_bytes
         || meta.canonical_bytes != snapshot.bytes.len() as u64
     {

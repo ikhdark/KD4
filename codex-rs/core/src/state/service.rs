@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use super::SessionState;
+use super::lock_recovering_poison;
 use crate::SkillsService;
 use crate::agent::AgentControl;
 use crate::agents_md_manager::AgentsMdManager;
@@ -97,6 +98,11 @@ pub(crate) struct SessionServices {
     pub(crate) git_workspace: Arc<GitWorkspaceCache>,
 }
 
+enum McpManagerSource<'a> {
+    New(Arc<McpConnectionManager>),
+    Reuse(&'a McpRuntimeSnapshot),
+}
+
 impl SessionServices {
     /// Installs the manager before validating required servers so startup-time elicitation can
     /// resolve through the session's manager while validation waits.
@@ -131,7 +137,7 @@ impl SessionServices {
             config,
             plugins_available,
             runtime_context,
-            Arc::new(manager),
+            McpManagerSource::New(Arc::new(manager)),
         )
     }
 
@@ -143,18 +149,13 @@ impl SessionServices {
         runtime_context: McpRuntimeContext,
         existing_runtime: &McpRuntimeSnapshot,
     ) -> Arc<McpRuntimeSnapshot> {
-        let next_generation = self.planning_generation().saturating_add(1);
-        let runtime = self.publish_mcp_runtime_with_generation_and_lifecycle(
-            next_generation,
+        self.publish_mcp_runtime_update(
+            state_owner,
             config,
             plugins_available,
             runtime_context,
-            existing_runtime.manager_arc(),
-            existing_runtime.manager_lifecycle_arc(),
-        );
-        let published_generation = self.advance_planning_generation(state_owner);
-        debug_assert_eq!(published_generation, next_generation);
-        runtime
+            McpManagerSource::Reuse(existing_runtime),
+        )
     }
 
     fn publish_mcp_runtime_update(
@@ -163,7 +164,7 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        manager: Arc<McpConnectionManager>,
+        manager: McpManagerSource<'_>,
     ) -> Arc<McpRuntimeSnapshot> {
         let next_generation = self.planning_generation().saturating_add(1);
         let runtime = self.publish_mcp_runtime_with_generation(
@@ -191,7 +192,7 @@ impl SessionServices {
             config,
             plugins_available,
             runtime_context,
-            Arc::new(manager),
+            McpManagerSource::New(Arc::new(manager)),
         )
     }
 
@@ -201,46 +202,39 @@ impl SessionServices {
         config: Arc<McpConfig>,
         plugins_available: bool,
         runtime_context: McpRuntimeContext,
-        manager: Arc<McpConnectionManager>,
+        manager: McpManagerSource<'_>,
     ) -> Arc<McpRuntimeSnapshot> {
-        {
-            let mut managers = self
-                .mcp_shutdown_managers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            managers.retain(|manager| !manager.shutdown_finished());
-            managers.push(Arc::clone(&manager));
-        }
-        let runtime = Arc::new(McpRuntimeSnapshot::new(
-            generation,
-            config,
-            plugins_available,
-            manager,
-            runtime_context,
-        ));
-        self.mcp_runtime.store(Some(Arc::clone(&runtime)));
-        runtime
-    }
-
-    // Publishing is one atomic runtime generation transition with its full context.
-    #[allow(clippy::too_many_arguments)]
-    fn publish_mcp_runtime_with_generation_and_lifecycle(
-        &self,
-        generation: u64,
-        config: Arc<McpConfig>,
-        plugins_available: bool,
-        runtime_context: McpRuntimeContext,
-        manager: Arc<McpConnectionManager>,
-        manager_lifecycle: Arc<crate::session::McpManagerLifecycle>,
-    ) -> Arc<McpRuntimeSnapshot> {
-        let runtime = Arc::new(McpRuntimeSnapshot::new_with_manager_lifecycle(
-            generation,
-            config,
-            plugins_available,
-            manager,
-            manager_lifecycle,
-            runtime_context,
-        ));
+        let runtime = match manager {
+            McpManagerSource::New(manager) => {
+                {
+                    let mut managers = lock_recovering_poison(&self.mcp_shutdown_managers);
+                    managers.retain(|manager| !manager.shutdown_finished());
+                    managers.push(Arc::clone(&manager));
+                }
+                McpRuntimeSnapshot::new(
+                    generation,
+                    config,
+                    plugins_available,
+                    manager,
+                    runtime_context,
+                )
+            }
+            McpManagerSource::Reuse(existing) => {
+                // The manager and its shutdown lease must come from the same snapshot.
+                let manager = existing.manager_arc();
+                let lifecycle: Arc<crate::session::McpManagerLifecycle> =
+                    existing.manager_lifecycle_arc();
+                McpRuntimeSnapshot::new_with_manager_lifecycle(
+                    generation,
+                    config,
+                    plugins_available,
+                    manager,
+                    lifecycle,
+                    runtime_context,
+                )
+            }
+        };
+        let runtime = Arc::new(runtime);
         self.mcp_runtime.store(Some(Arc::clone(&runtime)));
         runtime
     }
@@ -282,13 +276,7 @@ impl SessionServices {
             .await
             .expect("MCP projection semaphore is never closed");
         self.mcp_startup_cancellation_token.lock().await.cancel();
-        let mut managers = {
-            let managers = self
-                .mcp_shutdown_managers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            managers.clone()
-        };
+        let mut managers = lock_recovering_poison(&self.mcp_shutdown_managers).clone();
         if let Some(runtime) = self.mcp_runtime.load_full() {
             let latest = runtime.manager_arc();
             if !managers.iter().any(|manager| Arc::ptr_eq(manager, &latest)) {
@@ -296,9 +284,7 @@ impl SessionServices {
             }
         }
         futures::future::join_all(managers.iter().map(|manager| manager.shutdown())).await;
-        self.mcp_shutdown_managers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recovering_poison(&self.mcp_shutdown_managers)
             .retain(|manager| !manager.shutdown_finished());
     }
 }

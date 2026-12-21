@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::InstallContext;
-use crate::InstallMethod;
+use crate::PackageDirectory;
 use crate::canonical_absolute_path;
 
 #[cfg(windows)]
@@ -13,27 +13,10 @@ impl InstallContext {
     /// Select the package or legacy command. Use rg_command_for_launch when
     /// executing it so a flat publisher build keeps its verified helper open.
     pub fn rg_command(&self) -> PathBuf {
-        if let Some(package_layout) = &self.package_layout
-            && let Some(path_dir) = &package_layout.path_dir
-        {
-            let bundled_rg = path_dir.join(default_rg_command());
-            if bundled_rg.is_file() {
-                return bundled_rg.into_path_buf();
-            }
-        }
-
-        if let InstallMethod::Standalone {
-            resources_dir: Some(resources_dir),
-            ..
-        } = &self.method
-        {
-            let bundled_rg = resources_dir.join(default_rg_command());
-            if bundled_rg.is_file() {
-                return bundled_rg.into_path_buf();
-            }
-        }
-
-        default_rg_command()
+        let name = default_rg_command();
+        self.bundled_file(PackageDirectory::Path, &name)
+            .map(AbsolutePathBuf::into_path_buf)
+            .unwrap_or(name)
     }
 
     /// Preserve package and managed-release precedence. Only unpinned builds
@@ -104,32 +87,20 @@ impl InstallContext {
     /// Only the helper inside the running executable's own package or
     /// managed release is eligible. Resolve links only within that layout.
     pub fn trusted_bundled_rg(&self) -> Option<AbsolutePathBuf> {
-        let in_directory = |root: &AbsolutePathBuf, dir: &AbsolutePathBuf| {
-            let dir = canonical_absolute_path(dir.as_path())?;
-            if dir == *root || !dir.as_path().starts_with(root.as_path()) {
-                return None;
-            }
-            let helper = dir.join(default_rg_command());
-            let metadata = std::fs::symlink_metadata(helper.as_path()).ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            let path = canonical_absolute_path(helper.as_path())?;
-            (path.parent().as_ref() == Some(&dir)).then_some(path)
-        };
-        if let Some(layout) = &self.package_layout
-            && let Some(dir) = &layout.path_dir
-            && let Some(helper) = in_directory(&layout.package_dir, dir)
-        {
-            return Some(helper);
-        }
-        if let InstallMethod::Standalone {
-            release_dir, resources_dir: Some(dir),
-        } = &self.method
-        {
-            return in_directory(release_dir, dir);
-        }
-        None
+        self.bundled_directories(PackageDirectory::Path)
+            .find_map(|(root, dir)| {
+                let dir = canonical_absolute_path(dir.as_path())?;
+                if dir == *root || !dir.as_path().starts_with(root.as_path()) {
+                    return None;
+                }
+                let helper = dir.join(default_rg_command());
+                let metadata = std::fs::symlink_metadata(helper.as_path()).ok()?;
+                if !metadata.is_file() {
+                    return None;
+                }
+                let path = canonical_absolute_path(helper.as_path())?;
+                (path.parent().as_ref() == Some(&dir)).then_some(path)
+            })
     }
 }
 

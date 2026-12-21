@@ -686,12 +686,6 @@ fn public_ms(nanos: u128, saturation_count: &mut u32) -> u64 {
     public_ns(nanos / NANOS_PER_MILLISECOND, saturation_count)
 }
 
-fn signed_difference(lhs: u64, rhs: u64) -> i64 {
-    i128::from(lhs)
-        .saturating_sub(i128::from(rhs))
-        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-}
-
 pub fn now_unix_timestamp_ms() -> i64 {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)

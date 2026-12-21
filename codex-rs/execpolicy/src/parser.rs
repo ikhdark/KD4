@@ -46,6 +46,13 @@ use examples::validate_not_match_examples;
 pub(crate) const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_POLICY_EVAL_TICKS: u64 = 10_000_000;
 
+// Amendment deduplication must parse the same syntax without evaluating policy code.
+pub(crate) fn parse_policy_ast(identifier: &str, contents: String) -> Result<AstModule> {
+    let mut dialect = Dialect::Extended.clone();
+    dialect.enable_f_strings = true;
+    AstModule::parse(identifier, contents, &dialect).map_err(Error::Starlark)
+}
+
 /// Read a UTF-8 policy file without reading more than the limit plus one byte.
 /// Like opening the file, this is blocking I/O.
 pub fn read_policy_file(path: &Path) -> io::Result<String> {
@@ -112,10 +119,7 @@ impl PolicyParser {
     }
 
     fn parse_bounded(&mut self, policy_identifier: &str, policy_file_contents: String) -> Result<()> {
-        let mut dialect = Dialect::Extended.clone();
-        dialect.enable_f_strings = true;
-        let ast =
-            AstModule::parse(policy_identifier, policy_file_contents, &dialect).map_err(Error::Starlark)?;
+        let ast = parse_policy_ast(policy_identifier, policy_file_contents)?;
         let globals = self.globals.get_or_init(|| GlobalsBuilder::standard().with(policy_builtins).build());
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
@@ -361,6 +365,15 @@ fn policy_builder<'v, 'a>(eval: &Evaluator<'v, 'a, '_>) -> RefMut<'a, PolicyBuil
         .borrow_mut()
 }
 
+fn parse_justification(raw: Option<&str>) -> Result<Option<&str>> {
+    if raw.is_some_and(|value| value.trim().is_empty()) {
+        return Err(Error::InvalidRule(
+            "justification cannot be empty".to_string(),
+        ));
+    }
+    Ok(raw)
+}
+
 #[starlark_module]
 fn policy_builtins(builder: &mut GlobalsBuilder) {
     fn prefix_rule<'v>(
@@ -376,13 +389,7 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
             None => Decision::Allow,
         };
 
-        let justification = match justification {
-            Some(raw) if raw.trim().is_empty() => {
-                return Err(Error::InvalidRule("justification cannot be empty".to_string()).into());
-            }
-            Some(raw) => Some(Arc::<str>::from(raw)),
-            None => None,
-        };
+        let justification = parse_justification(justification)?.map(Arc::<str>::from);
 
         let pattern_tokens = parse_pattern(pattern)?;
 
@@ -443,13 +450,7 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let protocol = NetworkRuleProtocol::parse(protocol)?;
         let decision = parse_network_rule_decision(decision)?;
-        let justification = match justification {
-            Some(raw) if raw.trim().is_empty() => {
-                return Err(Error::InvalidRule("justification cannot be empty".to_string()).into());
-            }
-            Some(raw) => Some(raw.to_string()),
-            None => None,
-        };
+        let justification = parse_justification(justification)?.map(str::to_owned);
 
         let mut builder = policy_builder(eval);
         builder.add_network_rule(NetworkRule {

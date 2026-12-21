@@ -70,6 +70,20 @@ pub(crate) struct FollowupTaskArgs {
     pub(crate) message: String,
 }
 
+// A misaddressed ancestor message gets the same policy refusal through
+// either entrypoint, even if the arguments fail schema validation.
+fn parse_message_args<T: for<'de> Deserialize<'de>>(
+    invocation: &ToolInvocation,
+) -> Result<T, FunctionCallError> {
+    let arguments = function_arguments(invocation.payload.clone())?;
+    parse_arguments(&arguments).map_err(|error| {
+        serde_json::from_str(&arguments)
+            .ok()
+            .and_then(|value| ancestor_refusal(&invocation.step_context.turn, &value))
+            .map_or(error, ancestor_message_refusal)
+    })
+}
+
 pub(crate) struct SendMessageHandler;
 
 impl ToolExecutor<ToolInvocation> for SendMessageHandler {
@@ -91,13 +105,7 @@ impl SendMessageHandler {
         &self,
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
-        let arguments = function_arguments(invocation.payload.clone())?;
-        let args: SendMessageArgs = parse_arguments(&arguments).map_err(|error| {
-            serde_json::from_str(&arguments)
-                .ok()
-                .and_then(|value| ancestor_refusal(&invocation.step_context.turn, &value))
-                .map_or(error, ancestor_message_refusal)
-        })?;
+        let args: SendMessageArgs = parse_message_args(&invocation)?;
         let target = args.single_target()?;
         match (target, args.targets) {
             (Some(target), None) => handle_message_string_tool(
@@ -220,13 +228,7 @@ impl FollowupTaskHandler {
         &self,
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
-        let arguments = function_arguments(invocation.payload.clone())?;
-        let args: FollowupTaskArgs = parse_arguments(&arguments).map_err(|error| {
-            serde_json::from_str(&arguments)
-                .ok()
-                .and_then(|value| ancestor_refusal(&invocation.step_context.turn, &value))
-                .map_or(error, ancestor_message_refusal)
-        })?;
+        let args: FollowupTaskArgs = parse_message_args(&invocation)?;
         handle_message_string_tool(
             invocation,
             MessageDeliveryMode::Followup(TypedFollowupAttempt {
@@ -397,6 +399,12 @@ async fn handle_message_string_tool(
         .validate_inter_agent_communication(&communication, &context)
         .map_err(|err| ancestor_message_refusal(collab_agent_error(receiver_thread_id, err).to_string()))?;
     let typed_followup = if let MessageDeliveryMode::Followup(attempt) = mode {
+        if turn.session_source.is_non_root_agent() {
+            return Err(message_refusal(
+                ToolFailureCode::PermissionDenied,
+                "Only the root may send a typed follow-up",
+            ).into());
+        }
         if receiver_agent_path.is_root() {
             return Err(message_refusal(
                 ToolFailureCode::PermissionDenied,
@@ -469,91 +477,64 @@ async fn handle_message_string_tool(
             "agent message cancelled before admission",
         ).into());
     }
-    let coverage_id = if typed_followup.is_some() {
-        session.retain_typed_followup_coverage(&turn, &call_id).await.map_err(|error| {
-                FunctionCallError::RespondToModel(format!(
-                    "followup_task: parent coverage could not be retained; no worker was woken: {error}"
-                ))
-            })?
+    let mut coverage = if let Some(attempt) = typed_followup {
+        Some(session.retain_typed_followup_coverage(
+            &turn, &call_id, receiver_thread_id, attempt, identity.clone(),
+        ).await.map_err(|error| FunctionCallError::structured(ToolFailure::new(
+            ToolFailureCode::RequiredOperationBlocked,
+            format!("followup_task: parent coverage could not be retained; no message was sent: {error}"),
+        )))?)
     } else {
         None
     };
 
-    if cancellation_token.is_cancelled() {
-        let mut failure = ToolFailure::handler_refusal(
-            ToolFailureCode::Cancelled,
-            "agent message cancelled before mailbox admission",
-            "agent_message",
-        );
-        if let Some(coverage_id) = coverage_id {
-            failure.effects = ToolEffectsState::Reported;
-            failure.details = Some(serde_json::json!({ "coverage_id": coverage_id }));
+    let refusal = if cancellation_token.is_cancelled() {
+        Some((ToolFailureCode::Cancelled, "agent message cancelled before mailbox admission".to_owned()))
+    } else {
+        // An aborted waiter after this point cannot establish non-admission.
+        if let Some(coverage) = &mut coverage {
+            coverage.begin_dispatch();
         }
+        match control.send_inter_agent_communication_for_attempt(
+            receiver_thread_id, communication, context, typed_followup,
+        ).await {
+            Ok(_) => None,
+            Err(err) => {
+                // Queue validation, routing and execution reservation precede
+                // installation. A dead receiver may instead have lost the ACK,
+                // and an I/O failure can follow installation without parent sync.
+                let invalid = matches!(&err, CodexErr::InvalidRequest(_));
+                let not_admitted = invalid || matches!(&err,
+                    CodexErr::ThreadNotFound(_) | CodexErr::AgentLimitReached { .. }
+                    | CodexErr::UnsupportedOperation(_));
+                let error = collab_agent_error(receiver_thread_id, err);
+                if invalid && mode == MessageDeliveryMode::QueueOnly {
+                    return Err(message_refusal(ToolFailureCode::InvalidInput, error.to_string()).into());
+                }
+                if !not_admitted || coverage.is_none() {
+                    return Err(MessageDeliveryFailure { error, admission_uncertain: true });
+                }
+                Some((ToolFailureCode::Failed, error.to_string()))
+            }
+        }
+    };
+    if let Some((code, message)) = refusal {
+        let Some(coverage) = coverage else {
+            return Err(message_refusal(code, message).into());
+        };
+        let mut failure = ToolFailure::new(code, message).with_completed_execution();
+        let mut details = serde_json::json!({ "coverage_id": coverage.id });
+        if coverage.is_fresh() {
+            failure.dispatch_state = Some(codex_protocol::tool_failure::ToolDispatchState::NotAdmitted);
+            match coverage.refused().await {
+                Ok(()) => failure.effects = ToolEffectsState::Reported,
+                Err(error) => details["coverage_settlement_error"] = error.to_string().into(),
+            }
+        }
+        failure.details = Some(details);
         return Err(FunctionCallError::structured(failure).into());
     }
-
-    if let (Some(attempt), Some(coverage_id)) = (typed_followup, coverage_id.as_deref()) {
-        let coordinator = control.task_coordinator();
-        let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
-            return Err(message_refusal(
-                ToolFailureCode::RequiredOperationBlocked,
-                "follow-up coverage owner is unavailable; no message was sent",
-            ).into());
-        };
-        store.register_followup_coverage(codex_agent_task_store::FollowupCoverage {
-            root_session_id: &root,
-            sender_thread_id: &session.thread_id.to_string(),
-            turn_id: &turn.sub_id,
-            call_id: &call_id,
-            coverage_id,
-            receiver_thread_id: &receiver_thread_id.to_string(),
-            assignment_id: attempt.assignment_id,
-            attempt_id: attempt.attempt_id,
-            message_id: &identity,
-        }).await.map_err(|error| message_refusal(
-            ToolFailureCode::RequiredOperationBlocked,
-            format!("follow-up coverage was not bound; no message was sent: {error}"),
-        ))?;
-        // Do not cross the mailbox boundary on an observed cancellation,
-        // including while joining the durable coverage registration.
-        if cancellation_token.is_cancelled() {
-            let mut failure = ToolFailure::handler_refusal(
-                ToolFailureCode::Cancelled,
-                "agent message cancelled after coverage registration but before mailbox admission",
-                "agent_message",
-            );
-            failure.effects = ToolEffectsState::Reported;
-            failure.details = Some(serde_json::json!({ "coverage_id": coverage_id }));
-            return Err(FunctionCallError::structured(failure).into());
-        }
-    }
-
-    // Once queued, settle acknowledgement and ownership even if the observer
-    // is cancelled. The runtime commit barrier joins this exact handoff.
-    let result = session
-        .services
-        .agent_control
-        .send_inter_agent_communication_for_attempt(
-            receiver_thread_id, communication, context, typed_followup,
-        )
-        .await
-        .map_err(|err| {
-            // The queue's InvalidRequest checks are all before envelope ownership.
-            // An I/O/owner failure can instead occur after installation; keep it
-            // uncertain and preserve the existing owner diagnostics.
-            let queue_refused = mode == MessageDeliveryMode::QueueOnly
-                && matches!(&err, CodexErr::InvalidRequest(_));
-            let error = collab_agent_error(receiver_thread_id, err);
-            if queue_refused {
-                message_refusal(ToolFailureCode::InvalidInput, error.to_string()).into()
-            } else {
-                MessageDeliveryFailure {
-                    error,
-                    admission_uncertain: true,
-                }
-            }
-        });
-    result?;
+    let coverage_id = coverage.map(|mut coverage| std::mem::take(&mut coverage.id));
     emit_sub_agent_activity(
         &session,
         &turn,

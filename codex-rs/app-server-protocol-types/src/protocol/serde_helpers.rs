@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 
+use schemars::schema::InstanceType;
+use schemars::schema::Schema;
+use schemars::schema::SchemaObject;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -39,29 +42,59 @@ pub fn nullable_string_schema(
     generator.subschema_for::<Option<String>>()
 }
 
+pub(super) fn typed_schema(kind: InstanceType) -> SchemaObject {
+    SchemaObject {
+        instance_type: Some(kind.into()),
+        ..Default::default()
+    }
+}
+
+pub(super) fn constant_schema(value: impl Into<serde_json::Value>) -> Schema {
+    SchemaObject {
+        const_value: Some(value.into()),
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Constrain a property without requiring it to be present.
+pub(super) fn property_if_present(name: &str, predicate: impl Into<Schema>) -> SchemaObject {
+    let mut schema = SchemaObject::default();
+    schema.object().properties.insert(name.to_owned(), predicate.into());
+    schema
+}
+
+pub(super) fn required_property(name: &str, predicate: impl Into<Schema>) -> SchemaObject {
+    let mut schema = property_if_present(name, predicate);
+    schema.object().required.insert(name.to_owned());
+    schema
+}
+
+pub(super) fn negated_schema(schema: Schema) -> Schema {
+    let mut negated = SchemaObject::default();
+    negated.subschemas().not = Some(Box::new(schema));
+    negated.into()
+}
+
+/// Match a supplied Option value: neither omission nor an explicit null.
+pub(super) fn non_null_property(name: &str) -> Schema {
+    required_property(name, negated_schema(typed_schema(InstanceType::Null).into())).into()
+}
+
 /// Refine a shared payload schema at a lifecycle-specific use site without
 /// changing the schema used for start events, history, or other snapshots.
 pub(super) fn schema_excluding_fields<T: schemars::JsonSchema>(
     generator: &mut schemars::r#gen::SchemaGenerator,
     fields: &[(&str, &str)],
 ) -> schemars::schema::Schema {
-    use schemars::schema::{ObjectValidation, SchemaObject, SubschemaValidation};
+    use schemars::schema::{ObjectValidation, SubschemaValidation};
 
     let excluded = SchemaObject {
         object: Some(Box::new(ObjectValidation {
             required: fields.iter().map(|(name, _)| (*name).to_owned()).collect(),
             properties: fields
                 .iter()
-                .map(|(name, value)| {
-                    (
-                        (*name).to_owned(),
-                        SchemaObject {
-                            const_value: Some(serde_json::Value::String((*value).to_owned())),
-                            ..Default::default()
-                        }
-                        .into(),
-                    )
-                })
+                .map(|(name, value)| ((*name).to_owned(), constant_schema(*value)))
                 .collect(),
             ..Default::default()
         })),

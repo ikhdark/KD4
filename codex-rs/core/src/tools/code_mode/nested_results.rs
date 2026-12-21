@@ -180,7 +180,7 @@ pub(super) fn directory_covers_command(
     // Match the actual command renderer, not just the ends of a long
     // message. Overflow controls must stay independently visible.
     let (rendered, _, overflow) = retained_nested_output(
-        &ToolName::plain(&preview.tool_name), result, String::new(),
+        /*native_command*/ true, result, String::new(),
     );
     overflow.is_none() && rendered == preview.output
 }
@@ -460,15 +460,14 @@ pub(super) fn retain_failed_dispatch_result(
 /// Retained evidence of a completed nested call: a command's exit code and
 /// output, otherwise the bounded result JSON.
 pub(super) fn retained_nested_output(
-    tool_name: &ToolName,
+    native_command: bool,
     result_value: &JsonValue,
     retained_json: String,
 ) -> (String, bool, Option<JsonValue>) {
     let failure = &result_value["tool_failure"];
     let failure_reference = failure.pointer("/details/output_reference")
         .filter(|reference| reference.is_object());
-    let command_text = (tool_name.namespace.is_none()
-        && matches!(tool_name.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin"))
+    let command_text = native_command
         .then(|| result_value["output"].as_str())
         .flatten();
     if failure_reference.is_none() && command_text.is_none() {
@@ -556,11 +555,10 @@ fn bounded_nested_preview(text: &str, budget: usize) -> String {
     reason = "serializing a string to an in-memory JSON string has no fallible keys or custom serializer; preserve exact escaped fingerprints"
 )]
 pub(super) fn nested_output_fingerprints(
-    tool: &ToolName,
+    native_command: bool,
     value: &JsonValue,
 ) -> Vec<(String, usize, [u8; 32])> {
-    if tool.namespace.is_some()
-        || !matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
+    if !native_command
         || value["repair"]
             .as_str()
             .is_some_and(|repair| !repair.is_empty())
@@ -681,18 +679,7 @@ pub(super) fn nested_result_already_emitted(result: &CodeModeNestedResultEvidenc
 
 // Presentation only: never use this projection for a JavaScript tool return.
 fn model_visible_nested_result(tool: &ToolName, value: JsonValue) -> JsonValue {
-    if let Some(projected) = codex_code_mode::model_visible_tool_result(tool, &value) {
-        return projected;
-    }
-    if tool.namespace.is_some() || !value.is_object() {
-        return value;
-    }
-    if matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin") {
-        // The shared projection returns None when no transport fields need
-        // removal. That must not trigger a second, lossy lifecycle projection.
-        return value;
-    }
-    value
+    codex_code_mode::model_visible_tool_result(tool, &value).unwrap_or(value)
 }
 
 /// Preserve the display identity of a large typed error without reading

@@ -73,7 +73,8 @@ pub(super) fn compilation_rust_inputs(
         if !named.insert(path.clone()) { continue; }
         let bytes = match File::open(&path) {
             Ok(mut file) => {
-                let before = file.metadata().ok();
+                // Two failed metadata reads are not evidence of a stable input.
+                let Ok(before) = file.metadata() else { continue; };
                 let mut bytes = Vec::new();
                 let allowance = (MAX_FILE_BYTES + 1).min(read_bytes_left);
                 if allowance == 0 {
@@ -86,9 +87,9 @@ pub(super) fn compilation_rust_inputs(
                     return None;
                 }
                 if read.is_err() || bytes.len() as u64 > MAX_FILE_BYTES { continue; }
-                let after = file.metadata().ok();
-                if before.as_ref().map(|value| (value.len(), value.modified().ok()))
-                    != after.as_ref().map(|value| (value.len(), value.modified().ok())) { continue; }
+                let Ok(after) = file.metadata() else { continue; };
+                if before.len() != after.len() || before.len() != bytes.len() as u64
+                    || before.modified().ok() != after.modified().ok() { continue; }
                 bytes
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {

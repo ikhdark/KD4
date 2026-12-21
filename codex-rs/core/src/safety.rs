@@ -2,6 +2,7 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::tools::sandboxing::ApprovalPrompt;
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
 use codex_protocol::models::PermissionProfile;
@@ -47,12 +48,6 @@ pub fn assess_patch_safety(
         }
     }
 
-    let rejects_sandbox_approval = matches!(policy, AskForApproval::Never)
-        || matches!(
-            policy,
-            AskForApproval::Granular(granular_config) if !granular_config.sandbox_approval
-        );
-
     // Disabled and External profiles intentionally do not apply an outer Codex
     // filesystem sandbox, so a patch within the writable paths is auto-approved.
     // Any other profile needs a sandbox to enforce its roots, and none is
@@ -65,7 +60,7 @@ pub fn assess_patch_safety(
         )
     {
         SafetyCheck::AutoApprove
-    } else if rejects_sandbox_approval {
+    } else if ApprovalPrompt::Sandbox.rejection_reason(policy).is_some() {
         SafetyCheck::Reject {
             reason: patch_rejection_reason(permission_profile, file_system_sandbox_policy, cwd)
                 .to_string(),

@@ -544,7 +544,7 @@ pub(crate) fn search_logical_artifact(
         result.value = Some(serde_json::json!({
             "query": query,
             "start_byte": start_byte,
-            "coverage_complete": metadata.capture_complete && metadata.complete && metadata.unavailable_ranges.is_empty(),
+            "coverage_complete": metadata.coverage_complete(),
             "total_matches": total_matches,
             "matches_returned": matches_returned,
             "remaining_match_count": remaining_match_count,

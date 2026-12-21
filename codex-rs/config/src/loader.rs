@@ -35,6 +35,7 @@ use crate::state::ConfigLayerEntry;
 use crate::state::ConfigLayerStack;
 use crate::state::ConfigLoadOptions;
 use crate::state::ProjectDiscoveryContext;
+use crate::state::insert_layer_by_precedence;
 use crate::thread_config::ThreadConfigContext;
 use crate::thread_config::ThreadConfigLoader;
 use codex_file_system::ExecutorFileSystem;
@@ -410,16 +411,6 @@ pub async fn load_config_layers_state(
         Some(startup_warnings) => config_layer_stack.with_startup_warnings(startup_warnings),
         None => config_layer_stack,
     })
-}
-
-fn insert_layer_by_precedence(layers: &mut Vec<ConfigLayerEntry>, layer: ConfigLayerEntry) {
-    match layers
-        .iter()
-        .position(|existing| existing.name.precedence() > layer.name.precedence())
-    {
-        Some(index) => layers.insert(index, layer),
-        None => layers.push(layer),
-    }
 }
 
 fn requirements_layers_from_legacy_scheme(

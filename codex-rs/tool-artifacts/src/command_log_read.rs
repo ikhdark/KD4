@@ -13,31 +13,6 @@ mod line_index;
 use line_index::{CommandLogReader, LineCheckpointStride, check_read_cancellation, lookup_command_log_index,
     open_command_log, position_command_jsonl_reader, retain_command_log_index};
 
-// Mirror only the no-I/O argument contract of structured::select. A skipped
-// selector cannot validate content, filters against rows, or JSON root shape.
-fn omitted_structured_argument_error(selector: &ToolOutputSelector) -> Option<&'static str> {
-    let ToolOutputSelector::Structured {
-        format, fields, filters, start_row, end_row, max_rows, pointer, ..
-    } = selector else { unreachable!("structured selector owner"); };
-    let valid_pointer = |pointer: &str| {
-        (pointer.is_empty() || pointer.starts_with('/'))
-            && !pointer.split('~').skip(1).any(|part| !part.starts_with(['0', '1']))
-    };
-    (*start_row == 0
-        || end_row.is_some_and(|end| end < *start_row)
-        || !(1..=super::structured::MAX_ROWS).contains(max_rows)
-        || fields.len() > 64 || filters.len() > 64
-        || !valid_pointer(pointer)
-        || fields.iter().any(|field| !valid_pointer(field))
-        || filters.iter().any(|filter| {
-            use super::structured::Operator::{Exists, Missing};
-            !valid_pointer(&filter.pointer)
-                || (matches!(filter.op, Exists | Missing) != filter.value.is_none())
-        })
-        || (*format != super::structured::Format::Json && !pointer.is_empty()))
-        .then_some("structured requires 1-based start_row <= end_row, max_rows 1..1000, at most 64 fields/filters, RFC 6901 pointers, and a value for every filter except exists/missing; pointer is JSON-only")
-}
-
 #[cfg(windows)]
 fn pin_finished_command_log(path: &Path) -> Result<File, super::ReadToolOutputError> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -86,9 +61,8 @@ pub async fn read_command_log_with_limits(
     selectors: &[ToolOutputSelector], max_bytes: usize, wire_bytes: usize,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
-    let id = artifact_id.parse::<ToolOutputArtifactId>()
-        .map_err(|_| super::ReadToolOutputError::InvalidArtifactId)?;
-    if id.to_string() != artifact_id { return Err(super::ReadToolOutputError::InvalidArtifactId); }
+    let id = ToolOutputArtifactId::parse_canonical(artifact_id)
+        .ok_or(super::ReadToolOutputError::InvalidArtifactId)?;
     let cancellation = cancellation.cloned();
     let path = home.join("command-output").join(thread_id).join(format!("{id}.log"));
     let selectors = selectors.to_vec();
@@ -260,7 +234,7 @@ pub async fn read_command_log_with_limits(
             }
             if matches!(selector, ToolOutputSelector::Structured { .. }) {
                 if remaining == 0 {
-                    results.push(match omitted_structured_argument_error(selector) {
+                    results.push(match super::structured::argument_error(selector) {
                         Some(message) => invalid(selector, message.into())?,
                         None => omitted(selector)?,
                     });
@@ -307,11 +281,10 @@ pub async fn read_command_log_with_limits(
                 // Like the snapshot owner, charge only a delivered (ok) page.
                 let charge = super::recovery_source_charge(&selected) as usize;
                 if charge > remaining {
-                    selected.status = super::ToolOutputSelectorStatus::SelectorTooLarge;
-                    selected.complete = false;
-                    selected.value = None;
-                    selected.continuation = None;
-                    selected.message = Some("Structured page exceeds remaining max_bytes; request separately with more space.".into());
+                    super::structured::mark_page_too_large(
+                        &mut selected,
+                        "Structured page exceeds remaining max_bytes; request separately with more space.",
+                    );
                 } else {
                     remaining -= charge;
                 }

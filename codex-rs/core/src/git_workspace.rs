@@ -249,15 +249,13 @@ impl GitWorkspaceCache {
         metrics: Option<&MetricsClient>,
     ) -> GitWorkspaceSnapshot {
         let generation = environments.generation;
-        let (Some(environment), Some(fs)) = (
-            environments.primary(),
-            environments.primary_host_path_filesystem(),
-        ) else {
+        let Some(environment) = environments.primary() else {
             return GitWorkspaceSnapshot {
                 environment_generation: generation,
                 entry: None,
             };
         };
+        let fs = environment.environment.get_filesystem();
         let key = RootCacheKey {
             environment_generation: generation,
             workspace: EnvironmentWorkspaceKey {

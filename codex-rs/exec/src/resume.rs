@@ -64,6 +64,35 @@ fn last_resumable_thread_in_page(
     None
 }
 
+async fn list_resume_candidates(
+    client: &InProcessAppServerClient,
+    cursor: Option<String>,
+    search_term: Option<&str>,
+) -> anyhow::Result<ThreadListResponse> {
+    send_request_with_response(
+        client,
+        ClientRequest::ThreadList {
+            request_id: RequestId::Integer(0),
+            params: ThreadListParams {
+                project_id: None,
+                cursor,
+                limit: Some(100),
+                sort_key: Some(ThreadSortKey::UpdatedAt),
+                sort_direction: None,
+                source_kinds: Some(all_thread_source_kinds()),
+                archived: Some(false),
+                parent_thread_id: None,
+                ancestor_thread_id: None,
+                cwd: None,
+                search_term: search_term.map(str::to_owned),
+            },
+        },
+        "thread/list",
+    )
+    .await
+    .map_err(anyhow::Error::msg)
+}
+
 pub(super) async fn resolve_resume_thread_id(
     client: &InProcessAppServerClient,
     config: &Config,
@@ -75,28 +104,7 @@ pub(super) async fn resolve_resume_thread_id(
         let mut cwd_filtered_out = false;
         let mut ineligible_filtered_out = false;
         loop {
-            let response: ThreadListResponse = send_request_with_response(
-                client,
-                ClientRequest::ThreadList {
-                    request_id: RequestId::Integer(0),
-                    params: ThreadListParams {
-                        project_id: None,
-                        cursor,
-                        limit: Some(100),
-                        sort_key: Some(ThreadSortKey::UpdatedAt),
-                        sort_direction: None,
-                        source_kinds: Some(all_thread_source_kinds()),
-                        archived: Some(false),
-                        parent_thread_id: None,
-                        ancestor_thread_id: None,
-                        cwd: None,
-                        search_term: None,
-                    },
-                },
-                "thread/list",
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
+            let response = list_resume_candidates(client, cursor, None).await?;
             if let Some(id) = last_resumable_thread_in_page(
                 response.data,
                 config.cwd.as_path(),
@@ -152,28 +160,7 @@ pub(super) async fn resolve_resume_thread_id(
 
     let mut cursor = None;
     loop {
-        let response: ThreadListResponse = send_request_with_response(
-            client,
-            ClientRequest::ThreadList {
-                request_id: RequestId::Integer(0),
-                params: ThreadListParams {
-                    project_id: None,
-                    cursor,
-                    limit: Some(100),
-                    sort_key: Some(ThreadSortKey::UpdatedAt),
-                    sort_direction: None,
-                    source_kinds: Some(all_thread_source_kinds()),
-                    archived: Some(false),
-                    parent_thread_id: None,
-                    ancestor_thread_id: None,
-                    cwd: None,
-                    search_term: Some(session_id.to_string()),
-                },
-            },
-            "thread/list",
-        )
-        .await
-        .map_err(anyhow::Error::msg)?;
+        let response = list_resume_candidates(client, cursor, Some(session_id)).await?;
         for thread in response.data {
             if thread.name.as_deref() != Some(session_id) {
                 continue;

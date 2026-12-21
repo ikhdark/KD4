@@ -9,9 +9,10 @@ use super::MAX_WRAPPER_DEPTH;
 use super::RepositoryRunner;
 use super::arguments::cargo_uses_caller_cwd;
 use super::arguments::just_option_value_count;
-use super::arguments::node_command_index;
+use super::arguments::node_exec_arguments;
 use super::arguments::python_inline_code;
 use super::decode_execution_wrapper;
+use super::is_execution_wrapper;
 use super::is_python_launcher;
 use super::just_lane_child;
 use super::normalized_program_name;
@@ -21,6 +22,7 @@ use super::shell::grouped_command_body;
 use super::shell::is_shell_assignment;
 use super::shell::split_deterministic_script;
 use tools::literal_package_selector;
+use traversal::cmd_script_body;
 use traversal::policy_argv;
 use traversal::policy_cmd_script;
 use traversal::policy_script;
@@ -57,6 +59,21 @@ impl ValidationPolicyClassification {
             Self::Tests => Some("Full .5 prohibits test execution, including test workflows and wrappers."),
             Self::TestCreation => Some("Full .5 prohibits creating test-framework code."),
             _ => None,
+        }
+    }
+
+    // An opaque transport can reveal a prohibited child, not prove what ran.
+    fn refusal_only(self) -> Self {
+        if self.full_dot_five_refusal().is_some() { self } else { Self::Opaque }
+    }
+
+    // A visible child cannot prove that a foreign lane delegates only to
+    // that workload. Tests and checks still propagate through the wrapper.
+    fn through_lane(self, owned: bool) -> Self {
+        match self {
+            Self::TargetedCompilation | Self::Tooling | Self::Benchmark | Self::ReadOnly
+                if !owned => Self::Restricted,
+            _ => self,
         }
     }
 }
@@ -189,7 +206,7 @@ fn validation_cwd_is_unambiguous(
     fn argv(program: &str, args: &[String], depth: usize, allow_lane_sequence: bool) -> bool {
         if depth > MAX_WRAPPER_DEPTH { return false; }
         let binary = normalized_program_name(program);
-        if matches!(binary.as_str(), "env" | "command" | "time" | "exec" | "rustup") {
+        if is_execution_wrapper(&binary) {
             return match decode_execution_wrapper(&binary, args) {
                 ExecutionWrapper::Child(index) => {
                     let changes_cwd = binary == "env" && args[..index].iter().any(|arg| {
@@ -216,13 +233,7 @@ fn validation_cwd_is_unambiguous(
             let Some(index) = args.iter().position(|arg| arg.eq_ignore_ascii_case("/c")
                 || arg.eq_ignore_ascii_case("/k")) else { return false; };
             let body = args[index + 1..].join(" ");
-            // Match policy_cmd_script's CMD outer-quote handling before
-            // deciding whether an operator belongs to a sibling command.
-            let body = body.trim();
-            let body = if body.starts_with('"') && body.ends_with('"')
-                && body.matches('"').count() == 2 {
-                &body[1..body.len() - 1]
-            } else { body };
+            let body = cmd_script_body(&body);
             let mut quoted = false;
             for character in body.chars() {
                 if character == '"' { quoted = !quoted; }
@@ -235,10 +246,7 @@ fn validation_cwd_is_unambiguous(
                     argv(program, args, depth + 1, allow_lane_sequence)
                 });
         }
-        if matches!(binary.as_str(), "npx" | "bunx")
-            || (matches!(binary.as_str(), "npm" | "pnpm" | "yarn")
-                && node_command_index(&binary, args).is_some_and(|index| args[index] == "exec"))
-        {
+        if matches!(binary.as_str(), "npx" | "bunx") || node_exec_arguments(&binary, args).is_some() {
             return false;
         }
         if matches!(binary.as_str(), "cargo" | "cargo-real") {

@@ -24,12 +24,32 @@ impl WorkerEvidenceRequirement {
         self.assignment_id == proof.target.assignment_id
             && self.criterion_id == proof.target.criterion_id
             && self.requirement == proof.requirement
+            && codex_agent_task_store::is_inspection_requirement(&self.requirement)
     }
 }
 
 impl InventoryStatus {
     pub(super) fn closes(self) -> bool {
-        matches!(self, Self::Verified | Self::NoDefect)
+        match self {
+            Self::Verified | Self::NoDefect => true,
+            Self::NotApplicable | Self::Blocked | Self::Unverified => false,
+        }
+    }
+}
+
+impl PlanRequirement {
+    /// Apply an admitted disposition without changing its evidence or owner.
+    /// The caller has already excluded authorized retirements.
+    pub(super) fn record_inventory_disposition(&mut self, disposition: InventoryDisposition) {
+        if let Some(item) = &mut self.inventory {
+            self.superseded_reason = None;
+            self.status = if disposition.status.closes() {
+                StepStatus::Completed
+            } else {
+                StepStatus::Pending
+            };
+            item.disposition = Some(disposition);
+        }
     }
 }
 
@@ -111,9 +131,7 @@ impl PlanLineage {
         self.requirements.iter().filter_map(|(id, requirement)| {
             let item = requirement.inventory.as_ref()?;
             let disposition = item.disposition.as_ref()?;
-            if requirement.status != StepStatus::Completed
-                || requirement.superseded_reason.is_some()
-                || disposition.status != InventoryStatus::Verified
+            if !Self::requirement_completed(requirement) || disposition.status != InventoryStatus::Verified
             {
                 return None;
             }
@@ -156,17 +174,11 @@ impl PlanLineage {
             return (self.inventory(), false);
         }
 
-        let targets =
-            required
-                .iter()
-                .map(|id| self.inventory_entry(id))
-                .chain(dispositions.iter().map(|id| {
-                    // A qualified name wins only if it denotes an actual inventory row.
-                    // Otherwise the request used the prefix as part of its external ID.
-                    id.strip_prefix(INVENTORY_ID_PREFIX)
-                        .and_then(|external| self.inventory_entry(external))
-                        .or_else(|| self.inventory_entry(id))
-                }));
+        let targets = required.iter().map(|id| self.inventory_entry(id))
+            .chain(dispositions.iter().map(|id| {
+                Self::qualified_inventory_entry(&self.requirements, id)
+                    .or_else(|| self.inventory_entry(id))
+            }));
         let mut selected = BTreeMap::new();
         for (id, requirement, item) in targets.flatten() {
             selected
@@ -197,10 +209,9 @@ impl PlanLineage {
         &self,
         external_id: &str,
     ) -> Option<(&str, &PlanRequirement, &InventoryItem)> {
-        let (id, row) = self
-            .requirements
-            .get_key_value(&format!("{INVENTORY_ID_PREFIX}{external_id}"))?;
-        Some((id.as_str(), row, row.inventory.as_ref()?))
+        Self::qualified_inventory_entry(
+            &self.requirements, &format!("{INVENTORY_ID_PREFIX}{external_id}"),
+        )
     }
 
     fn inventory_external_id(id: &str) -> &str {
@@ -231,16 +242,32 @@ impl PlanLineage {
         row
     }
 
+    // A qualified name wins only if it denotes an actual inventory row.
+    // Otherwise the request used the prefix as part of its external ID.
+    fn qualified_inventory_entry<'a>(
+        requirements: &'a BTreeMap<String, PlanRequirement>,
+        id: &str,
+    ) -> Option<(&'a str, &'a PlanRequirement, &'a InventoryItem)> {
+        if !id.starts_with(INVENTORY_ID_PREFIX) {
+            return None;
+        }
+        let (id, row) = requirements.get_key_value(id)?;
+        Some((id.as_str(), row, row.inventory.as_ref()?))
+    }
+
     pub(super) fn existing_inventory_key(requirements: &BTreeMap<String, PlanRequirement>, id: &str) -> Result<String, String> {
-        let full = id.strip_prefix(INVENTORY_ID_PREFIX)
-            .filter(|_| requirements.get(id).is_some_and(|row| row.inventory.is_some()));
-        let external = full.unwrap_or(id);
+        let external = Self::qualified_inventory_entry(requirements, id)
+            .map_or(id, |(key, _, _)| Self::inventory_external_id(key));
+        Self::inventory_key(external)
+    }
+
+    fn inventory_key(external: &str) -> Result<String, String> {
         if external.is_empty() || external.len() > 128
             || external.chars().any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '[' | ']'))
         {
             return Err("inventory IDs must be 1–128 bytes without whitespace, controls or brackets; no changes were made".into());
         }
-        Ok(if full.is_some() { id.to_owned() } else { format!("{INVENTORY_ID_PREFIX}{id}") })
+        Ok(format!("{INVENTORY_ID_PREFIX}{external}"))
     }
 
     pub(super) fn reconcile_inventory(
@@ -248,14 +275,6 @@ impl PlanLineage {
         validated_receipts: &BTreeMap<String, Result<Vec<String>, String>>,
         verified_worker_proofs: &[VerifiedPlanWorkerProof],
     ) -> Result<(), String> {
-        fn obligation_id(id: &str) -> Result<String, String> {
-            if id.is_empty() || id.len() > 128
-                || id.chars().any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '[' | ']'))
-            {
-                return Err("inventory IDs must be 1–128 bytes without whitespace, controls or brackets; no changes were made".into());
-            }
-            Ok(format!("{INVENTORY_ID_PREFIX}{id}"))
-        }
         fn valid_text(value: &str) -> bool {
             !value.trim().is_empty() && value.len() <= 2048
         }
@@ -268,20 +287,20 @@ impl PlanLineage {
             if id.starts_with(DELEGATION_ID_PREFIX) {
                 return Err("host delegation inventory IDs are registered by the harness; no changes were made".into());
             }
-            let key = obligation_id(&id)?;
+            let key = Self::inventory_key(&id)?;
             if id.starts_with(INVENTORY_ID_PREFIX) && !self.requirements.contains_key(&key) {
                 return Err("external inventory IDs must not use the reserved inventory: prefix; no changes were made".into());
             }
             if !valid_text(&requirement) || !seen.insert(key.clone()) {
                 return Err(format!("duplicate inventory ID or invalid requirement for {id:?}; no changes were made"));
             }
-            if validation_argv.as_ref().is_some_and(|identity| identity.first().is_none_or(|arg| arg.trim().is_empty())) {
+            if validation_argv.as_ref().is_some_and(|argv| !codex_protocol::validation::has_nonblank_executable(argv)) {
                 return Err(format!("inventory ID {id:?} has an invalid validation command; no changes were made"));
             }
             if let Some(worker) = &worker_evidence
                 && (validation_argv.is_some() || !valid_text(&worker.criterion_id)
                     || !valid_text(&worker.requirement)
-                    || worker.requirement.strip_prefix("inspect:").is_none_or(str::is_empty))
+                    || !codex_agent_task_store::is_inspection_requirement(&worker.requirement))
             {
                 return Err(format!("inventory ID {id:?} requires a single inspect:path worker policy; no changes were made"));
             }
@@ -312,7 +331,7 @@ impl PlanLineage {
             let Some(requirement) = self.requirements.get_mut(&key) else {
                 return Err(format!("unknown inventory ID {id:?}; no changes were made"));
             };
-            let Some(item) = requirement.inventory.as_mut().filter(|_| !retired) else {
+            let Some(item) = requirement.inventory.as_ref().filter(|_| !retired) else {
                 return Err(format!("inventory ID {id:?} is not active; no changes were made"));
             };
             if item.native_followup && (status.closes() || requirement.status == StepStatus::Completed) {
@@ -327,7 +346,7 @@ impl PlanLineage {
                         .ok_or_else(|| format!("inventory ID {id:?}: the current worker proof does not match the declared criterion; no changes were made"))?;
                     Some(proof.clone())
                 }
-                (Some(_), InventoryStatus::Verified | InventoryStatus::NoDefect, _) =>
+                (Some(_), status, _) if status.closes() =>
                     return Err(format!("inventory ID {id:?} requires a previously declared, independently checked worker proof to close; no changes were made")),
                 (_, _, Some(_)) =>
                     return Err(format!("inventory ID {id:?} cannot cite worker proof for this criterion or disposition; no changes were made")),
@@ -342,20 +361,15 @@ impl PlanLineage {
                         return Err(format!("inventory ID {id:?}: retained receipt workload does not match the criterion; no changes were made"));
                     }
                 }
-                (Some(_), InventoryStatus::Verified | InventoryStatus::NoDefect, _) =>
+                (Some(_), status, _) if status.closes() =>
                     return Err(format!("inventory ID {id:?} requires a matched native validation receipt to close; no changes were made")),
                 (_, _, Some(_)) =>
                     return Err(format!("inventory ID {id:?} cannot cite a validation receipt for this criterion or disposition; no changes were made")),
                 _ => {}
             }
-            // Re-observing work can settle a legacy unapproved retirement;
-            // it cannot alter an accepted current user decision.
-            requirement.superseded_reason = None;
-            requirement.status = match status {
-                InventoryStatus::Verified | InventoryStatus::NoDefect => StepStatus::Completed,
-                InventoryStatus::NotApplicable | InventoryStatus::Blocked | InventoryStatus::Unverified => StepStatus::Pending,
-            };
-            item.disposition = Some(InventoryDisposition { status, evidence, validation_receipt_id, worker_proof });
+            requirement.record_inventory_disposition(InventoryDisposition {
+                status, evidence, validation_receipt_id, worker_proof,
+            });
         }
         Ok(())
     }

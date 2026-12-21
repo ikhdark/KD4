@@ -6,7 +6,7 @@ function installJsonFiles() {
   const readJsonValue = async (path, pointer) => {
     if (typeof path !== "string" || !path || !jsonPointer(pointer))
       throw new TypeError("expected a file path and an RFC 6901 JSON pointer");
-    const result = await tools.read_file({ path, selectors: [{ kind: "json_pointer", pointer }] });
+    const result = await capability("read_file")({ path, selectors: [{ kind: "json_pointer", pointer }] });
     const row = result.results?.[0];
     if (result.complete !== true || result.results?.length !== 1 ||
         row?.status !== "ok" || row.complete !== true || !Object.hasOwn(row, "value"))
@@ -29,7 +29,7 @@ function installJsonFiles() {
       if (before.value === value) return { status: "unchanged", value, source_sha256 };
 
       const operation = JSON.stringify([{ op: "replace", path: pointer, value }]);
-      const patch = await tools.apply_patch("*** Begin Patch\n*** Update File: " + path +
+      const patch = await capability("apply_patch")("*** Begin Patch\n*** Update File: " + path +
         "\n@@ codex-json sha256:" + source_sha256 + "\n+" + operation + "\n*** End Patch");
       if (patch.success !== true || patch.changes_exact !== true || patch.outcome !== "committed")
         throw Object.assign(new Error("guarded JSON update was not confirmed"), { evidence: patch });
@@ -54,7 +54,7 @@ function installJsonFiles() {
       // parent object could collapse duplicate keys before template extraction.
       const addresses = fields.map(field => pointer + field.pointer);
       const selectors = [...new Set(addresses)].map(pointer => ({ kind: "json_pointer", pointer }));
-      const result = await tools.read_file({ path, selectors });
+      const result = await capability("read_file")({ path, selectors });
       const rows = result.results;
       if (result.complete !== true || rows?.length !== selectors.length ||
           rows.some(row => row.status !== "ok" || row.complete !== true || !Object.hasOwn(row, "value")))

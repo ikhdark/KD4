@@ -1,5 +1,4 @@
 use super::*;
-use super::super::residency::is_v2_resident_session_source;
 use tracing::Instrument;
 
 const V2_COLD_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -89,14 +88,8 @@ impl AgentControl {
         history: Option<(InitialHistory, SessionSource, Option<ThreadId>)>,
     ) -> CodexResult<()> {
         let state = self.upgrade()?;
-        if self
-            .use_loaded_v2_agent_or_clear_stopped(&state, thread_id)
-            .await?
-        {
+        if self.use_loaded_or_require_registration(&state, thread_id).await? {
             return Ok(());
-        }
-        if self.state.agent_metadata_for_thread(thread_id).is_none() {
-            return Err(CodexErr::ThreadNotFound(thread_id));
         }
 
         loop {
@@ -127,14 +120,8 @@ impl AgentControl {
                 }
                 V2AgentLoadFlight::Follower(completion) => {
                     let completion = Self::wait_for_v2_agent_load(completion).await;
-                    if self
-                        .use_loaded_v2_agent_or_clear_stopped(&state, thread_id)
-                        .await?
-                    {
+                    if self.use_loaded_or_require_registration(&state, thread_id).await? {
                         return Ok(());
-                    }
-                    if self.state.agent_metadata_for_thread(thread_id).is_none() {
-                        return Err(CodexErr::ThreadNotFound(thread_id));
                     }
                     match completion {
                         V2AgentLoadCompletion::CapacityExceeded { max_threads } => {
@@ -215,7 +202,21 @@ impl AgentControl {
         }
     }
 
-    pub(in crate::agent::control) async fn use_loaded_v2_agent_or_clear_stopped(
+    // Recheck at entry, after another loader settles, and after winning ownership.
+    // Only a still-registered cold identity may start a new load.
+    async fn use_loaded_or_require_registration(
+        &self,
+        state: &Arc<ThreadManagerState>,
+        thread_id: ThreadId,
+    ) -> CodexResult<bool> {
+        if self.use_loaded_v2_agent_or_clear_stopped(state, thread_id).await? {
+            return Ok(true);
+        }
+        self.ensure_agent_known(thread_id)?;
+        Ok(false)
+    }
+
+    async fn use_loaded_v2_agent_or_clear_stopped(
         &self,
         state: &Arc<ThreadManagerState>,
         thread_id: ThreadId,
@@ -228,6 +229,19 @@ impl AgentControl {
         )))?
     }
 
+    // Wait out a concurrent publication before treating a lookup miss as cold.
+    async fn still_absent_after_fence(
+        state: &ThreadManagerState,
+        thread_id: ThreadId,
+    ) -> CodexResult<bool> {
+        state.cleanup_thread_if_absent(thread_id, || {}).await;
+        match state.get_thread(thread_id).await {
+            Ok(_) => Ok(false),
+            Err(CodexErr::ThreadNotFound(_)) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn use_loaded_v2_agent_or_clear_stopped_inner(
         &self,
         state: &Arc<ThreadManagerState>,
@@ -237,14 +251,10 @@ impl AgentControl {
             let thread = match state.get_thread(thread_id).await {
                 Ok(thread) => thread,
                 Err(CodexErr::ThreadNotFound(_)) => {
-                    state
-                        .cleanup_thread_if_absent(thread_id, || {})
-                        .await;
-                    match state.get_thread(thread_id).await {
-                        Ok(_) => continue,
-                        Err(CodexErr::ThreadNotFound(_)) => return Ok(false),
-                        Err(err) => return Err(err),
+                    if Self::still_absent_after_fence(state, thread_id).await? {
+                        return Ok(false);
                     }
+                    continue;
                 }
                 Err(err) => return Err(err),
             };
@@ -275,13 +285,8 @@ impl AgentControl {
                 }
                 Ok(_) => continue,
                 Err(CodexErr::ThreadNotFound(_)) => {
-                    state
-                        .cleanup_thread_if_absent(thread_id, || {})
-                        .await;
-                    match state.get_thread(thread_id).await {
-                        Ok(_) => continue,
-                        Err(CodexErr::ThreadNotFound(_)) => return Ok(false),
-                        Err(err) => return Err(err),
+                    if Self::still_absent_after_fence(state, thread_id).await? {
+                        return Ok(false);
                     }
                 }
                 Err(err) => return Err(err),
@@ -296,16 +301,9 @@ impl AgentControl {
         thread_id: ThreadId,
         loaded_history: Option<(InitialHistory, SessionSource, Option<ThreadId>)>,
     ) -> CodexResult<()> {
-        if self
-            .use_loaded_v2_agent_or_clear_stopped(state, thread_id)
-            .await?
-        {
+        if self.use_loaded_or_require_registration(state, thread_id).await? {
             return Ok(());
         }
-        if self.state.agent_metadata_for_thread(thread_id).is_none() {
-            return Err(CodexErr::ThreadNotFound(thread_id));
-        }
-
 
         let (initial_history, stored_source, stored_parent_thread_id) = match loaded_history {
             Some(history) => history,
@@ -337,7 +335,7 @@ impl AgentControl {
         let (session_source, _) = initial_history
             .get_resumed_session_sources()
             .unwrap_or((stored_source, None));
-        if !is_v2_resident_session_source(&session_source) {
+        if !super::super::is_thread_spawn(&session_source) {
             return Err(CodexErr::ThreadNotFound(thread_id));
         }
         let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
@@ -377,7 +375,7 @@ impl AgentControl {
                         reloaded_thread.thread,
                         thread_id,
                         None,
-                        Some(slot),
+                        slot,
                         cleanup_admission,
                     ).dispatch(PendingSpawnCleanupAction::ConfirmDetach);
                     if self.use_loaded_v2_agent_or_clear_stopped(state, thread_id).await? {

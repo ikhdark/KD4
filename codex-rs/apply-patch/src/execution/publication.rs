@@ -171,14 +171,13 @@ pub(super) async fn apply_hunks_to_files(
                 });
             }
             Hunk::DeleteFile { .. } => {
+                let delete_context = || format!(
+                    "Failed to delete file {}",
+                    path_uri.inferred_native_path_string()
+                );
                 let metadata = ensure_not_directory(&path_uri, fs, sandbox)
                     .await
-                    .with_context(|| {
-                        format!(
-                            "Failed to delete file {}",
-                            path_uri.inferred_native_path_string()
-                        )
-                    })?;
+                    .with_context(delete_context)?;
                 delta.exact &= metadata.is_file && !metadata.is_symlink;
                 let deleted_content = fs.read_file_text(&path_uri, sandbox).await?;
                 anyhow::ensure!(
@@ -188,19 +187,13 @@ pub(super) async fn apply_hunks_to_files(
                     "source changed after patch preparation; refusing to delete {}",
                     path_uri.inferred_native_path_string()
                 );
-                if let Err(error) = retain_deletion(fs, &path_uri, &deleted_content, sandbox, delta, retained_deletions)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to delete file {}",
-                        path_uri.inferred_native_path_string()
-                    )
-                }) {
-                    if !error.is::<PatchNoWriteConflict>() {
-                        reconcile_failed_mutation(&error, &path_uri, Some(&deleted_content), fs, sandbox, &mut delta.exact, &mut delta.manifest).await;
-                    }
-                    return Err(error);
-                }
+                try_write!(
+                    retain_deletion(fs, &path_uri, &deleted_content, sandbox, delta, retained_deletions)
+                        .await
+                        .with_context(delete_context),
+                    &path_uri,
+                    Some(&deleted_content)
+                );
                 delta.changes.push(AppliedPatchChange {
                     path: path_uri.to_path_buf(),
                     path_uri,
@@ -211,7 +204,7 @@ pub(super) async fn apply_hunks_to_files(
                     },
                 });
             }
-            Hunk::UpdateFile { move_path, .. } => {
+            Hunk::UpdateFile { .. } => {
                 note_existing_path_delta_support(&path_uri, fs, sandbox, &mut delta.exact).await;
                 let Some(update) = prepared[hunk_index].take() else {
                     anyhow::bail!(
@@ -228,8 +221,7 @@ pub(super) async fn apply_hunks_to_files(
                     original_contents,
                     new_contents,
                 } = update;
-                if let Some(dest) = move_path {
-                    let dest_uri = cwd.join(&dest.to_string_lossy())?;
+                if let Some(dest_uri) = hunk.resolve_move_path(cwd)? {
                     if let Some(mode) = preimage_mode(&dest_uri, fs).await {
                         delta.preimage_modes.entry(dest_uri.to_path_buf()).or_insert(mode);
                     }
@@ -294,14 +286,13 @@ pub(super) async fn apply_hunks_to_files(
                         )
                         .into());
                     }
+                    let remove_context = || format!(
+                        "Failed to remove original {}",
+                        path_uri.inferred_native_path_string()
+                    );
                     ensure_not_directory(&path_uri, fs, sandbox)
                         .await
-                        .with_context(|| {
-                            format!(
-                                "Failed to remove original {}",
-                                path_uri.inferred_native_path_string()
-                            )
-                        })?;
+                        .with_context(remove_context)?;
                     anyhow::ensure!(
                         endpoints::mutation_endpoint_identity(fs, &path_uri, sandbox).await?
                             == source_identity
@@ -309,19 +300,13 @@ pub(super) async fn apply_hunks_to_files(
                         "move source changed during destination publication; refusing to remove {}",
                         path_uri.inferred_native_path_string()
                     );
-                    if let Err(error) = retain_deletion(fs, &path_uri, &original_contents, sandbox, delta, retained_deletions)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Failed to remove original {}",
-                            path_uri.inferred_native_path_string()
-                        )
-                    }) {
-                        if !error.is::<PatchNoWriteConflict>() {
-                            reconcile_failed_mutation(&error, &path_uri, Some(&original_contents), fs, sandbox, &mut delta.exact, &mut delta.manifest).await;
-                        }
-                        return Err(error);
-                    }
+                    try_write!(
+                        retain_deletion(fs, &path_uri, &original_contents, sandbox, delta, retained_deletions)
+                            .await
+                            .with_context(remove_context),
+                        &path_uri,
+                        Some(&original_contents)
+                    );
                     let moved = AppliedPatchChange {
                         path: path_uri.to_path_buf(),
                         path_uri,

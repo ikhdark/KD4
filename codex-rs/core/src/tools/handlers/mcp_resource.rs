@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -44,7 +45,7 @@ use super::read_tool_output::settled_recovery_failure;
 
 mod preview;
 
-use preview::encoded_size_at_most;
+use crate::tools::context::encoded_size_at_most;
 use preview::project_mcp_resource_result;
 
 const MCP_RESOURCE_CALL_CANCELLED_MESSAGE: &str = "MCP resource call cancelled";
@@ -253,68 +254,31 @@ enum McpResourcePreviewPlan {
     Read,
 }
 
-struct ListResourcesPayload;
-
-impl ListResourcesPayload {
-    fn from_single_server(
-        _server: String,
-        _result: ListResourcesResult,
-        _truncation_policy: TruncationPolicy,
-    ) -> Result<McpResourcePreviewPlan, FunctionCallError> {
-        Ok(McpResourcePreviewPlan::Inventory {
-            key: "resources",
-            aggregate: false,
-        })
-    }
-
-    fn from_all_servers(
-        _collection: McpServerCollection<ListResourcesResult>,
-        _truncation_policy: TruncationPolicy,
-    ) -> Result<McpResourcePreviewPlan, FunctionCallError> {
-        Ok(McpResourcePreviewPlan::Inventory {
-            key: "resources",
-            aggregate: true,
-        })
-    }
+// Keep each wire key paired with its page and row type. Both projections
+// consume the same canonical rows, cursors and collection diagnostics.
+struct Inventory<Page, Row> {
+    key: &'static str,
+    action: &'static str,
+    rows: fn(&Page) -> &[Row],
+    cursor: fn(&Page) -> Option<&str>,
+    meta: fn(&Page) -> Option<&rmcp::model::MetaObject>,
 }
 
-struct ListResourceTemplatesPayload;
+const RESOURCES: Inventory<ListResourcesResult, rmcp::model::Resource> = Inventory {
+    key: "resources",
+    action: "list MCP resources",
+    rows: |page| &page.resources,
+    cursor: |page| page.next_cursor.as_deref(),
+    meta: |page| page.meta.as_ref(),
+};
 
-impl ListResourceTemplatesPayload {
-    fn from_single_server(
-        _server: String,
-        _result: ListResourceTemplatesResult,
-        _truncation_policy: TruncationPolicy,
-    ) -> Result<McpResourcePreviewPlan, FunctionCallError> {
-        Ok(McpResourcePreviewPlan::Inventory {
-            key: "resourceTemplates",
-            aggregate: false,
-        })
-    }
-
-    fn from_all_servers(
-        _collection: McpServerCollection<ListResourceTemplatesResult>,
-        _truncation_policy: TruncationPolicy,
-    ) -> Result<McpResourcePreviewPlan, FunctionCallError> {
-        Ok(McpResourcePreviewPlan::Inventory {
-            key: "resourceTemplates",
-            aggregate: true,
-        })
-    }
-}
-
-type ReadResourcePayload = McpResourcePreviewPlan;
-
-impl McpResourcePreviewPlan {
-    fn new(
-        _server: String,
-        _uri: String,
-        _result: ReadResourceResult,
-        _truncation_policy: TruncationPolicy,
-    ) -> Result<Self, FunctionCallError> {
-        Ok(Self::Read)
-    }
-}
+const TEMPLATES: Inventory<ListResourceTemplatesResult, rmcp::model::ResourceTemplate> = Inventory {
+    key: "resourceTemplates",
+    action: "list MCP resource templates",
+    rows: |page| &page.resource_templates,
+    cursor: |page| page.next_cursor.as_deref(),
+    meta: |page| page.meta.as_ref(),
+};
 
 fn call_tool_result_from_content(content: &str, success: Option<bool>) -> CallToolResult {
     CallToolResult {
@@ -577,11 +541,15 @@ fn canonical_collection_errors<'a, Page>(
     let mut errors: BTreeSet<_> = collection
         .errors
         .iter()
-        .map(|error| (error.server.as_str(), error.message.as_str()))
+        .map(|error| (error.server.as_str(), Cow::Borrowed(error.message.as_str())))
         .collect();
     for (server, page) in &collection.results {
         if let Some(message) = collection_page_error(meta(page)) {
-            errors.insert((server.as_str(), message));
+            // The aggregate bounds long warnings; keep the more informative
+            // page message, without discarding other errors from this server.
+            let summary = codex_mcp::McpServerCollectionError::summary(message);
+            errors.remove(&(server.as_str(), Cow::Owned(summary)));
+            errors.insert((server.as_str(), Cow::Borrowed(message)));
         }
     }
     errors
@@ -600,102 +568,52 @@ fn add_all_servers_failed(canonical: &mut Value, action: &str, results_empty: bo
     }
 }
 
-fn canonical_single_list_resources(
-    server: &str,
-    result: &ListResourcesResult,
-) -> Result<Value, FunctionCallError> {
-    let resources = result
-        .resources
-        .iter()
-        .map(|resource| serialize_value_with_server(server, resource))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut canonical = serde_json::json!({
-        "server": server,
-        "resources": resources,
-        "nextCursor": result.next_cursor,
-    });
-    if let Some(message) = collection_page_error(result.meta.as_ref()) {
-        canonical["errors"] = serde_json::json!([{"server": server, "message": message}]);
+impl<Page, Row: Serialize> Inventory<Page, Row> {
+    fn single(
+        &self,
+        server: &str,
+        page: &Page,
+    ) -> Result<(McpResourcePreviewPlan, Value), FunctionCallError> {
+        let rows = (self.rows)(page)
+            .iter()
+            .map(|row| serialize_value_with_server(server, row))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut canonical = serde_json::json!({
+            "server": server,
+            (self.key): rows,
+            "nextCursor": (self.cursor)(page),
+        });
+        if let Some(message) = collection_page_error((self.meta)(page)) {
+            canonical["errors"] = serde_json::json!([{"server": server, "message": message}]);
+        }
+        Ok((McpResourcePreviewPlan::Inventory { key: self.key, aggregate: false }, canonical))
     }
-    Ok(canonical)
-}
 
-fn canonical_all_list_resources(
-    collection: &McpServerCollection<ListResourcesResult>,
-) -> Result<Value, FunctionCallError> {
-    let mut entries = collection.results.iter().collect::<Vec<_>>();
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    let mut resources = Vec::new();
-    let mut next_cursors = BTreeMap::new();
-    for (server, page) in entries {
-        for resource in &page.resources {
-            resources.push(serialize_value_with_server(server, resource)?);
+    fn all(
+        &self,
+        collection: &McpServerCollection<Page>,
+    ) -> Result<(McpResourcePreviewPlan, Value), FunctionCallError> {
+        let mut entries = collection.results.iter().collect::<Vec<_>>();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut rows = Vec::new();
+        let mut next_cursors = BTreeMap::new();
+        for (server, page) in entries {
+            for row in (self.rows)(page) {
+                rows.push(serialize_value_with_server(server, row)?);
+            }
+            if let Some(cursor) = (self.cursor)(page) {
+                next_cursors.insert(server, cursor);
+            }
         }
-        if let Some(cursor) = &page.next_cursor {
-            next_cursors.insert(server.clone(), cursor.clone());
-        }
+        let errors = canonical_collection_errors(collection, self.meta);
+        let mut canonical = serde_json::json!({
+            (self.key): rows,
+            "nextCursors": next_cursors,
+            "errors": errors,
+        });
+        add_all_servers_failed(&mut canonical, self.action, collection.results.is_empty());
+        Ok((McpResourcePreviewPlan::Inventory { key: self.key, aggregate: true }, canonical))
     }
-    let errors = canonical_collection_errors(collection, |page| page.meta.as_ref());
-    let mut canonical = serde_json::json!({
-        "resources": resources,
-        "nextCursors": next_cursors,
-        "errors": errors,
-    });
-    add_all_servers_failed(
-        &mut canonical,
-        "list MCP resources",
-        collection.results.is_empty(),
-    );
-    Ok(canonical)
-}
-
-fn canonical_single_list_resource_templates(
-    server: &str,
-    result: &ListResourceTemplatesResult,
-) -> Result<Value, FunctionCallError> {
-    let resource_templates = result
-        .resource_templates
-        .iter()
-        .map(|template| serialize_value_with_server(server, template))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut canonical = serde_json::json!({
-        "server": server,
-        "resourceTemplates": resource_templates,
-        "nextCursor": result.next_cursor,
-    });
-    if let Some(message) = collection_page_error(result.meta.as_ref()) {
-        canonical["errors"] = serde_json::json!([{"server": server, "message": message}]);
-    }
-    Ok(canonical)
-}
-
-fn canonical_all_list_resource_templates(
-    collection: &McpServerCollection<ListResourceTemplatesResult>,
-) -> Result<Value, FunctionCallError> {
-    let mut entries = collection.results.iter().collect::<Vec<_>>();
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    let mut resource_templates = Vec::new();
-    let mut next_cursors = BTreeMap::new();
-    for (server, page) in entries {
-        for template in &page.resource_templates {
-            resource_templates.push(serialize_value_with_server(server, template)?);
-        }
-        if let Some(cursor) = &page.next_cursor {
-            next_cursors.insert(server.clone(), cursor.clone());
-        }
-    }
-    let errors = canonical_collection_errors(collection, |page| page.meta.as_ref());
-    let mut canonical = serde_json::json!({
-        "resourceTemplates": resource_templates,
-        "nextCursors": next_cursors,
-        "errors": errors,
-    });
-    add_all_servers_failed(
-        &mut canonical,
-        "list MCP resource templates",
-        collection.results.is_empty(),
-    );
-    Ok(canonical)
 }
 
 fn canonical_read_resource(

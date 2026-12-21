@@ -134,7 +134,7 @@ impl Session {
         let mut startup_guard = TasklessTurnStartupGuard::new(self, Arc::clone(&turn_state));
 
         if self.input_queue.has_pending_turn_start_work().await {
-            self.clear_reserved_idle_turn(&turn_state).await;
+            self.clear_taskless_placeholder(&turn_state).await;
             drop(task_start_permit);
             self.maybe_start_turn_for_pending_work().await;
             return Err(TryStartTurnIfIdleError::new(
@@ -150,8 +150,7 @@ impl Session {
         {
             Ok(turn_context) => turn_context,
             Err(error) => {
-                self.clear_reserved_idle_turn(&turn_state).await;
-                startup_guard.disarm();
+                startup_guard.recover().await;
                 drop(task_start_permit);
                 self.send_event_raw_without_materializing_rollout(
                     codex_protocol::protocol::Event {
@@ -169,7 +168,7 @@ impl Session {
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
         if self.input_queue.has_pending_turn_start_work().await {
-            self.clear_reserved_idle_turn(&turn_state).await;
+            self.clear_taskless_placeholder(&turn_state).await;
             drop(task_start_permit);
             self.maybe_start_turn_for_pending_work().await;
             return Err(TryStartTurnIfIdleError::new(
@@ -182,7 +181,7 @@ impl Session {
             .admit_reserved_idle_input(&turn_state, &mut pending_input)
             .await
         {
-            self.clear_reserved_idle_turn(&turn_state).await;
+            self.clear_taskless_placeholder(&turn_state).await;
             return Err(TryStartTurnIfIdleError::new(reason, recover_response_items(pending_input)));
         }
         let start_result = self
@@ -227,13 +226,6 @@ impl Session {
             .extend_pending_input_for_turn_state(turn_state.as_ref(), input)
             .await
             .map_err(|_| TryStartTurnIfIdleRejectionReason::PendingInputLimitExceeded)
-    }
-
-    async fn clear_reserved_idle_turn(
-        self: &Arc<Self>,
-        turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
-    ) {
-        self.clear_taskless_placeholder(turn_state).await;
     }
 
     /// Injects items into active work, or records them without starting a turn.

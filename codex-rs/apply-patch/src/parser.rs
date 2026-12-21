@@ -1,9 +1,9 @@
 //! Parse native patch bodies into hunks and revision guards.
 //!
 //! The model-facing Lark rules live in `tools/src/builtin_specs/apply_patch.lark`;
-//! `tools/src/builtin_specs/apply_patch_spec.rs` supplies the start rule and optional environment header.
-//! The body parser also accepts compatibility forms, including leading/trailing
-//! whitespace around patch markers and a bare heredoc wrapper.
+//! `tools/src/builtin_specs/apply_patch_spec.rs` supplies the start rule.
+//! The handler resolves operation IDs and retained retries before parsing the
+//! patch body, which also accepts whitespace around its boundary markers.
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -85,27 +85,34 @@ impl Hunk {
         cwd.join(&self.source_path().to_string_lossy())
     }
 
-    pub(crate) fn source_path(&self) -> &Path {
+    /// Path named by the file header, before any move.
+    pub fn source_path(&self) -> &Path {
         match self {
-            Hunk::UpdateFile { path, .. } => path,
-            Hunk::AddFile { .. } | Hunk::DeleteFile { .. } => self.path(),
+            Self::AddFile { path, .. } | Self::DeleteFile { path } | Self::UpdateFile { path, .. } => path,
+        }
+    }
+
+    fn move_path(&self) -> Option<&Path> {
+        match self {
+            Self::UpdateFile { move_path, .. } => move_path.as_deref(),
+            Self::AddFile { .. } | Self::DeleteFile { .. } => None,
         }
     }
 
     /// Returns the path affected by this hunk, using the move destination for rename hunks.
     pub fn path(&self) -> &Path {
+        self.move_path().unwrap_or_else(|| self.source_path())
+    }
+
+    pub(crate) fn resolve_move_path(&self, cwd: &PathUri) -> Result<Option<PathUri>, PathUriParseError> {
+        self.move_path().map(|path| cwd.join(&path.to_string_lossy())).transpose()
+    }
+
+    /// Only adds and moves need a destination preimage and possible parent creation.
+    pub(crate) fn resolve_destination(&self, cwd: &PathUri) -> Result<Option<PathUri>, PathUriParseError> {
         match self {
-            Hunk::AddFile { path, .. } => path,
-            Hunk::DeleteFile { path } => path,
-            Hunk::UpdateFile {
-                move_path: Some(path),
-                ..
-            } => path,
-            Hunk::UpdateFile {
-                path,
-                move_path: None,
-                ..
-            } => path,
+            Self::AddFile { .. } => self.resolve_path(cwd).map(Some),
+            Self::UpdateFile { .. } | Self::DeleteFile { .. } => self.resolve_move_path(cwd),
         }
     }
 }

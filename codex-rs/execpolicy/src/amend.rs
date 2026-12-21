@@ -69,9 +69,7 @@ pub fn blocking_append_allow_prefix_rule(
     if prefix.is_empty() {
         return Err(AmendError::EmptyPrefix);
     }
-    if prefix[0].trim().is_empty() {
-        return Err(AmendError::EmptyPrefixToken);
-    }
+    crate::rule::validate_program_name(&prefix[0]).map_err(|_| AmendError::EmptyPrefixToken)?;
 
     let mut rule = Vec::new();
     let mut writer = BoundedRuleWriter::new(&mut rule);
@@ -268,15 +266,11 @@ fn append_locked_line(policy_path: &Path, line: &str) -> Result<(), AmendError> 
 // Only unconditional top-level statements can prove that an amendment exists.
 // Parsing is needed only after the cheap textual candidate check succeeds.
 fn contains_literal_rule(contents: &str, line: &str) -> bool {
-    use starlark::syntax::AstModule;
-    use starlark::syntax::Dialect;
     use starlark::syntax::ast::Stmt;
     if !contents.lines().any(|existing| existing == line) {
         return false;
     }
-    let mut dialect = Dialect::Extended.clone();
-    dialect.enable_f_strings = true;
-    let Ok(ast) = AstModule::parse("amendment.rules", contents.to_string(), &dialect) else {
+    let Ok(ast) = crate::parser::parse_policy_ast("amendment.rules", contents.to_string()) else {
         return false;
     };
     let statements = match &ast.statement().node {

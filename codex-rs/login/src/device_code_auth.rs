@@ -341,15 +341,7 @@ pub struct PendingDeviceCodeLogin {
 
 impl PendingDeviceCodeLogin {
     pub async fn persist(self) -> std::io::Result<()> {
-        crate::oauth_login::persist_tokens_async(
-            &self.opts,
-            self.tokens.id_token,
-            self.tokens.access_token,
-            self.tokens.refresh_token,
-            self.prepared,
-            None,
-        )
-        .await
+        crate::oauth_login::persist_tokens_async(&self.opts, self.tokens, self.prepared, None).await
     }
 }
 

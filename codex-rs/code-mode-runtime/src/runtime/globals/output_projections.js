@@ -1,4 +1,4 @@
-((savesEvidenceTokens, buildEvidenceLayout) => {
+((savesEvidenceTokens, buildEvidenceLayout, resolveNativeTool) => {
   "use strict";
   const sha256 = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
   const nativeText = r => r?.file_complete === true && r.results?.length === 1 &&
@@ -16,7 +16,7 @@
         names.some(name => typeof name !== "string" || !name.length)) {
       throw new TypeError("Expected 1 to 64 named source items");
     }
-    return tools.read_file({
+    return resolveNativeTool("read_file")({
       path, revision: options.revision,
       selectors: names.map(name => ({kind: "symbol", name})),
     });
@@ -32,7 +32,7 @@
     if (/^(skill:|context:)/.test(path)) throw new TypeError("Expected a filesystem source path");
     const prior = base?.requestedPath === path && hasOwner(base) &&
       typeof base.text === "string" && sha256(base.sha) ? base : undefined;
-    const r = await tools.read_file({path, if_source_hash: prior?.sha});
+    const r = await resolveNativeTool("read_file")({path, if_source_hash: prior?.sha});
     if (r.unchanged === true && sameOwner(prior, r) && r.source_sha256 === prior.sha) {
       return {observation: {kind: "unchanged", sha: prior.sha}, base: prior};
     }

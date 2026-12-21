@@ -214,9 +214,7 @@ impl UnifiedExecProcess {
                     output_ready.as_mut().enable();
                     let exited = {
                         let state = state.borrow();
-                        state.has_exited && !matches!(state.shutdown,
-                            Some(crate::tools::context::ExecShutdownStatus::CancellationRequested
-                                | crate::tools::context::ExecShutdownStatus::ShutdownUncertain))
+                        state.has_exited && !state.shutdown_is_pending()
                     };
                     let drained = closed.load(Ordering::Acquire);
                     if exited && drained {
@@ -298,6 +296,15 @@ impl UnifiedExecProcess {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .is_none_or(|receiver| receiver.borrow().is_some())
+    }
+
+    /// Terminal publication and pipe closure are independent of whether
+    /// the caller has acknowledged the last report.
+    pub(super) fn terminal_output_is_ready(&self) -> bool {
+        self.has_exited()
+            && !self.shutdown_is_pending()
+            && self.output_is_closed()
+            && self.terminal_completion_is_ready()
     }
 
     pub(super) async fn wait_for_terminal_completion(&self) -> Result<(), String> {
@@ -391,10 +398,25 @@ impl UnifiedExecProcess {
         *self.incarnation.get_or_init(uuid::Uuid::new_v4)
     }
 
+    /// Observe the native exit fallback without promoting it to a confirmed
+    /// shutdown. All watch-owned fields come from one lifecycle snapshot.
+    pub(super) fn observed_state(&self) -> ProcessState {
+        let exited = self.has_exited();
+        let mut state = self.state_rx.borrow().clone();
+        state.has_exited |= exited;
+        if state.has_exited && state.exit_code.is_none() {
+            state.exit_code = self.process_handle.exit_code();
+        }
+        state
+    }
+
     pub(super) fn has_exited(&self) -> bool {
-        let state = self.state_rx.borrow().clone();
-        let exited = state.has_exited || self.process_handle.has_exited();
-        if exited && state.exit_observed_at.is_none() {
+        let (exited, observed) = {
+            let state = self.state_rx.borrow();
+            (state.has_exited, state.exit_observed_at.is_some())
+        };
+        let exited = exited || self.process_handle.has_exited();
+        if exited && !observed {
             self.state_tx.send_if_modified(|state| {
                 if state.exit_observed_at.is_some() {
                     return false;

@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use serde::Serialize;
+use serde::de::value;
 use strum_macros::Display;
 use thiserror::Error;
 
@@ -20,26 +21,10 @@ pub enum PlanType {
 
 impl PlanType {
     pub fn from_raw_value(raw: &str) -> Self {
-        match raw.to_ascii_lowercase().as_str() {
-            "free" => Self::Known(KnownPlan::Free),
-            "go" => Self::Known(KnownPlan::Go),
-            "plus" => Self::Known(KnownPlan::Plus),
-            "pro" => Self::Known(KnownPlan::Pro),
-            "prolite" => Self::Known(KnownPlan::ProLite),
-            "promax" => Self::Known(KnownPlan::ProMax),
-            "team" => Self::Known(KnownPlan::Team),
-            "self_serve_business_prolite" => Self::Known(KnownPlan::SelfServeBusinessProLite),
-            "self_serve_business_usage_based" => {
-                Self::Known(KnownPlan::SelfServeBusinessUsageBased)
-            }
-            "business" => Self::Known(KnownPlan::Business),
-            "ent26" => Self::Known(KnownPlan::Ent26),
-            "enterprise_cbp_automation" => Self::Known(KnownPlan::EnterpriseCbpAutomation),
-            "enterprise_cbp_usage_based" => Self::Known(KnownPlan::EnterpriseCbpUsageBased),
-            "enterprise" | "hc" => Self::Known(KnownPlan::Enterprise),
-            "education" | "edu" => Self::Known(KnownPlan::Edu),
-            _ => Self::Unknown(raw.to_string()),
-        }
+        let normalized = value::StringDeserializer::<value::Error>::new(raw.to_ascii_lowercase());
+        KnownPlan::deserialize(normalized)
+            .map(Self::Known)
+            .unwrap_or_else(|_| Self::Unknown(raw.to_string()))
     }
 }
 
@@ -111,18 +96,7 @@ impl KnownPlan {
     }
 
     pub fn is_workspace_account(self) -> bool {
-        matches!(
-            self,
-            Self::Team
-                | Self::SelfServeBusinessProLite
-                | Self::SelfServeBusinessUsageBased
-                | Self::Business
-                | Self::Ent26
-                | Self::EnterpriseCbpAutomation
-                | Self::EnterpriseCbpUsageBased
-                | Self::Enterprise
-                | Self::Edu
-        )
+        crate::account::PlanType::from(self).is_workspace_account()
     }
 }
 

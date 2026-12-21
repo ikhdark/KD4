@@ -13,6 +13,7 @@ use codex_http_client::RouteAwareClientPool;
 use codex_http_client::RouteAwareClientPoolError;
 use codex_http_client::RouteAwareRequestBuilder;
 use codex_http_client::RouteAwareRequestError;
+use codex_http_client::diagnostic_url;
 use futures::Stream;
 use http::Method;
 use http::StatusCode;
@@ -785,16 +786,5 @@ fn request_error(url: &str, source: RouteAwareRequestError) -> OpenAiFileError {
         }
         source => OpenAiFileError::Request { url, source },
     }
-}
-
-pub(crate) fn diagnostic_url(value: &str) -> String {
-    let Ok(mut url) = url::Url::parse(value) else {
-        return "<invalid URL>".to_string();
-    };
-    url.set_query(None);
-    url.set_fragment(None);
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.to_string()
 }
 

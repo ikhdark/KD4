@@ -54,8 +54,7 @@ impl CommandExecManager {
             .sessions
             .lock()
             .await
-            .get(&target_process_id)
-            .and_then(Option::as_ref)
+            .active(&target_process_id)
             .cloned()
             .ok_or_else(|| {
                 invalid_request(format!(
@@ -151,8 +150,7 @@ impl CommandExecManager {
             .sessions
             .lock()
             .await
-            .connection_values_mut(connection_id)
-            .filter_map(Option::take)
+            .detach_controls(connection_id)
             .collect();
 
         for control in controls {
@@ -175,8 +173,7 @@ impl CommandExecManager {
             self.sessions
                 .lock()
                 .await
-                .get(&process_id)
-                .and_then(Option::as_ref)
+                .active(&process_id)
                 .cloned()
                 .ok_or_else(|| {
                     invalid_request(format!(

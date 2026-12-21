@@ -24,7 +24,6 @@ use codex_app_server_protocol_types::ProjectSortKey;
 use codex_app_server_protocol_types::ProjectUpdateParams;
 use codex_app_server_protocol_types::ProjectUpdateResponse;
 use codex_app_server_protocol_types::ServerNotification;
-use codex_app_server_protocol_types::SortDirection;
 use codex_app_server_protocol_types::ThreadProjectUpdatedNotification;
 use codex_thread_store::CreateProjectParams as StoreCreateProjectParams;
 use codex_thread_store::ListProjectsParams as StoreListProjectsParams;
@@ -85,8 +84,7 @@ impl ProjectRequestProcessor {
             ProjectSortKey::RecencyAt => StoreProjectSortKey::RecencyAt,
         };
         let sort_direction = match params.sort_direction {
-            Some(SortDirection::Asc) => StoreSortDirection::Asc,
-            Some(SortDirection::Desc) => StoreSortDirection::Desc,
+            Some(direction) => direction.into(),
             None => match sort_key {
                 StoreProjectSortKey::Position => StoreSortDirection::Asc,
                 StoreProjectSortKey::RecencyAt => StoreSortDirection::Desc,

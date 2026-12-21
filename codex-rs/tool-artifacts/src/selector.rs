@@ -169,6 +169,10 @@ impl ToolOutputSelectorResult {
             message: None,
         }
     }
+
+    pub(super) fn is_complete(&self) -> bool {
+        self.status == ToolOutputSelectorStatus::Ok && self.complete
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -186,26 +190,28 @@ pub struct ReadToolOutputResult {
     pub results: Vec<ToolOutputSelectorResult>,
 }
 
+pub(super) fn selection_status_from_outcomes(
+    complete: bool,
+    any_success: bool,
+    all_complete: bool,
+) -> &'static str {
+    if !any_success {
+        "failed"
+    } else if complete && all_complete {
+        "complete"
+    } else {
+        "partial"
+    }
+}
+
 impl ReadToolOutputResult {
     /// Requested-page delivery, independent of transport and whole-file coverage.
     pub fn selection_status(&self) -> &'static str {
-        if self.complete
-            && !self.results.is_empty()
-            && self
-                .results
-                .iter()
-                .all(|result| result.status == ToolOutputSelectorStatus::Ok && result.complete)
-        {
-            "complete"
-        } else if self
-            .results
-            .iter()
-            .any(|result| result.status == ToolOutputSelectorStatus::Ok)
-        {
-            "partial"
-        } else {
-            "failed"
-        }
+        selection_status_from_outcomes(
+            self.complete,
+            self.results.iter().any(|result| result.status == ToolOutputSelectorStatus::Ok),
+            self.complete && self.results.iter().all(ToolOutputSelectorResult::is_complete),
+        )
     }
 
     /// Exact bytes delivered in this response, including hydrated search context.

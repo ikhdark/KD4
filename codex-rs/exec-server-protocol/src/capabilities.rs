@@ -61,9 +61,13 @@ pub enum CapabilitySupport {
 }
 
 impl CapabilityManifest {
+    fn has_current_schema(&self) -> bool {
+        self.schema_version == CAPABILITY_MANIFEST_VERSION
+    }
+
     /// Method-level support only. Execution must still validate parameters and permissions.
     pub fn method_support(&self, method: &str) -> CapabilitySupport {
-        if self.schema_version != CAPABILITY_MANIFEST_VERSION {
+        if !self.has_current_schema() {
             CapabilitySupport::Unknown
         } else if self.methods.iter().any(|registered| registered == method) {
             CapabilitySupport::Supported
@@ -114,7 +118,7 @@ impl CapabilityReport {
             manifest
                 .as_ref()
                 .map(|manifest| {
-                    let support = if manifest.schema_version == CAPABILITY_MANIFEST_VERSION {
+                    let support = if manifest.has_current_schema() {
                         CapabilitySupport::Supported
                     } else {
                         CapabilitySupport::Unknown
@@ -144,7 +148,7 @@ impl CapabilityReport {
         Self {
             schema_version: CAPABILITY_MANIFEST_VERSION,
             inventory_complete: manifest.as_ref().is_some_and(|manifest| {
-                manifest.schema_version == CAPABILITY_MANIFEST_VERSION && manifest.methods_complete
+                manifest.has_current_schema() && manifest.methods_complete
             }),
             manifest,
             operations,

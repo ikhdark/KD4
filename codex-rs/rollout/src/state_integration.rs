@@ -13,6 +13,7 @@ use crate::list::ThreadSortKey;
 use crate::metadata;
 use crate::sqlite_metrics;
 use anyhow::Context;
+use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
@@ -459,6 +460,18 @@ pub async fn extract_rollout_metadata(path: &Path) -> anyhow::Result<codex_state
     Ok(outcome.metadata)
 }
 
+fn apply_archive_hint(
+    archived_at: &mut Option<DateTime<Utc>>,
+    archived_only: Option<bool>,
+    fallback: DateTime<Utc>,
+) {
+    match archived_only {
+        Some(true) if archived_at.is_none() => *archived_at = Some(fallback),
+        Some(false) => *archived_at = None,
+        Some(true) | None => {}
+    }
+}
+
 /// Rebuild an index row from the committed rollout under the existing source fence.
 pub async fn reconcile_rollout(
     ctx: &codex_state::StateRuntime,
@@ -484,19 +497,9 @@ pub async fn reconcile_rollout(
     let parent_thread_id = outcome.parent_thread_id;
     let mut metadata = outcome.metadata;
     metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
-    if let Ok(Some(existing_metadata)) = ctx.get_thread(metadata.id).await {
-        metadata.prefer_existing_git_info(&existing_metadata);
-        metadata.prefer_existing_explicit_title(&existing_metadata);
-    }
-    match archived_only {
-        Some(true) if metadata.archived_at.is_none() => {
-            metadata.archived_at = Some(metadata.updated_at);
-        }
-        Some(false) => {
-            metadata.archived_at = None;
-        }
-        Some(true) | None => {}
-    }
+    // Only the SQLite writer merges Git and title authority, after checking
+    // the pre-extraction row. A separate unlocked observation can be stale.
+    apply_archive_hint(&mut metadata.archived_at, archived_only, metadata.updated_at);
     let reconciled = match metadata::prepare_request_source_fence(source_version).await {
         Ok(source_fence) => ctx
             .reconcile_thread_metadata(&metadata, expected.as_ref(), source_fence)
@@ -516,13 +519,7 @@ pub async fn reconcile_rollout(
                 return;
             };
             current.rollout_path = physical_path;
-            match archived_only {
-                Some(true) if current.archived_at.is_none() => {
-                    current.archived_at = Some(metadata.updated_at)
-                }
-                Some(false) => current.archived_at = None,
-                _ => {}
-            }
+            apply_archive_hint(&mut current.archived_at, archived_only, metadata.updated_at);
         })
         .await
     {
@@ -566,15 +563,7 @@ pub async fn read_repair_rollout_path(
             .await
             .unwrap_or_else(|| rollout_path.to_path_buf());
         repaired.cwd = normalize_cwd_for_state_db(&repaired.cwd);
-        match archived_only {
-            Some(true) if repaired.archived_at.is_none() => {
-                repaired.archived_at = Some(repaired.updated_at);
-            }
-            Some(false) => {
-                repaired.archived_at = None;
-            }
-            Some(true) | None => {}
-        }
+        apply_archive_hint(&mut repaired.archived_at, archived_only, repaired.updated_at);
         if repaired == metadata {
             return;
         }
@@ -586,13 +575,7 @@ pub async fn read_repair_rollout_path(
                 };
                 current.rollout_path = physical_path;
                 current.cwd = normalize_cwd_for_state_db(&current.cwd);
-                match archived_only {
-                    Some(true) if current.archived_at.is_none() => {
-                        current.archived_at = Some(current.updated_at)
-                    }
-                    Some(false) => current.archived_at = None,
-                    _ => {}
-                }
+                apply_archive_hint(&mut current.archived_at, archived_only, current.updated_at);
             })
             .await
         {

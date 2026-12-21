@@ -83,6 +83,10 @@ pub(super) fn fingerprint(value: &impl Serialize) -> std::io::Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&value).map_err(std::io::Error::other)?)))
 }
 
+fn receipt_item_id(suffix: &str) -> ResponseItemId {
+    ResponseItemId::with_suffix(crate::event_mapping::USER_INPUT_ITEM_ID_BASE, suffix)
+}
+
 impl Session {
     pub(crate) async fn reject_unaccepted_start_receipt(&self, turn_id: &str) -> CodexResult<()> {
         self.receipt_db()?.reject_unaccepted_start_receipt(self.thread_id, turn_id)
@@ -164,15 +168,24 @@ impl Session {
         Ok(Some(AcceptedInputReceipt::new(receipt, item_id_suffix)))
     }
 
+    // Cold recovery must derive the same item identity without the request payload.
+    fn receipt_item_suffix(
+        &self,
+        kind: &str,
+        scope: &str,
+        client_id: &str,
+    ) -> std::io::Result<String> {
+        fingerprint(&(self.thread_id.to_string(), kind, scope, client_id))
+    }
+
     pub(super) fn receipt_payload(
         &self,
         receipt: &InputReceipt,
         input: &[UserInput],
         additional_context: &IndexMap<String, AdditionalContextEntry>,
     ) -> std::io::Result<(String, String)> {
-        let item_id_suffix = fingerprint(&(
-            self.thread_id.to_string(), &receipt.kind, &receipt.scope, &receipt.client_id,
-        ))?;
+        let item_id_suffix =
+            self.receipt_item_suffix(&receipt.kind, &receipt.scope, &receipt.client_id)?;
         let payload = serde_json::to_string(&ReceiptInput {
             input: input.to_vec(),
             additional_context: additional_context.clone(),
@@ -182,18 +195,22 @@ impl Session {
     }
 
     pub(super) async fn complete_accepted_input_receipt(&self, receipt: &AcceptedInputReceipt) -> std::io::Result<()> {
-        self.complete_input_receipt(&receipt.key, &receipt.item_id_suffix).await
-    }
-
-    pub(super) async fn complete_input_receipt(&self, receipt: &InputReceipt, suffix: &str) -> std::io::Result<()> {
+        let AcceptedInputReceipt {
+            key: receipt,
+            item_id_suffix: suffix,
+        } = receipt;
         // Never mark consumed before the corresponding model-visible history is
         // on stable storage; recovery also recognizes its deterministic item ID.
         self.live_thread().flush_durable().await.map_err(std::io::Error::other)?;
         tracing::debug!(target: "codex_input_custody", phase = "rollout_barrier", thread_id = %self.thread_id, turn_id = %receipt.turn_id, receipt_kind = %receipt.kind, "input custody boundary");
         self.receipt_db()?.consume_input_receipt(self.thread_id, receipt).await.map_err(std::io::Error::other)?;
+        self.note_input_receipt_consumed(receipt, suffix);
+        Ok(())
+    }
+
+    fn note_input_receipt_consumed(&self, receipt: &InputReceipt, suffix: &str) {
         tracing::debug!(target: "codex_input_custody", phase = "consumed", thread_id = %self.thread_id, turn_id = %receipt.turn_id, receipt_kind = %receipt.kind, "input custody boundary");
         self.input_queue.forget_input_receipt(suffix);
-        Ok(())
     }
 
     /// Settle receipts whose history records are already appended: one rollout
@@ -207,8 +224,7 @@ impl Session {
         let keys = receipts.iter().map(|(receipt, _)| receipt).collect::<Vec<_>>();
         self.receipt_db()?.consume_input_receipts(self.thread_id, &keys).await.map_err(std::io::Error::other)?;
         for (receipt, suffix) in receipts {
-            tracing::debug!(target: "codex_input_custody", phase = "consumed", thread_id = %self.thread_id, turn_id = %receipt.turn_id, receipt_kind = %receipt.kind, "input custody boundary");
-            self.input_queue.forget_input_receipt(suffix);
+            self.note_input_receipt_consumed(receipt, suffix);
         }
         Ok(())
     }
@@ -252,8 +268,8 @@ impl Session {
             let TurnItem::UserMessage(user) = &event.item else { continue };
             let Some(client_id) = &user.client_id else { continue };
             if event.thread_id != self.thread_id { continue }
-            let suffix = fingerprint(&(self.thread_id.to_string(), "start", "", client_id))?;
-            if user.id == ResponseItemId::with_suffix(crate::event_mapping::USER_INPUT_ITEM_ID_BASE, &suffix).to_string() {
+            let suffix = self.receipt_item_suffix("start", "", client_id)?;
+            if user.id == receipt_item_id(&suffix).as_str() {
                 starts.push((client_id.as_str(), event.turn_id.as_str()));
             }
         }
@@ -277,9 +293,7 @@ impl Session {
             // item must not consume the only remaining copy of text spans.
             // Recovered steering can belong to a later turn than admission.
             if let Some(input) = payload.as_ref() {
-                let id = ResponseItemId::with_suffix(
-                    crate::event_mapping::USER_INPUT_ITEM_ID_BASE, &input.item_id_suffix,
-                ).to_string();
+                let id = receipt_item_id(&input.item_id_suffix).to_string();
                 if recorded.contains(&id)
                     && let Some(owner) = history.iter().find_map(|entry| match entry {
                         RolloutItem::ResponseItem(item @ ResponseItem::Message { role, .. })
@@ -307,7 +321,7 @@ impl Session {
             }
             if receipt.kind == "start" {
                 if let Some(payload) = payload.as_ref() {
-                    let id = ResponseItemId::with_suffix(crate::event_mapping::USER_INPUT_ITEM_ID_BASE, &payload.item_id_suffix);
+                    let id = receipt_item_id(&payload.item_id_suffix);
                     if !recorded.contains(&id.to_string()) {
                         // Preserve the accepted source without resampling it or
                         // re-reading mutable local attachments. The existing
@@ -370,7 +384,7 @@ impl Session {
                 continue;
             }
             let Some(payload) = payload else { continue; };
-            let item_id = ResponseItemId::with_suffix(crate::event_mapping::USER_INPUT_ITEM_ID_BASE, &payload.item_id_suffix).to_string();
+            let item_id = receipt_item_id(&payload.item_id_suffix).to_string();
             if recorded.contains(&item_id) || cancelled.contains(&receipt.turn_id) {
                 completed.push((InputReceipt { payload: None, ..receipt }, payload.item_id_suffix));
             } else {

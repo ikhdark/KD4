@@ -16,6 +16,7 @@ use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Result;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
+use crate::request_processors::thread_access::load_thread;
 use codex_app_server_protocol_types::BugCreateStatus;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
@@ -62,7 +63,7 @@ impl TurnRequestProcessor {
         if params.raw_text.trim().is_empty() {
             return Err(invalid_request("bug report text must not be empty"));
         }
-        let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
+        let (thread_id, thread) = load_thread(&self.thread_manager, &params.thread_id).await?;
         let (snapshot, config, auth_manager) = thread.config_snapshot_with_runtime_config().await;
         let cwd = snapshot.cwd().to_string_lossy().into_owned();
         let git_enrichment_cwd = PathUri::from_abs_path(snapshot.cwd()).to_string();

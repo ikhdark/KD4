@@ -204,9 +204,7 @@ impl SessionInner {
                 } => {
                     cleanup.wait().await;
                     drop(connection);
-                    self.wait_for_retired_cleanups().await;
-                    self.transition_to_closed();
-                    return Ok(());
+                    break Ok(());
                 }
                 ShutdownAction::Close(binding) => {
                     let jitter = std::collections::hash_map::RandomState::new();
@@ -234,18 +232,17 @@ impl SessionInner {
                     if result.is_err() {
                         binding.cleanup.wait().await;
                     }
-                    self.wait_for_retired_cleanups().await;
-                    self.transition_to_closed();
+                    self.transition_to_closed().await;
                     return result.map_err(ControlRequestError::into_message);
                 }
             }
         };
-        self.wait_for_retired_cleanups().await;
-        self.transition_to_closed();
+        self.transition_to_closed().await;
         result
     }
 
-    fn transition_to_closed(&self) {
+    async fn transition_to_closed(&self) {
+        self.wait_for_retired_cleanups().await;
         let lease = self
             .host_lease
             .lock()

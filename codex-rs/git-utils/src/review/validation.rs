@@ -1,7 +1,6 @@
 //! Validate review findings against the captured scope and reject source drift.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Component;
 use std::path::Path;
 #[cfg(windows)]
@@ -14,6 +13,7 @@ use codex_protocol::protocol::ReviewOutputEvent;
 use super::MAX_GIT_BYTES;
 use super::ReviewSourceScope;
 use super::UntrackedReviewSource;
+use super::read_review_file;
 use crate::historical::read_git_command;
 use crate::operations::GitCommandControl;
 
@@ -130,24 +130,19 @@ impl ReviewSourceScope {
                 // Read only returned locations, never walk the repository.
                 let file = codex_file_system::open_regular_file_no_follow(path)
                     .map_err(|error| error.to_string())?;
-                if file.metadata().map_err(|error| error.to_string())?.len() > 8 * 1024 * 1024 {
-                    return Err("review source exceeds 8 MiB".into());
+                let too_large = || "review source exceeds 8 MiB".to_string();
+                if file.metadata().map_err(|error| error.to_string())?.len() > MAX_GIT_BYTES as u64 {
+                    return Err(too_large());
                 }
-                let mut file = file.take(8 * 1024 * 1024 + 1);
                 let mut contents = Vec::new();
-                let mut chunk = [0; 16 * 1024];
-                loop {
-                    control.check()?;
-                    match file.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(count) => contents.extend_from_slice(&chunk[..count]),
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => return Err(error.to_string()),
-                    }
-                }
-                if contents.len() > 8 * 1024 * 1024 {
-                    return Err("review source exceeds 8 MiB".into());
-                }
+                read_review_file(
+                    &file,
+                    &mut contents,
+                    MAX_GIT_BYTES,
+                    || control.check(),
+                    |error| error.to_string(),
+                    too_large,
+                )?;
                 String::from_utf8(contents).map_err(|error| error.to_string())?
             };
             control.check()?;

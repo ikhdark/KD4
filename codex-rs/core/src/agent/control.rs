@@ -57,12 +57,19 @@ pub(crate) fn is_ancestor_reference(author: &AgentPath, reference: &str) -> bool
     let reference = reference.trim();
     let path = reference.trim_end_matches('/');
     matches!(reference, "parent" | "root" | ".." | "/")
-        || (!path.is_empty()
-            && author
-                .as_str()
-                .strip_prefix(path)
-                .is_some_and(|suffix| suffix.starts_with('/')))
+        || (!path.is_empty() && is_strict_descendant(author.as_str(), path))
 }
+
+fn is_strict_descendant(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor)
+        .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+// Only thread-spawn workers participate in execution and residency admission.
+fn is_thread_spawn(source: &SessionSource) -> bool {
+    matches!(source, SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }))
+}
+
 mod execution;
 pub(crate) mod completion;
 mod shutdown;
@@ -712,10 +719,6 @@ fn agent_matches_prefix(agent_path: Option<&AgentPath>, prefix: &AgentPath) -> b
     }
 
     agent_path.is_some_and(|agent_path| {
-        agent_path == prefix
-            || agent_path
-                .as_str()
-                .strip_prefix(prefix.as_str())
-                .is_some_and(|suffix| suffix.starts_with('/'))
+        agent_path == prefix || is_strict_descendant(agent_path.as_str(), prefix.as_str())
     })
 }

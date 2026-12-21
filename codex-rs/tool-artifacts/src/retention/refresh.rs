@@ -11,10 +11,9 @@ use crate::{
 };
 use crate::logical_transaction::reconcile_logical_artifact_transaction;
 use crate::retention::index::{
-    ArtifactRetentionRecord, RetentionIndex, RetentionRootMode, capture_retention_token,
+    RetentionIndex, RetentionRootMode, capture_retention_token,
     indexing_disabled, insert_dirty_root, max_retained_artifacts_total, next_index_generation,
-    normalized_tool_output_root, publish_known_record, publish_known_remove, reject_stale_delta,
-    root_mode_kind, transition_current_root_to_dirty,
+    normalized_tool_output_root, publish_known_path, root_mode_kind, transition_current_root_to_dirty,
 };
 use crate::retention::listing::{
     RetentionScanCandidate, ThreadRetentionListing, artifact_retention_record_blocking,
@@ -176,21 +175,8 @@ pub(crate) fn refresh_retention_directory_step_blocking(
     let RetentionRootMode::Indexed(index) = &mut state.mode else {
         return None;
     };
-    let listing = match listing {
-        Ok(Some(listing)) if !listing.over_budget => Some(listing),
-        Ok(None) => Some(ThreadRetentionListing {
-            records: Vec::new(),
-            transactions: Vec::new(),
-            candidates: 0,
-            over_budget: false,
-        }),
-        Ok(Some(_)) | Err(_) => None,
-    };
-    if let Some(listing) = listing
-        && apply_thread_retention_listing(index, directory, listing.records)
-        && index.records.len() <= capacity
-    {
-        return Some(listing.transactions);
+    if let Some(transactions) = apply_thread_retention_listing(index, directory, listing, capacity) {
+        return Some(transactions);
     }
     // Like a failed or oversized rebuild, this leaves no usable index. Only
     // the inline scan can classify the root as scan-only, so it runs next.
@@ -241,8 +227,14 @@ pub(crate) fn finish_retention_refresh_blocking(root: &Path, generation: u64) ->
 fn apply_thread_retention_listing(
     index: &mut RetentionIndex,
     directory: &Path,
-    records: Vec<ArtifactRetentionRecord>,
-) -> bool {
+    listing: std::io::Result<Option<ThreadRetentionListing>>,
+    capacity: usize,
+) -> Option<Vec<PathBuf>> {
+    let (records, transactions) = match listing.ok()? {
+        Some(listing) if !listing.over_budget => (listing.records, listing.transactions),
+        Some(_) => return None,
+        None => (Vec::new(), Vec::new()),
+    };
     let listed = records
         .into_iter()
         .map(|record| (record.path.clone(), record))
@@ -270,10 +262,10 @@ fn apply_thread_retention_listing(
             continue;
         }
         if !index.insert(record) {
-            return false;
+            return None;
         }
     }
-    true
+    (index.records.len() <= capacity).then_some(transactions)
 }
 
 /// Corrects one thread directory's records after its protection markers
@@ -301,15 +293,7 @@ pub(crate) fn refresh_retention_thread_directory_blocking(root: &Path, directory
     let RetentionRootMode::Indexed(index) = &mut state.mode else {
         return mode;
     };
-    let records = match listing {
-        Ok(Some(listing)) if !listing.over_budget => Some(listing.records),
-        Ok(None) => Some(Vec::new()),
-        Ok(Some(_)) | Err(_) => None,
-    };
-    if let Some(records) = records
-        && apply_thread_retention_listing(index, directory, records)
-        && index.records.len() <= capacity
-    {
+    if apply_thread_retention_listing(index, directory, listing, capacity).is_some() {
         if !index.is_near_limit() {
             index.near_limit_reconciled = false;
         } else if !index.near_limit_reconciled {
@@ -333,14 +317,6 @@ pub(crate) fn recover_listed_logical_artifact_transactions_blocking(root: &Path,
             transition_current_root_to_dirty(&mut registry, root);
             return;
         }
-        match artifact_retention_record_blocking(path) {
-            Ok(Some(record)) => {
-                publish_known_record(&token, record);
-            }
-            Ok(None) => {
-                publish_known_remove(&token, path, false);
-            }
-            Err(_) => reject_stale_delta(&token),
-        }
+        publish_known_path(&token, path, artifact_retention_record_blocking(path));
     }
 }

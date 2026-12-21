@@ -11,14 +11,11 @@ function installVerifiedFiles({
       // Checking native extraction identity also detects edits to the receipt.
       let provenance;
       try {
-        ({ provenance } = extract_result(patch, {
-          fields: [{ name: "operation_id", pointer: "/operation_id" }], format: "text",
-        }));
+        provenance = registerCommandEvidence.nativeReceipt(patch, "apply_patch", "operation_id");
       } catch (cause) {
         throw fail("an unmodified native apply_patch receipt is required", { readbacks: noReads() }, cause);
       }
-      if (provenance.tool?.name !== "apply_patch" || provenance.tool.namespace !== null ||
-          patch.historical_receipt === true || patch.success !== true || patch.changes_exact !== true ||
+      if (patch.historical_receipt === true || patch.success !== true || patch.changes_exact !== true ||
           patch.outcome !== "committed" || !Array.isArray(patch.changes) ||
           typeof patch.environment_id !== "string" || !patch.environment_id)
         throw fail("publication was not confirmed by an exact committed patch; do not retry", {
@@ -127,16 +124,11 @@ function installVerifiedFiles({
           content.length > 1024 * 1024 || end - start > 1024 * 1024)
         throw fail("one exact retained UTF-8 selection of at most 1 MiB is required");
 
-      let provenance;
       try {
-        ({ provenance } = extract_result(selection, {
-          fields: [{ name: "artifact_id", pointer: "/artifact_id" }], format: "text",
-        }));
+        registerCommandEvidence.nativeReceipt(selection, "read_tool_output", "artifact_id");
       } catch (cause) {
         throw fail("an unmodified native read_tool_output receipt is required", cause);
       }
-      if (provenance.tool?.name !== "read_tool_output" || provenance.tool.namespace !== null)
-        throw fail("an unmodified native read_tool_output receipt is required");
 
       const bytes = new TextEncoder().encode(content);
       if (bytes.length !== end - start)
@@ -157,7 +149,7 @@ function installVerifiedFiles({
           const offset = verified_bytes;
           const limit = Math.min(offset + rawByteLimit, bytes.length);
           const expected = Uint8Array.prototype.toHex.call(bytes.subarray(offset, limit));
-          readback = await nativeCall(helper, 0, () => tools.read_file({
+          readback = await nativeCall(helper, 0, () => capability("read_file")({
             path: change.path, encoding: "hex",
             ...(revision === undefined ? {} : { if_file_revision: revision }),
             selectors: [{ kind: "bytes", start: offset, end: Math.max(1, limit) }],
@@ -234,13 +226,9 @@ function installStreamSave({smallBytes}) {
     value: async function save_command_streams(r, stdoutPath, stderrPath) {
       const terminal = r?.terminal ?? r;
       const streams = r?.stream_chunks_complete === true ? r : terminal;
-      if (terminal?.execution_state !== "exited" || terminal.exit_code !== 0 || terminal.session_id != null ||
-          r.ok === false || r.success === false || terminal.success === false || terminal.status_only === true ||
-          terminal.session_capabilities?.shutdown === "shutdown_confirmed" ||
-          (terminal.pending_deferred_completions != null && (!Array.isArray(terminal.pending_deferred_completions) ||
-            terminal.pending_deferred_completions.length !== 0)) ||
-          terminal.error != null || terminal.tool_failure != null || terminal.process_exited !== true ||
-          terminal.output_drained !== true || streams.streams_complete !== true || terminal.output_encoding != null ||
+      if (!closedCommand(terminal) || r.ok === false || r.success === false ||
+          commandNeedsDecision(terminal) || !cleanCommandExit(terminal) ||
+          streams.streams_complete !== true || terminal.output_encoding != null ||
           streams.stream_chunks_complete !== true || streams.stream_ranges?.length !== 2)
         throw new Error("expected a successful command with complete separate UTF-8 streams");
       const entries = [[stdoutPath, streams.stdout], [stderrPath, streams.stderr]];

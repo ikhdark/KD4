@@ -32,6 +32,44 @@ fn context_snapshot_matches(
 }
 
 impl Session {
+    // Staged receipts are already in local history. Their TurnContextItem has
+    // no accepted-attempt provenance yet; use its companion digests directly.
+    pub(super) async fn current_fragment_digests(&self) -> Option<Vec<ContextFragmentDigest>> {
+        let state = self.state.lock().await;
+        state
+            .pending_context_baseline_ref()
+            .map(|candidate| candidate.fragment_digests.clone())
+            .or_else(|| {
+                state
+                    .reference_context_item()
+                    .and_then(|item| item.context_provenance)
+                    .map(|provenance| provenance.fragment_digests)
+            })
+    }
+
+    // Diff against the same local baseline for both a step-only update and a
+    // prepared context. Only the caller knows whether an empty diff will commit.
+    async fn project_world_state_delta(
+        &self,
+        world_state: &WorldState,
+        staged: Option<&WorldStateSnapshot>,
+    ) -> (
+        Vec<ResponseItem>,
+        Option<WorldStateItem>,
+        WorldStateSnapshot,
+    ) {
+        let mut history = self.clone_history().await;
+        if let Some(snapshot) = staged {
+            history.set_world_state_baseline(snapshot.clone());
+        }
+        let (fragments, rollout_item) = history.update_world_state(world_state);
+        (
+            crate::context_manager::updates::merge_contextual_fragments(fragments),
+            rollout_item,
+            history.world_state_baseline().unwrap_or_default(),
+        )
+    }
+
     async fn build_settings_update_items(
         &self,
         reference_context_item: Option<&TurnContextItem>,
@@ -80,47 +118,24 @@ impl Session {
             .await
             .pending_context_baseline_ref()
             .map(|candidate| candidate.world_state_snapshot.clone());
-        let (fragments, world_state_item, world_state_snapshot) = {
-            let mut history = self.clone_history().await;
-            if let Some(snapshot) = staged_world_state.as_ref() {
-                history.set_world_state_baseline(snapshot.clone());
-            }
-            let (fragments, world_state_item) = history.update_world_state(world_state.as_ref());
-            (
-                fragments,
-                world_state_item,
-                history.world_state_baseline().unwrap_or_default(),
-            )
-        };
-        let items = crate::context_manager::updates::merge_contextual_fragments(fragments);
-        // Replacing an unaccepted candidate keeps a complete receipt; a patch against
-        // its snapshot would reference state that no accepted request persisted.
-        let world_state_item =
-            if staged_world_state.is_some() && (world_state_item.is_some() || !items.is_empty()) {
+        let (items, world_state_item, world_state_snapshot) = self
+            .project_world_state_delta(&world_state, staged_world_state.as_ref())
+            .await;
+        if world_state_item.is_some() || !items.is_empty() {
+            // Replacing an unaccepted candidate keeps a complete receipt; a patch against
+            // its snapshot would reference state that no accepted request persisted.
+            let world_state_item = if staged_world_state.is_some() {
                 Some(WorldStateItem::full(
                     world_state_snapshot.clone().into_value(),
                 ))
             } else {
                 world_state_item
             };
-        if world_state_item.is_some() || !items.is_empty() {
             // A world-state-only update must preserve the fragment receipts that were actually
             // accepted by the previous request. Rebuilding every contributor here both repeats
             // expensive context discovery and can falsely mark newly discovered fragments as
             // realized even though only the world-state delta is being recorded.
-            let fragment_digests = {
-                let state = self.state.lock().await;
-                state
-                    .pending_context_baseline()
-                    .map(|candidate| candidate.fragment_digests)
-                    .or_else(|| {
-                        state
-                            .reference_context_item()
-                            .and_then(|item| item.context_provenance)
-                            .map(|provenance| provenance.fragment_digests)
-                    })
-            };
-            let fragment_digests = match fragment_digests {
+            let fragment_digests = match self.current_fragment_digests().await {
                 Some(fragment_digests) => fragment_digests,
                 None => {
                     self.build_initial_context_with_world_state_and_mcp(
@@ -362,29 +377,23 @@ impl Session {
                         represented_fragment_digests.is_some(),
                     )
                     .await;
-                let (world_state_items, world_state_item, world_state_snapshot) = {
-                    let mut history = self.clone_history().await;
-                    if let Some(candidate) = pending_context_baseline.as_ref() {
-                        history.set_world_state_baseline(candidate.world_state_snapshot.clone());
-                    }
-                    let (fragments, rollout_item) =
-                        history.update_world_state(world_state.as_ref());
-                    let world_state_snapshot = history.world_state_baseline().unwrap_or_default();
-                    // Nothing represented by a staged baseline has been durably accepted yet.
-                    // Preserve a full receipt across local diffs so accepting the eventual
-                    // request can commit the complete latest world state in one transaction.
-                    let rollout_item = if pending_context_baseline.is_some() {
-                        Some(WorldStateItem::full(
-                            world_state_snapshot.clone().into_value(),
-                        ))
-                    } else {
-                        rollout_item
-                    };
-                    (
-                        crate::context_manager::updates::merge_contextual_fragments(fragments),
-                        rollout_item,
-                        world_state_snapshot,
+                let (world_state_items, world_state_item, world_state_snapshot) = self
+                    .project_world_state_delta(
+                        &world_state,
+                        pending_context_baseline
+                            .as_ref()
+                            .map(|candidate| &candidate.world_state_snapshot),
                     )
+                    .await;
+                // Nothing represented by a staged baseline has been durably accepted yet.
+                // Preserve a full receipt across local diffs so accepting the eventual
+                // request can commit the complete latest world state in one transaction.
+                let world_state_item = if pending_context_baseline.is_some() {
+                    Some(WorldStateItem::full(
+                        world_state_snapshot.clone().into_value(),
+                    ))
+                } else {
+                    world_state_item
                 };
                 context_items.extend(world_state_items);
                 (context_items, world_state_item, world_state_snapshot)

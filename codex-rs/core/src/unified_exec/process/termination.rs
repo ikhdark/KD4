@@ -187,7 +187,10 @@ impl UnifiedExecProcess {
         &self,
         tty: bool,
     ) -> crate::tools::context::ExecSessionCapabilities {
-        let running = !self.has_exited();
+        let state = self.observed_state();
+        let running = !state.has_exited;
+        let pending = state.shutdown_is_pending();
+        let output_drained = self.output_is_closed();
         // Non-PTY Windows does not guarantee interrupt delivery.
         let interrupt = tty || !cfg!(windows);
         let silent_for_ms = self.silent_for_ms.load(Ordering::Acquire);
@@ -197,13 +200,13 @@ impl UnifiedExecProcess {
         };
         crate::tools::context::ExecSessionCapabilities {
             incarnation: self.incarnation(),
-            output_drained: self.output_is_closed(),
-            stdin: running && !self.shutdown_is_pending() && !self.stdin_closed.load(Ordering::Acquire),
+            output_drained,
+            stdin: running && !pending && !self.stdin_closed.load(Ordering::Acquire),
             close_stdin: !tty,
-            interrupt: running && !self.shutdown_is_pending() && interrupt,
-            cancellation: running || self.shutdown_is_pending() || !self.output_closed.load(Ordering::Acquire),
+            interrupt: running && !pending && interrupt,
+            cancellation: running || pending || !output_drained,
             polling: true,
-            shutdown: self.shutdown_status(),
+            shutdown: state.shutdown,
             observation: (silent_for_ms != 0).then_some(
                 crate::tools::context::ExecSilenceObservation {
                     silent_for_ms,
@@ -340,10 +343,7 @@ impl UnifiedExecProcess {
     }
 
     pub(in crate::unified_exec) fn shutdown_is_pending(&self) -> bool {
-        matches!(self.shutdown_status(), Some(
-            crate::tools::context::ExecShutdownStatus::CancellationRequested
-                | crate::tools::context::ExecShutdownStatus::ShutdownUncertain
-        ))
+        self.state_rx.borrow().shutdown_is_pending()
     }
 
     pub(in crate::unified_exec) async fn fail_and_terminate(&self, message: String) -> Result<(), UnifiedExecError> {

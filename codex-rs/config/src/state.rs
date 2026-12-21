@@ -96,18 +96,7 @@ impl ConfigLayerEntry {
         raw_toml: impl Into<std::sync::Arc<str>>,
         raw_toml_base_dir: AbsolutePathBuf,
     ) -> Self {
-        let version = version_for_toml(&config);
-        Self {
-            name,
-            config,
-            version,
-            disabled_reason: None,
-            raw_toml: Some(RawTomlLayer {
-                contents: raw_toml.into(),
-                base_dir: raw_toml_base_dir,
-            }),
-            hooks_config_folder_override: None,
-        }
+        Self::new(name, config).with_raw_toml(raw_toml, raw_toml_base_dir)
     }
 
     pub fn new_disabled(
@@ -115,22 +104,20 @@ impl ConfigLayerEntry {
         config: TomlValue,
         disabled_reason: impl Into<String>,
     ) -> Self {
-        let version = version_for_toml(&config);
-        Self {
-            name,
-            config,
-            version,
-            disabled_reason: Some(disabled_reason.into()),
-            raw_toml: None,
-            hooks_config_folder_override: None,
-        }
+        let mut entry = Self::new(name, config);
+        entry.disabled_reason = Some(disabled_reason.into());
+        entry
     }
 
     pub fn is_disabled(&self) -> bool {
         self.disabled_reason.is_some()
     }
 
-    pub(crate) fn with_raw_toml(mut self, contents: String, base_dir: AbsolutePathBuf) -> Self {
+    pub(crate) fn with_raw_toml(
+        mut self,
+        contents: impl Into<std::sync::Arc<str>>,
+        base_dir: AbsolutePathBuf,
+    ) -> Self {
         self.raw_toml = Some(RawTomlLayer {
             contents: contents.into(),
             base_dir,
@@ -359,13 +346,25 @@ impl ConfigLayerStack {
         self
     }
 
+    /// Resolve the boundary before project-local layers can influence it.
+    pub fn non_project_root_markers(&self) -> std::io::Result<Vec<String>> {
+        let mut merged = TomlValue::Table(toml::map::Map::new());
+        for layer in &self.layers {
+            if !layer.is_disabled() && !matches!(layer.name, ConfigLayerSource::Project { .. }) {
+                merge_toml_values(&mut merged, &layer.config);
+            }
+        }
+        Ok(crate::project_root_markers_from_config(&merged)?
+            .unwrap_or_else(crate::default_project_root_markers))
+    }
+
     pub fn with_project_discovery_from(mut self, other: &Self) -> Self {
         self.project_discovery = other
             .project_discovery
             .as_ref()
             .filter(|discovery| {
-                // Match the loader's inputs: project and legacy managed layers
-                // are added after discovery and cannot choose its boundary.
+                // The loader includes the legacy managed file when choosing
+                // the boundary, before it adds project-local layers.
                 let markers = self
                     .layers
                     .iter()
@@ -375,7 +374,6 @@ impl ConfigLayerStack {
                             && !matches!(
                                 layer.name,
                                 ConfigLayerSource::Project { .. }
-                                    | ConfigLayerSource::LegacyManagedConfigTomlFromFile { .. }
                                     | ConfigLayerSource::LegacyManagedConfigTomlFromMdm
                             )
                     })
@@ -563,64 +561,37 @@ impl ConfigLayerStack {
                 .filter(|(index, _)| Some(*index) != replaced_index)
                 .map(|(_, layer)| layer.clone()),
         );
-        match layers
-            .iter()
-            .position(|layer| layer.name.precedence() > user_layer.name.precedence())
-        {
-            Some(index) => layers.insert(index, user_layer),
-            None => layers.push(user_layer),
-        }
-        let user_layer_index = layers.iter().enumerate().rev().find_map(|(index, layer)| {
-            if matches!(layer.name, ConfigLayerSource::User { .. }) {
-                Some(index)
-            } else {
-                None
-            }
-        });
-        Self {
-            layers,
-            user_layer_index,
-            requirements: self.requirements.clone(),
-            requirements_toml: self.requirements_toml.clone(),
-            ignore_user_and_project_exec_policy_rules: self
-                .ignore_user_and_project_exec_policy_rules,
-            startup_warnings: self.startup_warnings.clone(),
-            project_discovery: None,
-        }
-        .with_project_discovery_from(self)
+        self.with_inserted_user_layers(layers, [user_layer])
     }
 
-    /// Returns a new stack with the user layer copied from `other`, preserving
+    /// Returns a new stack with the user layers copied from `other`, preserving
     /// every non-user layer already present in this stack.
     pub fn with_user_layer_from(&self, other: &Self) -> Self {
         let user_layers = other
             .layers
             .iter()
             .filter(|layer| matches!(layer.name, ConfigLayerSource::User { .. }))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut layers = self
+            .cloned();
+        let layers = self
             .layers
             .iter()
             .filter(|layer| !matches!(layer.name, ConfigLayerSource::User { .. }))
             .cloned()
             .collect::<Vec<_>>();
+        self.with_inserted_user_layers(layers, user_layers)
+    }
+
+    fn with_inserted_user_layers(
+        &self,
+        mut layers: Vec<ConfigLayerEntry>,
+        user_layers: impl IntoIterator<Item = ConfigLayerEntry>,
+    ) -> Self {
         for user_layer in user_layers {
-            match layers
-                .iter()
-                .position(|layer| layer.name.precedence() > user_layer.name.precedence())
-            {
-                Some(index) => layers.insert(index, user_layer),
-                None => layers.push(user_layer),
-            }
+            insert_layer_by_precedence(&mut layers, user_layer);
         }
-        let user_layer_index = layers.iter().enumerate().rev().find_map(|(index, layer)| {
-            if matches!(layer.name, ConfigLayerSource::User { .. }) {
-                Some(index)
-            } else {
-                None
-            }
-        });
+        let user_layer_index = layers
+            .iter()
+            .rposition(|layer| matches!(layer.name, ConfigLayerSource::User { .. }));
         Self {
             layers,
             user_layer_index,
@@ -709,6 +680,20 @@ impl ConfigLayerStack {
             layers.reverse();
         }
         layers
+    }
+}
+
+/// Insert after peers so later layers win within the same precedence tier.
+pub(crate) fn insert_layer_by_precedence(
+    layers: &mut Vec<ConfigLayerEntry>,
+    layer: ConfigLayerEntry,
+) {
+    match layers
+        .iter()
+        .position(|existing| existing.name.precedence() > layer.name.precedence())
+    {
+        Some(index) => layers.insert(index, layer),
+        None => layers.push(layer),
     }
 }
 

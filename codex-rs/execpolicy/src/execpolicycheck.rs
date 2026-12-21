@@ -67,7 +67,7 @@ impl ExecPolicyCheckCommand {
 pub fn format_matches_json(matched_rules: &[RuleMatch], pretty: bool) -> Result<String> {
     let output = ExecPolicyCheckOutput {
         matched_rules,
-        decision: matched_rules.iter().map(RuleMatch::decision).max(),
+        decision: RuleMatch::most_restrictive_decision(matched_rules),
     };
 
     if pretty {

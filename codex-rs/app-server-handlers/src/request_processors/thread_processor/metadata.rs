@@ -25,6 +25,7 @@ use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::resolve_thread_status;
+use crate::request_processors::thread_access::parse_thread_id_for_request;
 use tracing::Instrument;
 
 impl ThreadRequestProcessor {
@@ -34,8 +35,7 @@ impl ThreadRequestProcessor {
         params: ThreadSetNameParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let ThreadSetNameParams { thread_id, name } = params;
-        let thread_id = ThreadId::from_string(&thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_id = parse_thread_id_for_request(&thread_id)?;
         let Some(name) = codex_thread_store::normalize_thread_name(&name) else {
             return Err(invalid_request("thread name must not be empty"));
         };
@@ -105,8 +105,7 @@ impl ThreadRequestProcessor {
             project_id,
             git_info,
         } = params;
-        let thread_uuid = ThreadId::from_string(&thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_uuid = parse_thread_id_for_request(&thread_id)?;
         let thread_id = thread_uuid.to_string();
 
         if let Some(project_id) = project_id.as_ref()

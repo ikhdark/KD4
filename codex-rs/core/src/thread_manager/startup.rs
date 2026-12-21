@@ -44,6 +44,7 @@ impl ThreadManager {
         forked_from_thread_id: Option<ThreadId>,
         diagnostic_origins: DiagnosticOrigins,
     ) -> CodexResult<NewThread> {
+        let _resume_guard = self.state.acquire_resume_lease(&options.initial_history).await;
         let agent_control = self.agent_control(&options.config);
         let (resumed_session_source, resumed_thread_source) = options
             .initial_history
@@ -93,21 +94,6 @@ impl ThreadManager {
         .await
     }
 
-    async fn restore_reconstructed_runtime_settings(
-        &self,
-        new_thread: &NewThread,
-        settings: &PersistedThreadSettings,
-        persist_snapshot: bool,
-    ) -> CodexResult<()> {
-        self.state
-            .restore_reconstructed_runtime_settings(
-                new_thread,
-                settings,
-                persist_snapshot,
-            )
-            .await
-    }
-
     #[instrument(target = "codex_core::thread_manager", level = "trace", skip_all)]
     pub async fn resume_thread_with_history(
         &self,
@@ -154,29 +140,15 @@ impl ThreadManager {
 
     async fn resume_thread_owned(
         &self,
-        mut config: Config,
+        config: Config,
         initial_history: InitialHistory,
         auth_manager: Arc<AuthManager>,
         parent_trace: Option<W3cTraceContext>,
         supports_openai_form_elicitation: bool,
-        mut reconstruction: ThreadSettingsReconstruction,
+        reconstruction: ThreadSettingsReconstruction,
     ) -> CodexResult<NewThread> {
-        let resume_entry = match &initial_history {
-            InitialHistory::Resumed(resumed) => Some(self.state.resume_leases.entry(resumed.conversation_id)),
-            _ => None,
-        };
-        let _resume_guard = match resume_entry.as_ref() {
-            Some(entry) => Some(entry.lock.lock().await),
-            None => None,
-        };
-        let mut persisted_settings =
-            resolve_persisted_thread_settings(&initial_history, &mut reconstruction);
-        remove_explicit_overrides_and_retarget_roots(
-            &config,
-            &mut persisted_settings,
-            &reconstruction.explicit_overrides,
-        );
-        config = apply_reconstructed_settings_to_config_async(config, &persisted_settings).await?;
+        let _resume_guard = self.state.acquire_resume_lease(&initial_history).await;
+        let (config, persisted_settings) = reconstruction.apply_to(config, &initial_history).await?;
         let agent_control = self.agent_control(&config);
         let (session_source, thread_source) = initial_history
             .get_resumed_session_sources()
@@ -316,7 +288,7 @@ impl ThreadManager {
         thread_source: Option<ThreadSource>,
         parent_trace: Option<W3cTraceContext>,
         supports_openai_form_elicitation: bool,
-        mut reconstruction: ThreadSettingsReconstruction,
+        reconstruction: ThreadSettingsReconstruction,
     ) -> CodexResult<NewThread> {
         // `forked_from_id()` describes this history's existing lineage. When
         // forking a resumed thread, the child copies the resumed thread itself.
@@ -332,33 +304,22 @@ impl ThreadManager {
         };
         let history =
             fork_history_from_snapshot(snapshot, history, interrupted_marker, &mut fork_origins);
-        let mut config = config;
-        let mut persisted_settings =
-            resolve_persisted_thread_settings(&history, &mut reconstruction);
-        remove_explicit_overrides_and_retarget_roots(
-            &config,
-            &mut persisted_settings,
-            &reconstruction.explicit_overrides,
-        );
-        config = apply_reconstructed_settings_to_config_async(config, &persisted_settings).await?;
-        let agent_control = self.agent_control(&config);
-        let new_thread = Box::pin(self.state.spawn_thread(
-            config,
-            history,
-            fork_origins,
-            Arc::clone(&self.state.auth_manager),
-            agent_control,
-            /*parent_thread_id*/ None,
-            source_thread_id,
+        let (config, persisted_settings) = reconstruction.apply_to(config, &history).await?;
+        let options = StartThreadOptions {
+            initial_history: history,
             thread_source,
-            Vec::new(),
-            /*metrics_service_name*/ None,
             parent_trace,
-            /*thread_extension_init*/ ExtensionDataInit::default(),
             supports_openai_form_elicitation,
+            ..self.start_thread_options(config)
+        };
+        let new_thread = Box::pin(self.start_thread_with_options_and_fork_source(
+            options,
+            source_thread_id,
+            fork_origins,
         ))
         .await?;
         if let Err(err) = self
+            .state
             .restore_reconstructed_runtime_settings(
                 &new_thread,
                 &persisted_settings,

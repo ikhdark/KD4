@@ -35,10 +35,9 @@ use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 
 use crate::TaskFailureHandler;
-use completion::CompletionState;
-use completion::capture_scope_send_error;
-use completion::completion_state;
+use completion::finish_if_settled;
 use completion::send_result;
+use completion::send_scope_result;
 pub(crate) use output_admission::MAX_BUFFERED_OUTPUT_BYTES;
 pub(crate) use output_admission::OutputAdmission;
 pub(crate) use startup::prewarm_runtime;
@@ -342,20 +341,13 @@ fn run_runtime<'s>(
     let pending_promise = match evaluation {
         Ok(pending_promise) => pending_promise,
         Err(error_text) => {
-            capture_scope_send_error(scope, &event_tx, Some(error_text));
+            send_scope_result(scope, &event_tx, Some(error_text));
             return;
         }
     };
 
-    match completion_state(scope, pending_promise.as_ref()) {
-        CompletionState::Completed {
-            stored_value_writes,
-            error_text,
-        } => {
-            send_result(scope, &event_tx, stored_value_writes, error_text);
-            return;
-        }
-        CompletionState::Pending => {}
+    if finish_if_settled(scope, &event_tx, pending_promise.as_ref()) {
+        return;
     }
 
     let mut pending_promise = pending_promise;
@@ -372,7 +364,6 @@ fn run_runtime<'s>(
             break;
         };
         let wait = suspended_at.map(|suspended_at| (suspended_at, Instant::now()));
-        let mut settled_tool_call = None;
         if let RuntimeCommand::ToolResponse { id, .. }
         | RuntimeCommand::ToolError { id, .. }
         | RuntimeCommand::ToolResponseAfterDeadline { id, .. } = &command
@@ -380,57 +371,29 @@ fn run_runtime<'s>(
         {
             state.causal.waking(Some(id));
         }
-        match command {
+        let settlement = match command {
             RuntimeCommand::Terminate => break,
             RuntimeCommand::ToolResponse { id, result } => {
                 tracing::info!(event.name = "codex.code_mode_nested_tool.runtime_receive",
                     runtime_tool_call_id = %id, transport_outcome = "completed",
                     endpoint = "runtime_command_received", "runtime received nested result");
-                match module_loader::resolve_tool_response(scope, &id, Ok(result), None) {
-                    Ok(settlement) => settled_tool_call = settlement.map(|outcome| (id, outcome)),
-                    Err(error_text) => {
-                        capture_scope_send_error(scope, &event_tx, Some(error_text));
-                        return;
-                    }
-                }
+                module_loader::resolve_tool_response(scope, id, Ok(result), None)
             }
             // ToolError can also carry a synthetic wrapper timeout or cancellation.
             RuntimeCommand::ToolError { id, error_text } => {
                 tracing::info!(event.name = "codex.code_mode_nested_tool.runtime_receive",
                     runtime_tool_call_id = %id, transport_outcome = "failed",
                     endpoint = "runtime_command_received", "runtime received nested error");
-                match module_loader::resolve_tool_response(scope, &id, Err(error_text), None) {
-                    Ok(settlement) => settled_tool_call = settlement.map(|outcome| (id, outcome)),
-                    Err(runtime_error) => {
-                        capture_scope_send_error(scope, &event_tx, Some(runtime_error));
-                        return;
-                    }
-                }
-            }
-            RuntimeCommand::NotificationResponse { id } => {
-                if let Err(runtime_error) =
-                    module_loader::resolve_notification_response(scope, &id, Ok(()))
-                {
-                    capture_scope_send_error(scope, &event_tx, Some(runtime_error));
-                    return;
-                }
+                module_loader::resolve_tool_response(scope, id, Err(error_text), None)
             }
             RuntimeCommand::ToolResponseAfterDeadline { id, result, error_text } => {
-                match module_loader::resolve_tool_response(scope, &id, Err(error_text), Some(result)) {
-                    Ok(settlement) => settled_tool_call = settlement.map(|outcome| (id, outcome)),
-                    Err(runtime_error) => {
-                        capture_scope_send_error(scope, &event_tx, Some(runtime_error));
-                        return;
-                    }
-                }
+                module_loader::resolve_tool_response(scope, id, Err(error_text), Some(result))
+            }
+            RuntimeCommand::NotificationResponse { id } => {
+                module_loader::resolve_notification_response(scope, &id, Ok(())).map(|()| None)
             }
             RuntimeCommand::NotificationError { id, error_text } => {
-                if let Err(runtime_error) =
-                    module_loader::resolve_notification_response(scope, &id, Err(error_text))
-                {
-                    capture_scope_send_error(scope, &event_tx, Some(runtime_error));
-                    return;
-                }
+                module_loader::resolve_notification_response(scope, &id, Err(error_text)).map(|()| None)
             }
             RuntimeCommand::TimersReady => {
                 let fired = scope
@@ -441,26 +404,29 @@ fn run_runtime<'s>(
                     match timers::invoke_timeout_callback(scope, id) {
                         Ok(ControlFlow::Continue(())) => {}
                         Ok(ControlFlow::Break(())) => {
-                            capture_scope_send_error(scope, &event_tx, None);
+                            send_scope_result(scope, &event_tx, None);
                             return;
                         }
                         Err(runtime_error) => {
-                            capture_scope_send_error(scope, &event_tx, Some(runtime_error));
+                            send_scope_result(scope, &event_tx, Some(runtime_error));
                             return;
                         }
                     }
                     scope.perform_microtask_checkpoint();
-                    if let CompletionState::Completed {
-                        stored_value_writes,
-                        error_text,
-                    } = completion_state(scope, pending_promise.as_ref())
-                    {
-                        send_result(scope, &event_tx, stored_value_writes, error_text);
+                    if finish_if_settled(scope, &event_tx, pending_promise.as_ref()) {
                         return;
                     }
                 }
+                Ok(None)
             }
-        }
+        };
+        let settled_tool_call = match settlement {
+            Ok(settled) => settled,
+            Err(error_text) => {
+                send_scope_result(scope, &event_tx, Some(error_text));
+                return;
+            }
+        };
 
         scope.perform_microtask_checkpoint();
         if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
@@ -485,15 +451,8 @@ fn run_runtime<'s>(
                 resumed_at,
             });
         }
-        match completion_state(scope, pending_promise.as_ref()) {
-            CompletionState::Completed {
-                stored_value_writes,
-                error_text,
-            } => {
-                send_result(scope, &event_tx, stored_value_writes, error_text);
-                return;
-            }
-            CompletionState::Pending => {}
+        if finish_if_settled(scope, &event_tx, pending_promise.as_ref()) {
+            return;
         }
 
         if let Some(promise) = pending_promise.as_ref() {

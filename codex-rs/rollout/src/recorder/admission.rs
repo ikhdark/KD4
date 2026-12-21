@@ -131,7 +131,10 @@ impl RolloutRecorder {
     pub async fn record_canonical_items(&self, items: Vec<RolloutItem>) -> std::io::Result<()> {
         // Keep reservation order across sizing: a later submission may not
         // pass this one just because its batch is cheaper to serialize.
-        let enqueue_guard = self.acquire_record_enqueue_guard().await?;
+        let enqueue_guard = self
+            .writer_task
+            .acquire_owned_active_gate("record rollout items")
+            .await?;
         if items.is_empty() {
             return Ok(());
         }
@@ -223,7 +226,11 @@ impl RolloutRecorder {
         let mut start = 0;
         let mut charge = 0usize;
         for (index, next) in charges.into_iter().enumerate() {
-            if next == 0 {
+            let next = next as usize;
+            let spool = next == 0;
+            if spool
+                || (index > start && charge.saturating_add(next) > MAX_PENDING_ROLLOUT_BYTES / 2)
+            {
                 if index > start {
                     self.record_canonical_items_with_admission(
                         &items[start..index],
@@ -234,32 +241,20 @@ impl RolloutRecorder {
                     .await?;
                     *accepted = index;
                 }
-                // Release preceding lazy/failed-write admission before staging.
-                self.persist().await?;
-                self.record_replay_artifact(Arc::clone(items), index).await?;
-                *accepted = index + 1;
-                self.persist().await?;
-                start = index + 1;
-                charge = 0;
-                continue;
-            }
-            let next = next as usize;
-            if index > start && charge.saturating_add(next) > MAX_PENDING_ROLLOUT_BYTES / 2 {
-                self.record_canonical_items_with_admission(
-                    &items[start..index],
-                    charge as u32,
-                    origins,
-                    start,
-                )
-                .await?;
-                *accepted = index;
-                // Lazy pending items release admission only after materialization.
-                // No enqueue gate is held across this barrier.
+                // Drain lazy/failed-write admission before staging or starting
+                // another prefix. No enqueue gate is held across this barrier.
                 self.persist().await?;
                 start = index;
                 charge = 0;
             }
-            charge = charge.saturating_add(next);
+            if spool {
+                self.record_replay_artifact(Arc::clone(items), index).await?;
+                *accepted = index + 1;
+                self.persist().await?;
+                start = index + 1;
+            } else {
+                charge = charge.saturating_add(next);
+            }
         }
         if start < items.len() {
             self.record_canonical_items_with_admission(&items[start..], charge as u32, origins, start)
@@ -274,11 +269,10 @@ impl RolloutRecorder {
         items: Arc<Vec<RolloutItem>>,
         index: usize,
     ) -> std::io::Result<()> {
-        let enqueue_guard = Arc::clone(&self.writer_task.enqueue_gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
-        self.writer_task.ensure_active("record context replay")?;
+        let enqueue_guard = self
+            .writer_task
+            .acquire_owned_active_gate("record context replay")
+            .await?;
         // Only the small reference is retained in pending memory. The enqueue
         // gate bounds staging to one streaming publisher per writer, including
         // cancellation while its blocking filesystem operation is still live.
@@ -335,17 +329,6 @@ impl RolloutRecorder {
         result
     }
 
-    async fn acquire_record_enqueue_guard(
-        &self,
-    ) -> std::io::Result<tokio::sync::OwnedSemaphorePermit> {
-        let enqueue_guard = Arc::clone(&self.writer_task.enqueue_gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
-        self.writer_task.ensure_active("record rollout items")?;
-        Ok(enqueue_guard)
-    }
-
     async fn record_canonical_items_with_admission(
         &self,
         items: &[RolloutItem],
@@ -353,7 +336,10 @@ impl RolloutRecorder {
         origins: &DiagnosticOriginSource,
         offset: usize,
     ) -> std::io::Result<()> {
-        let mut enqueue_guard = self.acquire_record_enqueue_guard().await?;
+        let mut enqueue_guard = self
+            .writer_task
+            .acquire_owned_active_gate("record rollout items")
+            .await?;
         if matches!(origins, DiagnosticOriginSource::Captured(_))
             && self.writer_task.pending_bytes.available_permits() < admission_bytes as usize
         {
@@ -362,7 +348,10 @@ impl RolloutRecorder {
             // duplicate an observation after an uncertain write.
             drop(enqueue_guard);
             self.persist().await?;
-            enqueue_guard = self.acquire_record_enqueue_guard().await?;
+            enqueue_guard = self
+                .writer_task
+                .acquire_owned_active_gate("record rollout items")
+                .await?;
         }
         self.enqueue_sized_items(items.iter().cloned(), admission_bytes, origins, offset, enqueue_guard)
             .await

@@ -18,6 +18,7 @@ use serde::Deserialize;
 
 use super::CheckStatus;
 use super::DoctorCheck;
+use super::installation::NpmCheckContext;
 use super::installation::NpmRootCheck;
 use super::installation::doctor_install_context;
 use super::installation::doctor_managed_by_npm;
@@ -74,54 +75,23 @@ fn updates_check_from_inputs(
     let version_file = config.codex_home.join(VERSION_FILE_NAME);
     push_cached_version_details(&mut details, &version_file);
 
-    let mut status = CheckStatus::Ok;
-    let mut summary = "update configuration is locally consistent".to_string();
-    let mut remediation = None;
-
+    let mut check = DoctorCheck::new(
+        "updates.status",
+        "updates",
+        CheckStatus::Ok,
+        "update configuration is locally consistent",
+    )
+    .details(details);
     if let Some(npm_result) = npm_result {
-        match npm_result {
-            NpmRootCheck::Match { package_root } => {
-                details.push(format!("npm update target: {}", package_root.display()));
-            }
-            NpmRootCheck::Mismatch {
-                running_package_root,
-                npm_package_root,
-            } => {
-                status = CheckStatus::Fail;
-                summary = "update would target a different npm install".to_string();
-                details.push(format!(
-                    "running package root: {}",
-                    running_package_root.display()
-                ));
-                details.push(format!("npm package root: {}", npm_package_root.display()));
-                remediation = Some(format!(
-                    "Fix PATH or npm prefix so the running package root ({}) matches the npm global package root ({}).",
-                    running_package_root.display(),
-                    npm_package_root.display()
-                ));
-            }
-            NpmRootCheck::MissingPackageRoot => {
-                status = status.max(CheckStatus::Warning);
-                summary = "npm update target could not be proven".to_string();
-                remediation = Some(
-                    "Reinstall or update Codex so the JS shim provides CODEX_MANAGED_PACKAGE_ROOT."
-                        .to_string(),
-                );
-            }
-            NpmRootCheck::NpmUnavailable(error) => {
-                status = status.max(CheckStatus::Warning);
-                summary = "npm update target could not be inspected".to_string();
-                details.push(format!("npm root -g failed: {error}"));
-            }
-        }
+        npm_result.apply(&mut check, NpmCheckContext::Updates);
     }
 
     match latest {
-        None => details.push("latest version probe: skipped for source build".to_string()),
+        None => check.details.push("latest version probe: skipped for source build".to_string()),
         Some(Ok(latest_version)) => {
             let comparison = is_newer_version(&latest_version, current_version);
-            details.push(format!("latest version: {latest_version}"));
-            details.push(format!(
+            check.details.push(format!("latest version: {latest_version}"));
+            check.details.push(format!(
                 "latest version status: {}",
                 match comparison {
                     Some(true) => "newer version is available",
@@ -130,24 +100,19 @@ fn updates_check_from_inputs(
                 }
             ));
             if comparison.is_none() {
-                if status == CheckStatus::Ok {
-                    summary = "update versions could not be compared".to_string();
+                if check.status == CheckStatus::Ok {
+                    check.summary = "update versions could not be compared".to_string();
                 }
-                status = status.max(CheckStatus::Warning);
+                check.status = check.status.max(CheckStatus::Warning);
             }
         }
         Some(Err(err)) => {
-            if status == CheckStatus::Ok {
-                summary = "update freshness could not be checked".to_string();
+            if check.status == CheckStatus::Ok {
+                check.summary = "update freshness could not be checked".to_string();
             }
-            status = status.max(CheckStatus::Warning);
-            details.push(format!("latest version probe: {err}"));
+            check.status = check.status.max(CheckStatus::Warning);
+            check.details.push(format!("latest version probe: {err}"));
         }
-    }
-
-    let mut check = DoctorCheck::new("updates.status", "updates", status, summary).details(details);
-    if let Some(remediation) = remediation {
-        check = check.remediation(remediation);
     }
     check
 }

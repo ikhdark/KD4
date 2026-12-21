@@ -25,6 +25,7 @@ pub use conditional_mutation::mutate_file_if_matches_observing_displaced_delete_
 pub use conditional_mutation::mutate_file_if_matches_with_retention;
 pub use confined_file::directory_case_sensitive;
 pub use confined_file::open_confined_file;
+pub use confined_file::open_guarded_regular_file_for_read;
 pub use confined_file::open_regular_file_for_read;
 pub use confined_file::open_regular_file_no_follow;
 pub use confined_file::open_confined_file_with_metadata;
@@ -51,7 +52,9 @@ pub use executor::read_regular_file_via_metadata;
 pub use find_up::FindUpErrorPolicy;
 pub use find_up::find_nearest_ancestor_with_markers;
 pub use find_up::find_nearest_native_ancestor_with_markers;
+pub use handle_info::NativeFileIdentity;
 pub use handle_info::file_identity;
+pub use handle_info::native_file_identity;
 pub use patch_capture::guard_patch_read;
 pub use patch_capture::prepare_patch_capture;
 pub use patch_capture::prepare_patch_capture_namespace;
@@ -103,12 +106,9 @@ impl FileSystemLookupResult {
             Ok(None) => Self::Missing,
             Err(error) => {
                 let message = error.to_string();
-                match error.kind() {
+                match lookup_error_kind(&error) {
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Self::Missing,
                     io::ErrorKind::PermissionDenied => Self::Inaccessible { error: message },
-                    _ if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) => {
-                        Self::Inaccessible { error: message }
-                    }
                     io::ErrorKind::Unsupported => Self::Unsupported { error: message },
                     io::ErrorKind::InvalidInput => Self::Invalid { error: message },
                     _ => Self::Unknown { error: message },
@@ -116,6 +116,48 @@ impl FileSystemLookupResult {
             }
         }
     }
+}
+
+// Wrapping the candidate diagnostic drops raw_os_error. Classify Windows
+// sharing denials the same way for individual probes and batch results.
+fn lookup_error_kind(error: &io::Error) -> io::ErrorKind {
+    if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
+        io::ErrorKind::PermissionDenied
+    } else {
+        error.kind()
+    }
+}
+
+/// Shared first-match policy for asynchronous and native blocking lookups.
+pub fn regular_file_candidate(
+    path: &PathUri,
+    probe: io::Result<FileMetadata>,
+) -> io::Result<Option<FileMetadata>> {
+    match probe {
+        Ok(metadata) => Ok(metadata.is_file.then_some(metadata)),
+        Err(error) => match lookup_error_kind(&error) {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(None),
+            kind => Err(io::Error::new(
+                kind,
+                format!(
+                    "unable to inspect candidate {}: {error}",
+                    path.inferred_native_path_string()
+                ),
+            )),
+        },
+    }
+}
+
+/// Correct PATHEXT casing for a non-link match, without changing its parent.
+/// Links keep their requested name; canonicalization would name the target.
+pub fn stored_file_spelling(candidate: &PathUri, canonical: io::Result<PathUri>) -> PathUri {
+    canonical
+        .ok()
+        .and_then(|canonical| canonical.basename())
+        .zip(candidate.basename())
+        .filter(|(stored, requested)| stored != requested && stored.eq_ignore_ascii_case(requested))
+        .and_then(|(stored, _)| candidate.parent()?.join(&stored).ok())
+        .unwrap_or_else(|| candidate.clone())
 }
 
 pub fn validate_lookup_batch(requests: &[FileSystemLookup]) -> io::Result<()> {

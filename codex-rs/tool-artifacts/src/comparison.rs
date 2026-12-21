@@ -79,9 +79,7 @@ impl Input {
                 canonical_bytes: metadata.canonical_bytes,
                 retained_bytes: metadata.retained_bytes,
                 capture_complete: metadata.version != 0
-                    && metadata.capture_complete
-                    && metadata.complete
-                    && metadata.unavailable_ranges.is_empty()
+                    && metadata.coverage_complete()
                     && metadata.canonical_bytes == metadata.retained_bytes,
                 historical_authenticity: if metadata.version == 0 { "unverified" } else { "authenticated" },
                 available_prefix_bytes: available,
@@ -204,11 +202,8 @@ async fn load_authenticated_comparison_prefix(
     limit: SnapshotReadLimit,
 ) -> Result<Input, ReadToolOutputError> {
     limit.check_cancelled()?;
-    let id = artifact_id.parse::<ToolOutputArtifactId>()
-        .map_err(|_| ReadToolOutputError::InvalidArtifactId)?;
-    if id.to_string() != artifact_id {
-        return Err(ReadToolOutputError::InvalidArtifactId);
-    }
+    let id = ToolOutputArtifactId::parse_canonical(artifact_id)
+        .ok_or(ReadToolOutputError::InvalidArtifactId)?;
     let path = home.join("tool-output").join(thread_id).join(format!("{id}.log"));
     tokio::task::spawn_blocking(move || {
         let failure = observe_canonical_retention(&path)?;

@@ -35,6 +35,7 @@ use delivery::ReadToolOutputToolOutput;
 use delivery::drain_recovery_snapshot_for_delivery;
 use delivery::exact_code_mode_recovery_receipt;
 use delivery::recovery_tool_output;
+use delivery::snapshot_envelope;
 
 use ownership::audit_evidence_handle;
 use ownership::missing_artifact_error;
@@ -51,7 +52,7 @@ const CODE_MODE_RECOVERY_TOKEN_CEILING: usize =
         .saturating_sub(CODE_MODE_RECOVERY_WRAPPER_RESERVE_TOKENS);
 
 pub(crate) use codex_tool_artifacts::recovery::DrainedRecoveryTransaction;
-use codex_tool_artifacts::recovery::{recovery_envelope, recovery_call_succeeded};
+use codex_tool_artifacts::recovery::recovery_call_succeeded;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -282,13 +283,7 @@ async fn select_and_deliver(
             }
         })
     };
-    let max_bytes = match (code_mode_recovery, args.max_bytes) {
-        (true, None) => READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES,
-        (true, Some(bytes)) if bytes > READ_TOOL_OUTPUT_MAX_BYTES => {
-            bytes.min(READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES)
-        }
-        _ => resolved_max_bytes(args.max_bytes)?,
-    };
+    let max_bytes = resolved_max_bytes(args.max_bytes, code_mode_recovery)?;
     // Fit the actual escaped response, rather than charging every source byte
     // the worst-case expansion. ASCII logs can use the requested script budget.
     let command_delivery_limit = delivery_policy.as_ref().map_or(
@@ -439,14 +434,7 @@ async fn select_and_deliver(
         }
         crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
         record_recovery_metrics(invocation);
-        // Command logs return before the snapshot recovery path below. Honor
-        // the same opt-in cell allowance without relaxing its hard ceiling.
-        if args.cell_recovery
-            && let ToolCallSource::CodeMode { cell_id, .. } = &invocation.source
-        {
-            let tokens = codex_utils_output_truncation::model_token_count(&result.value().to_string());
-            invocation.session.services.code_mode_service.raise_output_budget(cell_id, tokens);
-        }
+        allow_cell_recovery(invocation, &args, &result);
         return Ok(boxed_tool_output(result));
     }
     let mut action_bounds_digest = Sha256::new();
@@ -490,6 +478,7 @@ async fn select_and_deliver(
     // tracked only by the session's tool-history recovery ledger.
     invocation.step_context.turn.turn_timing_state.record_tool_output_artifact_reread();
     attempt.phase = "selection";
+    let foreign_owner = foreign_source.then_some(source_thread_id);
     let transaction = drain_recovery_snapshot_for_delivery(
         &snapshot,
         selectors,
@@ -497,7 +486,7 @@ async fn select_and_deliver(
         max_bytes,
         &invocation.cancellation_token,
         delivery_policy,
-        foreign_source.then_some(source_thread_id),
+        foreign_owner,
     )
     .await
     .map_err(|err| FunctionCallError::RespondToModel(err.for_model()))?;
@@ -505,7 +494,7 @@ async fn select_and_deliver(
         output,
         drained_continuation_pages,
         continuation_stop,
-    } = transaction;
+    } = &transaction;
     // Typed overflow reports an incomplete selection without losing retained
     // evidence. Recovery bypasses recursive spilling, and a direct recovery is
     // exempt from generic re-projection, so this delivery is never truncated
@@ -518,11 +507,11 @@ async fn select_and_deliver(
 
     let exact_recovery_receipt = exact_code_mode_recovery_receipt(
         code_mode_recovery,
-        &output,
+        output,
         action_bounds_hash,
-        drained_continuation_pages,
+        *drained_continuation_pages,
     );
-    let successful = recovery_call_succeeded(&output, continuation_stop.as_ref());
+    let successful = recovery_call_succeeded(output, continuation_stop.as_ref());
     attempt.selection_observed = true;
     attempt.selection_successful = successful;
     attempt.selection_complete = output.complete;
@@ -540,11 +529,9 @@ async fn select_and_deliver(
     ).collect::<Vec<_>>();
     let source_bytes = output.canonical_bytes;
     let source_sha256 = output.canonical_sha256.clone();
-    let mut output = recovery_envelope(&output, continuation_stop.as_ref()).map_err(|err| {
+    let output = snapshot_envelope(&snapshot, &transaction, foreign_owner).map_err(|err| {
         FunctionCallError::RespondToModel(format!("failed to serialize recovery result: {err}"))
     })?;
-    output["historical_authenticity"] = serde_json::json!(snapshot.historical_authenticity());
-    if foreign_source { output["source_thread_id"] = serde_json::json!(source_thread_id); }
     // A complete root JSON value is full report acquisition, but not exact
     // source spelling. Keep it separate from byte/source-inspection coverage.
     if successful && output["complete"] == true
@@ -561,7 +548,7 @@ async fn select_and_deliver(
         && snapshot.historical_authenticity() == "authenticated"
         && !invocation.cancellation_token.is_cancelled();
     let acquired = if inspection_delivery {
-        super::read_file::source_inspection_selectors(&output)
+        super::read_file::source_inspection_selectors(&output).unwrap_or_default()
     } else { Vec::new() };
     let acquired_source_bytes = !acquired.is_empty();
     selectors.extend(acquired);
@@ -587,22 +574,22 @@ async fn select_and_deliver(
             inner = recovery_tool_output(output, successful, evidence).with_model_value(projected);
         }
     }
-    // A truncated cell's recovery.arguments read its omitted pages in one call;
-    // give this delivery room beyond the cell budget so it prints whole.
-    if args.cell_recovery
-        && let ToolCallSource::CodeMode { cell_id, .. } = &invocation.source
-    {
-        let tokens = codex_utils_output_truncation::model_token_count(&inner.value().to_string());
-        invocation
-            .session
-            .services
-            .code_mode_service
-            .raise_output_budget(cell_id, tokens);
-    }
+    allow_cell_recovery(invocation, &args, &inner);
     Ok(boxed_tool_output(ReadToolOutputToolOutput {
         inner,
         exact_recovery: exact_recovery_receipt,
     }))
+}
+
+// Command logs and immutable snapshots may both recover an omitted cell
+// packet. Only that explicit control raises the cell's bounded display budget.
+fn allow_cell_recovery(invocation: &ToolInvocation, args: &ReadToolOutputArgs, output: &JsonToolOutput) {
+    if args.cell_recovery
+        && let ToolCallSource::CodeMode { cell_id, .. } = &invocation.source
+    {
+        let tokens = codex_utils_output_truncation::model_token_count(&output.value().to_string());
+        invocation.session.services.code_mode_service.raise_output_budget(cell_id, tokens);
+    }
 }
 
 fn record_recovery_metrics(invocation: &ToolInvocation) {
@@ -683,13 +670,14 @@ fn resolved_selectors(
     }])
 }
 
-fn resolved_max_bytes(max_bytes: Option<usize>) -> Result<usize, FunctionCallError> {
+fn resolved_max_bytes(max_bytes: Option<usize>, code_mode: bool) -> Result<usize, FunctionCallError> {
+    let limit = if code_mode { READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES } else { READ_TOOL_OUTPUT_MAX_BYTES };
     match max_bytes {
         Some(0) => Err(FunctionCallError::RespondToModel(format!(
             "max_bytes must be between 1 and {READ_TOOL_OUTPUT_MAX_BYTES}"
         ))),
-        Some(max_bytes) => Ok(max_bytes.min(READ_TOOL_OUTPUT_MAX_BYTES)),
-        None => Ok(READ_TOOL_OUTPUT_MAX_BYTES),
+        Some(bytes) => Ok(bytes.min(limit)),
+        None => Ok(limit),
     }
 }
 

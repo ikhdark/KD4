@@ -173,10 +173,7 @@ impl Serialize for FunctionCallOutputPayload {
     where
         S: Serializer,
     {
-        match &self.body {
-            FunctionCallOutputBody::Text(content) => serializer.serialize_str(content),
-            FunctionCallOutputBody::ContentItems(items) => items.serialize(serializer),
-        }
+        self.body.serialize(serializer)
     }
 }
 

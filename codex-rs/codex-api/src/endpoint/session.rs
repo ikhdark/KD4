@@ -104,6 +104,19 @@ pub(super) fn search_deadline_before_dispatch() -> ApiError {
     }
 }
 
+fn dispatch_outcome_is_unknown(error: &TransportError) -> bool {
+    match error {
+        TransportError::Timeout | TransportError::Network(_) => true,
+        TransportError::Connection(error) => !error.initial_request_not_sent(),
+        TransportError::Http { .. }
+        | TransportError::RetryLimit
+        | TransportError::ConnectionTimeout
+        | TransportError::PreDispatch(_)
+        | TransportError::Build(_)
+        | TransportError::ResponseTooLarge { .. } => false,
+    }
+}
+
 fn unknown_dispatch_outcome(error: TransportError, bounded_search: bool) -> ApiError {
     let message = if bounded_search {
         format!("Search may have been dispatched; its outcome is unknown ({error}). Automatic replay was stopped.")
@@ -234,10 +247,9 @@ impl<T: HttpTransport> EndpointSession<T> {
                             }
                         })
                         .await;
-                        if deadline.is_some() && !result.as_ref().is_err_and(|error| {
-                            matches!(error, TransportError::Timeout | TransportError::Network(_))
-                                || matches!(error, TransportError::Connection(error) if !error.initial_request_not_sent())
-                        }) {
+                        if deadline.is_some()
+                            && !result.as_ref().is_err_and(dispatch_outcome_is_unknown)
+                        {
                             // An explicit response or a proven pre-dispatch failure
                             // cannot make a subsequent retry wait ambiguous.
                             may_have_dispatched.store(false, Ordering::Relaxed);
@@ -262,12 +274,9 @@ impl<T: HttpTransport> EndpointSession<T> {
             {
                 Err(search_deadline_before_dispatch())
             }
-            Err(error @ (TransportError::Timeout | TransportError::Network(_))) => {
+            Err(error) if dispatch_outcome_is_unknown(&error) => {
                 Err(unknown_dispatch_outcome(error, deadline.is_some()))
             }
-            Err(TransportError::Connection(error)) if !error.initial_request_not_sent() => Err(
-                unknown_dispatch_outcome(TransportError::Connection(error), deadline.is_some()),
-            ),
             result => Ok(result?),
         }
     }
@@ -290,30 +299,8 @@ impl<T: HttpTransport> EndpointSession<T> {
     where
         C: Fn(&mut Request),
     {
-        self.execute_body_with(
-            method,
-            path,
-            extra_headers,
-            body.map(RequestBody::Json),
-            deadline,
-            configure,
-        )
-        .await
-    }
-
-    async fn execute_body_with<C>(
-        &self,
-        method: Method,
-        path: &str,
-        extra_headers: HeaderMap,
-        body: Option<RequestBody>,
-        deadline: Option<Instant>,
-        configure: C,
-    ) -> Result<Response, ApiError>
-    where
-        C: Fn(&mut Request),
-    {
-        let mut request = self.make_request(&method, path, &extra_headers, body);
+        let mut request =
+            self.make_request(&method, path, &extra_headers, body.map(RequestBody::Json));
         configure(&mut request);
         let request = prepare_request(request).await?;
         let make_request = || request.clone();

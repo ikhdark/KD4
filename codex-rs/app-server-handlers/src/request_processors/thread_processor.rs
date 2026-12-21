@@ -36,7 +36,6 @@ use super::AbsolutePathBuf;
 use super::Arc;
 use super::AuthManager;
 use super::CodexErr;
-use super::CodexResult;
 use super::CodexThread;
 use super::Config;
 use super::ConfigManager;
@@ -77,6 +76,9 @@ use super::Uuid;
 use super::internal_error;
 use super::invalid_request;
 use super::retry_owned_thread_retirement;
+use super::thread_access::load_thread;
+use super::thread_access::parse_thread_id_for_request;
+use super::thread_access::submit_core_op;
 use super::wait_for_thread_shutdown;
 use super::warn;
 use crate::error_code::method_not_found;
@@ -209,23 +211,6 @@ impl ThreadRequestProcessor {
         }
     }
 
-    async fn load_thread(
-        &self,
-        thread_id: &str,
-    ) -> Result<(ThreadId, Arc<CodexThread>), JSONRPCErrorError> {
-        // Resolve the core conversation handle from a v2 thread id string.
-        let thread_id = ThreadId::from_string(thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-
-        let thread = self
-            .thread_manager
-            .get_thread(thread_id)
-            .await
-            .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
-
-        Ok((thread_id, thread))
-    }
-
     async fn acquire_thread_list_state_permit(
         &self,
     ) -> tokio::sync::RwLockWriteGuard<'_, ()> {
@@ -238,21 +223,6 @@ impl ThreadRequestProcessor {
         Arc::clone(&self.thread_list_state_permit)
             .acquire_owned()
             .await
-    }
-
-    async fn set_app_server_client_info(
-        thread: &CodexThread,
-        app_server_client_name: Option<String>,
-        app_server_client_version: Option<String>,
-    ) -> Result<(), JSONRPCErrorError> {
-        thread
-            .set_app_server_client_info(
-                app_server_client_name,
-                app_server_client_version,
-                MCP_ELICITATIONS_AUTO_DENY,
-            )
-            .await
-            .map_err(|err| internal_error(format!("failed to set app server client info: {err}")))
     }
 
     async fn finalize_thread_teardown(&self, thread_id: ThreadId) {
@@ -404,24 +374,6 @@ impl ThreadRequestProcessor {
         Ok(())
     }
 
-    async fn request_trace_context(
-        &self,
-        request_id: &ConnectionRequestId,
-    ) -> Option<codex_protocol::protocol::W3cTraceContext> {
-        self.outgoing.request_trace_context(request_id).await
-    }
-
-    async fn submit_core_op(
-        &self,
-        request_id: &ConnectionRequestId,
-        thread: &CodexThread,
-        op: Op,
-    ) -> CodexResult<String> {
-        thread
-            .submit_with_trace(op, self.request_trace_context(request_id).await)
-            .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn build_thread_config_overrides(
         &self,
@@ -455,7 +407,7 @@ impl ThreadRequestProcessor {
         request_id: &ConnectionRequestId,
         params: ThreadIncrementElicitationParams,
     ) -> Result<ThreadIncrementElicitationResponse, JSONRPCErrorError> {
-        let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
+        let (thread_id, thread) = load_thread(&self.thread_manager, &params.thread_id).await?;
         let lease_id = Uuid::now_v7().to_string();
         let lease = OutOfBandElicitationLeaseKey::new(request_id.connection_id, lease_id.clone());
         let count = self
@@ -484,8 +436,7 @@ impl ThreadRequestProcessor {
             thread_id,
             lease_id,
         } = params;
-        let thread_id = ThreadId::from_string(&thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+        let thread_id = parse_thread_id_for_request(&thread_id)?;
         let lease = OutOfBandElicitationLeaseKey::new(request_id.connection_id, lease_id);
         let released_count = self
             .thread_state_manager
@@ -514,9 +465,8 @@ impl ThreadRequestProcessor {
     ) -> Result<ThreadCompactStartResponse, JSONRPCErrorError> {
         let ThreadCompactStartParams { thread_id } = params;
 
-        let (_, thread) = self.load_thread(&thread_id).await?;
-        let turn_id = self
-            .submit_core_op(request_id, thread.as_ref(), Op::Compact)
+        let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
+        let turn_id = submit_core_op(&self.outgoing, request_id, thread.as_ref(), Op::Compact)
             .await
             .map_err(|err| internal_error(format!("failed to start compaction: {err}")))?;
         Ok(ThreadCompactStartResponse {
@@ -554,8 +504,6 @@ fn request_phase_observation(operation: Option<&str>, phase: &str) -> Option<cod
         }
     })
 }
-
-const MCP_ELICITATIONS_AUTO_DENY: bool = false;
 
 fn thread_invalid_request(
     message: impl Into<String>,

@@ -95,6 +95,7 @@ impl ThreadHistoryBuilder {
             CoreItem::ContextCompaction(compaction) => ThreadItem::ContextCompaction {
                 id: compaction.id.clone(),
                 status: compaction.status,
+                source: compaction.source,
                 tokens_before: None,
                 tokens_after: None,
                 omitted_image_count: None,

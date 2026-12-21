@@ -198,25 +198,17 @@ pub struct PluginSummary {
 fn actionable_plugin_summary_schema(
     generator: &mut schemars::r#gen::SchemaGenerator,
 ) -> schemars::schema::Schema {
+    use crate::protocol::serde_helpers::required_property;
+    use crate::protocol::serde_helpers::typed_schema;
     use schemars::schema::InstanceType;
     use schemars::schema::SchemaObject;
 
-    let required_property = |name: &str, property: SchemaObject| {
-        let mut schema = SchemaObject::default();
-        let object = schema.object();
-        object.required.insert(name.to_string());
-        object.properties.insert(name.to_string(), property.into());
-        schema
-    };
     let remote = SchemaObject {
         enum_values: Some(vec![serde_json::Value::String("remote".to_string())]),
         ..Default::default()
     };
     let source = required_property("type", remote);
-    let mut remote_id = SchemaObject {
-        instance_type: Some(InstanceType::String.into()),
-        ..Default::default()
-    };
+    let mut remote_id = typed_schema(InstanceType::String);
     remote_id.string().min_length = Some(1);
 
     let mut schema = SchemaObject::default();

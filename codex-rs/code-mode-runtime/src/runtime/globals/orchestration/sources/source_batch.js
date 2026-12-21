@@ -116,8 +116,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           const { info, row } = entry;
           const initial = row.value.initial;
           check(!initial.module_resolution && !initial.git_source && !info.commit &&
-            (initial.readback_sha256 === info.source_sha256 || (initial.snapshot_original_utf8 === true &&
-              (initial.canonical_sha256 ?? info.source_sha256) === info.source_sha256)),
+            hasOriginalUtf8(initial, info.source_sha256),
             "draft needs one live original UTF-8 snapshot per path: " + path);
           // A retained row can keep its length and receipt fields after an
           // in-memory edit. Bind the actual immutable text used for anchors

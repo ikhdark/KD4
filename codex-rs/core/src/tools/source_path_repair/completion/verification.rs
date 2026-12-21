@@ -92,14 +92,8 @@ pub(super) fn exact_absence(root: &Path, path: &str) -> bool {
     false
 }
 
-pub(super) fn is_windows_reparse(_metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        _metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    false
+pub(super) fn is_windows_reparse(metadata: &std::fs::Metadata) -> bool {
+    cfg!(windows) && inventory::reparse(metadata)
 }
 
 pub(super) fn verify_endpoint(root: &Path, path: &str, expected: Option<Hash>) -> bool {

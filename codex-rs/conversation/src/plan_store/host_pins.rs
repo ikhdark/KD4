@@ -1,12 +1,15 @@
 //! Sampling receipt for authenticated input pins created outside update_plan.
 //! Neither rollout deltas nor user-provided text belong in a developer notice.
 
+use super::MAX_DELEGATION_PREDECESSORS;
 use super::PlanInputReference;
 use super::PlanSamplingRevision;
 use super::PlanState;
 use super::PlanStoreUpdate;
+use super::PlanUpdateEffect;
 use super::StagedPlanUpdate;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::plan_tool::UpdatePlanArgs;
 use sha2::Digest;
 use sha2::Sha256;
 use std::sync::Arc;
@@ -21,19 +24,68 @@ pub(super) struct HostPins {
     unresolved: usize,
 }
 
+pub(super) enum HostEdit {
+    Delegation,
+    Steering,
+}
+
 impl<'a> StagedPlanUpdate<'a> {
     pub(super) fn host(
         current: tokio::sync::MutexGuard<'a, PlanState>,
-        next: PlanState,
-        update: PlanStoreUpdate,
-    ) -> Self {
+        mut next: PlanState,
+        edit: HostEdit,
+    ) -> Option<Self> {
+        let changed = next.lineage != current.lineage;
+        let reset_sampling = match edit {
+            HostEdit::Delegation => {
+                // A retry may still need a durable checkpoint. Only creating
+                // the first implicit plan changes the checklist observation.
+                if !changed && current.durably_published {
+                    return None;
+                }
+                current.plan.is_none()
+            }
+            HostEdit::Steering => {
+                if !changed {
+                    return None;
+                }
+                true // New user scope invalidates the sampling fence.
+            }
+        };
+        if reset_sampling {
+            next.sampling_owner = None;
+            next.checklist_observation = Arc::new(());
+        }
+        // Both edits leave existing checklist rows intact. Keep the caller's
+        // pre-edit revision usable for non-structural updates.
+        if changed && current.plan.is_some() {
+            let previous = current.revision().to_string();
+            if !next.delegation_predecessors.contains(&previous) {
+                if next.delegation_predecessors.len() >= MAX_DELEGATION_PREDECESSORS {
+                    // Keep the revision visible before this run of host edits.
+                    next.delegation_predecessors.remove(1);
+                }
+                next.delegation_predecessors.push(previous);
+            }
+        }
+        let plan = next.plan.get_or_insert_with(|| UpdatePlanArgs {
+            explanation: None,
+            plan: Vec::new(),
+        }).clone();
+        next.derived = Default::default();
+        next.last_closure = None;
+        let update = PlanStoreUpdate {
+            current: plan,
+            lineage: next.lineage.clone(),
+            effect: PlanUpdateEffect::StructuralRevision,
+        };
         // Compute the receipt after the staged delta updates the lineage digest.
         // Publication and cancellation then apply to both views together.
         let mut staged = Self::new(current, Some(next), update);
         if let Some(next) = &mut staged.next {
             next.refresh_host_pins();
         }
-        staged
+        Some(staged)
     }
 }
 

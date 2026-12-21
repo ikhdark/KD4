@@ -13,6 +13,16 @@ use ts_rs::TS;
 /// response types. It also generates helper types used by the app/server
 /// infrastructure (payload enum, request constructor, and export helpers).
 macro_rules! server_request_definitions {
+    (@schemas $export:ident, $suffix:literal; $($variant:ident => $ty:ty),*) => {
+        #[doc(hidden)]
+        pub fn $export() -> ::anyhow::Result<Vec<RawSchemaEntry>> {
+            Ok(vec![$(
+                crate::schema_support::generate_raw_json_schema::<$ty>(
+                    concat!(stringify!($variant), $suffix),
+                )?,
+            )*])
+        }
+    };
     (
         $(
             $(#[experimental($reason:expr)])?
@@ -41,20 +51,11 @@ macro_rules! server_request_definitions {
         }
 
         impl ServerRequest {
-            /// Content-free registered wire method, without serializing params.
-            pub fn method(&self) -> &'static str {
-                match self { $(Self::$variant { .. } => $wire,)* }
-            }
+            rpc_accessors!(@borrowed method; $($variant => $wire),*);
 
             /// Whether this registry recognizes a method, independent of parameter validity.
             pub fn is_known_method(method: &str) -> bool {
                 matches!(method, $($wire)|*)
-            }
-
-            pub fn id(&self) -> &RequestId {
-                match self {
-                    $(Self::$variant { request_id, .. } => request_id,)*
-                }
             }
 
             pub fn response_from_result(
@@ -117,21 +118,7 @@ macro_rules! server_request_definitions {
         }
 
         impl ServerResponse {
-            pub fn id(&self) -> &RequestId {
-                match self {
-                    $(Self::$variant { request_id, .. } => request_id,)*
-                }
-            }
-
-            pub fn method_name(&self) -> &'static str {
-                match self {
-                    $(Self::$variant { .. } => $wire,)*
-                }
-            }
-
-            pub fn method(&self) -> String {
-                self.method_name().to_string()
-            }
+            rpc_accessors!($($variant => $wire),*);
         }
 
         #[derive(Debug, Clone, PartialEq, JsonSchema)]
@@ -167,41 +154,16 @@ macro_rules! server_request_definitions {
             )*
         ];
 
-        pub fn export_server_responses(
-            out_dir: &::std::path::Path,
-        ) -> ::std::result::Result<(), ::ts_rs::ExportError> {
-            let config = ::ts_rs::Config::from_env().with_out_dir(out_dir).with_large_int("number");
-            $(
-                <$response as ::ts_rs::TS>::export_all(&config)?;
-            )*
-            Ok(())
-        }
+        response_ts_export!(export_server_responses; $($response),*);
 
-        #[allow(clippy::vec_init_then_push)]
-        #[doc(hidden)]
-        pub fn export_server_response_schemas(
-        ) -> ::anyhow::Result<Vec<RawSchemaEntry>> {
-            let mut schemas = Vec::new();
-            $(
-                schemas.push(crate::schema_support::generate_raw_json_schema::<$response>(
-                    concat!(stringify!($variant), "Response"),
-                )?);
-            )*
-            Ok(schemas)
-        }
-
-        #[allow(clippy::vec_init_then_push)]
-        #[doc(hidden)]
-        pub fn export_server_param_schemas(
-        ) -> ::anyhow::Result<Vec<RawSchemaEntry>> {
-            let mut schemas = Vec::new();
-            $(
-                schemas.push(crate::schema_support::generate_raw_json_schema::<$params>(
-                    concat!(stringify!($variant), "Params"),
-                )?);
-            )*
-            Ok(schemas)
-        }
+        server_request_definitions!(@schemas
+            export_server_response_schemas, "Response";
+            $($variant => $response),*
+        );
+        server_request_definitions!(@schemas
+            export_server_param_schemas, "Params";
+            $($variant => $params),*
+        );
     };
 }
 

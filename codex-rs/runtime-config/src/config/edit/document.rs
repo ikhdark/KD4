@@ -1,4 +1,5 @@
 use anyhow::Context;
+use codex_config::new_implicit_table;
 use codex_config::types::ToolSuggestDisabledTool;
 use codex_protocol::config_types::ServiceTier;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -155,13 +156,14 @@ impl<'a> ConfigDocument<'a> {
             let item = self.doc.get("tool_suggest").and_then(TomlItem::as_table_like)
                 .and_then(|table| table.get("disabled_tools"));
             let entries = match item {
-                Some(TomlItem::Value(toml_edit::Value::Array(array))) => array.iter()
+                Some(TomlItem::Value(toml_edit::Value::Array(array))) => array
+                    .iter()
+                    .filter_map(toml_edit::Value::as_inline_table)
                     .filter_map(toml_values::parse_tool_suggest_disabled_tool)
-                    .filter_map(|entry| entry.normalized())
                     .collect(),
-                Some(TomlItem::ArrayOfTables(tables)) => tables.iter()
-                    .filter_map(toml_values::parse_tool_suggest_disabled_tool_table)
-                    .filter_map(|entry| entry.normalized())
+                Some(TomlItem::ArrayOfTables(tables)) => tables
+                    .iter()
+                    .filter_map(toml_values::parse_tool_suggest_disabled_tool)
                     .collect(),
                 _ => HashSet::new(),
             };
@@ -247,10 +249,7 @@ impl<'a> ConfigDocument<'a> {
             let skills_item = match root.get_mut("skills") {
                 Some(item) => item,
                 None => {
-                    root.insert(
-                        "skills",
-                        TomlItem::Table(toml_values::new_implicit_table()),
-                    );
+                    root.insert("skills", TomlItem::Table(new_implicit_table()));
                     let Some(item) = root.get_mut("skills") else {
                         return Ok(false);
                     };
@@ -259,7 +258,7 @@ impl<'a> ConfigDocument<'a> {
             };
 
             if toml_values::ensure_table_for_write(skills_item).is_none() {
-                *skills_item = TomlItem::Table(toml_values::new_implicit_table());
+                *skills_item = TomlItem::Table(new_implicit_table());
             }
             let Some(skills_table) = skills_item.as_table_mut() else {
                 return Ok(false);
@@ -368,10 +367,7 @@ impl<'a> ConfigDocument<'a> {
             match mode {
                 TraversalMode::Create => {
                     if !current.contains_key(segment.as_str()) {
-                        current.insert(
-                            segment.as_str(),
-                            TomlItem::Table(toml_values::new_implicit_table()),
-                        );
+                        current.insert(segment.as_str(), TomlItem::Table(new_implicit_table()));
                     }
 
                     let item = current.get_mut(segment.as_str())?;

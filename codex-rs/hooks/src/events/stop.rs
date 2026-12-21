@@ -11,12 +11,14 @@ use codex_protocol::protocol::HookRunSummary;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use super::common;
+use super::common::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
 use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
+use crate::engine::output_parser::BlockDecision;
 use crate::engine::output_parser::OutputParseError;
 use crate::schema::NullableString;
 use crate::schema::StopCommandInput;
@@ -85,14 +87,12 @@ pub(crate) fn preview(
     request: &StopRequest,
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
-    dispatcher::matching_handlers(
+    dispatcher::preview_handlers(
         handlers,
+        gate,
         request.target.event_name(),
-        request.target.matcher_input(),
+        request.target.matcher_input().as_slice(),
     )
-    .filter(|handler| gate.admits(handler))
-    .map(dispatcher::running_summary)
-    .collect()
 }
 
 pub(crate) async fn run(
@@ -101,22 +101,14 @@ pub(crate) async fn run(
     request: StopRequest,
     gate: &ScopedRunGate<'_>,
 ) -> StopOutcome {
-    let matched: Vec<_> = dispatcher::matching_handlers(
+    let matched = dispatcher::claim_handlers(
         handlers,
+        gate,
         request.target.event_name(),
-        request.target.matcher_input(),
-    )
-    .filter_map(|handler| gate.claim(handler))
-    .collect();
+        request.target.matcher_input().as_slice(),
+    );
     if matched.is_empty() {
-        return StopOutcome {
-            hook_events: Vec::new(),
-            should_stop: false,
-            stop_reason: None,
-            should_block: false,
-            block_reason: None,
-            continuation_fragments: Vec::new(),
-        };
+        return StopOutcome::default();
     }
 
     let input_json = match request.target {
@@ -228,64 +220,40 @@ fn parse_completed(
         }
     };
 
-    match (run_result.output_failure, run_result.error.as_deref()) {
-        (Some(failure), _) => {
+    match common::decision_output(&run_result) {
+        Err(error) => status = common::record_failure(&mut entries, error),
+        Ok(DecisionOutput::Unusable { message, entry }) => {
             // Unusable output cannot release a possible block. The diagnostic
             // is not an instruction and must not become a continuation fragment.
             status = HookRunStatus::Blocked;
             should_block = true;
             block_reason = Some(format!(
-                "{hook_event_name:?} hook blocked completion because its output could not be used: {}",
-                failure.message()
+                "{hook_event_name:?} hook blocked completion because its output could not be used: {message}"
             ));
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(failure.message(), &run_result.stderr),
-            });
+            entries.push(entry);
         }
-        (_, Some(error)) => {
-            status = HookRunStatus::Failed;
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(error, &run_result.stderr),
-            });
-        }
-        (_, None) => match run_result.exit_code {
-            Some(0) => {
-                let parse: fn(&str) -> _ = match hook_event_name {
-                    HookEventName::Stop => output_parser::parse_stop,
-                    HookEventName::SubagentStop => output_parser::parse_subagent_stop,
-                    _ => unreachable!("validated stop hook event"),
-                };
-                match parse(&run_result.stdout) {
-                    Ok(parsed) => {
-                        if let Some(system_message) = parsed.universal.system_message {
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Warning,
-                                text: system_message,
-                            });
-                        }
-                        let _ = parsed.universal.suppress_output;
-                        if !parsed.universal.continue_processing {
-                            status = HookRunStatus::Stopped;
-                            should_stop = true;
-                            stop_reason = parsed.universal.stop_reason.clone();
-                            if let Some(stop_reason_text) = parsed.universal.stop_reason {
-                                entries.push(HookOutputEntry {
-                                    kind: HookOutputEntryKind::Stop,
-                                    text: stop_reason_text,
-                                });
+        Ok(DecisionOutput::Stdout(stdout)) => {
+            let parse: fn(&str) -> _ = match hook_event_name {
+                HookEventName::Stop => output_parser::parse_stop,
+                HookEventName::SubagentStop => output_parser::parse_subagent_stop,
+                _ => unreachable!("validated stop hook event"),
+            };
+            match parse(stdout) {
+                Ok(parsed) => {
+                    common::append_system_message(&mut entries, parsed.universal.system_message);
+                    if !parsed.universal.continue_processing {
+                        status = HookRunStatus::Stopped;
+                        should_stop = true;
+                        stop_reason =
+                            common::append_stop(&mut entries, parsed.universal.stop_reason);
+                    } else {
+                        match parsed.decision {
+                            BlockDecision::NoDecision(_) => {}
+                            BlockDecision::Invalid(reason) => {
+                                status = common::record_failure(&mut entries, reason);
                             }
-                        } else if let Some(invalid_block_reason) = parsed.invalid_block_reason {
-                            status = HookRunStatus::Failed;
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Error,
-                                text: invalid_block_reason,
-                            });
-                        } else if parsed.should_block {
-                            if let Some(reason) =
-                                parsed.reason.as_deref().and_then(common::trimmed_non_empty)
-                            {
+                            BlockDecision::Block(reason) => {
+                                let reason = reason.trim().to_string();
                                 status = HookRunStatus::Blocked;
                                 should_block = true;
                                 block_reason = Some(reason.clone());
@@ -294,75 +262,40 @@ fn parse_completed(
                                     kind: HookOutputEntryKind::Feedback,
                                     text: reason,
                                 });
-                            } else {
-                                status = HookRunStatus::Failed;
-                                entries.push(HookOutputEntry {
-                                    kind: HookOutputEntryKind::Error,
-                                    text: match hook_event_name {
-                                        HookEventName::Stop => "Stop hook returned decision:block without a non-empty reason",
-                                        HookEventName::SubagentStop => "SubagentStop hook returned decision:block without a non-empty reason",
-                                        _ => unreachable!("validated stop hook event"),
-                                    }
-                                    .to_string(),
-                                });
                             }
                         }
                     }
-                    Err(OutputParseError::Empty) => {}
-                    Err(error) => {
-                        status = HookRunStatus::Failed;
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Error,
-                            text: common::output_parse_error_message(
-                                &format!("{hook_event_name:?}"),
-                                &error,
-                            ),
-                        });
-                    }
+                }
+                Err(OutputParseError::Empty) => {}
+                Err(error) => {
+                    status = common::record_parse_failure(&mut entries, handler.event_name, &error);
                 }
             }
-            Some(2) => {
-                status = HookRunStatus::Blocked;
-                should_block = true;
-                if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
-                    block_reason = Some(reason.clone());
-                    continuation_prompt = Some(reason.clone());
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Feedback,
-                        text: reason,
-                    });
-                } else {
-                    let reason = format!(
-                        "{hook_event_name:?} hook exited with code 2 but did not write a continuation prompt to stderr"
-                    );
-                    block_reason = Some(reason.clone());
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: reason,
-                    });
-                }
-            }
-            Some(exit_code) => {
-                status = HookRunStatus::Failed;
+        }
+        Ok(DecisionOutput::Block(reason)) => {
+            status = HookRunStatus::Blocked;
+            should_block = true;
+            if let Some(reason) = reason {
+                block_reason = Some(reason.clone());
+                continuation_prompt = Some(reason.clone());
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Feedback,
+                    text: reason,
+                });
+            } else {
+                let reason = format!(
+                    "{hook_event_name:?} hook exited with code 2 but did not write a continuation prompt to stderr"
+                );
+                block_reason = Some(reason.clone());
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
+                    text: reason,
                 });
             }
-            None => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(None, &run_result.stderr),
-                });
-            }
-        },
+        }
     }
 
-    let completed = HookCompletedEvent {
-        turn_id,
-        run: dispatcher::completed_summary(handler, &run_result, status, entries),
-    };
+    let completed = dispatcher::completed_event(handler, &run_result, turn_id, status, entries);
     let continuation_fragments = continuation_prompt
         .map(|prompt| {
             vec![HookPromptFragment::from_single_hook(
@@ -381,18 +314,11 @@ fn parse_completed(
             block_reason,
             continuation_fragments,
         },
-        completion_order: 0,
     }
 }
 
 fn aggregate_results(results: impl IntoIterator<Item = StopHandlerData>) -> StopHandlerData {
-    let mut aggregate = StopHandlerData {
-        should_stop: false,
-        stop_reason: None,
-        should_block: false,
-        block_reason: None,
-        continuation_fragments: Vec::new(),
-    };
+    let mut aggregate = StopHandlerData::default();
     let mut reasons = Vec::new();
     for result in results {
         aggregate.should_stop |= result.should_stop;
@@ -423,10 +349,6 @@ fn aggregate_results(results: impl IntoIterator<Item = StopHandlerData>) -> Stop
 fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> StopOutcome {
     StopOutcome {
         hook_events,
-        should_stop: false,
-        stop_reason: None,
-        should_block: false,
-        block_reason: None,
-        continuation_fragments: Vec::new(),
+        ..Default::default()
     }
 }

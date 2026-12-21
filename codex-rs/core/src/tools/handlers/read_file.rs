@@ -55,7 +55,6 @@ use environment::read_environment_file;
 pub(crate) use environment::current_file_fingerprint;
 pub(crate) use environment::obligation_source_fingerprint;
 use projection::compact_file_diagnostics;
-use projection::source_inspection_delivery_eligible;
 pub(super) use projection::attach_source_inspection_evidence;
 pub(super) use projection::completed_source_inspection_evidence;
 pub(super) use projection::native_read_measurement;
@@ -75,6 +74,20 @@ enum EnvironmentFileRead {
 fn file_projection_fits(value: &serde_json::Value, invocation: &ToolInvocation) -> bool {
     let output = JsonToolOutput::with_success(value.clone(), None);
     crate::tools::context::ensure_exact_model_delivery(&output, invocation).is_ok()
+}
+
+// New snapshots share backing by byte identity. An attached artifact takes
+// the separate re-registration path below, not a second creation transaction.
+async fn create_backed_snapshot(
+    invocation: &ToolInvocation,
+    canonical: &Arc<codex_tools::CanonicalToolResult>,
+) -> CanonicalOutputArtifact {
+    let backing = invocation.session
+        .source_snapshot_backing(canonical.exact_bytes, &canonical.sha256)
+        .await;
+    invocation.session
+        .create_source_snapshot_artifact(invocation.call_id.clone(), Arc::clone(canonical), backing)
+        .await
 }
 
 impl ToolExecutor<ToolInvocation> for ReadFileHandler {
@@ -459,13 +472,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     Some(artifact) => artifact,
                     None => {
                         artifact_created = true;
-                        let backing = invocation.session.source_snapshot_backing(canonical.exact_bytes, &canonical.sha256).await;
-                        invocation.session.create_source_snapshot_artifact(
-                            invocation.call_id.clone(),
-                            Arc::clone(&canonical),
-                            backing,
-                        )
-                        .await
+                        create_backed_snapshot(&invocation, &canonical).await
                     }
                 })
             } else {
@@ -613,11 +620,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     // Refit against the actual escaped envelope. Keep the one
                     // source snapshot; do not reread, reparse, or write it twice.
                     if fixture.is_none() && artifact_id.is_none() && artifact.is_none() {
-                        let backing = invocation.session.source_snapshot_backing(canonical.exact_bytes, &canonical.sha256).await;
-                        let retained = invocation.session.create_source_snapshot_artifact(
-                            invocation.call_id.clone(), Arc::clone(&canonical),
-                            backing,
-                        ).await;
+                        let retained = create_backed_snapshot(&invocation, &canonical).await;
                         artifact_id = retained.complete.then(|| retained.artifact_id()).flatten();
                         if artifact_id.is_none() {
                             projected["snapshot_error"] = json!(retained.error.unwrap_or_else(|| "snapshot retention unavailable".into()));
@@ -728,9 +731,10 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 && !environment_id.starts_with("host-");
             if let (Some(source), Some(id)) = (source_inspection, artifact_id.as_ref())
                 && !invocation.cancellation_token.is_cancelled()
-                && source_inspection_delivery_eligible(if script_consumer { &output } else { &projected })
+                && let Some(acquired) = source_inspection_selectors(
+                    if script_consumer { &output } else { &projected },
+                )
             {
-                let acquired = source_inspection_selectors(if script_consumer { &output } else { &projected });
                 let proof = async {
                     invocation.session.bind_source_inspection_origin(
                         id.clone(), invocation.call_id.clone(), canonical.exact_bytes,
@@ -824,7 +828,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             Ok(boxed_tool_output(output))
         };
         // Earlier failures precede any receipt or history mutation; this owner
-        // only read sources and retained its own snapshot, as `read_error` says.
+        // only read sources and retained its own snapshot.
         Box::pin(async move {
             read.await
                 .map_err(super::read_tool_output::settled_recovery_failure)

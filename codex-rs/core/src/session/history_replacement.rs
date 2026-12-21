@@ -11,12 +11,7 @@ impl Session {
     ) -> std::io::Result<()> {
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
-        session
-            .durable_history_commits_in_flight
-            .fetch_add(1, Ordering::AcqRel);
-        let in_flight = DurableHistoryCommitInFlight {
-            session: Arc::clone(&session),
-        };
+        let in_flight = DurableHistoryCommitInFlight::begin(&session);
         tokio::spawn(async move {
             let _in_flight = in_flight;
             let _commit_permit = session.durable_history_commit_gate.acquire().await
@@ -63,12 +58,7 @@ impl Session {
     ) -> CodexResult<()> {
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
-        session
-            .durable_history_commits_in_flight
-            .fetch_add(1, Ordering::AcqRel);
-        let in_flight = DurableHistoryCommitInFlight {
-            session: Arc::clone(&session),
-        };
+        let in_flight = DurableHistoryCommitInFlight::begin(&session);
         // Like ordinary ordered history commits, compaction owns its append and
         // publication even if the requesting future is dropped.
         tokio::spawn(async move {

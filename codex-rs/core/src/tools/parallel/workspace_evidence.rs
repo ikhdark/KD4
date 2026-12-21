@@ -6,7 +6,6 @@ use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolPayload;
 use crate::tools::router::ToolCall;
-use crate::tools::router::ToolCallSource;
 use crate::tools::router::ToolRouter;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
@@ -126,28 +125,6 @@ pub(super) async fn native_file_classification(
     Ok(original)
 }
 
-pub(super) fn workspace_tool_call_classifications_for_dispatch(
-    source: &ToolCallSource,
-    tool_identity: &str,
-    payload: &ToolPayload,
-    step: &StepContext,
-    admission_hint: Option<crate::tool_history::WorkspaceCallClassification>,
-) -> (
-    crate::tool_history::WorkspaceCallClassification,
-    Option<crate::tool_history::WorkspaceCallClassification>,
-) {
-    let admission = admission_hint.unwrap_or_else(|| {
-        let native_cwd = native_workspace_analysis_cwd(step, payload);
-        crate::tool_history::classify_workspace_tool_call(
-            tool_identity, payload,
-            native_cwd.as_ref().unwrap_or(&step.turn.config.cwd).as_path(),
-            native_cwd.is_some(),
-        )
-    });
-    let inner_evidence = (!matches!(source, ToolCallSource::Direct)).then(|| admission.clone());
-    (admission, inner_evidence)
-}
-
 pub(super) fn workspace_evidence_baseline_is_compatible(
     original: &crate::tool_history::WorkspaceCallClassification,
     executed: &crate::tool_history::WorkspaceCallClassification,
@@ -179,6 +156,8 @@ pub(super) async fn executed_workspace_classification(
 #[derive(Clone)]
 pub(crate) struct WorkspaceEvidenceBaseline;
 
+/// Process bytes can predate admission. Passive polls keep their result and
+/// handle, but neither dispatch owner registers them as a fresh workspace read.
 pub(super) fn is_passive_workspace_poll(router: &ToolRouter, call: &ToolCall) -> bool {
     router.semantic_tool_name(&call.tool_name) == codex_tools::ToolName::plain("write_stdin")
         && router.permits_shared_workspace_observation(call)
@@ -197,76 +176,19 @@ pub(super) struct WorkspaceEvidenceAfterCall<'a> {
     pub(super) workspace_gate_guard: Option<WorkspaceGateGuard>,
 }
 
-struct WorkspaceEvidenceObservation<'a> {
-    response: &'a ResponseInputItem,
-    captured_current: bool,
-    source_scope_complete: bool,
-    source_dependencies: std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-    workspace_gate_guard: Option<WorkspaceGateGuard>,
-}
-
-fn workspace_evidence_source_dependencies(
-    baseline: Option<&WorkspaceEvidenceBaseline>,
-    source_dependencies_override: Option<
-        &std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-    >,
-    classification: &crate::tool_history::WorkspaceCallClassification,
-) -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1> {
-    source_dependencies_override.cloned().unwrap_or_else(|| {
-        baseline.map_or_else(
-            || classification.source_dependencies.clone(),
-            |_| Default::default(),
-        )
-    })
-}
-
 impl ToolCallRuntime {
-    pub(super) async fn register_passive_poll_evidence(
-        session: &Session,
-        turn: &TurnContext,
-        response: &ResponseInputItem,
-        _baseline: Option<WorkspaceEvidenceBaseline>,
-    ) -> bool {
-        // Process bytes have no proven workspace observation interval. A live
-        // writer can change files without a terminal mutation revision, and a
-        // completed process can return bytes produced before admission. Never
-        // refresh or batch-reassociate these bytes with a post-call identity.
-        // History records unknown freshness without suppressing the result or handle.
-        Self::register_workspace_evidence_observation(
-            session,
-            turn,
-            WorkspaceEvidenceObservation {
-                response,
-                captured_current: false,
-                source_scope_complete: false,
-                source_dependencies: Default::default(),
-                workspace_gate_guard: None,
-            },
-        )
-        .await;
-        false
-    }
-
     pub(super) async fn register_workspace_evidence_for_response(
         &self,
-        response: &ResponseInputItem,
-        baseline: Option<WorkspaceEvidenceBaseline>,
-        (mutation_advanced, captured_current): (bool, bool),
-        history_gate: Option<WorkspaceGateGuard>,
-        source_dependencies_override: Option<
-            std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-        >,
-        classification: &crate::tool_history::WorkspaceCallClassification,
-    ) -> bool {
-        if !classification.observes_workspace {
-            return false;
+        mut input: WorkspaceEvidenceAfterCall<'_>,
+        mutation_advanced: bool,
+    ) {
+        if !input.classification.observes_workspace {
+            return;
         }
         // Preserve admission ordering without a compatible baseline or after
         // an instrumented mutation.
-        let gate_guard = if history_gate.is_some() {
-            history_gate
-        } else if baseline.is_none() || mutation_advanced {
-            Some(
+        if input.workspace_gate_guard.is_none() && (input.baseline.is_none() || mutation_advanced) {
+            input.workspace_gate_guard = Some(
                 WorkspaceGateGuard::Shared {
                     _guard: acquire_non_cohort_workspace_gate(
                         Arc::clone(&self.parallel_execution).read_owned(),
@@ -275,30 +197,20 @@ impl ToolCallRuntime {
                     ).await,
                 }
                 .attributed(&self.global_gate_holders, true),
-            )
-        } else {
-            None
-        };
+            );
+        }
         Self::register_workspace_evidence_after_call(
-            self.session.as_ref(),
-            self.step_context.turn.as_ref(),
-            WorkspaceEvidenceAfterCall {
-                response,
-                captured_current,
-                baseline,
-                source_dependencies_override,
-                classification,
-                workspace_gate_guard: gate_guard,
-            },
-        )
-        .await
+            &self.session,
+            &self.step_context.turn,
+            input,
+        ).await;
     }
 
     pub(super) async fn register_workspace_evidence_after_call(
         session: &Session,
         turn: &TurnContext,
         input: WorkspaceEvidenceAfterCall<'_>,
-    ) -> bool {
+    ) {
         let WorkspaceEvidenceAfterCall {
             response,
             captured_current,
@@ -308,50 +220,30 @@ impl ToolCallRuntime {
             workspace_gate_guard,
         } = input;
         if !classification.observes_workspace {
-            return false;
+            return;
         }
-        let source_dependencies = workspace_evidence_source_dependencies(
-            baseline.as_ref(),
-            source_dependencies_override.as_ref(),
-            classification,
-        );
+        // With a compatible admission baseline only the projected dependencies
+        // are authoritative. An explicit empty set remains unknown, not a fallback.
+        let source_dependencies = source_dependencies_override.unwrap_or_else(|| {
+            baseline.map_or_else(|| classification.source_dependencies.clone(), |_| Default::default())
+        });
         let workspace_gate_guard =
             workspace_gate_guard.map(WorkspaceGateGuard::downgrade_for_observation);
-        Self::register_workspace_evidence_observation(
-            session,
-            turn,
-            WorkspaceEvidenceObservation {
-                response,
-                captured_current,
-                source_scope_complete: classification.source_scope_complete,
-                source_dependencies,
-                workspace_gate_guard,
-            },
-        )
-        .await;
-        false
-    }
-
-    async fn register_workspace_evidence_observation(
-        session: &Session,
-        turn: &TurnContext,
-        input: WorkspaceEvidenceObservation<'_>,
-    ) {
         // Record only already-acquired, scoped source output. Do not revive
         // command freshness tracking or perform another source read.
-        if input.source_dependencies.is_empty() {
+        if source_dependencies.is_empty() {
             return;
         }
         let response = session.prepare_workspace_evidence_item(
-            &ResponseItem::from(input.response.clone()),
+            &ResponseItem::from(response.clone()),
             turn.model_info.truncation_policy.into(),
         ).await;
         if let Some(observation) = crate::tool_history::WorkspaceEvidenceObservation::from_response_item_with_freshness(
-            None, &response, input.source_dependencies, input.captured_current,
+            None, &response, source_dependencies, captured_current,
         ) {
             session.register_workspace_evidence(
-                observation.with_source_scope_complete(input.source_scope_complete),
-                input.workspace_gate_guard,
+                observation.with_source_scope_complete(classification.source_scope_complete),
+                workspace_gate_guard,
             ).await;
         }
     }

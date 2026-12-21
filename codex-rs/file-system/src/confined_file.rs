@@ -98,12 +98,21 @@ pub fn directory_case_sensitive(path: &Path) -> io::Result<Option<bool>> {
 }
 
 fn ensure_regular_file(file: File, path: &Path) -> io::Result<(File, std::fs::Metadata)> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
+    validate_regular_file(file, || {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("path `{}` is not a regular file", path.display()),
-        ));
+        )
+    })
+}
+
+fn validate_regular_file(
+    file: File,
+    invalid: impl FnOnce() -> io::Error,
+) -> io::Result<(File, std::fs::Metadata)> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid());
     }
     Ok((file, metadata))
 }
@@ -112,6 +121,26 @@ fn ensure_regular_file(file: File, path: &Path) -> io::Result<(File, std::fs::Me
 ///
 /// This follows symlinks to ordinary files but rejects nondisk handles before reading.
 pub fn open_regular_file_for_read(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+    let file = open_disk_file(path, || {
+        io::Error::new(io::ErrorKind::InvalidInput, "path is not a disk file")
+    })?;
+    ensure_regular_file(file, path)
+}
+
+/// Executor reads guard the patch capture interval and report either type
+/// refusal with the requested pathname. Default sharing remains unchanged.
+pub fn open_guarded_regular_file_for_read(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+    let _capture = crate::guard_patch_read(path)?;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path `{}` is not a file", path.display()),
+        )
+    };
+    validate_regular_file(open_disk_file(path, invalid)?, invalid)
+}
+
+fn open_disk_file(path: &Path, not_disk: impl FnOnce() -> io::Error) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -130,13 +159,10 @@ pub fn open_regular_file_for_read(path: &Path) -> io::Result<(File, std::fs::Met
 
         // SAFETY: `file` owns the handle for the duration of the call.
         if unsafe { GetFileType(file.as_raw_handle() as _) } != FILE_TYPE_DISK {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path is not a disk file",
-            ));
+            return Err(not_disk());
         }
     }
-    ensure_regular_file(file, path)
+    Ok(file)
 }
 
 /// Opens a regular file without following a reparse point in any component.

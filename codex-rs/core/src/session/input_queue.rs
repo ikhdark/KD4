@@ -431,10 +431,7 @@ impl InputQueue {
         persist: impl AsyncFnOnce() -> Result<bool, super::SteerInputError>,
         commit_context: impl FnOnce(),
     ) -> Result<(), super::SteerInputError> {
-        let bytes = input
-            .iter()
-            .map(turn_input_size_bytes)
-            .fold(0usize, usize::saturating_add);
+        let bytes = turn_input_batch_bytes(input);
         {
             let recovered = self.startup_recovery_items.lock().await;
             let mut turn_state = turn_state.lock().await;
@@ -478,10 +475,7 @@ impl InputQueue {
         turn_state: &Mutex<TurnState>,
         input: &mut Vec<TurnInput>,
     ) -> Result<(), PendingInputAdmissionError> {
-        let bytes = input
-            .iter()
-            .map(turn_input_size_bytes)
-            .fold(0usize, usize::saturating_add);
+        let bytes = turn_input_batch_bytes(input);
         let recovered = self.startup_recovery_items.lock().await;
         let mut turn_state = turn_state.lock().await;
         self.check_pending_turn_input_capacity(
@@ -527,19 +521,12 @@ impl InputQueue {
         &self,
         items: &[ResponseItem],
     ) -> Result<(), PendingInputAdmissionError> {
-        if items.len() > self.max_pending_turn_input_items
-            || items
+        self.check_turn_input_capacity(items.len(), || {
+            items
                 .iter()
                 .map(serialized_size)
                 .fold(0usize, usize::saturating_add)
-                > self.max_pending_turn_input_bytes
-        {
-            return Err(PendingInputAdmissionError {
-                max_items: self.max_pending_turn_input_items,
-                max_bytes: self.max_pending_turn_input_bytes,
-            });
-        }
-        Ok(())
+        })
     }
 
     fn check_pending_turn_input_capacity(
@@ -554,12 +541,22 @@ impl InputQueue {
             .len()
             .saturating_add(active.items.len())
             .saturating_add(incoming_items);
-        let byte_count = recovered
-            .bytes
-            .saturating_add(active.bytes)
-            .saturating_add(incoming_bytes);
+        self.check_turn_input_capacity(item_count, || {
+            recovered
+                .bytes
+                .saturating_add(active.bytes)
+                .saturating_add(incoming_bytes)
+        })
+    }
+
+    // Check the item limit before sizing a potentially oversized public injection.
+    fn check_turn_input_capacity(
+        &self,
+        item_count: usize,
+        byte_count: impl FnOnce() -> usize,
+    ) -> Result<(), PendingInputAdmissionError> {
         if item_count > self.max_pending_turn_input_items
-            || byte_count > self.max_pending_turn_input_bytes
+            || byte_count() > self.max_pending_turn_input_bytes
         {
             return Err(PendingInputAdmissionError {
                 max_items: self.max_pending_turn_input_items,
@@ -568,7 +565,13 @@ impl InputQueue {
         }
         Ok(())
     }
+}
 
+fn turn_input_batch_bytes(items: &[TurnInput]) -> usize {
+    items
+        .iter()
+        .map(turn_input_size_bytes)
+        .fold(0usize, usize::saturating_add)
 }
 
 fn turn_input_size_bytes(input: &TurnInput) -> usize {
@@ -616,10 +619,7 @@ impl io::Write for ByteCounter {
 impl TurnInputQueue {
     fn from_items(mut items: Vec<TurnInput>) -> Self {
         items.retain(TurnInput::is_unsettled);
-        let bytes = items
-            .iter()
-            .map(turn_input_size_bytes)
-            .fold(0usize, usize::saturating_add);
+        let bytes = turn_input_batch_bytes(&items);
         Self { items, bytes }
     }
 

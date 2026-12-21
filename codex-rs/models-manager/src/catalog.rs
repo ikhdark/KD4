@@ -86,15 +86,24 @@ fn normalize_model_catalog_with_rejections(models: Vec<ModelInfo>) -> Normalized
     normalized
 }
 
-pub(crate) fn select_model_info_with_rejections<'a>(
+pub(crate) fn require_model<'a>(
     model: &str,
     candidates: &'a [ModelInfo],
     rejected_slugs: &std::collections::BTreeSet<String>,
-) -> Result<Option<&'a ModelInfo>, ()> {
+) -> CoreResult<&'a ModelInfo> {
     if rejected_slugs.contains(model) {
-        return Err(());
+        return Err(CodexErr::InvalidRequest(format!(
+            "model `{model}` was quarantined because its provider metadata is invalid or duplicated"
+        )));
     }
-    Ok(candidates.iter().find(|candidate| candidate.slug == model))
+    candidates
+        .iter()
+        .find(|candidate| candidate.slug == model)
+        .ok_or_else(|| {
+            CodexErr::InvalidRequest(format!(
+                "model `{model}` is not in the current ChatGPT Codex catalog"
+            ))
+        })
 }
 
 pub(crate) fn default_model_from_available(
@@ -108,19 +117,4 @@ pub(crate) fn default_model_from_available(
         .ok_or_else(|| CodexErr::Fatal(
             "ChatGPT Codex catalog does not establish a supported default model".to_string()
         ))
-}
-
-pub(crate) fn require_model(
-    model: &str,
-    selected: Result<Option<ModelInfo>, ()>,
-) -> CoreResult<ModelInfo> {
-    match selected {
-        Ok(Some(info)) => Ok(info),
-        Ok(None) => Err(CodexErr::InvalidRequest(format!(
-            "model `{model}` is not in the current ChatGPT Codex catalog"
-        ))),
-        Err(()) => Err(CodexErr::InvalidRequest(format!(
-            "model `{model}` was quarantined because its provider metadata is invalid or duplicated"
-        ))),
-    }
 }

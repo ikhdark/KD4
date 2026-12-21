@@ -11,6 +11,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value;
 
 use super::common;
+use super::common::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
 use crate::engine::ScopedRunGate;
@@ -66,16 +67,12 @@ pub(crate) fn preview(
     gate: &ScopedRunGate<'_>,
 ) -> Vec<HookRunSummary> {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    dispatcher::matching_handlers_for_matcher_inputs(
+    let matched = dispatcher::matching_handlers_for_matcher_inputs(
         handlers,
         HookEventName::PreToolUse,
         &matcher_inputs,
-    )
-    .filter(|handler| gate.admits(handler))
-    .map(|handler| {
-        common::hook_run_for_tool_use(dispatcher::running_summary(handler), &request.tool_use_id)
-    })
-    .collect()
+    );
+    common::preview_tool_handlers(matched, gate, &request.tool_use_id)
 }
 
 /// Whether any configured handler selects this tool. Per-turn run gates are
@@ -103,21 +100,14 @@ pub(crate) async fn run(
     tool_history: impl FnOnce() -> Vec<String>,
 ) -> PreToolUseOutcome {
     let matcher_inputs = common::matcher_inputs(&request.tool_name, &request.matcher_aliases);
-    let matched: Vec<_> = dispatcher::matching_handlers_for_matcher_inputs(
+    let matched = dispatcher::claim_handlers(
         handlers,
+        gate,
         HookEventName::PreToolUse,
         &matcher_inputs,
-    )
-    .filter_map(|handler| gate.claim(handler))
-    .collect();
+    );
     if matched.is_empty() {
-        return PreToolUseOutcome {
-            hook_events: Vec::new(),
-            should_block: false,
-            block_reason: None,
-            additional_contexts: Vec::new(),
-            updated_input: None,
-        };
+        return outcome_without_execution(Vec::new());
     }
 
     // Command hooks receive the full legacy stdin payload. MCP hooks only
@@ -148,7 +138,7 @@ pub(crate) async fn run(
                 format!("failed to serialize pre tool use hook input: {error}"),
                 &tool_use_id,
             );
-            return serialization_failure_outcome(hook_events);
+            return outcome_without_execution(hook_events);
         }
     };
 
@@ -243,128 +233,88 @@ fn parse_completed(
     let mut additional_contexts_for_model = Vec::new();
     let mut updated_input = None;
 
-    match (run_result.output_failure, run_result.error.as_deref()) {
-        (Some(failure), _) => {
+    match common::decision_output(&run_result) {
+        Err(error) => status = common::record_failure(&mut entries, error),
+        Ok(DecisionOutput::Unusable { message, entry }) => {
             status = HookRunStatus::Blocked;
             should_block = true;
             block_reason = Some(format!(
-                "PreToolUse hook blocked execution because its output could not be used: {}",
-                failure.message()
+                "PreToolUse hook blocked execution because its output could not be used: {message}"
             ));
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(failure.message(), &run_result.stderr),
-            });
+            entries.push(entry);
         }
-        (_, Some(error)) => {
-            status = HookRunStatus::Failed;
-            entries.push(HookOutputEntry {
-                kind: HookOutputEntryKind::Error,
-                text: common::command_failure_message(error, &run_result.stderr),
-            });
-        }
-        (_, None) => match run_result.exit_code {
-            Some(0) => match output_parser::parse_pre_tool_use(&run_result.stdout) {
-                Ok(parsed) => {
-                    if let Some(system_message) = parsed.universal.system_message {
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Warning,
-                            text: system_message,
-                        });
-                    }
-                    if let Some(invalid_reason) = parsed.invalid_reason {
-                        if parsed.should_block {
-                            status = HookRunStatus::Blocked;
-                            should_block = true;
-                            if let Some(reason) = parsed.block_reason {
-                                block_reason = Some(reason.clone());
-                                entries.push(HookOutputEntry {
-                                    kind: HookOutputEntryKind::Feedback,
-                                    text: reason,
-                                });
-                            } else {
-                                block_reason = Some(invalid_reason.clone());
-                            }
-                        } else {
-                            status = HookRunStatus::Failed;
-                        }
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Error,
-                            text: invalid_reason,
-                        });
-                    } else {
-                        if let Some(additional_context) = parsed.additional_context {
-                            common::append_additional_context(
-                                &mut entries,
-                                &mut additional_contexts_for_model,
-                                additional_context,
-                            );
-                        }
+        Ok(DecisionOutput::Stdout(stdout)) => match output_parser::parse_pre_tool_use(stdout) {
+            Ok(parsed) => {
+                common::append_system_message(&mut entries, parsed.universal.system_message);
+                if let Some(invalid_reason) = parsed.invalid_reason {
+                    if parsed.should_block {
+                        status = HookRunStatus::Blocked;
+                        should_block = true;
                         if let Some(reason) = parsed.block_reason {
-                            status = HookRunStatus::Blocked;
-                            should_block = true;
                             block_reason = Some(reason.clone());
                             entries.push(HookOutputEntry {
                                 kind: HookOutputEntryKind::Feedback,
                                 text: reason,
                             });
+                        } else {
+                            block_reason = Some(invalid_reason.clone());
                         }
-                        if !should_block {
-                            updated_input = parsed.updated_input;
-                        }
+                    } else {
+                        status = HookRunStatus::Failed;
                     }
-                }
-                Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
-                Err(error) => {
-                    status = HookRunStatus::Failed;
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: common::output_parse_error_message("PreToolUse", &error),
-                    });
-                }
-            },
-            Some(2) => {
-                if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
-                    status = HookRunStatus::Blocked;
-                    should_block = true;
-                    block_reason = Some(reason.clone());
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Feedback,
-                        text: reason,
+                        text: invalid_reason,
                     });
                 } else {
-                    status = HookRunStatus::Blocked;
-                    should_block = true;
-                    block_reason = Some(
-                        "PreToolUse hook blocked execution without providing a reason".to_string(),
-                    );
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Error,
-                        text: "PreToolUse hook exited with code 2 but did not write a blocking reason to stderr".to_string(),
-                    });
+                    if let Some(additional_context) = parsed.additional_context {
+                        common::append_additional_context(
+                            &mut entries,
+                            &mut additional_contexts_for_model,
+                            additional_context,
+                        );
+                    }
+                    if let Some(reason) = parsed.block_reason {
+                        status = HookRunStatus::Blocked;
+                        should_block = true;
+                        block_reason = Some(reason.clone());
+                        entries.push(HookOutputEntry {
+                            kind: HookOutputEntryKind::Feedback,
+                            text: reason,
+                        });
+                    }
+                    if !should_block {
+                        updated_input = parsed.updated_input;
+                    }
                 }
             }
-            Some(exit_code) => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(Some(exit_code), &run_result.stderr),
-                });
-            }
-            None => {
-                status = HookRunStatus::Failed;
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::exit_error_message(None, &run_result.stderr),
-                });
+            Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
+            Err(error) => {
+                status = common::record_parse_failure(&mut entries, handler.event_name, &error);
             }
         },
+        Ok(DecisionOutput::Block(reason)) => {
+            status = HookRunStatus::Blocked;
+            should_block = true;
+            if let Some(reason) = reason {
+                block_reason = Some(reason.clone());
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Feedback,
+                    text: reason,
+                });
+            } else {
+                block_reason = Some(
+                    "PreToolUse hook blocked execution without providing a reason".to_string(),
+                );
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Error,
+                    text: "PreToolUse hook exited with code 2 but did not write a blocking reason to stderr".to_string(),
+                });
+            }
+        }
     }
 
-    let completed = HookCompletedEvent {
-        turn_id,
-        run: dispatcher::completed_summary(handler, &run_result, status, entries),
-    };
+    let completed = dispatcher::completed_event(handler, &run_result, turn_id, status, entries);
 
     dispatcher::ParsedHandler {
         completed,
@@ -374,11 +324,10 @@ fn parse_completed(
             additional_contexts_for_model,
             updated_input,
         },
-        completion_order: 0,
     }
 }
 
-fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> PreToolUseOutcome {
+fn outcome_without_execution(hook_events: Vec<HookCompletedEvent>) -> PreToolUseOutcome {
     PreToolUseOutcome {
         hook_events,
         should_block: false,

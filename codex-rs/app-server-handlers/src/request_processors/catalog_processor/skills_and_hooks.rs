@@ -22,6 +22,7 @@ use crate::request_processors::SkillsListResponse;
 use crate::request_processors::config_errors::ConfigLoadResultExt;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_params;
+use crate::request_processors::load_latest_config;
 use crate::request_processors::workspace_codex_plugins_enabled;
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -154,7 +155,7 @@ impl CatalogRequestProcessor {
             cwds
         };
 
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         let auth = self.auth_manager.auth().await;
         let workspace_codex_plugins_enabled = workspace_codex_plugins_enabled(
             &config,

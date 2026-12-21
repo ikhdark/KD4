@@ -160,38 +160,24 @@ impl JsonSchema for SkillsConfigWriteParams {
     }
 
     fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        use crate::protocol::serde_helpers::property_if_present;
+        use crate::protocol::serde_helpers::required_property;
+        use crate::protocol::serde_helpers::typed_schema;
         use schemars::schema::InstanceType;
         use schemars::schema::Schema;
-        use schemars::schema::SchemaObject;
 
-        let property = |name: &str, value: Schema, required| {
-            let mut schema = SchemaObject::default();
-            let object = schema.object();
-            object.properties.insert(name.to_string(), value);
-            if required {
-                object.required.insert(name.to_string());
-            }
-            schema.into()
-        };
-        let typed = |kind: InstanceType| SchemaObject {
-            instance_type: Some(kind.into()),
-            ..Default::default()
-        };
         let described = |schema: Schema, description: &str| {
             let mut schema = schema.into_object();
             schema.metadata().description = Some(description.to_string());
             schema.into()
         };
 
-        let mut schema = typed(InstanceType::Object);
+        let mut schema = required_property("enabled", bool::json_schema(generator));
+        schema.instance_type = Some(InstanceType::Object.into());
         schema.metadata().description = Some(
             "Supply exactly one non-null selector. The unused selector may be omitted or null.\nA name is trimmed and must not be blank.".to_string(),
         );
         let fields = schema.object();
-        fields.required.insert("enabled".to_string());
-        fields
-            .properties
-            .insert("enabled".to_string(), bool::json_schema(generator));
         fields.properties.insert(
             "path".to_string(),
             described(
@@ -207,23 +193,19 @@ impl JsonSchema for SkillsConfigWriteParams {
             ),
         );
 
-        let mut nonblank_name = typed(InstanceType::String);
+        let mut nonblank_name = typed_schema(InstanceType::String);
         // Match Rust str::trim's Unicode whitespace, not a regex engine's \s.
         nonblank_name.string().pattern = Some(
             r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]".to_string(),
         );
         let rules = schema.subschemas();
-        rules.if_schema = Some(Box::new(property(
-            "path",
-            typed(InstanceType::String).into(),
-            true,
-        )));
-        rules.then_schema = Some(Box::new(property(
-            "name",
-            typed(InstanceType::Null).into(),
-            false,
-        )));
-        rules.else_schema = Some(Box::new(property("name", nonblank_name.into(), true)));
+        rules.if_schema = Some(Box::new(
+            required_property("path", typed_schema(InstanceType::String)).into(),
+        ));
+        rules.then_schema = Some(Box::new(
+            property_if_present("name", typed_schema(InstanceType::Null)).into(),
+        ));
+        rules.else_schema = Some(Box::new(required_property("name", nonblank_name).into()));
         schema.into()
     }
 }

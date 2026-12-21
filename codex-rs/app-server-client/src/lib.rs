@@ -18,6 +18,7 @@
 //! Cancelling a dispatched request's waiter does not cancel server-side work or
 //! release its request ID/capacity; the response or transport shutdown does that.
 
+mod command;
 mod in_process;
 mod initialize;
 mod path;
@@ -161,23 +162,21 @@ pub enum AppServerClient {
     Remote(RemoteAppServerClient),
 }
 
-fn decode_typed_response<T>(
-    method: String,
-    response: IoResult<RequestResult>,
+async fn request_typed<T, F>(
+    request: ClientRequest,
+    send: impl FnOnce(ClientRequest) -> F,
 ) -> Result<T, TypedRequestError>
 where
     T: DeserializeOwned,
+    F: Future<Output = IoResult<RequestResult>>,
 {
-    let response = response.map_err(|source| TypedRequestError::Transport {
-        method: method.clone(),
-        source,
-    })?;
-    let result = response.map_err(|source| TypedRequestError::Server {
-        method: method.clone(),
-        source,
-    })?;
-    serde_json::from_value(result)
-        .map_err(|source| TypedRequestError::Deserialize { method, source })
+    let method = request.method();
+    match send(request).await {
+        Err(source) => Err(TypedRequestError::Transport { method, source }),
+        Ok(Err(source)) => Err(TypedRequestError::Server { method, source }),
+        Ok(Ok(result)) => serde_json::from_value(result)
+            .map_err(|source| TypedRequestError::Deserialize { method, source }),
+    }
 }
 
 impl AppServerRequestHandle {
@@ -192,10 +191,7 @@ impl AppServerRequestHandle {
     where
         T: DeserializeOwned,
     {
-        match self {
-            Self::InProcess(handle) => handle.request_typed(request).await,
-            Self::Remote(handle) => handle.request_typed(request).await,
-        }
+        crate::request_typed(request, |request| self.request(request)).await
     }
 }
 

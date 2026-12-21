@@ -265,22 +265,17 @@ impl ExecCommandArgs {
         self.command = invocation.clone();
     }
 
-    /// Whether a nested plain search runs under the short search window
-    /// instead of the build-sized one.
-    fn uses_nested_search_window(&self, nested: bool, plain_search: bool) -> bool {
-        nested && plain_search && !self.tty && !self.yield_time_requested
-    }
-
-    fn observation_yield_time_ms(&self, nested: bool, plain_search: bool) -> u64 {
+    /// Keep the search handback notice tied to the window actually selected,
+    /// not to a duration that a caller could also have requested explicitly.
+    fn observation_window(&self, nested: bool, plain_search: bool) -> (u64, bool) {
         if !nested || self.yield_time_requested {
-            return self.yield_time_ms;
-        }
-        if self.tty {
-            self.yield_time_ms.max(NESTED_EXEC_YIELD_TIME_MS)
+            (self.yield_time_ms, false)
+        } else if self.tty {
+            (self.yield_time_ms.max(NESTED_EXEC_YIELD_TIME_MS), false)
         } else if plain_search {
-            NESTED_SEARCH_EXEC_YIELD_TIME_MS
+            (NESTED_SEARCH_EXEC_YIELD_TIME_MS, true)
         } else {
-            NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS
+            (NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS, false)
         }
     }
 }
@@ -299,6 +294,21 @@ struct ExecCommandEnvironmentArgs {
     // resolved against the selected environment cwd, not the process cwd.
     #[serde(default)]
     workdir: Option<String>,
+}
+
+impl ExecCommandEnvironmentArgs {
+    fn resolve_cwd(
+        &self,
+        environment_cwd: &codex_utils_path_uri::PathUri,
+    ) -> Result<codex_utils_path_uri::PathUri, codex_utils_path_uri::PathUriParseError> {
+        self.workdir
+            .as_deref()
+            .filter(|workdir| !workdir.is_empty())
+            .map_or_else(
+                || Ok(environment_cwd.clone()),
+                |workdir| environment_cwd.join(workdir),
+            )
+    }
 }
 
 fn default_exec_yield_time_ms() -> u64 {
@@ -332,20 +342,21 @@ pub(crate) struct ResolvedCommand {
     pub(crate) use_login_shell: bool,
 }
 
+fn unified_exec_hook_name(payload: &ToolPayload) -> Option<HookToolName> {
+    matches!(payload, ToolPayload::Function { .. }).then(HookToolName::exec_command)
+}
+
 fn post_unified_exec_tool_use_payload(
     invocation: &ToolInvocation,
     result: &dyn ToolOutput,
+    launch_input: Option<serde_json::Value>,
 ) -> Option<PostToolUsePayload> {
-    let ToolPayload::Function { arguments } = &invocation.payload else {
-        return None;
-    };
-
-    let tool_input = exec_command::exec_command_hook_input(arguments)
-        .or_else(|| result.post_tool_use_input(&invocation.payload))?;
+    let tool_name = unified_exec_hook_name(&invocation.payload)?;
+    let tool_input = launch_input.or_else(|| result.post_tool_use_input(&invocation.payload))?;
     let tool_use_id = result.post_tool_use_id(&invocation.call_id);
     let tool_response = result.post_tool_use_response(&tool_use_id, &invocation.payload)?;
     Some(PostToolUsePayload {
-        tool_name: HookToolName::exec_command(),
+        tool_name,
         tool_use_id,
         tool_input,
         tool_response,

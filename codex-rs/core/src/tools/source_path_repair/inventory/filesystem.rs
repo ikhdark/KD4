@@ -181,7 +181,7 @@ pub(super) fn eligible(path: &str) -> bool {
         ))
 }
 
-pub(super) fn reparse(metadata: &fs::Metadata) -> bool {
+pub(in crate::tools::source_path_repair) fn reparse(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

@@ -225,10 +225,9 @@ struct PlanState {
     /// Exact closure accepted from the immediately preceding revision and still
     /// owned by this live state. Never reconstructed from rollout prose.
     last_closure: Option<[u8; 32]>,
-    /// Revisions a caller can still hold from before host-authored delegation
-    /// coverage, which it never observes. That coverage adds or settles
-    /// inventory and input pins only: checklist rows, step IDs and step
-    /// revisions are exactly as the caller read them. Any other change clears it.
+    /// Revisions held across host delegation coverage and steering pins.
+    /// Those edits leave checklist rows, step IDs and step revisions intact;
+    /// an actual tool edit clears these predecessors.
     delegation_predecessors: Vec<String>,
     /// Host edits and replay do not return an update_plan receipt to the model.
     host_pins: Option<Arc<host_pins::HostPins>>,
@@ -317,12 +316,15 @@ impl PlanExecutionSnapshot {
     /// Affect current acceptance only. Do not rewrite the published plan revision or
     /// erase the original disposition/receipt from the durable plan lineage.
     pub fn reopen_stale_validation(&mut self, receipt: &PlanValidationReceipt) {
-        let Err(index) = self.obligations.unresolved.binary_search(&receipt.obligation_id) else {
+        // A lineage gap is always reported first, before the ordered requirement IDs.
+        let open = &self.obligations.unresolved;
+        let start = usize::from(open.first().is_some_and(|id| id == PLAN_LINEAGE_GAP_ID));
+        let Err(index) = open[start..].binary_search(&receipt.obligation_id) else {
             return;
         };
         let obligations = Arc::make_mut(&mut self.obligations);
         obligations.completed -= 1;
-        obligations.unresolved.insert(index, receipt.obligation_id.clone());
+        obligations.unresolved.insert(start + index, receipt.obligation_id.clone());
         Arc::make_mut(&mut self.requirement_texts)
             .insert(receipt.obligation_id.clone(), receipt.requirement.clone());
         self.stale_validation_ids.insert(receipt.obligation_id.clone());
@@ -552,10 +554,8 @@ impl<'a> StagedPlanUpdate<'a> {
     pub fn newly_completed_exact_input_pins(&self) -> impl Iterator<Item = &str> {
         self.update.lineage.requirements.iter().filter_map(|(id, next)| {
             let source = next.source.as_ref()?;
-            if next.status != StepStatus::Completed || next.superseded_reason.is_some()
-                || self.current.lineage.requirements.get(id).is_some_and(|previous| {
-                    previous.status == StepStatus::Completed && previous.superseded_reason.is_none()
-                })
+            if !PlanLineage::requirement_completed(next)
+                || self.current.lineage.requirements.get(id).is_some_and(PlanLineage::requirement_completed)
                 || source.sha256 != hex::encode(Sha256::digest(next.text.as_bytes()))
             {
                 return None;

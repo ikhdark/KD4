@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio::time::sleep_until;
 use tracing::info;
@@ -22,6 +23,8 @@ use super::TRACE_TARGET;
 /// Receives coalesced change notifications for a single subscriber.
 pub struct Receiver {
     inner: Arc<ReceiverInner>,
+    observer: Option<watch::Receiver<()>>,
+    finished: bool,
 }
 
 pub(super) struct WatchSender {
@@ -38,35 +41,50 @@ struct ReceiverInner {
 
 impl Receiver {
     /// Waits for the next batch of changed paths, or returns `None` once the
-    /// corresponding subscriber has been removed and no more events can arrive.
+    /// subscriber is removed or its observer ends. Observer loss requires one
+    /// final rescan, even if the event loop was dropped before its first poll.
     pub async fn recv(&mut self) -> Option<FileWatcherEvent> {
+        if self.finished {
+            return None;
+        }
         loop {
             let notified = self.inner.notify.notified();
             {
                 let mut changed_paths = self.inner.changed_paths.lock().await;
-                // Closing publishes its final rescan before setting closed.
-                // Observe terminal state first, then drain all prior events.
-                let terminal = self.inner.closed.load(Ordering::Acquire)
-                    || self.inner.sender_count.load(Ordering::Acquire) == 0;
-                let rescan_required = self.inner.rescan_required.swap(false, Ordering::AcqRel);
+                // Drain queued paths on both exits. Normal unsubscribe needs no
+                // rescan; observer loss and explicit close can race, but the
+                // single receiver publishes their final rescan only once.
+                let removed = self.inner.sender_count.load(Ordering::Acquire) == 0;
+                let closed = self.inner.closed.load(Ordering::Acquire)
+                    || (!removed
+                        && self.observer.as_ref().is_some_and(|rx| rx.has_changed().is_err()));
+                self.finished = removed || closed;
+                let rescan_required =
+                    self.inner.rescan_required.swap(false, Ordering::AcqRel) || closed;
                 if rescan_required || !changed_paths.is_empty() {
                     return Some(FileWatcherEvent {
                         paths: std::mem::take(&mut *changed_paths).into_iter().collect(),
                         rescan_required,
                     });
                 }
-                if terminal {
+                if self.finished {
                     return None;
                 }
             }
-            notified.await;
+            if let Some(observer) = &mut self.observer {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = observer.changed() => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 }
 
 impl WatchSender {
     pub(super) fn close(&self) {
-        self.mark_rescan_required();
         self.inner.closed.store(true, Ordering::Release);
         self.inner.notify.notify_one();
     }
@@ -123,7 +141,7 @@ impl Drop for WatchSender {
     }
 }
 
-pub(super) fn watch_channel() -> (WatchSender, Receiver) {
+pub(super) fn watch_channel(observer: Option<watch::Receiver<()>>) -> (WatchSender, Receiver) {
     let inner = Arc::new(ReceiverInner {
         closed: AtomicBool::new(false),
         changed_paths: AsyncMutex::new(BTreeSet::new()),
@@ -135,7 +153,11 @@ pub(super) fn watch_channel() -> (WatchSender, Receiver) {
         WatchSender {
             inner: Arc::clone(&inner),
         },
-        Receiver { inner },
+        Receiver {
+            inner,
+            observer,
+            finished: false,
+        },
     )
 }
 

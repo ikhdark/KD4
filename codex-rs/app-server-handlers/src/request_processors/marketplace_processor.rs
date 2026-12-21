@@ -1,4 +1,3 @@
-use super::config_errors::ConfigLoadResultExt;
 use super::Arc;
 use super::ClientResponsePayload;
 use super::Config;
@@ -15,13 +14,13 @@ use super::MarketplaceRemoveResponse;
 use super::MarketplaceUpgradeErrorInfo;
 use super::MarketplaceUpgradeParams;
 use super::MarketplaceUpgradeResponse;
-use super::PathBuf;
 use super::PluginRequestProcessor;
 use super::Result;
 use super::ThreadManager;
 use super::add_marketplace_to_codex_home;
 use super::internal_error;
 use super::invalid_request;
+use super::load_latest_config;
 use super::remove_marketplace;
 use crate::connection_rpc_gate::ConnectionRpcGate;
 
@@ -79,7 +78,7 @@ impl MarketplaceRequestProcessor {
     ) -> Result<MarketplaceRemoveResponse, JSONRPCErrorError> {
         // Surface config load errors as before; the removal itself rereads the
         // global (non-project) layers through the reload callback.
-        self.load_latest_config(/*fallback_cwd*/ None).await?;
+        load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         remove_marketplace(
             self.config.codex_home.to_path_buf(),
             self.config_manager.plugin_config_reload_global(),
@@ -110,7 +109,7 @@ impl MarketplaceRequestProcessor {
         &self,
         params: MarketplaceUpgradeParams,
     ) -> Result<MarketplaceUpgradeResponse, JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         let plugins_manager = self.thread_manager.plugins_manager();
         let MarketplaceUpgradeParams { marketplace_name } = params;
         let plugins_input = config.plugins_config_input();
@@ -161,7 +160,7 @@ impl MarketplaceRequestProcessor {
         let config = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(None),
-            config = self.load_latest_config(/*fallback_cwd*/ None) => config?,
+            config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None) => config?,
         };
         let codex_home = self.config.codex_home.to_path_buf();
         let requirements = config.config_layer_stack.requirements().clone();
@@ -189,15 +188,5 @@ impl MarketplaceRequestProcessor {
             installed_root: outcome.installed_root,
             already_added: outcome.already_added,
         }))
-    }
-
-    async fn load_latest_config(
-        &self,
-        fallback_cwd: Option<PathBuf>,
-    ) -> Result<Config, JSONRPCErrorError> {
-        self.config_manager
-            .load_latest_config(fallback_cwd)
-            .await
-            .map_config_load_error()
     }
 }

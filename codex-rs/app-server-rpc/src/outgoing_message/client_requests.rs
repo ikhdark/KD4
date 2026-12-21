@@ -5,6 +5,7 @@ use super::ConnectionRequestId;
 use super::OutgoingMessageSender;
 use super::RequestContext;
 use super::RequestWorkLease;
+use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::W3cTraceContext;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ impl OutgoingMessageSender {
         // Controls have an independent finite envelope: at most 64 global / 8
         // connection owners, each no larger than 64 KiB (4 MiB / 512 KiB).
         // They must never depend on the saturated ordinary byte semaphores.
-        if control && bytes > 64 * 1024 {
+        if control && bytes > MAX_CONTROL_REQUEST_BYTES {
             return false;
         }
         let bytes = if control { 0 } else { bytes };

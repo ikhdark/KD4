@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use codex_analytics::SkillInvocation;
+use codex_mcp::ResolvedMcpCatalog;
 use codex_mcp::ToolInfo as McpToolInfo;
 use codex_mcp::tool_is_model_visible;
 use tracing::instrument;
@@ -32,6 +33,7 @@ pub(crate) fn resolve_selected_skill_mcp_exposure(
     selected_skills: &[SkillInvocation],
     loaded_plugins: &codex_core_plugins::PluginLoadOutcome,
     all_mcp_tools: &[McpToolInfo],
+    catalog: &ResolvedMcpCatalog,
 ) -> SelectedSkillMcpExposure {
     let mut result = SelectedSkillMcpExposure::default();
     let selected_plugin_skills = selected_skills
@@ -84,7 +86,12 @@ pub(crate) fn resolve_selected_skill_mcp_exposure(
             })
             .collect::<BTreeSet<_>>();
         for entrypoint in declared_tools {
+            // A same-name override remains discoverable, but the declaring
+            // plugin cannot promote a different owner's tools.
             if plugin.mcp_servers.contains_key(&entrypoint.server_name)
+                && catalog.server(&entrypoint.server_name)
+                    .and_then(|server| server.source().plugin_attribution())
+                    .is_some_and(|owner| owner.plugin_id() == plugin_id)
                 && all_mcp_tools.iter().any(|tool| {
                     tool.server_name == entrypoint.server_name
                         && tool.tool.name.as_ref() == entrypoint.tool_name
@@ -101,15 +108,8 @@ pub(crate) fn resolve_selected_skill_mcp_exposure(
         }
     }
 
-    let visible_tools = all_mcp_tools
-        .iter()
-        .filter(|tool| result.selection.includes(tool))
-        .map(|tool| DirectMcpToolEntrypoint {
-            server_name: tool.server_name.clone(),
-            tool_name: tool.tool.name.to_string(),
-        })
-        .collect::<BTreeSet<_>>();
-    result.direct_entrypoints = visible_tools.into_iter().collect();
+    // The exact selection is already sorted, deduplicated and checked for visibility.
+    result.direct_entrypoints = result.selection.exact_tools.iter().cloned().collect();
     result
 }
 

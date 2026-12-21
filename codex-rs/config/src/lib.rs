@@ -124,6 +124,8 @@ pub use edit::mcp::serialize_mcp_server;
 pub use edit::mcp::serialize_mcp_server_inline;
 pub use edit::mcp::serialize_mcp_server_for_edit;
 pub use edit::mcp::validate_mcp_replacement;
+#[doc(hidden)]
+pub use edit::new_implicit_table;
 pub use mcp_requirements::McpServerCommandMatcher;
 pub use mcp_requirements::McpServerIdentity;
 pub use mcp_requirements::McpServerRegex;

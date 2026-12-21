@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use toml::Value as TomlValue;
 
+const REDACTED: &str = "[REDACTED]";
+
 pub(super) fn parse_explain_paths(paths: &[String]) -> Result<BTreeMap<&str, Vec<String>>, String> {
     if !(1..=16).contains(&paths.len()) {
         return Err("explainPaths requires 1–16 paths".to_string());
@@ -49,18 +51,17 @@ pub(super) fn explain_config_paths(
                 "disabled"
             } else {
                 let present = value_at_path(&effective, segments).is_some();
-                let state = match (declared.is_some(), present, winner.is_some()) {
-                    (true, true, _) => "won",
-                    (_, false, true) => "removed",
+                let next_winner = match (declared.is_some(), present, winner.is_some()) {
+                    (true, true, _) => Some(steps.len()),
+                    (_, false, true) => None,
                     _ => continue,
                 };
                 // A current leaf has a supplying step. A disabled layer never
                 // changes it; a structural replacement clears it.
-                if let Some(previous) = *winner {
+                if let Some(previous) = std::mem::replace(winner, next_winner) {
                     steps[previous]["state"] = json!("overridden");
                 }
-                *winner = (state == "won").then_some(steps.len());
-                state
+                if next_winner.is_some() { "won" } else { "removed" }
             };
             steps.push(json!({
                 "layer": ordinal + 1,
@@ -102,7 +103,7 @@ pub(super) fn explain_config_paths(
                 None => ("notConfigured", None),
             };
             if let Some(source) = fallback {
-                steps.push(json!({"source": source, "state": "won", "value": "[REDACTED]"}));
+                steps.push(json!({"source": source, "state": "won", "value": REDACTED}));
             }
             (path.to_string(), json!({"resolution": resolution, "steps": steps}))
         })
@@ -117,7 +118,7 @@ fn provenance_value(segments: &[String], value: &TomlValue) -> JsonValue {
         }
         _ => None,
     }
-    .unwrap_or_else(|| json!("[REDACTED]"))
+    .unwrap_or_else(|| json!(REDACTED))
 }
 
 fn provenance_layer_kind(source: &ConfigLayerSource) -> &'static str {

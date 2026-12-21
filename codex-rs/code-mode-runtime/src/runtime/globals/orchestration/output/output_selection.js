@@ -50,10 +50,8 @@ function installOutputSelection({
       selector?.kind === "bytes" && selector.start === start && selector.end === end;
     let retained = 0;
     function consume(packet, expected, partial) {
-      if (packet?.artifact_id !== artifact_id || packet.source_thread_id !== source_thread_id ||
-          packet.canonical_sha256 !== canonical_sha256 || packet.canonical_bytes !== canonical_bytes ||
-          packet.historical_authenticity !== "unverified" || packet.retained_artifact_complete !== true ||
-          packet.unavailable_ranges?.length || packet.continuation_stop ||
+      if (!sameSnapshotPage(packet, artifact_id, canonical_sha256, canonical_bytes) ||
+          !retainedPageAuthority(packet, source_thread_id, "unverified") || packet.continuation_stop ||
           packet.delivered_selection_complete !== !partial || packet.results?.length !== expected.length)
         reject("command-log byte windows changed identity or coverage");
       retained += bytes(nativeStringify(packet));
@@ -157,10 +155,9 @@ function installOutputSelection({
       const kind = selector.kind;
       const part = page?.results?.[0], range = part?.canonical_range;
       const hasText = typeof part?.text === "string", hasBase64 = typeof part?.data_base64 === "string";
-      if (page?.artifact_id !== initial.artifact_id || page.source_thread_id !== initial.source_thread_id ||
-          page.canonical_sha256 !== initial.canonical_sha256 || page.canonical_bytes !== initial.canonical_bytes ||
-          page.historical_authenticity !== "unverified" || page.retained_artifact_complete !== true ||
-          page.unavailable_ranges?.length || page.continuation_stop || page.results?.length !== 1 ||
+      if (!sameSnapshotPage(page, initial.artifact_id, initial.canonical_sha256, initial.canonical_bytes) ||
+          !retainedPageAuthority(page, initial.source_thread_id, "unverified") ||
+          page.continuation_stop || page.results?.length !== 1 ||
           part?.selector?.kind !== kind || part.selector.start !== selector.start || part.selector.end !== selector.end ||
           !isSize(range?.start) || !isSize(range.end) || range.end < range.start ||
           range.end > initial.canonical_bytes || (offset !== undefined && offset !== range.start) ||
@@ -386,7 +383,7 @@ function installOutputSelection({
       if (!stop && authenticity === "unverified" && initial.delivered_selection_complete === false && byteScopes)
         return withinLimit(await recoverCommandByteWindows(evidence, byteScopes, read, reject, max_calls, max_bytes));
       if (initial.delivered_selection_complete !== false || authenticity !== "authenticated" ||
-          stop?.resumable !== true || !["budget", "page_limit"].includes(stop.reason) ||
+          !resumableBudgetStop(stop) ||
           !nativeIsArray(stop.remaining_selectors) || !stop.remaining_selectors.length ||
           !arrayEvery(initial.results, (result) => result.selector?.kind === "bytes") ||
           !arrayEvery(stop.remaining_selectors, (selector) => selector.kind === "bytes"))

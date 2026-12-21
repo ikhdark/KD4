@@ -1,5 +1,5 @@
 use codex_shell_command::bash::extract_bash_command;
-use codex_shell_command::bash::parse_shell_lc_plain_commands;
+use codex_shell_command::bash::parse_shell_script_into_commands;
 use codex_shell_command::powershell::extract_noprofile_powershell_command;
 use codex_shell_command::powershell::extract_powershell_command;
 use codex_shell_command::powershell::is_trusted_powershell_executable;
@@ -22,7 +22,9 @@ pub enum ApprovalCommand {
 /// Plain Bash-like scripts receive stable tokenization, while the exact shell
 /// executable and mode remain part of the key. Complex scripts preserve their
 /// exact script text as well.
-pub(crate) fn canonicalize_command_for_approval(command: &[String]) -> Vec<String> {
+/// Derive provenance with the payload, never from a magic prefix or a
+/// second (potentially different) trusted-host lookup.
+pub(crate) fn approval_command_for_cache(command: &[String]) -> ApprovalCommand {
     if let Some((shell, script)) = extract_bash_command(command) {
         let shell_mode = command.get(1).cloned().unwrap_or_default();
         let mut canonical = vec![
@@ -30,14 +32,14 @@ pub(crate) fn canonicalize_command_for_approval(command: &[String]) -> Vec<Strin
             shell.to_string(),
             shell_mode,
         ];
-        if let Some(commands) = parse_shell_lc_plain_commands(command)
+        if let Some(commands) = parse_shell_script_into_commands(script)
             && let [single_command] = commands.as_slice()
         {
             canonical.extend(single_command.iter().cloned());
-        } else {
-            canonical.push(script.to_string());
+            return ApprovalCommand::BashArgv(canonical);
         }
-        return canonical;
+        canonical.push(script.to_string());
+        return ApprovalCommand::BashScript(canonical);
     }
 
     if let Some((shell, script)) = extract_powershell_command(command)
@@ -71,27 +73,8 @@ pub(crate) fn canonicalize_command_for_approval(command: &[String]) -> Vec<Strin
                 .filter(|flag| flag != "-noprofile"),
         );
         canonical.push(script.to_string());
-        return canonical;
+        return ApprovalCommand::PowerShellScript(canonical);
     }
 
-    command.to_vec()
-}
-
-pub(crate) fn approval_command_for_cache(command: &[String]) -> ApprovalCommand {
-    let canonical = canonicalize_command_for_approval(command);
-    // Determine provenance from the original argv, never from magic strings
-    // in the canonical result. Preserve the existing canonicalizer's API.
-    if extract_bash_command(command).is_some() {
-        if parse_shell_lc_plain_commands(command).is_some_and(|commands| commands.len() == 1) {
-            ApprovalCommand::BashArgv(canonical)
-        } else {
-            ApprovalCommand::BashScript(canonical)
-        }
-    } else if extract_powershell_command(command)
-        .is_some_and(|(shell, _)| is_trusted_powershell_executable(shell))
-    {
-        ApprovalCommand::PowerShellScript(canonical)
-    } else {
-        ApprovalCommand::RawArgv(canonical)
-    }
+    ApprovalCommand::RawArgv(command.to_vec())
 }

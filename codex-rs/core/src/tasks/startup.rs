@@ -65,7 +65,17 @@ impl Session {
         if manual_compact.is_some_and(|admission| !admission.install()) {
             return Err(CodexErr::TurnAborted);
         }
-        self.abort_all_tasks(TurnAbortReason::Replaced).await;
+        if manual_compact.is_some() {
+            // A standalone request may have been queued while the UI was idle.
+            // Never let it displace a turn that won installation in the meantime.
+            if self.active_turn.lock().await.is_some() {
+                return Err(CodexErr::InvalidRequest(
+                    "A turn is already active; request compaction on that turn instead.".into(),
+                ));
+            }
+        } else {
+            self.abort_all_tasks(TurnAbortReason::Replaced).await;
+        }
         self.start_task_locked(
             &task_start_permit,
             /*reservation*/ None,
@@ -161,8 +171,7 @@ impl Session {
                 _ => {
                     drop(active_turn);
                     if let Some(reservation) = reservation {
-                        self.recover_cancelled_taskless_placeholder(reservation)
-                            .await;
+                        self.clear_taskless_placeholder(reservation).await;
                     }
                     return Err(CodexErr::Fatal(
                         "turn start reservation was lost before task installation".to_string(),
@@ -176,9 +185,7 @@ impl Session {
                 .shutting_down
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            self.recover_cancelled_taskless_placeholder(&turn_state)
-                .await;
-            startup_guard.disarm();
+            startup_guard.recover().await;
             return Err(CodexErr::InvalidRequest(
                 "the thread is shutting down".to_string(),
             ));
@@ -190,9 +197,7 @@ impl Session {
         ) {
             Ok(guard) => guard,
             Err(err) => {
-                self.recover_cancelled_taskless_placeholder(&turn_state)
-                    .await;
-                startup_guard.disarm();
+                startup_guard.recover().await;
                 self.send_event(
                     turn_context.as_ref(),
                     EventMsg::Error(err.to_error_event(None)),
@@ -232,9 +237,7 @@ impl Session {
             )
             .await
         else {
-            self.recover_cancelled_taskless_placeholder(&turn_state)
-                .await;
-            startup_guard.disarm();
+            startup_guard.recover().await;
             return Err(CodexErr::Fatal(
                 "turn start reservation was lost before task installation".to_string(),
             ));
@@ -242,8 +245,7 @@ impl Session {
         // The queue snapshot may have lost its sole wake after reservation.
         // Roll back the taskless owner, keeping every admitted input available.
         if pending_work_start && !selected.has_start_work {
-            self.recover_cancelled_taskless_placeholder(&turn_state).await;
-            startup_guard.disarm();
+            startup_guard.recover().await;
             return Err(CodexErr::TurnAborted);
         }
         // Root lookup must not hold the child's active-turn or queue locks.
@@ -270,8 +272,7 @@ impl Session {
                         Err(error) => Err(error),
                         Ok(Some(_)) => unreachable!(),
                     };
-                    self.recover_cancelled_taskless_placeholder(&turn_state).await;
-                    startup_guard.disarm();
+                    startup_guard.recover().await;
                     result?;
                     // Let pending-work scheduling select the next valid wake.
                     return Err(CodexErr::TurnAborted);
@@ -442,8 +443,7 @@ impl Session {
         let start_tx = match start_tx {
             Ok(start_tx) => start_tx,
             Err(error) => {
-                self.recover_cancelled_taskless_placeholder(&turn_state).await;
-                startup_guard.disarm();
+                startup_guard.recover().await;
                 return Err(error);
             }
         };

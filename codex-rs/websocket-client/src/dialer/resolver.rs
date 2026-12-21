@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
@@ -9,6 +10,7 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::runtime::Id;
 use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 use tokio::sync::watch;
 
 /// System resolver calls this crate runs at once; the HTTP clients keep the same bound.
@@ -36,6 +38,19 @@ static PENDING_LOOKUPS: LazyLock<StdMutex<HashMap<LookupKey, PendingLookup>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 static SYSTEM_LOOKUPS: Semaphore = Semaphore::const_new(MAX_SYSTEM_LOOKUPS);
 
+// Keep the slot in the blocking job: shutting down a runtime can drop the
+// awaiting owner while Windows is still resolving on behalf of that runtime.
+async fn system_lookup(
+    address: String,
+    slot: SemaphorePermit<'static>,
+) -> io::Result<impl Iterator<Item = SocketAddr>> {
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        address.to_socket_addrs()
+    })
+    .await?
+}
+
 fn pending_lookups() -> std::sync::MutexGuard<'static, HashMap<LookupKey, PendingLookup>> {
     PENDING_LOOKUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -49,12 +64,12 @@ struct LookupOwner {
 
 impl LookupOwner {
     async fn run(self) {
-        let Ok(_slot) = SYSTEM_LOOKUPS.acquire().await else {
+        let Ok(slot) = SYSTEM_LOOKUPS.acquire().await else {
             return;
         };
         // Dials subscribe under the same lock, so none can join a lookup retired here.
         if !self.retire_if(|outcome| outcome.receiver_count() == 0) {
-            let outcome = tokio::net::lookup_host(self.key.1.clone())
+            let outcome = system_lookup(self.key.1.clone(), slot)
                 .await
                 .map(Iterator::collect)
                 .map_err(|error| LookupFailure {
@@ -129,6 +144,9 @@ pub(super) async fn resolve_host(address: String) -> io::Result<Vec<SocketAddr>>
         Some(Ok(addresses)) => Ok(addresses.to_vec()),
         Some(Err(failure)) => Err(io::Error::new(failure.kind, failure.message.to_string())),
         // The owner ended without an answer; resolve for this dial alone.
-        None => Ok(tokio::net::lookup_host(key.1).await?.collect()),
+        None => {
+            let slot = SYSTEM_LOOKUPS.acquire().await.map_err(io::Error::other)?;
+            Ok(system_lookup(key.1, slot).await?.collect())
+        }
     }
 }

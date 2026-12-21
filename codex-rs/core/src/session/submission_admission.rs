@@ -116,7 +116,7 @@ impl Codex {
             let mut state = self.session.task_start_state.lock().await;
             match state.pending_start_only_admissions.entry(turn_id.clone()) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert((tx, cancellation));
+                    entry.insert((tx, cancellation.clone()));
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {
                     return Err(CodexErr::InvalidRequest(format!(
@@ -125,24 +125,22 @@ impl Codex {
                 }
             }
         }
-        let submitted = async {
-            let registration = self
-                .session
-                .services
-                .agent_control
-                .register_execution_permit(self.session.thread_id, &turn_id, execution_guard)?;
-            let admission = self.enqueue_submission(sub, /*validation_origin*/ None, /*task_message*/ None).await?;
-            registration.commit();
-            Self::await_mailbox_admission(admission).await
-        }
-        .await;
+        // The start has no mailbox acknowledgement. Cancellation can win
+        // only before the queue owns the input; afterwards the task-start
+        // gate observes the same token and resolves the acknowledgement.
+        debug_assert!(matches!(&sub.op, Op::UserInput { .. }));
+        let submitted = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(CodexErr::TurnAborted),
+            result = self.submit_with_execution_guard(
+                sub,
+                execution_guard,
+                /*validation_origin*/ None,
+                /*task_message*/ None,
+            ) => result,
+        };
         if let Err(error) = submitted {
-            self.session
-                .task_start_state
-                .lock()
-                .await
-                .pending_start_only_admissions
-                .remove(&turn_id);
+            self.remove_pending_start(&turn_id).await;
             return Err(error);
         }
         // A loop resolves every admission it receives before it terminates. Input
@@ -153,31 +151,53 @@ impl Codex {
             self.tx_sub.closed().await;
             let _ = self.session_loop_termination.clone().await;
         };
-        tokio::select! {
+        let admitted = tokio::select! {
             biased;
-            admitted = &mut rx => return admitted.unwrap_or_else(|_| Err(CodexErr::Fatal(
-                format!("turn start admission acknowledgement was dropped for {turn_id}")))),
-            () = loop_gone => {}
-        }
-        if self
-            .session
-            .task_start_state
-            .lock()
-            .await
-            .pending_start_only_admissions
-            .remove(&turn_id)
-            .is_some()
-        {
-            return Err(CodexErr::InternalAgentDied);
-        }
-        rx.await.unwrap_or_else(|_| {
+            admitted = &mut rx => admitted,
+            () = loop_gone => {
+                if self.remove_pending_start(&turn_id).await {
+                    return Err(CodexErr::InternalAgentDied);
+                }
+                rx.await
+            }
+        };
+        admitted.unwrap_or_else(|_| {
             Err(CodexErr::Fatal(format!(
                 "turn start admission acknowledgement was dropped for {turn_id}"
             )))
         })
     }
 
-    pub(crate) async fn enqueue_submission(
+    async fn remove_pending_start(&self, turn_id: &str) -> bool {
+        self.session
+            .task_start_state
+            .lock()
+            .await
+            .pending_start_only_admissions
+            .remove(turn_id)
+            .is_some()
+    }
+
+    pub(crate) async fn submit_with_execution_guard(
+        &self,
+        sub: Submission,
+        execution_guard: Option<crate::agent::control::AgentExecutionGuard>,
+        validation_origin: Option<(String, String)>,
+        task_message: Option<crate::agent::control::MailboxTaskMessage>,
+    ) -> CodexResult<()> {
+        let registration = self
+            .session
+            .services
+            .agent_control
+            .register_execution_permit(self.session.thread_id, &sub.id, execution_guard)?;
+        let admission = self.enqueue_submission(sub, validation_origin, task_message).await?;
+        // Commit synchronously at handoff, before cancellation of the sender
+        // can interrupt a wait for the receiver's mailbox acknowledgement.
+        registration.commit();
+        Self::await_mailbox_admission(admission).await
+    }
+
+    async fn enqueue_submission(
         &self,
         sub: Submission,
         validation_origin: Option<(String, String)>,
@@ -303,7 +323,7 @@ impl Codex {
         (cancelled, claimed)
     }
 
-    pub(crate) async fn await_mailbox_admission(
+    async fn await_mailbox_admission(
         admission_rx: Option<oneshot::Receiver<CodexResult<()>>>,
     ) -> CodexResult<()> {
         if let Some(admission_rx) = admission_rx {

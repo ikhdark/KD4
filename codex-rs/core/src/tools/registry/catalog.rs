@@ -49,7 +49,10 @@ pub(super) fn unsupported_tool_call_message(
     if !alternatives.is_empty() {
         message.push_str(&format!(" Current catalog names with this leaf: {}. These are name corrections, not proof of equivalent behavior or permission.", alternatives.join(", ")));
     }
-    if tools.keys().any(|name| name.namespace.is_none() && name.name == "tool_search") {
+    if tools.values().any(|tool| {
+        tool.exposure() != ToolExposure::Hidden
+            && tool.native_name() == Some(codex_tools::TOOL_SEARCH_TOOL_NAME)
+    }) {
         message.push_str(" The registered tool_search can discover and activate tools; inspect its current contract.");
     }
     message.push_str(" Preserve earlier results and effects; this rejection does not authorize replaying other operations.");
@@ -124,6 +127,24 @@ impl RegisteredTool {
 
     pub(crate) fn tool_name(&self) -> &ToolName {
         &self.tool_name
+    }
+
+    /// Native result adapters require the registered owner, not just a matching leaf.
+    pub(crate) fn native_name(&self) -> Option<&str> {
+        if self.tool_name.namespace.is_some() {
+            return None;
+        }
+        let name = self.tool_name.name.as_str();
+        let owned = match name {
+            codex_tools::TOOL_SEARCH_TOOL_NAME => self.authorization_class == TypedToolClass::ReadSearch
+                && matches!(self.spec(), ToolSpec::ToolSearch { .. }),
+            "read_file" | "read_tool_output" => self.authorization_class == TypedToolClass::ReadSearch,
+            "exec_command" | "cargo_workspace" => self.runtime.is_native_command(),
+            "write_stdin" => self.authorization_class == TypedToolClass::Shell,
+            "apply_patch" => self.authorization_class == TypedToolClass::StructuredEdit,
+            _ => !matches!(self.authorization_class, TypedToolClass::DynamicExternal | TypedToolClass::Unknown),
+        };
+        owned.then_some(name)
     }
 
     pub(crate) fn exposure(&self) -> ToolExposure {

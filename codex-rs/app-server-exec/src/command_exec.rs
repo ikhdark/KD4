@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sessions::ConnectionSessionKey;
 use crate::sessions::ConnectionSessionMap;
-use crate::sessions::EXEC_SESSIONS_PER_CONNECTION;
-use crate::sessions::EXEC_SESSIONS_PER_SERVER;
+use crate::sessions::ExecRunTasks;
+use crate::sessions::SessionReservation;
 use crate::stdin::MAX_PENDING_STDIN_WRITES;
 use crate::stdin::StdinWriteRequest;
 use codex_app_server_rpc::connection_rpc_gate::ConnectionRpcGate;
@@ -34,14 +34,12 @@ use codex_app_server_rpc::outgoing_message::OutgoingMessageSender;
 // Leaves ample room for a coalesced output batch and its envelope, and for
 // the connection's control RPC envelope even with JSON escaping.
 const MAX_COMMAND_PROCESS_ID_BYTES: usize = 8 * 1024;
-// A closed connection drops its control endpoints but keeps each reservation
-// until the owning run has settled.
-type CommandExecSessions = ConnectionSessionMap<ConnectionProcessId, Option<CommandExecSession>>;
+type CommandExecSessions = ConnectionSessionMap<ConnectionProcessId, CommandExecSession>;
 
 #[derive(Clone)]
 pub(crate) struct CommandExecManager {
     sessions: Arc<Mutex<CommandExecSessions>>,
-    run_tasks: tokio_util::task::TaskTracker,
+    run_tasks: ExecRunTasks,
     next_generated_process_id: Arc<AtomicI64>,
 }
 
@@ -49,7 +47,7 @@ impl Default for CommandExecManager {
     fn default() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(ConnectionSessionMap::default())),
-            run_tasks: tokio_util::task::TaskTracker::new(),
+            run_tasks: ExecRunTasks::new(),
             next_generated_process_id: Arc::new(AtomicI64::new(1)),
         }
     }
@@ -62,7 +60,24 @@ struct ConnectionProcessId {
 }
 
 impl ConnectionSessionKey for ConnectionProcessId {
-    fn connection_id(&self) -> ConnectionId { self.connection_id }
+    fn connection_id(&self) -> ConnectionId {
+        self.connection_id
+    }
+
+    fn duplicate_error(&self) -> JSONRPCErrorError {
+        invalid_request(format!(
+            "duplicate active command/exec process id: {}",
+            self.process_id.error_repr(),
+        ))
+    }
+
+    fn capacity_error(scope: &'static str) -> JSONRPCErrorError {
+        capacity_error(
+            "commandExecCapacity",
+            scope,
+            "command capacity reached; wait for a command to exit or terminate one before retrying",
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -111,17 +126,6 @@ struct RunCommandParams {
     connection_cancellation: CancellationToken,
 }
 
-struct CommandTerminalCleanup {
-    sessions: Arc<Mutex<CommandExecSessions>>,
-    process_key: ConnectionProcessId,
-}
-
-impl CommandTerminalCleanup {
-    async fn release(self) {
-        self.sessions.lock().await.remove(&self.process_key);
-    }
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum InternalProcessId {
     Generated(i64),
@@ -154,12 +158,7 @@ impl CommandExecManager {
             output_bytes_cap,
             size,
         } = params;
-        let connection_cancellation = rpc_gate.cancellation_token().child_token();
-        // Register before spawning, under the connection's admission fence.
-        // The token follows the run owner through child exit, output and reply.
-        let run_owner = rpc_gate
-            .try_commit(|| self.run_tasks.token())
-            .ok_or_else(|| invalid_request("connection is closed"))?;
+        let (connection_cancellation, run_owner) = self.run_tasks.register(rpc_gate)?;
         if process_id.is_none() && (tty || stream_stdin || stream_stdout_stderr) {
             return Err(invalid_request(
                 "command/exec tty or streaming requires a client-supplied processId",
@@ -212,47 +211,20 @@ impl CommandExecManager {
             InternalProcessId::Client(process_id) => Some(process_id.clone()),
         };
 
-        let sessions = Arc::clone(&self.sessions);
-        {
-            let mut sessions = self.sessions.lock().await;
-            rpc_gate
-                .try_commit(|| {
-                    if sessions.contains_key(&process_key) {
-                        return Err(invalid_request(format!(
-                            "duplicate active command/exec process id: {}",
-                            process_key.process_id.error_repr(),
-                        )));
-                    }
-                    if let Some(scope) = sessions.admission_limit(
-                        process_key.connection_id,
-                        EXEC_SESSIONS_PER_CONNECTION,
-                        EXEC_SESSIONS_PER_SERVER,
-                    ) {
-                        return Err(capacity_error(
-                            "commandExecCapacity",
-                            scope,
-                            "command capacity reached; wait for a command to exit or terminate one before retrying",
-                        ));
-                    }
-                    sessions.insert(
-                        process_key.clone(),
-                        Some(CommandExecSession::Active {
-                            control_tx,
-                            write_tx,
-                            write_slots,
-                            tty,
-                        }),
-                    );
-                    Ok(())
-                })
-                .ok_or_else(|| invalid_request("connection is closed"))??;
-        }
+        let terminal_cleanup = SessionReservation::acquire(
+            &self.sessions,
+            rpc_gate,
+            process_key,
+            CommandExecSession::Active {
+                control_tx,
+                write_tx,
+                write_slots,
+                tty,
+            },
+        )
+        .await?;
         // Native spawn and handoff must survive cancellation of the RPC waiter.
         let spawn_owner = tokio::spawn(async move {
-            let terminal_cleanup = CommandTerminalCleanup {
-                sessions,
-                process_key,
-            };
             let spawned = match command.split_first() {
                 Some((program, args)) => {
                     let result = if tty {
@@ -317,7 +289,6 @@ impl CommandExecManager {
     }
 
     pub(crate) async fn drain_run_tasks(&self) {
-        self.run_tasks.close();
-        self.run_tasks.wait().await;
+        self.run_tasks.drain().await;
     }
 }

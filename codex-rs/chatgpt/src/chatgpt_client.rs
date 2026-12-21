@@ -56,22 +56,35 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
         )
         .await
         .context("ChatGPT read timed out")?
+        .map_err(codex_http_client::RouteAwareRequestError::without_url)
         .context("Failed to send request")?;
 
         let status = response.status();
         if status.is_success() {
-            let result = timeout_at(deadline, response.json())
+            let body = timeout_at(deadline, response.bytes())
                 .await
                 .context("ChatGPT read timed out")?
-                .context("Failed to parse JSON response")?;
+                .map_err(codex_http_client::HttpError::without_url)
+                .context("Failed to read ChatGPT response body")?;
+            // Serde errors can quote rejected values in the error chain.
+            let result = serde_json::from_slice(&body).map_err(|error| {
+                anyhow::anyhow!(
+                    "Failed to parse JSON response: {:?} at line {} column {}",
+                    error.classify(),
+                    error.line(),
+                    error.column()
+                )
+            })?;
             provider.validate_auth_scope()?;
             return Ok(result);
         }
 
+        // Callers log the full error chain and return failures over RPC. Drain
+        // small responses for connection reuse, but retain only a bounded count.
         let body_deadline = deadline.min(Instant::now() + ERROR_BODY_TIMEOUT);
-        let mut body = Vec::new();
+        let mut body_bytes = 0;
         let limit = loop {
-            if body.len() == MAX_ERROR_BODY_BYTES {
+            if body_bytes == MAX_ERROR_BODY_BYTES {
                 break " [body read limit reached]";
             }
             if Instant::now() >= body_deadline {
@@ -79,11 +92,11 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
             }
             match timeout_at(body_deadline, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    let remaining = MAX_ERROR_BODY_BYTES - body.len();
-                    body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                    body_bytes += chunk.len().min(MAX_ERROR_BODY_BYTES - body_bytes);
                 }
-                Ok(Ok(None) | Err(_)) => break "",
-                Err(_) => break " [body read timed out]",
+                Ok(Ok(None)) => break "",
+                Ok(Err(error)) if !error.is_timeout() => break " [body read failed]",
+                Ok(Err(_)) | Err(_) => break " [body read timed out]",
             }
         };
         drop(response);
@@ -113,8 +126,7 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
             }
         }
         anyhow::bail!(
-            "Request failed with status {status}: {}{limit}",
-            String::from_utf8_lossy(&body)
+            "Request failed with status {status}; diagnostic_body_bytes={body_bytes}{limit}"
         );
     }
 }

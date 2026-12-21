@@ -101,18 +101,14 @@ pub(crate) fn is_skill_enabled(
 
 impl SkillMetadata {
     pub fn allows_implicit_invocation(&self) -> bool {
-        self.policy
-            .as_ref()
-            .is_none_or(SkillPolicy::allows_implicit_invocation)
+        SkillPolicy::implicit_invocation_allowed(self.policy.as_ref())
     }
 
     pub fn matches_product_restriction_for_product(
         &self,
         restriction_product: Option<Product>,
     ) -> bool {
-        self.policy
-            .as_ref()
-            .is_none_or(|policy| policy.matches_product_restriction(restriction_product))
+        SkillPolicy::product_allowed(self.policy.as_ref(), restriction_product)
     }
 }
 
@@ -124,6 +120,15 @@ pub struct SkillPolicy {
 }
 
 impl SkillPolicy {
+    // Both host and environment metadata may omit the policy altogether.
+    pub(crate) fn implicit_invocation_allowed(policy: Option<&Self>) -> bool {
+        policy.is_none_or(Self::allows_implicit_invocation)
+    }
+
+    pub(crate) fn product_allowed(policy: Option<&Self>, product: Option<Product>) -> bool {
+        policy.is_none_or(|policy| policy.matches_product_restriction(product))
+    }
+
     pub fn allows_implicit_invocation(&self) -> bool {
         self.allow_implicit_invocation.unwrap_or(true)
     }

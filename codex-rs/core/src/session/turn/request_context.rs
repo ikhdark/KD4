@@ -89,26 +89,40 @@ pub(super) async fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>
     // Each request uses the policy it just observed. The single-entry cache
     // only avoids combining unchanged text and overlays again; it does not
     // participate in observing the file or deciding current turn authority.
-    const DIRECTIVE: &str =
-        "Full .5 is the only validation policy. Compile checks and other task-authorized operations are allowed. Tests and test suites must not be run, and authoring test code is forbidden in every language. Byte-for-byte preservation of independently verified, pinned upstream source is not test authorship; keep its existing tests and templates unchanged and do not run them. Non-compilation checks are allowed. Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards.";
-    const TASK_AUTHORIZATION: &str = "\n\n<task_authorization>\nA planning-only or read-only request authorizes analysis and reporting, not implementation or workspace edits. Authorized implementation does not require a mode switch. For a material decision only the user can make, use request_user_input if available and its choices fit; otherwise ask one concise question.\n</task_authorization>";
-    const VALIDATION_PREFIX: &str = "\n\n<validation_mode>\n";
-    const VALIDATION_SUFFIX: &str = "\nFollow the base instructions for validation authorization, retry, evidence, and completion rules.\nThere is no validation attempt cap. Explicit user restrictions still apply. Consume already-running work through its owner without launching duplicates.\n</validation_mode>";
-    const ANSWER_DELIVERY: &str = "\n\n<answer_delivery>\nThe original turn/start request explicitly permits completion without prose. After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. This permission does not waive completion hooks or a truthful blocker. Later accepted input revokes this permission.\n</answer_delivery>";
+    const POLICY_OVERLAY: &str = concat!(
+        "\n\n<validation_mode>\n",
+        "Full .5 is the only validation policy. ",
+        "Compile checks and other task-authorized operations are allowed. ",
+        "Tests and test suites must not be run, and authoring test code is forbidden in every language. ",
+        "Byte-for-byte preservation of independently verified, pinned upstream source is not test authorship; keep its existing tests and templates unchanged and do not run them. ",
+        "Non-compilation checks are allowed. ",
+        "Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. ",
+        "Preserve permissions and built-in safeguards.\n",
+        "Follow the base instructions for validation authorization, retry, evidence, and completion rules.\n",
+        "There is no validation attempt cap. ",
+        "Explicit user restrictions still apply. ",
+        "Consume already-running work through its owner without launching duplicates.\n",
+        "</validation_mode>\n",
+        "\n<task_authorization>\n",
+        "A planning-only or read-only request authorizes analysis and reporting, not implementation or workspace edits. ",
+        "Authorized implementation does not require a mode switch. ",
+        "For a material decision only the user can make, use request_user_input if available and its choices fit; otherwise ask one concise question.\n",
+        "</task_authorization>",
+    );
+    const ANSWER_DELIVERY: &str = concat!(
+        "\n\n<answer_delivery>\n",
+        "The original turn/start request explicitly permits completion without prose. ",
+        "After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. ",
+        "This permission does not waive completion hooks or a truthful blocker. ",
+        "Later accepted input revokes this permission.\n",
+        "</answer_delivery>",
+    );
     let answer_delivery = if allow_no_prose { ANSWER_DELIVERY } else { "" };
     let mut text = String::with_capacity(
-        source.text().len()
-            + VALIDATION_PREFIX.len()
-            + DIRECTIVE.len()
-            + VALIDATION_SUFFIX.len()
-            + answer_delivery.len()
-            + TASK_AUTHORIZATION.len(),
+        source.text().len() + POLICY_OVERLAY.len() + answer_delivery.len(),
     );
     text.push_str(source.text());
-    text.push_str(VALIDATION_PREFIX);
-    text.push_str(DIRECTIVE);
-    text.push_str(VALIDATION_SUFFIX);
-    text.push_str(TASK_AUTHORIZATION);
+    text.push_str(POLICY_OVERLAY);
     text.push_str(answer_delivery);
     let instructions = Arc::new(BaseInstructions { text });
     *entry = Some(ComposedRequestPolicy {

@@ -9,7 +9,6 @@ use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
 use crate::FunctionCallError;
-use crate::agent::task_capabilities::TypedToolClass;
 use crate::tools::context::ToolDispatchState;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ResolvedToolCall;
@@ -45,23 +44,8 @@ impl ToolCallRuntime {
         self
     }
 
-    pub(crate) fn command_semantic_name(
-        &self,
-        tool_name: &codex_tools::ToolName,
-    ) -> Option<codex_tools::ToolName> {
-        let router = self.step_context.tool_router()?;
-        let semantic = router.semantic_tool_name(tool_name);
-        (router.semantic_capabilities(tool_name).native_command
-            || semantic == codex_tools::ToolName::plain("write_stdin"))
-        .then_some(semantic)
-    }
-
-    pub(in crate::tools) fn is_native_file_read(&self, name: &codex_tools::ToolName) -> bool {
-        name.namespace.is_none()
-            && matches!(name.name.as_str(), "read_file" | "read_tool_output")
-            && self.step_context.tool_router().is_some_and(|router| {
-                router.classify_tool_name(&self.step_context.turn, name) == TypedToolClass::ReadSearch
-            })
+    pub(in crate::tools) fn native_name(&self, name: &codex_tools::ToolName) -> Option<&str> {
+        self.step_context.tool_router()?.native_name(name)
     }
 
     pub(crate) fn resolve_tool_call(&self, call: ToolCall) -> Result<ResolvedToolCall, FunctionCallError> {

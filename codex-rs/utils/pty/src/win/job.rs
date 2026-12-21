@@ -90,8 +90,15 @@ impl JobCustodyDiagnostic {
 }
 
 impl JobObject {
-    fn custody_diagnostic(&self, phase: &'static str, flags: u32) -> Option<JobCustodyDiagnostic> {
-        CUSTODY_SINK.get()?;
+    fn lock_state(&self) -> io::Result<std::sync::MutexGuard<'_, JobState>> {
+        self.state
+            .lock()
+            .map_err(|_| io::Error::other("job state lock poisoned"))
+    }
+
+    // Diagnostics retain the raw query result; cleanup must check it before
+    // treating a zero count as proof that the job is empty.
+    fn query_active_processes(&self) -> (i32, u32) {
         // SAFETY: The accounting structure is valid when zeroed. This owner
         // retains both the job and the exact accounting output for the query.
         let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
@@ -104,6 +111,12 @@ impl JobObject {
                 std::ptr::null_mut(),
             )
         };
+        (queried, accounting.ActiveProcesses)
+    }
+
+    fn custody_diagnostic(&self, phase: &'static str, flags: u32) -> Option<JobCustodyDiagnostic> {
+        CUSTODY_SINK.get()?;
+        let (queried, active) = self.query_active_processes();
         static ORIGIN: OnceLock<Instant> = OnceLock::new();
         Some(JobCustodyDiagnostic {
             elapsed_us: ORIGIN.get_or_init(Instant::now).elapsed().as_micros(),
@@ -111,7 +124,7 @@ impl JobObject {
             phase,
             flags,
             queried,
-            active: accounting.ActiveProcesses,
+            active,
             dropped_before: 0,
         })
     }
@@ -207,10 +220,7 @@ impl JobObject {
     /// Keep descendants in this job even when a launcher requests breakaway.
     /// Call before assigning the root process.
     pub fn require_descendant_containment(&self) -> io::Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("job state lock poisoned"))?;
+        let mut state = self.lock_state()?;
         match *state {
             JobState::Active { allow_breakaway: false } => return Ok(()),
             JobState::Active { allow_breakaway: true } => {}
@@ -234,10 +244,7 @@ impl JobObject {
     /// [`Self::terminate`] under the same state lock; explicit cancellation still
     /// owns and terminates the retained job.
     pub fn preserve_descendants(&self) -> io::Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("job state lock poisoned"))?;
+        let mut state = self.lock_state()?;
         let flags = match *state {
             JobState::Active { allow_breakaway: true } => JOB_OBJECT_LIMIT_BREAKAWAY_OK,
             JobState::Active { allow_breakaway: false } => 0,
@@ -287,22 +294,11 @@ impl JobObject {
     }
 
     pub(crate) fn active_process_count(&self) -> io::Result<u32> {
-        // SAFETY: the owned job and initialized accounting storage remain live
-        // for the exact structure size supplied to Windows.
-        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
-        let queried = unsafe {
-            QueryInformationJobObject(
-                self.handle.as_raw_handle().cast(),
-                JobObjectBasicAccountingInformation,
-                std::ptr::addr_of_mut!(accounting).cast(),
-                std::mem::size_of_val(&accounting) as u32,
-                std::ptr::null_mut(),
-            )
-        };
+        let (queried, active) = self.query_active_processes();
         if queried == 0 {
             Err(io::Error::last_os_error())
         } else {
-            Ok(accounting.ActiveProcesses)
+            Ok(active)
         }
     }
 
@@ -351,10 +347,7 @@ impl JobObject {
     fn request_tree_termination(
         &self,
     ) -> io::Result<Option<(Option<JobCustodyDiagnostic>, io::Result<()>)>> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("job state lock poisoned"))?;
+        let mut state = self.lock_state()?;
         match *state {
             JobState::Terminated => return Ok(None),
             JobState::PreserveDescendants => {
@@ -383,10 +376,7 @@ impl JobObject {
         if let Some(root) = self.contained_root.get() {
             root.contained_windows_job_emptied();
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("job state lock poisoned"))?;
+        let mut state = self.lock_state()?;
         *state = JobState::Terminated;
         Ok(self.custody_diagnostic("shutdown_confirmed", 0))
     }
@@ -413,10 +403,6 @@ impl JobObject {
 // A reaped root needs only its job for later tree cancellation. In particular,
 // this does not retain ManagedRootProcess's execution-admission lease.
 impl crate::process::ChildTerminator for std::sync::Arc<JobObject> {
-    fn signal(&mut self, signal: crate::process::ProcessSignal) -> io::Result<()> {
-        Err(crate::process::unsupported_signal(signal))
-    }
-
     fn kill(&mut self) -> io::Result<()> {
         self.terminate()
     }

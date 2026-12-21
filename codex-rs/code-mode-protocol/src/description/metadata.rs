@@ -38,6 +38,12 @@ pub struct ToolDefinition {
     pub default_timeout_ms: Option<u64>,
 }
 
+impl ToolDefinition {
+    /// Private post-render annotation carried inside the existing v1 schema
+    /// slot. Its value is the exact plain name attested by the registry.
+    pub const NATIVE_OWNER_KEY: &'static str = "x-codex-native-owner-v1";
+}
+
 pub fn is_code_mode_nested_tool(tool_name: &str) -> bool {
     tool_name != crate::PUBLIC_TOOL_NAME && tool_name != crate::WAIT_TOOL_NAME
 }

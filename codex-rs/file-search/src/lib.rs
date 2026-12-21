@@ -163,7 +163,7 @@ impl FileSearchSession {
 
 impl Drop for FileSearchSession {
     fn drop(&mut self) {
-        self.inner.shutdown.store(true, Ordering::Relaxed);
+        self.inner.stop.shutdown.store(true, Ordering::Relaxed);
         let _ = self.inner.work_tx.send(WorkSignal::Shutdown);
     }
 }
@@ -231,8 +231,10 @@ fn create_session_with_walk_limits(
         respect_gitignore,
         walk_limits,
         walk_diagnostics: Mutex::default(),
-        cancelled,
-        shutdown: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(SearchStop {
+            cancelled,
+            shutdown: AtomicBool::new(false),
+        }),
         reporter,
         work_tx,
         latest_query: LatestQuery::default(),
@@ -289,6 +291,18 @@ where
     }
 }
 
+/// Dropping a session stops its workers without changing the caller's cancellation flag.
+struct SearchStop {
+    cancelled: Arc<AtomicBool>,
+    shutdown: AtomicBool,
+}
+
+impl SearchStop {
+    fn requested(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.shutdown.load(Ordering::Relaxed)
+    }
+}
+
 struct SessionInner {
     search_directories: Vec<PathBuf>,
     limit: usize,
@@ -296,11 +310,18 @@ struct SessionInner {
     respect_gitignore: bool,
     walk_limits: FileSearchWalkLimits,
     walk_diagnostics: Mutex<WalkDiagnostics>,
-    cancelled: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    stop: Arc<SearchStop>,
     reporter: Arc<dyn SessionReporter>,
     work_tx: Sender<WorkSignal>,
     latest_query: LatestQuery,
+}
+
+impl SessionInner {
+    fn diagnostics(&self) -> std::sync::MutexGuard<'_, WalkDiagnostics> {
+        self.walk_diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 struct IndexedPath {

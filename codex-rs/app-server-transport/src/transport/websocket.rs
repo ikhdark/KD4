@@ -360,18 +360,9 @@ pub(crate) async fn run_websocket_connection<M, SinkError, StreamError>(
         }
     }
 
-    // Normal disconnects must reach the processor for per-connection cleanup.
-    // During listener shutdown it may no longer drain ingress: retain an
-    // immediately publishable close, but never hold shutdown behind a full queue.
-    if let Err(mpsc::error::TrySendError::Full(event)) =
-        transport_event_tx.try_send_unreserved(TransportEvent::ConnectionClosed { connection_id })
-    {
-        tokio::select! {
-            biased;
-            _ = shutdown_token.cancelled() => {}
-            _ = transport_event_tx.send_unreserved(event) => {}
-        }
-    }
+    let _ = transport_event_tx
+        .send_connection_closed(connection_id, &shutdown_token)
+        .await;
 }
 
 pub(crate) enum IncomingWebSocketMessage<'a> {

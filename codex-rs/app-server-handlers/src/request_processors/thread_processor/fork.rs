@@ -34,6 +34,7 @@ use crate::request_processors::invalid_request;
 use crate::request_processors::resolve_runtime_workspace_roots;
 use crate::request_processors::resolve_thread_status;
 use crate::request_processors::send_thread_token_usage_update_to_connection;
+use crate::request_processors::thread_access::set_app_server_client_info;
 use crate::request_processors::thread_response_active_permission_profile;
 use crate::request_processors::thread_started_notification;
 use crate::request_processors::truncate_rollout_after_turn_id;
@@ -200,7 +201,7 @@ impl ThreadRequestProcessor {
                     diagnostic_origins: source_history.diagnostic_origins,
                 }),
                 thread_source,
-                self.request_trace_context(&request_id).await,
+                self.outgoing.request_trace_context(&request_id).await,
                 supports_openai_form_elicitation,
                 codex_core::ThreadSettingsReconstruction {
                     fallback: persisted_fallback,
@@ -237,7 +238,7 @@ impl ThreadRequestProcessor {
             return Err(error);
         }
         let fork_setup_result = async {
-            Self::set_app_server_client_info(
+            set_app_server_client_info(
                 forked_thread.as_ref(),
                 app_server_client_name,
                 app_server_client_version,

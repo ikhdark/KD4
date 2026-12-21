@@ -6,6 +6,7 @@ use crate::ThreadsPage;
 use crate::model::ThreadRow;
 use crate::model::anchor_from_item;
 use crate::model::datetime_to_epoch_millis;
+use std::sync::LazyLock;
 
 mod lifecycle;
 mod patch;
@@ -52,6 +53,27 @@ impl ExplicitThreadGitFields {
     }
 }
 
+// A staged batch must fail on every decode error that a point read would surface.
+// Build each fixed statement once, using the same projection as listing and search.
+fn thread_by_id_sql(predicate: &'static str) -> String {
+    let mut query = QueryBuilder::<Sqlite>::new("");
+    push_thread_select_columns(&mut query);
+    query.push(", threads.git_explicit_clear_mask FROM threads WHERE threads.id ");
+    query.push(predicate);
+    query.into_string()
+}
+
+fn decode_thread_with_clear_mask(
+    row: &sqlx::sqlite::SqliteRow,
+) -> anyhow::Result<(ThreadMetadata, i64)> {
+    let mask = row.try_get("git_explicit_clear_mask")?;
+    let metadata = ThreadRow::try_from_row(row).and_then(ThreadMetadata::try_from)?;
+    Ok((metadata, mask))
+}
+
+const LEGACY_NAME_ELIGIBLE: &str = "NOT threads.title_is_explicit AND
+    (trim(threads.title) = '' OR trim(threads.title) = trim(threads.first_user_message))";
+
 impl StateRuntime {
     pub async fn get_thread(&self, id: ThreadId) -> anyhow::Result<Option<crate::ThreadMetadata>> {
         let mut connection = self.pool.acquire().await?;
@@ -68,21 +90,14 @@ impl StateRuntime {
         if ids.is_empty() {
             return Ok(std::collections::HashSet::new());
         }
-        let mut query = QueryBuilder::<Sqlite>::new("");
-        push_thread_select_columns(&mut query);
-        query.push(", threads.git_explicit_clear_mask FROM threads WHERE threads.id IN (SELECT value FROM json_each(");
-        query.push_bind(serde_json::to_string(ids)?);
-        query.push("))");
-        query
-            .build()
+        static QUERY: LazyLock<String> =
+            LazyLock::new(|| thread_by_id_sql("IN (SELECT value FROM json_each(?))"));
+        sqlx::query(QUERY.as_str())
+            .bind(serde_json::to_string(ids)?)
             .fetch_all(self.pool.as_ref())
             .await?
             .iter()
-            .map(|row| {
-                let _: i64 = row.try_get("git_explicit_clear_mask")?;
-                let metadata = ThreadRow::try_from_row(row).and_then(ThreadMetadata::try_from)?;
-                Ok(metadata.id)
-            })
+            .map(|row| decode_thread_with_clear_mask(row).map(|(metadata, _)| metadata.id))
             .collect()
     }
 
@@ -99,55 +114,12 @@ impl StateRuntime {
         connection: &mut sqlx::SqliteConnection,
         id: ThreadId,
     ) -> anyhow::Result<Option<(crate::ThreadMetadata, i64)>> {
-        let row = sqlx::query(
-            r#"
-SELECT
-    threads.id,
-    threads.session_id,
-    threads.forked_from_id,
-    threads.rollout_parent_thread_id,
-    threads.legacy_name,
-    (SELECT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id = threads.id) AS current_parent_thread_id,
-    threads.rollout_path,
-    threads.created_at_ms AS created_at,
-    threads.updated_at_ms AS updated_at,
-    threads.recency_at_ms AS recency_at,
-    threads.source,
-    threads.thread_source,
-    threads.agent_nickname,
-    threads.agent_role,
-    threads.agent_path,
-    threads.model_provider,
-    threads.model,
-    threads.reasoning_effort,
-    threads.cwd,
-    threads.cli_version,
-    threads.title,
-    threads.title_is_explicit,
-    threads.preview,
-    threads.sandbox_policy,
-    threads.approval_mode,
-    threads.tokens_used,
-    threads.first_user_message,
-    threads.archived_at,
-    threads.project_id,
-    threads.git_sha,
-    threads.git_branch,
-    threads.git_origin_url,
-    threads.git_explicit_clear_mask
-FROM threads
-WHERE threads.id = ?
-            "#,
-        )
-        .bind(id.to_string())
-        .fetch_optional(connection)
-        .await?;
-        row.map(|row| {
-            let mask = row.try_get("git_explicit_clear_mask")?;
-            let metadata = ThreadRow::try_from_row(&row).and_then(ThreadMetadata::try_from)?;
-            Ok((metadata, mask))
-        })
-        .transpose()
+        static QUERY: LazyLock<String> = LazyLock::new(|| thread_by_id_sql("= ?"));
+        let row = sqlx::query(QUERY.as_str())
+            .bind(id.to_string())
+            .fetch_optional(connection)
+            .await?;
+        row.as_ref().map(decode_thread_with_clear_mask).transpose()
     }
 
     /// Find a rollout path by thread id using the underlying database.
@@ -205,9 +177,9 @@ WHERE threads.id = ?
         );
         builder.push(" AND (threads.title = ");
         builder.push_bind(title);
-        builder.push(" OR (NOT threads.title_is_explicit AND
-            (trim(threads.title) = '' OR trim(threads.title) = trim(threads.first_user_message))
-            AND threads.legacy_name = ");
+        builder.push(" OR (");
+        builder.push(LEGACY_NAME_ELIGIBLE);
+        builder.push(" AND threads.legacy_name = ");
         builder.push_bind(title);
         builder.push(")) ORDER BY threads.updated_at_ms DESC, threads.id DESC");
 
@@ -569,19 +541,15 @@ pub(super) fn push_thread_filters<'a>(
         builder.push_bind(search_term);
         builder.push(") > 0 OR instr(threads.preview, ");
         builder.push_bind(search_term);
-        builder.push(") > 0 OR (NOT threads.title_is_explicit AND
-            (trim(threads.title) = '' OR trim(threads.title) = trim(threads.first_user_message))
-            AND instr(threads.legacy_name, ");
+        builder.push(") > 0 OR (");
+        builder.push(LEGACY_NAME_ELIGIBLE);
+        builder.push(" AND instr(threads.legacy_name, ");
         builder.push_bind(search_term);
         builder.push(") > 0))");
     }
     if let Some(anchor) = anchor {
         let anchor_ts = datetime_to_epoch_millis(anchor.ts);
-        let column = match sort_key {
-            SortKey::CreatedAt => "threads.created_at_ms",
-            SortKey::UpdatedAt => "threads.updated_at_ms",
-            SortKey::RecencyAt => "threads.recency_at_ms",
-        };
+        let column = thread_sort_column(sort_key);
         let operator = match sort_direction {
             SortDirection::Asc => ">",
             SortDirection::Desc => "<",
@@ -609,6 +577,15 @@ pub(super) fn push_thread_filters<'a>(
     }
 }
 
+// The cursor range and ORDER BY must use the same millisecond column.
+fn thread_sort_column(sort_key: SortKey) -> &'static str {
+    match sort_key {
+        SortKey::CreatedAt => "threads.created_at_ms",
+        SortKey::UpdatedAt => "threads.updated_at_ms",
+        SortKey::RecencyAt => "threads.recency_at_ms",
+    }
+}
+
 /// Controls whether SQLite may use the ordered column to satisfy `ORDER BY` from an index.
 ///
 /// Disabling it adds a unary `+` to the ordered column. This preserves the sort semantics while
@@ -627,11 +604,7 @@ pub(super) fn push_thread_order_and_limit(
     include_thread_id_tiebreaker: bool,
     limit: i64,
 ) {
-    let order_column = match sort_key {
-        SortKey::CreatedAt => "threads.created_at_ms",
-        SortKey::UpdatedAt => "threads.updated_at_ms",
-        SortKey::RecencyAt => "threads.recency_at_ms",
-    };
+    let order_column = thread_sort_column(sort_key);
     let order_direction = match sort_direction {
         SortDirection::Asc => "ASC",
         SortDirection::Desc => "DESC",

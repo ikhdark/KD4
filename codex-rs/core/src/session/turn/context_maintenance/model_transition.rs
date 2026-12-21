@@ -114,110 +114,74 @@ async fn maybe_run_model_transition_compact(
     } else {
         None
     };
-    if should_compact_for_comp_hash_change {
-        let step_context = sess
-            .capture_step_context(Arc::clone(turn_context))
-            .await?;
-        let diagnostic_started = tracing::enabled!(target: "codex_core::session::turn::context_maintenance", tracing::Level::DEBUG)
-            .then(std::time::Instant::now);
-        tracing::debug!(target: "codex_core::session::turn",
-            turn_id = %turn_context.sub_id,
-            thread_id = %sess.thread_id,
-            maintenance_event = "model_transition_started",
-            reason = "comp_hash_changed",
-            "pending-turn maintenance observation"
-        );
-        run_auto_compact(
-            sess,
-            step_context,
-            /*selected_skill_invocations*/ &[],
-            client_session,
-            /*prefetched_world_state*/ None,
-            CompactionReason::CompHashChanged,
-            CompactionPhase::PreTurn,
-            /*allow_remote*/ true,
-            // Compaction here re-establishes compatibility with a changed
-            // prompt, not window headroom; retiring outputs cannot do that.
-            ConsumedOutputRetirement::Unavailable,
-            cancellation_token,
-        )
-        .await?;
-        // Compatibility and a smaller window can require maintenance together.
-        // The compatibility reason takes precedence, not its fit contract.
-        if downshift_window.is_some() {
-            validate_downshift_compaction_budget(sess, turn_context, cancellation_token).await?;
+    let (reason, reason_label) = if should_compact_for_comp_hash_change {
+        (CompactionReason::CompHashChanged, "comp_hash_changed")
+    } else {
+        let Some(new_context_window) = downshift_window else {
+            return Ok(false);
+        };
+        let active_context_tokens = sess.get_context_tokens_for_turn(turn_context).await;
+        let downshift_limit_reached = match turn_context
+            .config
+            .model_auto_compact_token_limit_scope
+        {
+            AutoCompactTokenLimitScope::Total => {
+                let new_auto_compact_limit = turn_context
+                    .model_info
+                    .auto_compact_token_limit()
+                    .unwrap_or(i64::MAX);
+                active_context_tokens > new_auto_compact_limit
+                    || active_context_tokens >= new_context_window
+            }
+            AutoCompactTokenLimitScope::BodyAfterPrefix => active_context_tokens >= new_context_window,
+        };
+        if !downshift_limit_reached {
+            return Ok(false);
         }
-        *completed_model_transition = Some(transition);
-        tracing::debug!(target: "codex_core::session::turn",
-            turn_id = %turn_context.sub_id,
-            thread_id = %sess.thread_id,
-            maintenance_event = "model_transition_completed",
-            reason = "comp_hash_changed",
-            elapsed_us = diagnostic_started.map(|started| started.elapsed().as_micros() as u64),
-            "pending-turn maintenance observation"
-        );
-        return Ok(true);
-    }
-
-    let Some(new_context_window) = downshift_window else {
-        return Ok(false);
+        (CompactionReason::ModelDownshift, "model_downshift")
     };
-    let active_context_tokens = sess.get_context_tokens_for_turn(turn_context).await;
-    let downshift_limit_reached = match turn_context
-        .config
-        .model_auto_compact_token_limit_scope
-    {
-        AutoCompactTokenLimitScope::Total => {
-            let new_auto_compact_limit = turn_context
-                .model_info
-                .auto_compact_token_limit()
-                .unwrap_or(i64::MAX);
-            active_context_tokens > new_auto_compact_limit
-                || active_context_tokens >= new_context_window
-        }
-        AutoCompactTokenLimitScope::BodyAfterPrefix => active_context_tokens >= new_context_window,
-    };
-    if downshift_limit_reached {
-        let step_context = sess
-            .capture_step_context(Arc::clone(turn_context))
-            .await?;
-        let diagnostic_started = tracing::enabled!(target: "codex_core::session::turn::context_maintenance", tracing::Level::DEBUG)
-            .then(std::time::Instant::now);
-        tracing::debug!(target: "codex_core::session::turn",
-            turn_id = %turn_context.sub_id,
-            thread_id = %sess.thread_id,
-            maintenance_event = "model_transition_started",
-            reason = "model_downshift",
-            "pending-turn maintenance observation"
-        );
-        run_auto_compact(
-            sess,
-            step_context,
-            /*selected_skill_invocations*/ &[],
-            client_session,
-            /*prefetched_world_state*/ None,
-            CompactionReason::ModelDownshift,
-            CompactionPhase::PreTurn,
-            /*allow_remote*/ true,
-            // The smaller model needs a summary sized for its own window, which
-            // retiring consumed results to pins does not establish.
-            ConsumedOutputRetirement::Unavailable,
-            cancellation_token,
-        )
+    let step_context = sess
+        .capture_step_context(Arc::clone(turn_context))
         .await?;
+    let diagnostic_started = tracing::enabled!(target: "codex_core::session::turn::context_maintenance", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
+    tracing::debug!(target: "codex_core::session::turn",
+        turn_id = %turn_context.sub_id,
+        thread_id = %sess.thread_id,
+        maintenance_event = "model_transition_started",
+        reason = reason_label,
+        "pending-turn maintenance observation"
+    );
+    run_auto_compact(
+        sess,
+        step_context,
+        /*selected_skill_invocations*/ &[],
+        client_session,
+        /*prefetched_world_state*/ None,
+        reason,
+        CompactionPhase::PreTurn,
+        /*allow_remote*/ true,
+        // Exact retirement cannot restore compatibility or produce a
+        // summary sized for a smaller model window.
+        ConsumedOutputRetirement::Unavailable,
+        cancellation_token,
+    )
+    .await?;
+    // Compatibility and a smaller window can require maintenance together.
+    // The compatibility reason takes precedence, not its fit contract.
+    if downshift_window.is_some() {
         validate_downshift_compaction_budget(sess, turn_context, cancellation_token).await?;
-        *completed_model_transition = Some(transition);
-        tracing::debug!(target: "codex_core::session::turn",
-            turn_id = %turn_context.sub_id,
-            thread_id = %sess.thread_id,
-            maintenance_event = "model_transition_completed",
-            reason = "model_downshift",
-            elapsed_us = diagnostic_started.map(|started| started.elapsed().as_micros() as u64),
-            "pending-turn maintenance observation"
-        );
-        return Ok(true);
     }
-    Ok(false)
+    *completed_model_transition = Some(transition);
+    tracing::debug!(target: "codex_core::session::turn",
+        turn_id = %turn_context.sub_id,
+        thread_id = %sess.thread_id,
+        maintenance_event = "model_transition_completed",
+        reason = reason_label,
+        elapsed_us = diagnostic_started.map(|started| started.elapsed().as_micros() as u64),
+        "pending-turn maintenance observation"
+    );
+    Ok(true)
 }
 
 /// Check the next request after the checkpoint commits. Pending planning and

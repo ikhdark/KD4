@@ -121,7 +121,7 @@ pub(crate) async fn construct_model_info_from_selected(
         // Local prompt policy may read the live default file and cannot add
         // capabilities. Apply it to the selected copy, never to persisted rows.
         model = tokio::task::spawn_blocking(move || {
-            crate::prompt_resolver::apply_prompt_policy(std::slice::from_mut(&mut model));
+            crate::prompt_resolver::apply_prompt_policy(&mut model);
             apply_local_personality_messages(&mut model);
             model
         })

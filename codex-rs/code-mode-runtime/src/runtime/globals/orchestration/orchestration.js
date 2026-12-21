@@ -1,5 +1,12 @@
 // Mechanical continuations only. These helpers use normal nested-tool dispatch;
 // they do not grant permissions, retry effects, or establish semantic completion.
+function capability(name) {
+  const tool = resolveNativeTool(name);
+  if (typeof tool !== "function")
+    throw new TypeError(`required native tool unavailable: ${name}`);
+  return tool;
+}
+
 (() => {
   const fail = (message, evidence) => {
     const error = new Error(message);
@@ -36,13 +43,6 @@
       }
     }
     return size;
-  };
-  const capability = (name) => {
-    // Use the admitted public catalog, just as direct dispatch does.
-    const tool = globalThis.resolve_tool(name);
-    if (typeof tool !== "function")
-      throw new TypeError(`required tool unavailable: ${name}`);
-    return tool;
   };
   const ownDescriptor = Object.getOwnPropertyDescriptor;
   const nativeIsArray = Array.isArray;

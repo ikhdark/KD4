@@ -41,6 +41,7 @@ use crate::request_processors::is_config_generation_changed;
 use crate::request_processors::resolve_runtime_workspace_roots;
 use crate::request_processors::send_thread_token_usage_update_to_connection;
 use crate::request_processors::set_thread_status_and_interrupt_stale_turns;
+use crate::request_processors::thread_access::set_app_server_client_info;
 use crate::request_processors::thread_response_active_permission_profile;
 use crate::request_processors::warn;
 
@@ -384,7 +385,7 @@ impl ThreadRequestProcessor {
                 config,
                 thread_history,
                 self.auth_manager.clone(),
-                self.request_trace_context(&request_id).await,
+                self.outgoing.request_trace_context(&request_id).await,
                 supports_openai_form_elicitation,
                 codex_core::ThreadSettingsReconstruction {
                     fallback: persisted_fallback,
@@ -449,7 +450,7 @@ impl ThreadRequestProcessor {
                     }
                     return Ok(());
                 }
-                if let Err(err) = Self::set_app_server_client_info(
+                if let Err(err) = set_app_server_client_info(
                     codex_thread.as_ref(),
                     app_server_client_name,
                     app_server_client_version,

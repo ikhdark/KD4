@@ -2,6 +2,7 @@
 
 use super::Session;
 use super::turn_context::TurnContext;
+use crate::state::SessionState;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::EventMsg;
@@ -11,6 +12,36 @@ use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
 use tracing::warn;
+
+fn empty_usage_info(model_context_window: Option<i64>) -> TokenUsageInfo {
+    TokenUsageInfo {
+        total_token_usage: TokenUsage::empty_ledger(),
+        last_token_usage: TokenUsage::default(),
+        estimated_context_tokens: None,
+        model_context_window,
+    }
+}
+
+/// Commit consumption without rewriting the active conversation's metered prefix.
+/// Only the latest dispatch can replace a separately published receipt. Older
+/// recoveries and gaps must rebind that receipt to the updated cumulative total.
+fn commit_non_context_usage(
+    state: &mut SessionState,
+    info: TokenUsageInfo,
+    latest: Option<&TokenUsage>,
+) {
+    let previous = if latest.is_none() {
+        state.published_token_info()
+            .filter(|published| published.last_token_usage != info.last_token_usage)
+            .map(|published| published.last_token_usage)
+    } else {
+        None
+    };
+    state.set_token_info(Some(info));
+    if let Some(usage) = latest.or(previous.as_ref()) {
+        state.record_non_context_receipt(usage);
+    }
+}
 
 impl Session {
     pub(crate) async fn total_token_usage(&self) -> Option<TokenUsage> {
@@ -35,12 +66,8 @@ impl Session {
         token_usage: Option<&TokenUsage>,
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> CodexResult<()> {
-        let result = self
-            .record_token_usage_with_context(turn_context, token_usage, false, identity, None)
-            .await;
-        self.send_token_count_with_attempt(turn_context, identity.zip(token_usage))
-            .await;
-        result
+        self.record_and_publish_non_context_usage(turn_context, token_usage, identity)
+            .await
     }
 
     pub(crate) async fn calibrated_prompt_tokens(
@@ -71,6 +98,18 @@ impl Session {
         token_usage: Option<&TokenUsage>,
         identity: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> CodexResult<()> {
+        self.record_and_publish_non_context_usage(turn_context, token_usage, identity)
+            .await
+    }
+
+    // Failed attempts and compactions publish immediately; successful sampling
+    // waits for pending tools before publishing its usage.
+    async fn record_and_publish_non_context_usage(
+        &self,
+        turn_context: &TurnContext,
+        token_usage: Option<&TokenUsage>,
+        identity: Option<&crate::client_common::ResponseAttemptIdentity>,
+    ) -> CodexResult<()> {
         let result = self
             .record_token_usage_with_context(turn_context, token_usage, false, identity, None)
             .await;
@@ -79,37 +118,36 @@ impl Session {
         result
     }
 
+    fn record_task_model_usage(&self, turn_context: &TurnContext, usage: &TokenUsage, calls: u64) {
+        self.services
+            .agent_control
+            .task_coordinator()
+            .record_task_usage_for_turn(
+                self.thread_id,
+                turn_context,
+                crate::agent::task_metrics::TokenClassTotals::from_usage(usage),
+                calls,
+            );
+    }
+
     pub(crate) async fn settle_observed_model_usage(&self, turn_context: &TurnContext) -> u64 {
         let mut state = self.state.lock().await;
         let receipts = turn_context.turn_timing_state.claim_unsettled_model_usage();
         let count = receipts.len() as u64;
         if count == 0 { return 0; }
-        let mut info = state.token_info().unwrap_or_else(|| TokenUsageInfo {
-            total_token_usage: TokenUsage::empty_ledger(),
-            last_token_usage: TokenUsage::default(),
-            estimated_context_tokens: None,
-            model_context_window: turn_context.model_context_window(),
-        });
-        let mut published_receipt = state.published_token_info()
-            .filter(|published| published.last_token_usage != info.last_token_usage)
-            .map(|published| published.last_token_usage);
-        for (usage, is_latest) in receipts {
-            if is_latest {
-                published_receipt = Some(usage.clone());
+        let mut info = state.token_info()
+            .unwrap_or_else(|| empty_usage_info(turn_context.model_context_window()));
+        let mut latest = None;
+        for (usage, is_latest) in &receipts {
+            if *is_latest {
+                latest = Some(usage);
             }
-            turn_context.record_current_turn_usage(&usage);
-            info.total_token_usage.add_assign(&usage);
-            self.services.agent_control.task_coordinator().record_task_usage_for_turn(
-                self.thread_id, turn_context,
-                crate::agent::task_metrics::TokenClassTotals::from_usage(&usage), 1,
-            );
+            turn_context.record_current_turn_usage(usage);
+            info.total_token_usage.add_assign(usage);
+            self.record_task_model_usage(turn_context, usage, 1);
         }
-        // A recovered latest receipt is published without replacing active context.
         // There is no await between claiming receipts and committing totals.
-        state.set_token_info(Some(info));
-        if let Some(usage) = published_receipt {
-            state.record_non_context_receipt(&usage);
-        }
+        commit_non_context_usage(&mut state, info, latest);
         turn_context.turn_timing_state.mark_model_responses_accounted(count);
         count
     }
@@ -124,40 +162,17 @@ impl Session {
             reported_receipts: Some(0),
             ..Default::default()
         });
-        turn_context.record_current_turn_usage(&missing);
         {
+            // Cancellation while waiting for state must leave every ledger untouched:
+            // terminal settlement will still count the unaccounted dispatch.
             let mut state = self.state.lock().await;
-            let mut info = state.token_info().unwrap_or_else(|| TokenUsageInfo {
-                total_token_usage: TokenUsage::empty_ledger(),
-                last_token_usage: TokenUsage::default(),
-                estimated_context_tokens: None,
-                model_context_window: turn_context.model_context_window(),
-            });
-            // A missing attempt is a coverage gap, not a history rewrite.
-            // Replacing history's receipt forces a local re-estimate of all
-            // prior ciphertext even when the acknowledged prefix is intact.
-            let published = if replace_last {
-                Some(missing.clone())
-            } else {
-                state.published_token_info()
-                    .filter(|published| published.last_token_usage != info.last_token_usage)
-                    .map(|published| published.last_token_usage)
-            };
+            turn_context.record_current_turn_usage(&missing);
+            let mut info = state.token_info()
+                .unwrap_or_else(|| empty_usage_info(turn_context.model_context_window()));
             info.total_token_usage.add_assign(&missing);
-            state.set_token_info(Some(info));
-            if let Some(usage) = published {
-                state.record_non_context_receipt(&usage);
-            }
+            commit_non_context_usage(&mut state, info, replace_last.then_some(&missing));
         }
-        self.services
-            .agent_control
-            .task_coordinator()
-            .record_task_usage_for_turn(
-                self.thread_id,
-                turn_context,
-                crate::agent::task_metrics::TokenClassTotals::from_usage(&missing),
-                count,
-            );
+        self.record_task_model_usage(turn_context, &missing, count);
         turn_context
             .turn_timing_state
             .mark_model_responses_accounted(count);
@@ -278,32 +293,15 @@ impl Session {
                         state.ensure_auto_compact_window_server_prefill_from_usage(token_usage);
                     }
                 } else {
-                    // Compactor consumption is billable, but its prompt/output
-                    // does not describe the still-active conversation history.
-                    let mut info = state.token_info().unwrap_or_else(|| TokenUsageInfo {
-                        total_token_usage: TokenUsage::empty_ledger(),
-                        last_token_usage: TokenUsage::default(),
-                        estimated_context_tokens: None,
-                        model_context_window: turn_context.model_context_window(),
-                    });
+                    let mut info = state.token_info()
+                        .unwrap_or_else(|| empty_usage_info(turn_context.model_context_window()));
                     info.total_token_usage.add_assign(token_usage);
-                    state.set_token_info(Some(info));
-                    // It is still the latest request: publish it as such so
-                    // per-request readers do not repeat the prior receipt.
-                    state.record_non_context_receipt(token_usage);
+                    commit_non_context_usage(&mut state, info, Some(token_usage));
                 }
                 state.published_token_info()
             };
             // Settle counts before extension callbacks can suspend or be cancelled.
-            self.services
-                .agent_control
-                .task_coordinator()
-                .record_task_usage_for_turn(
-                    self.thread_id,
-                    turn_context,
-                    crate::agent::task_metrics::TokenClassTotals::from_usage(token_usage),
-                    1,
-                );
+            self.record_task_model_usage(turn_context, token_usage, 1);
             turn_context
                 .turn_timing_state
                 .mark_model_responses_accounted(1);
@@ -457,12 +455,7 @@ impl Session {
         )?;
         {
             let mut state = self.state.lock().await;
-            let mut info = state.token_info().unwrap_or(TokenUsageInfo {
-                estimated_context_tokens: None,
-                total_token_usage: TokenUsage::empty_ledger(),
-                last_token_usage: TokenUsage::default(),
-                model_context_window: None,
-            });
+            let mut info = state.token_info().unwrap_or_else(|| empty_usage_info(None));
 
             // This notification describes the captured snapshot. Budget readers
             // prepare the current history whenever a local override is present,

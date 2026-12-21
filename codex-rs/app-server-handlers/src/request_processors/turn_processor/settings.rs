@@ -16,6 +16,8 @@ use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::resolve_request_cwd;
 use crate::request_processors::resolve_runtime_workspace_roots;
+use crate::request_processors::thread_access::load_thread;
+use crate::request_processors::thread_access::submit_core_op;
 
 // The phone groups recent threads by cwd. Resolve a new chat's folder before
 // settings validation, never by running a shell or sending the command to a model.
@@ -165,7 +167,7 @@ impl TurnRequestProcessor {
         request_id: &ConnectionRequestId,
         params: ThreadSettingsUpdateParams,
     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
-        let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
+        let (thread_id, thread) = load_thread(&self.thread_manager, &params.thread_id).await?;
         let cwd = resolve_request_cwd(params.cwd)?;
         let thread_settings = self
             .build_thread_settings_overrides(
@@ -206,7 +208,7 @@ impl TurnRequestProcessor {
                 .existing_thread_state(thread_id)
                 .await
                 .ok_or_else(|| invalid_request("thread settings listener is unavailable"))?;
-            let trace = self.request_trace_context(request_id).await;
+            let trace = self.outgoing.request_trace_context(request_id).await;
             let submission_id = thread.reserve_turn_id();
             {
                 let mut state = state.lock().await;
@@ -240,7 +242,8 @@ impl TurnRequestProcessor {
                 )));
             }
         } else if has_settings {
-            self.submit_core_op(
+            submit_core_op(
+                &self.outgoing,
                 request_id,
                 thread.as_ref(),
                 Op::ThreadSettings { thread_settings },

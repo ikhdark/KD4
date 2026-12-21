@@ -13,8 +13,6 @@ use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
 use codex_config::ConfigLayerStackOrdering;
 use codex_config::default_project_root_markers;
-use codex_config::merge_toml_values;
-use codex_config::project_root_markers_from_config;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::FileSystemSandboxContext;
 use codex_exec_server::LOCAL_FS;
@@ -24,10 +22,22 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use dirs::home_dir;
 use futures::StreamExt;
-use toml::Value as TomlValue;
 
 const AGENTS_DIR_NAME: &str = ".agents";
 const SKILLS_DIR_NAME: &str = "skills";
+
+impl From<PluginSkillRoot> for SkillRoot {
+    fn from(root: PluginSkillRoot) -> Self {
+        Self {
+            path: root.path,
+            scope: SkillScope::User,
+            file_system: Arc::clone(&LOCAL_FS),
+            plugin_id: Some(root.plugin_id),
+            plugin_namespace: Some(root.plugin_namespace),
+            plugin_root: Some(root.plugin_root),
+        }
+    }
+}
 
 pub(crate) async fn skill_roots(
     fs: Option<Arc<dyn ExecutorFileSystem>>,
@@ -61,14 +71,7 @@ async fn skill_roots_with_home_dir(
     repository_sandbox: Option<&FileSystemSandboxContext>,
 ) -> (Vec<SkillRoot>, Vec<SkillError>) {
     let mut roots = skill_roots_from_layer_stack_inner(config_layer_stack, home_dir, fs.clone());
-    roots.extend(plugin_skill_roots.into_iter().map(|root| SkillRoot {
-        path: root.path,
-        scope: SkillScope::User,
-        file_system: Arc::clone(&LOCAL_FS),
-        plugin_id: Some(root.plugin_id),
-        plugin_namespace: Some(root.plugin_namespace),
-        plugin_root: Some(root.plugin_root),
-    }));
+    roots.extend(plugin_skill_roots.into_iter().map(SkillRoot::from));
     roots.extend(extra_skill_roots.into_iter().map(|path| SkillRoot {
         path,
         scope: SkillScope::User,
@@ -228,20 +231,8 @@ async fn repo_agents_skill_roots(
 }
 
 fn project_root_markers_from_stack(config_layer_stack: &ConfigLayerStack) -> Vec<String> {
-    let mut merged = TomlValue::Table(toml::map::Map::new());
-    for layer in config_layer_stack.get_layers(
-        ConfigLayerStackOrdering::LowestPrecedenceFirst,
-        /*include_disabled*/ false,
-    ) {
-        if matches!(layer.name, ConfigLayerSource::Project { .. }) {
-            continue;
-        }
-        merge_toml_values(&mut merged, &layer.config);
-    }
-
-    match project_root_markers_from_config(&merged) {
-        Ok(Some(markers)) => markers,
-        Ok(None) => default_project_root_markers(),
+    match config_layer_stack.non_project_root_markers() {
+        Ok(markers) => markers,
         Err(err) => {
             tracing::warn!(target: "codex_core_skills::loader", "invalid project_root_markers: {err}");
             default_project_root_markers()

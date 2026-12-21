@@ -38,7 +38,10 @@ use std::task::Context;
 use std::task::Poll;
 use winapi::shared::minwindef::BOOL;
 use winapi::shared::minwindef::DWORD;
+use winapi::shared::minwindef::FARPROC;
 use winapi::shared::minwindef::PFILETIME;
+use winapi::um::libloaderapi::GetModuleHandleW;
+use winapi::um::libloaderapi::GetProcAddress;
 use winapi::um::processthreadsapi::*;
 use winapi::um::synchapi::WaitForSingleObject;
 use winapi::um::winbase::INFINITE;
@@ -64,6 +67,23 @@ pub use job::JobCustodyDiagnostic;
 pub use job::JobObject;
 pub use job::set_job_custody_sink;
 pub use pseudo_console::PsuedoCon;
+
+pub(crate) fn is_batch_extension(extension: &std::ffi::OsStr) -> bool {
+    extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+}
+
+// Kernel32 and ntdll are process-lifetime modules. Resolve exports from the
+// loaded system modules without performing a DLL search or loading a library.
+pub(crate) fn system_export(module: &str, name: &'static std::ffi::CStr) -> Option<FARPROC> {
+    let wide: Vec<u16> = module.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: wide is NUL-terminated and name is a C string.
+    let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let address = unsafe { GetProcAddress(module, name.as_ptr()) };
+    (!address.is_null()).then_some(address)
+}
 
 // These kernel32 declarations mirror winapi's optional threadpoolapiset
 // module. Unlike a dedicated waiter thread they use the Windows shared pool.

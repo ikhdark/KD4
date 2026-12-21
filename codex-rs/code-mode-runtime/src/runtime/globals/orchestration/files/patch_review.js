@@ -6,7 +6,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
     if (s.git_source || s.module_resolution || !s.canonical_uri || !patchHash(s.source_sha256) ||
         !Number.isSafeInteger(s.canonical_bytes) || s.canonical_bytes < 0 || s.canonical_bytes > 8388608) return;
     const key = revisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
-    if (s.snapshot_original_utf8 || s.readback_sha256 === s.source_sha256)
+    if (hasOriginalUtf8(s, s.source_sha256))
       snapshotBytes(full_read_text(row), key);
     const forget = k => {
       originalBytes -= originals.get(k).bytes;
@@ -23,13 +23,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
   Object.defineProperty(globalThis, "review_patch", {
     value: async function review_patch(patch, before = []) {
       const evidence = {patch, before};
-      const native = (receipt, name, field) => {
-        const {provenance} = extract_result(receipt, {
-          fields:[{name:field, pointer:"/" + field}], format:"text",
-        });
-        if (provenance.tool?.name !== name || provenance.tool.namespace !== null)
-          throw new Error("expected an unmodified native " + name + " receipt");
-      };
+      const native = registerCommandEvidence.nativeReceipt;
       try {
         native(patch, "apply_patch", "operation_id");
         if (patch.success !== true || patch.historical_receipt === true || patch.changes_exact !== true ||
@@ -138,9 +132,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           const matches = (snapshot, identity, key) => identity?.state === "present" &&
             snapshot.environment_id === environment && publishedPathKey(snapshot.path) === key &&
             snapshot.source_sha256 === identity.sha256 &&
-            snapshot.canonical_bytes === identity.bytes && (snapshot.readback_sha256 === identity.sha256 ||
-              (snapshot.snapshot_original_utf8 === true &&
-                (snapshot.canonical_sha256 ?? snapshot.source_sha256) === identity.sha256));
+            snapshot.canonical_bytes === identity.bytes && hasOriginalUtf8(snapshot, identity.sha256);
           if (entry?.operation !== (moving ? "move" : change.kind) ||
               (source && change.canonical_uri != null && change.canonical_uri !== uri) ||
               (entry.role ?? null) !== (moving ? "source" : null) ||

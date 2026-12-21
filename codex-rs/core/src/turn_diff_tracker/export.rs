@@ -244,7 +244,7 @@ impl TurnDiffTracker {
         let environment = match selected {
             Some(id) => id.to_string(),
             None if environments.len() > 1 => return Err(environments.into_iter()
-                .map(|id| format!("environment {id}: select environment_id and save each environment separately")).collect()),
+                .map(|id| format!("environment {id}: a single replay patch cannot span execution environments")).collect()),
             None => match environments.into_iter().next() { Some(id) => id, None => return Ok(None) },
         };
         let mut diff = String::new();

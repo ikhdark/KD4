@@ -6,6 +6,8 @@
 //! request, the command line. Read-only: no process is signaled.
 use std::collections::BTreeMap;
 
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
@@ -125,30 +127,29 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let listed = async move {
+            let refuse = |message: String| {
+                FunctionCallError::structured(ToolFailure::handler_refusal(
+                    ToolFailureCode::InvalidInput, message, "list_processes_arguments",
+                ))
+            };
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "list_processes requires function arguments".into(),
-                ));
+                return Err(refuse("list_processes requires function arguments".into()));
             };
             let args: Arguments = parse_arguments(arguments)?;
             // Registration requires the same local readiness and read-access gate.
-            if !invocation
-                .step_context
-                .environments
-                .primary()
-                .is_some()
-                || !invocation
-                    .step_context
-                    .turn
-                    .file_system_sandbox_policy()
-                    .has_full_disk_read_access()
-            {
-                return Err(FunctionCallError::RespondToModel(
-                    "list_processes requires a local environment with full disk read access".into(),
+            let access_message = "list_processes requires a local environment with full disk read access";
+            if invocation.step_context.environments.primary().is_none() {
+                return Err(FunctionCallError::structured(ToolFailure::no_effects(
+                    ToolFailureCode::Failed, access_message,
+                )));
+            }
+            if !invocation.step_context.turn.file_system_sandbox_policy().has_full_disk_read_access() {
+                return Err(FunctionCallError::permission_denied_before_execution(
+                    access_message, "filesystem_policy", "list_processes",
                 ));
             }
             if args.names.len() > MAX_FILTER_ITEMS || args.pids.len() > MAX_FILTER_ITEMS {
-                return Err(FunctionCallError::RespondToModel(format!(
+                return Err(refuse(format!(
                     "list_processes accepts at most {MAX_FILTER_ITEMS} names and {MAX_FILTER_ITEMS} pids"
                 )));
             }
@@ -160,11 +161,7 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
                         .case_insensitive(true)
                         .size_limit(1 << 20)
                         .build()
-                        .map_err(|error| {
-                            FunctionCallError::RespondToModel(format!(
-                                "invalid command_line_regex: {error}"
-                            ))
-                        })
+                        .map_err(|error| refuse(format!("invalid command_line_regex: {error}")))
                 })
                 .transpose()?;
             let include_command_line = args.include_command_line.unwrap_or(command_line.is_some());
@@ -179,12 +176,19 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
             };
             let cancellation = invocation.cancellation_token.child_token();
             let _cancel_on_drop = cancellation.clone().drop_guard();
+            let cancelled = || FunctionCallError::structured(
+                ToolFailure::no_effects(ToolFailureCode::Cancelled, CANCELLED).with_completed_execution(),
+            );
             let value = tokio::select! {
                 biased;
-                _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(CANCELLED.into())),
+                _ = invocation.cancellation_token.cancelled() => return Err(cancelled()),
                 result = tokio::task::spawn_blocking(move || list(&filter, &cancellation)) => result
                     .map_err(|error| FunctionCallError::RespondToModel(format!("process listing worker failed: {error}")))?
-                    .map_err(FunctionCallError::RespondToModel)?,
+                    .map_err(|message| if message == CANCELLED {
+                        cancelled()
+                    } else {
+                        FunctionCallError::RespondToModel(message)
+                    })?,
             };
             crate::tools::context::deliver_exact_or_retain(JsonToolOutput::new(value), &invocation).await
         };

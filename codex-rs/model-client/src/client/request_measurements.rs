@@ -24,6 +24,7 @@ use codex_otel::ModelToolResultTelemetry;
 use codex_otel::ModelToolSchemaTelemetry;
 use codex_protocol::protocol::TurnTimingRequestTokenCategories;
 use codex_protocol::protocol::TurnTimingTokenCategoryBasis;
+use codex_protocol::timing::prompt_token_residual;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -226,18 +227,7 @@ impl ModelRequestMeasurements {
         let tool_outputs = self.prompt_context_categories.iter().find(|measurement| {
             measurement.category == PromptContextCategory::ToolOutputs.as_str()
         });
-        let other_injected_context = [
-            PromptContextCategory::AgentRole,
-            PromptContextCategory::Plugins,
-            PromptContextCategory::PluginCatalog,
-            PromptContextCategory::AppDesktop,
-            PromptContextCategory::EnvironmentPermissions,
-            PromptContextCategory::OtherInjected,
-        ]
-        .into_iter()
-        .fold(0_u64, |total, category| {
-            total.saturating_add(self.tokens(category))
-        });
+        let other_injected_context = sum_other_injected_context(|category| self.tokens(category));
         let logical_total = self.logical_prompt_tokens();
         let repeated_unchanged_context = self
             .prompt_context_categories
@@ -273,7 +263,7 @@ impl ModelRequestMeasurements {
             other_injected_context,
             logical_total,
             local_input_estimate: self.full_prompt_estimated_tokens,
-            local_reconciliation_residual: signed_difference(
+            local_reconciliation_residual: prompt_token_residual(
                 self.full_prompt_estimated_tokens,
                 logical_total,
             ),
@@ -320,18 +310,8 @@ impl ModelRequestMeasurements {
         let skills_bytes = context
             .bytes(PromptContextCategory::Skills)
             .saturating_add(context.bytes(PromptContextCategory::SkillCatalog));
-        let other_injected_context_bytes = [
-            PromptContextCategory::AgentRole,
-            PromptContextCategory::Plugins,
-            PromptContextCategory::PluginCatalog,
-            PromptContextCategory::AppDesktop,
-            PromptContextCategory::EnvironmentPermissions,
-            PromptContextCategory::OtherInjected,
-        ]
-        .into_iter()
-        .fold(0_u64, |total, category| {
-            total.saturating_add(context.bytes(category))
-        });
+        let other_injected_context_bytes =
+            sum_other_injected_context(|category| context.bytes(category));
         let classified_and_other = context.total_bytes();
         let envelope_overhead_bytes = logical_request_bytes.saturating_sub(classified_and_other);
         let reconciliation_residual_bytes = i128::from(logical_request_bytes)
@@ -575,8 +555,17 @@ pub(super) fn cache_coverage_below_matched_task_baseline(
     (coverage_bps < MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS).then_some(coverage_bps)
 }
 
-fn signed_difference(lhs: u64, rhs: u64) -> i64 {
-    i128::from(lhs)
-        .saturating_sub(i128::from(rhs))
-        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+// Byte and token measurements must group the same prompt sections.
+fn sum_other_injected_context(measure: impl Fn(PromptContextCategory) -> u64) -> u64 {
+    [
+        PromptContextCategory::AgentRole,
+        PromptContextCategory::Plugins,
+        PromptContextCategory::PluginCatalog,
+        PromptContextCategory::AppDesktop,
+        PromptContextCategory::EnvironmentPermissions,
+        PromptContextCategory::OtherInjected,
+    ]
+    .into_iter()
+    .map(measure)
+    .fold(0, u64::saturating_add)
 }

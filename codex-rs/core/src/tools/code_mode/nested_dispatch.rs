@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::NestedCancellation;
-use codex_tools::ToolName;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
 use serde_json::Value as JsonValue;
@@ -72,10 +71,10 @@ pub(super) async fn call_nested_tool(
     use codex_protocol::protocol::HookEventName;
     let no_dispatch_hooks = !exec.session.hooks().has_handler_for(HookEventName::PreToolUse)
         && !exec.session.hooks().has_handler_for(HookEventName::PostToolUse);
+    let native_name = tool_runtime.native_name(&tool_name);
     let native_read_without_hooks =
-        no_dispatch_hooks && tool_runtime.is_native_file_read(&tool_name);
-    let recovery_arguments = (native_read_without_hooks
-        && tool_name == ToolName::plain("read_tool_output"))
+        no_dispatch_hooks && matches!(native_name, Some("read_file" | "read_tool_output"));
+    let recovery_arguments = (native_read_without_hooks && native_name == Some("read_tool_output"))
         .then_some(input.as_ref()).flatten();
     let (packet_ordinal, recovery_only) = exec
         .session
@@ -107,6 +106,7 @@ pub(super) async fn call_nested_tool(
         parent_call_id: parent_tool_call_id.as_deref(),
         runtime_tool_call_id: &runtime_tool_call_id,
         tool_name: &tool_name,
+        native_name,
     };
     exec.session
         .services
@@ -149,7 +149,7 @@ pub(super) async fn call_nested_tool(
     // Handler entry re-checks the fence before any effect.
     tokio::task::yield_now().await;
 
-    let payload = match build_nested_tool_payload(tool_kind, &tool_name, input) {
+    let payload = match build_nested_tool_payload(tool_kind, &tool_name, native_name, input) {
         Ok(payload) => payload,
         Err(error) => {
             let failure = crate::tools::handlers::argument_refusal(error.clone(), "nested_payload");
@@ -222,10 +222,12 @@ pub(super) async fn call_nested_tool(
     let resolved = tool_runtime.resolve_tool_call(call.clone());
     let owner = resolved.as_ref().map(|resolved| resolved.call()).unwrap_or(&call);
     let tool_name = owner.tool_name.clone();
-    let identity = operation_evidence::CallIdentity { tool_name: &tool_name, ..identity };
+    let native_name = tool_runtime.native_name(&tool_name);
+    let native_read = matches!(native_name, Some("read_file" | "read_tool_output"));
+    let native_command = matches!(native_name, Some("exec_command" | "cargo_workspace" | "write_stdin"));
+    let identity = operation_evidence::CallIdentity { tool_name: &tool_name, native_name, ..identity };
     let payload = owner.payload.clone();
-    let native_read_without_hooks =
-        native_read_without_hooks && tool_runtime.is_native_file_read(&tool_name);
+    let native_read_without_hooks = native_read_without_hooks && native_read;
     // Filled by dispatch only after workspace admission, including any edits
     // that finish while this nested call waits for its lease.
     let admitted_revision = Arc::new(std::sync::Mutex::new(None));
@@ -331,7 +333,7 @@ pub(super) async fn call_nested_tool(
                         output_fingerprints: Vec::new(),
                         printed_read_projection: None,
                         failure_identity,
-                        delivery_observation: no_dispatch_hooks
+                        delivery_observation: (no_dispatch_hooks && native_name == Some("write_stdin"))
                             .then(|| cancelled_passive_delivery_wait(&tool_name, &payload, &owner_failure))
                             .flatten(),
                         ordinal: packet_ordinal,
@@ -357,7 +359,7 @@ pub(super) async fn call_nested_tool(
     // invocation the owner actually executed, not the pre-hook request.
     // Draft hunk ordinals belong to the submitted string, not to a
     // replacement supplied by a pre-tool hook.
-    let patch_input_unchanged = tool_name == ToolName::plain("apply_patch")
+    let patch_input_unchanged = native_name == Some("apply_patch")
         && matches!(&payload, crate::tools::context::ToolPayload::Custom { .. })
         && payload == result.payload;
     let payload = result.payload.clone();
@@ -423,7 +425,7 @@ pub(super) async fn call_nested_tool(
         && !recovery_only
         && !failure_is_error
         && !cancellation.token().is_cancelled()
-        && tool_name == ToolName::plain("read_tool_output")
+        && native_name == Some("read_tool_output")
         && delivery_recovery::recoverable_command_log_byte_omissions(&result_value).is_some();
     let recovery = exec
         .session
@@ -431,7 +433,7 @@ pub(super) async fn call_nested_tool(
         .code_mode_service
         .record_delivery_evidence(
             &cell_id,
-            &tool_name,
+            native_name,
             (canonical_artifact_required, delivery_artifact),
             signal.as_ref(),
             &result_value,
@@ -447,6 +449,7 @@ pub(super) async fn call_nested_tool(
     } = nested_results::script::prepare_packet(
         &exec.turn.turn_timing_state,
         &tool_name,
+        native_name,
         result_value,
         operation_history,
         recovery,
@@ -459,7 +462,7 @@ pub(super) async fn call_nested_tool(
     // Source evidence may outlive the packet; retain its independent pin when
     // it cannot use a compact native read receipt or a small inline observation.
     let compact_source_read =
-        tool_name == ToolName::plain("read_file") && result_value["source_sha256"].is_string();
+        native_name == Some("read_file") && result_value["source_sha256"].is_string();
     let needs_source_pin = parent_tool_call_id.is_some()
         && source_dependencies
             .as_ref()
@@ -648,12 +651,12 @@ pub(super) async fn call_nested_tool(
         }
     }
     let mut script_result = large_result_receipt.unwrap_or_else(|| {
-        script_visible_nested_result(
-            &tool_name,
-            result_value.as_ref().clone(),
-            &nested_call_id,
-            packet_ordinal,
-        )
+        let value = result_value.as_ref().clone();
+        if native_command {
+            script_visible_nested_result(value, &nested_call_id, packet_ordinal)
+        } else {
+            value
+        }
     });
     if patch_input_unchanged
         && script_result["outcome"] == "failed"
@@ -663,9 +666,9 @@ pub(super) async fn call_nested_tool(
         script_result["patch_input_unchanged"] = JsonValue::Bool(true);
     }
     let (retained_output, preview_truncated, overflow_controls) =
-        retained_nested_output(&tool_name, &result_value, retained_output);
+        retained_nested_output(native_command, &result_value, retained_output);
     let nested_result = CodeModeNestedResultEvidence {
-        patch_advisory: (tool_name == ToolName::plain("apply_patch"))
+        patch_advisory: (native_name == Some("apply_patch"))
             .then(|| patch_review_notice(&result_value))
             .flatten(),
         failed: !matches!(
@@ -673,15 +676,14 @@ pub(super) async fn call_nested_tool(
             codex_tools::ToolOutputOutcome::Success | codex_tools::ToolOutputOutcome::Yielded
         ),
         command_state: nested_command_state(
-            tool_runtime.command_semantic_name(&tool_name).as_ref(),
+            native_command.then_some(&tool_name),
             &nested_call_id,
             &payload,
             &result_value,
         ),
-        output_fingerprints: nested_output_fingerprints(&tool_name, &result_value),
+        output_fingerprints: nested_output_fingerprints(native_command, &result_value),
         printed_read_projection: (!nested_failed
-            && tool_name.namespace.is_none()
-            && matches!(tool_name.name.as_str(), "read_file" | "read_tool_output")
+            && native_read
             && script_result["results"].as_array().is_some_and(|rows| rows.iter().any(|row|
                 row["selector"]["kind"] == "section" && row["selector"]["id"] == "outline")))
             .then(|| codex_code_mode::printed_tool_result(&tool_name, &script_result))
@@ -691,7 +693,8 @@ pub(super) async fn call_nested_tool(
         delivery_observation: if scoped_artifact_recovery && !cancellation.token().is_cancelled() {
             Some(DeliveryObservation::ScopedArtifactRecovery)
         } else {
-            (no_dispatch_hooks && !nested_failed && !cancellation.token().is_cancelled())
+            (no_dispatch_hooks && native_name == Some("write_stdin")
+                && !nested_failed && !cancellation.token().is_cancelled())
                 .then(|| collected_delivery_streams(&tool_name, &payload, &script_result))
                 .flatten()
         },

@@ -363,7 +363,8 @@ impl MessageProcessor {
         parent_trace: Option<codex_protocol::protocol::W3cTraceContext>,
     ) {
         if (request.is_control() || matches!(&request, ClientRequest::Initialize { .. }))
-            && serialized_request_bytes_up_to(&(&request, &parent_trace), 64 * 1024) > 64 * 1024
+            && serialized_request_bytes_up_to(&(&request, &parent_trace), MAX_CONTROL_REQUEST_BYTES)
+                > MAX_CONTROL_REQUEST_BYTES
         {
             self.outgoing
                 .send_unregistered_error(

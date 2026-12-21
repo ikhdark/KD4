@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use codex_agent_task_store::AgentTask;
@@ -112,77 +112,25 @@ pub(super) fn is_admission_only(wake_read: &WakeRead) -> bool {
             .all(|event| event.reason == codex_agent_task_store::ObservationKind::Accepted)
 }
 
-/// A page of admission and completion bookkeeping for attempts whose terminal
-/// result mail already reached this consumer (the completion forwarder
-/// acknowledges the retained outcome only after delivery). The mail carries
-/// the outcome and receipt pointer, so these events are not new progress. A
-/// current attempt with pending required gates or a next action stays visible.
-pub(super) async fn is_delivered_completion_only(
-    store: &codex_agent_task_store::LocalAgentTaskStore,
-    wake_read: &WakeRead,
-    hydrated: &HydratedAssignments,
-    consuming_agent_path: &str,
-) -> bool {
-    use codex_agent_task_store::ObservationKind;
-    if wake_read.lost_to_retention_count != 0 || wake_read.updated_agents.is_empty() {
-        return false;
-    }
-    let mut delivered = HashMap::new();
-    let mut any_completion = false;
-    for event in &wake_read.updated_agents {
-        match event.reason {
-            ObservationKind::Accepted => continue,
-            ObservationKind::HostCompletion
-            | ObservationKind::Completed
-            | ObservationKind::ReceiptSealed => {}
-            _ => return false,
-        }
-        let Some(task) = hydrated.tasks.get(&event.assignment_id) else {
-            return false;
-        };
-        if task.current_attempt.attempt_id == event.attempt_id
-            && (!task.current_attempt.state.is_terminal()
-                || has_pending_required_gates(task)
-                || task.workspace_status.next_required_action.is_some())
-        {
-            return false;
-        }
-        let recipient_matches = match delivered.get(&event.attempt_id) {
-            Some(matches) => *matches,
-            None => {
-                let matches = match store
-                    .delivered_terminal_outcome_agent_path(event.attempt_id)
-                    .await
-                {
-                    Ok(Some(agent_path)) => agent_path
-                        .rsplit_once('/')
-                        .is_some_and(|(parent, _)| parent == consuming_agent_path),
-                    Ok(None) | Err(_) => false,
-                };
-                delivered.insert(event.attempt_id, matches);
-                matches
-            }
-        };
-        if !recipient_matches {
-            return false;
-        }
-        any_completion = true;
-    }
-    any_completion
-}
-
 /// Bounded window for result mail whose completion events already committed.
 pub(super) const COMPLETION_MAIL_GRACE: Duration = Duration::from_millis(1_000);
 
-/// Admission and completion bookkeeping where at least one completed attempt's
-/// result mail to this consumer is still in flight (its retained terminal
-/// outcome is unacknowledged) and every other completion was already delivered
-/// here. Anything else, including pending gates or a next action, stays visible.
-pub(super) async fn is_undelivered_completion_only(
+pub(super) enum CompletionMail {
+    /// Every completion's result mail already reached this consumer.
+    Delivered,
+    /// At least one is in flight; the rest were delivered here.
+    InFlight,
+}
+
+/// Only admission and completion bookkeeping can be folded or given a
+/// mail grace period. Keep separate observations across the caller's input
+/// and deadline checkpoints: delivery can change between the two passes.
+pub(super) async fn is_completion_only(
     store: &codex_agent_task_store::LocalAgentTaskStore,
     wake_read: &WakeRead,
     hydrated: &HydratedAssignments,
     consuming_agent_path: &str,
+    expected: CompletionMail,
 ) -> bool {
     use codex_agent_task_store::ObservationKind;
     if wake_read.lost_to_retention_count != 0 || wake_read.updated_agents.is_empty() {
@@ -193,7 +141,7 @@ pub(super) async fn is_undelivered_completion_only(
             .rsplit_once('/')
             .is_some_and(|(parent, _)| parent == consuming_agent_path)
     };
-    let mut checked = HashMap::new();
+    let mut checked = HashSet::new();
     let mut any_in_flight = false;
     for event in &wake_read.updated_agents {
         match event.reason {
@@ -213,28 +161,30 @@ pub(super) async fn is_undelivered_completion_only(
         {
             return false;
         }
-        let in_flight = match checked.get(&event.attempt_id) {
-            Some(state) => *state,
-            None => {
-                let state = match store.undelivered_terminal_outcome_agent_path(event.attempt_id).await {
-                    Ok(Some(agent_path)) if is_child(&agent_path) => Some(true),
-                    Ok(None) => match store.delivered_terminal_outcome_agent_path(event.attempt_id).await {
-                        Ok(Some(agent_path)) if is_child(&agent_path) => Some(false),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                checked.insert(event.attempt_id, state);
-                state
+        if !checked.insert(event.attempt_id) {
+            continue;
+        }
+        if matches!(expected, CompletionMail::InFlight) {
+            match store.undelivered_terminal_outcome_agent_path(event.attempt_id).await {
+                Ok(Some(agent_path)) if is_child(&agent_path) => {
+                    any_in_flight = true;
+                    continue;
+                }
+                Ok(None) => {}
+                _ => return false,
             }
-        };
-        match in_flight {
-            Some(true) => any_in_flight = true,
-            Some(false) => {}
-            None => return false,
+        }
+        if !matches!(
+            store.delivered_terminal_outcome_agent_path(event.attempt_id).await,
+            Ok(Some(agent_path)) if is_child(&agent_path)
+        ) {
+            return false;
         }
     }
-    any_in_flight
+    match expected {
+        CompletionMail::Delivered => !checked.is_empty(),
+        CompletionMail::InFlight => any_in_flight,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -255,7 +205,7 @@ pub(super) fn authoritative_wait_states(
         // Suppress automatic terminal delivery, not healthy sibling progress.
         return Some(Vec::new());
     }
-    assignments
+    let mut states = assignments
         .tasks
         .iter()
         .map(|(assignment_id, task)| {
@@ -264,7 +214,15 @@ pub(super) fn authoritative_wait_states(
                 assignments.revisions.get(assignment_id)?.clone(),
             ))
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    // The wait signal and its later owner-revision check must bind the
+    // complete assignment set in the same order.
+    states.sort_by(|left, right| {
+        left.assignment_id
+            .cmp(&right.assignment_id)
+            .then_with(|| left.attempt_id.cmp(&right.attempt_id))
+    });
+    Some(states)
 }
 
 fn authoritative_wait_state(task: &AgentTask, task_revision: String) -> AuthoritativeWaitState {
@@ -315,13 +273,7 @@ pub(super) fn authoritative_wait_signal(
     } else {
         return None;
     };
-    let mut states = states.to_vec();
-    states.sort_by(|left, right| {
-        left.assignment_id
-            .cmp(&right.assignment_id)
-            .then_with(|| left.attempt_id.cmp(&right.attempt_id))
-    });
-    let snapshot = authoritative_wait_snapshot(root_session_id, consuming_agent_path, &states)?;
+    let snapshot = authoritative_wait_snapshot(root_session_id, consuming_agent_path, states)?;
     let receipt_identity = sha256_text(
         &serde_json::to_string(
             &states
@@ -361,12 +313,6 @@ fn authoritative_wait_snapshot(
     if states.is_empty() {
         return None;
     }
-    let mut states = states.to_vec();
-    states.sort_by(|left, right| {
-        left.assignment_id
-            .cmp(&right.assignment_id)
-            .then_with(|| left.attempt_id.cmp(&right.attempt_id))
-    });
     let owner_revision_state = states
         .iter()
         .map(|state| {

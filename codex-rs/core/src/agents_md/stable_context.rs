@@ -156,49 +156,7 @@ impl LoadedAgentsMd {
     }
 
     fn render_stable_context(&self) -> RenderedStableContext {
-        if self.has_multiple_project_environments() {
-            self.render_environment_labeled_text()
-        } else {
-            self.render_legacy_text()
-        }
-    }
-
-    fn render_legacy_text(&self) -> RenderedStableContext {
-        let mut output = StableContextRenderer::new(self.entries.len());
-        let mut has_previous = false;
-        let mut previous_was_project = false;
-        if let Some(instructions) = &self.user_instructions {
-            output.push_user_instructions(&instructions.text);
-            has_previous = true;
-        }
-        for entry in &self.entries {
-            let source_path = match &entry.provenance {
-                InstructionProvenance::Project { source_path, .. } => Some(source_path),
-                InstructionProvenance::Internal => None,
-            };
-            let is_project = source_path.is_some();
-            if has_previous {
-                // The project-doc marker tells the model where workspace-scoped
-                // instructions begin, so it is only needed on the transition
-                // from user or internal instructions to project instructions.
-                let separator = if is_project && !previous_was_project {
-                    AGENTS_MD_SEPARATOR
-                } else {
-                    "\n\n"
-                };
-                output.push_str(separator);
-            }
-            if let Some(source_path) = source_path {
-                output.push_str(&project_instruction_source_header(source_path));
-            }
-            output.push_entry(&entry.contents);
-            has_previous = true;
-            previous_was_project = is_project;
-        }
-        output.finish()
-    }
-
-    fn render_environment_labeled_text(&self) -> RenderedStableContext {
+        let labeled = self.has_multiple_project_environments();
         let mut output = StableContextRenderer::new(self.entries.len());
         let mut has_previous = false;
         let mut previous_environment: Option<(&str, &PathUri)> = None;
@@ -207,20 +165,30 @@ impl LoadedAgentsMd {
             has_previous = true;
         }
         for entry in &self.entries {
+            if has_previous {
+                // Only the unlabeled format marks transitions from user or internal
+                // guidance to project instructions with the project-doc separator.
+                let starts_project = !labeled
+                    && previous_environment.is_none()
+                    && matches!(entry.provenance, InstructionProvenance::Project { .. });
+                let separator = if starts_project {
+                    AGENTS_MD_SEPARATOR
+                } else {
+                    "\n\n"
+                };
+                output.push_str(separator);
+            }
             match &entry.provenance {
                 InstructionProvenance::Project {
                     source_path,
                     environment_id,
                     cwd,
                 } => {
-                    if has_previous {
-                        output.push_str("\n\n");
-                    }
                     // One environment can contribute several hierarchical AGENTS.md files from
                     // its project root through its cwd. Label that environment once for the
                     // complete group rather than repeating the label before every file.
                     let environment = (environment_id.as_str(), cwd);
-                    if previous_environment != Some(environment) {
+                    if labeled && previous_environment != Some(environment) {
                         output.push_str(&format!(
                             "for `{}` with cwd {}\n\n",
                             environment_id,
@@ -228,17 +196,11 @@ impl LoadedAgentsMd {
                         ));
                     }
                     output.push_str(&project_instruction_source_header(source_path));
-                    output.push_entry(&entry.contents);
                     previous_environment = Some(environment);
                 }
-                InstructionProvenance::Internal => {
-                    if has_previous {
-                        output.push_str("\n\n");
-                    }
-                    output.push_entry(&entry.contents);
-                    previous_environment = None;
-                }
+                InstructionProvenance::Internal => previous_environment = None,
             }
+            output.push_entry(&entry.contents);
             has_previous = true;
         }
         output.finish()

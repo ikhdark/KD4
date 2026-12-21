@@ -1,7 +1,12 @@
 use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ThreadLifecycleContributor;
+use codex_extension_api::TurnLifecycleContributor;
 use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnAbortReason;
+use codex_protocol::protocol::TurnStartedEvent;
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 
@@ -9,6 +14,27 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 impl Session {
+    pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext) {
+        let event = EventMsg::TurnStarted(TurnStartedEvent {
+            turn_id: turn_context.sub_id.clone(),
+            trace_id: turn_context.trace_id.clone(),
+            started_at: turn_context.turn_timing_state.started_at_unix_secs().await,
+            model_context_window: turn_context.model_context_window(),
+        });
+        self.send_event(turn_context, event).await;
+    }
+
+    fn turn_stop_input<'a>(
+        &'a self,
+        turn_store: &'a ExtensionData,
+    ) -> codex_extension_api::TurnStopInput<'a> {
+        codex_extension_api::TurnStopInput {
+            session_store: &self.services.session_extension_data,
+            thread_store: &self.services.thread_extension_data,
+            turn_store,
+        }
+    }
+
     pub(crate) async fn run_thread_start_lifecycle(
         phase: impl std::future::Future<Output = ()>,
     ) -> Result<(), codex_protocol::error::CodexErr> {
@@ -30,11 +56,7 @@ impl Session {
         let result = bounded_lifecycle(async {
             for contributor in self.services.extensions.turn_lifecycle_contributors() {
                 if let Some(message) = contributor
-                    .on_turn_settled(codex_extension_api::TurnStopInput {
-                        session_store: &self.services.session_extension_data,
-                        thread_store: &self.services.thread_extension_data,
-                        turn_store,
-                    })
+                    .on_turn_settled(self.turn_stop_input(turn_store))
                     .await
                 {
                     feedback.push(message);
@@ -52,19 +74,30 @@ impl Session {
         turn_context: &TurnContext,
         token_usage_at_turn_start: &TokenUsage,
     ) {
+        self.emit_turn_lifecycle(|contributor| {
+            contributor.on_turn_start(codex_extension_api::TurnStartInput {
+                turn_id: turn_context.sub_id.as_str(),
+                token_usage_at_turn_start,
+                session_store: &self.services.session_extension_data,
+                thread_store: &self.services.thread_extension_data,
+                turn_store: turn_context.extension_data.as_ref(),
+            })
+        })
+        .await;
+    }
+
+    // One phase budget for all observers. Keep notifying after a panic while
+    // there is time, then propagate the first failure to the owning task.
+    async fn emit_turn_lifecycle<'a>(
+        &'a self,
+        notify: impl Fn(&'a dyn TurnLifecycleContributor) -> ExtensionFuture<'a, ()>,
+    ) {
         let deadline = tokio::time::Instant::now() + LIFECYCLE_BUDGET;
         let mut first_panic = None;
         for contributor in self.services.extensions.turn_lifecycle_contributors() {
             let result = bounded_lifecycle_until(deadline, async {
-                contributor
-                    .on_turn_start(codex_extension_api::TurnStartInput {
-                        turn_id: turn_context.sub_id.as_str(),
-                        token_usage_at_turn_start,
-                        session_store: &self.services.session_extension_data,
-                        thread_store: &self.services.thread_extension_data,
-                        turn_store: turn_context.extension_data.as_ref(),
-                    })
-                    .await;
+                // Construct the callback inside the unwind boundary too.
+                notify(contributor.as_ref()).await;
             })
             .await;
             if let Err(payload) = result
@@ -85,34 +118,10 @@ impl Session {
     }
 
     pub(super) async fn emit_turn_stop_lifecycle(&self, turn_store: &ExtensionData) {
-        let deadline = tokio::time::Instant::now() + LIFECYCLE_BUDGET;
-        let mut first_panic = None;
-        for contributor in self.services.extensions.turn_lifecycle_contributors() {
-            let result = bounded_lifecycle_until(deadline, async {
-                contributor
-                    .on_turn_stop(codex_extension_api::TurnStopInput {
-                        session_store: &self.services.session_extension_data,
-                        thread_store: &self.services.thread_extension_data,
-                        turn_store,
-                    })
-                    .await;
-            })
-            .await;
-            if let Err(payload) = result
-                && first_panic.is_none()
-            {
-                first_panic = Some(payload);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                if first_panic.is_none() {
-                    first_panic = Some(lifecycle_timeout());
-                }
-                break;
-            }
-        }
-        if let Some(payload) = first_panic {
-            std::panic::resume_unwind(payload);
-        }
+        self.emit_turn_lifecycle(|contributor| {
+            contributor.on_turn_stop(self.turn_stop_input(turn_store))
+        })
+        .await;
     }
 
     pub(crate) async fn emit_thread_idle_lifecycle_if_idle(&self) {
@@ -122,42 +131,56 @@ impl Session {
             return;
         }
 
-        let deadline = tokio::time::Instant::now() + LIFECYCLE_BUDGET;
-        for contributor in self.services.extensions.thread_lifecycle_contributors() {
-            if bounded_lifecycle_until(deadline, async {
-                contributor
-                    .on_thread_idle(codex_extension_api::ThreadIdleInput {
-                        session_store: &self.services.session_extension_data,
-                        thread_store: &self.services.thread_extension_data,
-                    })
-                    .await;
-            })
-            .await
-            .is_err()
-            {
-                tracing::warn!("thread idle lifecycle contributor panicked or exceeded its phase deadline");
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-        }
+        self.notify_thread_lifecycle(
+            |contributor| {
+                contributor.on_thread_idle(codex_extension_api::ThreadIdleInput {
+                    session_store: &self.services.session_extension_data,
+                    thread_store: &self.services.thread_extension_data,
+                })
+            },
+            || {
+                tracing::warn!(
+                    "thread idle lifecycle contributor panicked or exceeded its phase deadline"
+                )
+            },
+        )
+        .await;
     }
 
     pub(crate) async fn emit_thread_stop_lifecycle(&self) {
+        self.notify_thread_lifecycle(
+            |contributor| {
+                contributor.on_thread_stop(codex_extension_api::ThreadStopInput {
+                    session_store: &self.services.session_extension_data,
+                    thread_store: &self.services.thread_extension_data,
+                })
+            },
+            || {
+                tracing::warn!(
+                    "thread stop lifecycle contributor panicked or exceeded its phase deadline"
+                )
+            },
+        )
+        .await;
+    }
+
+    // Idle and stop are best-effort notifications, unlike mandatory startup.
+    async fn notify_thread_lifecycle<'a>(
+        &'a self,
+        notify: impl Fn(
+            &'a dyn ThreadLifecycleContributor<crate::config::Config>,
+        ) -> ExtensionFuture<'a, ()>,
+        on_failure: impl Fn(),
+    ) {
         let deadline = tokio::time::Instant::now() + LIFECYCLE_BUDGET;
         for contributor in self.services.extensions.thread_lifecycle_contributors() {
             if bounded_lifecycle_until(deadline, async {
-                contributor
-                    .on_thread_stop(codex_extension_api::ThreadStopInput {
-                        session_store: &self.services.session_extension_data,
-                        thread_store: &self.services.thread_extension_data,
-                    })
-                    .await;
+                notify(contributor.as_ref()).await;
             })
             .await
             .is_err()
             {
-                tracing::warn!("thread stop lifecycle contributor panicked or exceeded its phase deadline");
+                on_failure();
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
@@ -170,35 +193,15 @@ impl Session {
         reason: TurnAbortReason,
         turn_store: &ExtensionData,
     ) {
-        let deadline = tokio::time::Instant::now() + LIFECYCLE_BUDGET;
-        let mut first_panic = None;
-        for contributor in self.services.extensions.turn_lifecycle_contributors() {
-            let result = bounded_lifecycle_until(deadline, async {
-                contributor
-                    .on_turn_abort(codex_extension_api::TurnAbortInput {
-                        reason: reason.clone(),
-                        session_store: &self.services.session_extension_data,
-                        thread_store: &self.services.thread_extension_data,
-                        turn_store,
-                    })
-                    .await;
+        self.emit_turn_lifecycle(|contributor| {
+            contributor.on_turn_abort(codex_extension_api::TurnAbortInput {
+                reason: reason.clone(),
+                session_store: &self.services.session_extension_data,
+                thread_store: &self.services.thread_extension_data,
+                turn_store,
             })
-            .await;
-            if let Err(payload) = result
-                && first_panic.is_none()
-            {
-                first_panic = Some(payload);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                if first_panic.is_none() {
-                    first_panic = Some(lifecycle_timeout());
-                }
-                break;
-            }
-        }
-        if let Some(payload) = first_panic {
-            std::panic::resume_unwind(payload);
-        }
+        })
+        .await;
     }
 
     pub(crate) async fn emit_turn_error_lifecycle(
@@ -206,36 +209,16 @@ impl Session {
         turn_context: &TurnContext,
         error: CodexErrorInfo,
     ) {
-        let deadline = tokio::time::Instant::now() + LIFECYCLE_BUDGET;
-        let mut first_panic = None;
-        for contributor in self.services.extensions.turn_lifecycle_contributors() {
-            let result = bounded_lifecycle_until(deadline, async {
-                contributor
-                    .on_turn_error(codex_extension_api::TurnErrorInput {
-                        turn_id: turn_context.sub_id.as_str(),
-                        error: error.clone(),
-                        session_store: &self.services.session_extension_data,
-                        thread_store: &self.services.thread_extension_data,
-                        turn_store: turn_context.extension_data.as_ref(),
-                    })
-                    .await;
+        self.emit_turn_lifecycle(|contributor| {
+            contributor.on_turn_error(codex_extension_api::TurnErrorInput {
+                turn_id: turn_context.sub_id.as_str(),
+                error: error.clone(),
+                session_store: &self.services.session_extension_data,
+                thread_store: &self.services.thread_extension_data,
+                turn_store: turn_context.extension_data.as_ref(),
             })
-            .await;
-            if let Err(payload) = result
-                && first_panic.is_none()
-            {
-                first_panic = Some(payload);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                if first_panic.is_none() {
-                    first_panic = Some(lifecycle_timeout());
-                }
-                break;
-            }
-        }
-        if let Some(payload) = first_panic {
-            std::panic::resume_unwind(payload);
-        }
+        })
+        .await;
     }
 }
 

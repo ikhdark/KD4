@@ -9,9 +9,9 @@ use crate::context::ContextualUserFragment;
 use crate::context::PluginInstructions;
 use crate::plugins::PluginCapabilitySummary;
 use crate::plugins::render_explicit_plugin_instructions;
-use codex_mcp::McpServerSource;
 use codex_mcp::ResolvedMcpCatalog;
 use codex_mcp::ToolInfo;
+use codex_mcp::tool_is_model_visible;
 
 #[derive(Default)]
 struct AvailablePluginCapabilities<'a> {
@@ -71,18 +71,16 @@ pub(crate) fn build_plugin_injections(
     }
 
     let mut seen_server_names = HashSet::new();
-    for name in mcp_tools.iter().map(|tool| tool.server_name.as_str()) {
+    for tool in mcp_tools.iter().filter(|tool| tool_is_model_visible(tool)) {
+        let name = tool.server_name.as_str();
         if !seen_server_names.insert(name) {
             continue;
         }
         let Some(server) = mcp_server_catalog.server(name) else {
             continue;
         };
-        let attribution = match server.source() {
-            McpServerSource::Plugin(attribution) | McpServerSource::SelectedPlugin(attribution) => {
-                attribution
-            }
-            McpServerSource::Config | McpServerSource::Extension { .. } => continue,
+        let Some(attribution) = server.source().plugin_attribution() else {
+            continue;
         };
         if let Some(capabilities) = available_by_plugin.get_mut(attribution.plugin_id()) {
             capabilities.mcp_servers.push(name.to_owned());

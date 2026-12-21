@@ -84,6 +84,28 @@ impl EvictionBudget {
     pub(crate) fn backlog(&self) -> bool {
         self.thread_backlog || self.global_backlog
     }
+
+    fn remove_indexed(
+        &mut self,
+        token: &RetentionIndexToken,
+        path: &Path,
+        reason: pressure::EvictionReason,
+    ) -> bool {
+        self.attempted += 1;
+        match remove_inactive_output_path_blocking(path.to_path_buf(), reason, &mut self.family_inventory) {
+            InactiveRemovalOutcome::RemovedOrAbsent => {
+                self.removed += 1;
+                publish_known_remove(token, path, true);
+            }
+            InactiveRemovalOutcome::Active => {}
+            InactiveRemovalOutcome::Ambiguous(error) => {
+                tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "artifact removal remained ambiguous");
+                invalidate_root_after_ambiguous_failure(&token.root);
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub(crate) fn enforce_indexed_thread_retention_blocking(
@@ -147,19 +169,9 @@ pub(crate) fn enforce_indexed_thread_retention_blocking(
             budget.thread_backlog = true;
             return true;
         }
-        budget.attempted += 1;
         cursor = Some(path.clone());
-        match remove_inactive_output_path_blocking(path.clone(), reason, &mut budget.family_inventory) {
-            InactiveRemovalOutcome::RemovedOrAbsent => {
-                budget.removed += 1;
-                publish_known_remove(&token, &path, true);
-            }
-            InactiveRemovalOutcome::Active => {}
-            InactiveRemovalOutcome::Ambiguous(error) => {
-                tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "artifact removal remained ambiguous");
-                invalidate_root_after_ambiguous_failure(root);
-                return false;
-            }
+        if !budget.remove_indexed(&token, &path, reason) {
+            return false;
         }
     }
 }
@@ -218,20 +230,10 @@ pub(crate) fn enforce_indexed_global_retention_blocking(
             budget.global_backlog = true;
             return true;
         }
-        budget.attempted += 1;
         let path = key.1.clone();
         cursor = Some(key);
-        match remove_inactive_output_path_blocking(path.clone(), reason, &mut budget.family_inventory) {
-            InactiveRemovalOutcome::RemovedOrAbsent => {
-                budget.removed += 1;
-                publish_known_remove(&token, &path, true);
-            }
-            InactiveRemovalOutcome::Active => {}
-            InactiveRemovalOutcome::Ambiguous(error) => {
-                tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "artifact removal remained ambiguous");
-                invalidate_root_after_ambiguous_failure(root);
-                return false;
-            }
+        if !budget.remove_indexed(&token, &path, reason) {
+            return false;
         }
     }
 }

@@ -114,15 +114,15 @@ pub(super) enum ToolResponseSettlement {
 
 pub(super) fn resolve_tool_response(
     scope: &mut v8::PinScope<'_, '_>,
-    id: &str,
+    id: String,
     response: Result<JsonValue, String>,
     completed_result: Option<JsonValue>,
-) -> Result<Option<ToolResponseSettlement>, String> {
+) -> Result<Option<(String, ToolResponseSettlement)>, String> {
     let (resolver, tool_name) = {
         let state = scope
             .get_slot_mut::<RuntimeState>()
             .ok_or_else(|| "runtime state unavailable".to_string())?;
-        state.pending_tool_calls.remove(id)
+        state.pending_tool_calls.remove(&id)
     }
     .ok_or_else(|| format!("unknown tool call `{id}`"))?;
     if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
@@ -134,7 +134,7 @@ pub(super) fn resolve_tool_response(
         event.name = "codex.code_mode_nested_tool.runtime_receipt",
         runtime_tool_call_id = %id,
         tool_name = %tool_name,
-        transport_success = response.is_ok(),
+        transport_success,
         "runtime received nested result before resolving JavaScript promise"
     );
 
@@ -143,7 +143,7 @@ pub(super) fn resolve_tool_response(
     let resolver = v8::Local::new(&tc, &resolver);
     let settled = match response {
         Ok(result) => {
-            let value = super::output_projection::tool_result_to_v8(&mut tc, &result, &tool_name, id)?;
+            let value = super::output_projection::tool_result_to_v8(&mut tc, &result, &tool_name, &id)?;
             resolver.resolve(&tc, value)
         }
         Err(error_text) => {
@@ -179,7 +179,7 @@ pub(super) fn resolve_tool_response(
         return Ok(None);
     }
     if codex_protocol::timing::observations::enabled() {
-        let _ = codex_protocol::timing::observations::record("nested_promise_settled", "", "", id,
+        let _ = codex_protocol::timing::observations::record("nested_promise_settled", "", "", &id,
             serde_json::json!({"transport_success":transport_success, "completed_after_deadline":completed_after_deadline,
                 "shared_ns":codex_code_mode_protocol::shared_monotonic_now()}));
     }
@@ -189,13 +189,14 @@ pub(super) fn resolve_tool_response(
         tool_name = %tool_name,
         "nested result promise settled; JavaScript continuation has not yet run"
     );
-    Ok(Some(if transport_success {
+    let outcome = if transport_success {
         ToolResponseSettlement::Completed
     } else if completed_after_deadline {
         ToolResponseSettlement::CompletedAfterDeadline
     } else {
         ToolResponseSettlement::Failed
-    }))
+    };
+    Ok(Some((id, outcome)))
 }
 
 pub(super) fn resolve_notification_response(

@@ -190,8 +190,8 @@ impl UnifiedExecProcessManager {
             chunk_id: generate_chunk_id(),
             wall_time: started.elapsed(),
             raw_output: format!("\n{message}").into_bytes(),
-            truncation_policy: codex_utils_output_truncation::TruncationPolicy::Tokens(8_000),
-            max_output_tokens: None,
+            truncation_policy: metadata.truncation_policy,
+            max_output_tokens: metadata.max_output_tokens,
             quiet_on_success: false,
             process_id: Some(process_id),
             session_capabilities: Some(capabilities),
@@ -410,7 +410,12 @@ impl UnifiedExecProcessManager {
         let handles = process.output_handles();
         let mut buffer = handles.output_buffer.try_lock().ok()?;
         let mut store = self.process_store.try_lock().ok()?;
-        if !store.processes.get(&process_id).is_some_and(|current| Arc::ptr_eq(&current.process, process)) {
+        // Cancellation may have been requested since the ready-only snapshot.
+        // Recheck under the same store gate that admits shutdown before
+        // consuming bytes or retiring this incarnation.
+        if !store.processes.get(&process_id).is_some_and(|current| Arc::ptr_eq(&current.process, process))
+            || process.shutdown_is_pending()
+        {
             return None;
         }
         buffer.collect_pending_output();
@@ -452,9 +457,8 @@ impl UnifiedExecProcessManager {
         process_id: u32,
         expected_process: &Arc<UnifiedExecProcess>,
     ) -> ProcessStatus {
-        // Once output is closed under the producer's buffer lock, it cannot
-        // gain more bytes. Inspect that terminal state before taking the global
-        // store lock, then verify the process identity before removing it.
+        // Inspect pending bytes before the store lock, then recheck identity.
+        // Only acknowledgement can retire the entry and publish its replay.
         let drained = if expected_process.has_exited() && expected_process.output_is_closed() {
             let handles = expected_process.output_handles();
             handles
@@ -464,8 +468,8 @@ impl UnifiedExecProcessManager {
         } else {
             false
         };
-        let mut store = self.process_store.lock().await;
-        let Some(entry) = store.processes.get_mut(&process_id) else {
+        let store = self.process_store.lock().await;
+        let Some(entry) = store.processes.get(&process_id) else {
             return ProcessStatus::Unknown;
         };
         if !Arc::ptr_eq(&entry.process, expected_process) {
@@ -473,35 +477,16 @@ impl UnifiedExecProcessManager {
         }
 
         let exit_code = entry.process.exit_code();
-        let process_id = entry.process_id;
-
         if drained {
-            // Retirement and replay publication happen together in acknowledge_output.
-            let entry = entry.clone();
-            ProcessStatus::Exited {
-                exit_code,
-                entry: Box::new(entry),
-            }
+            ProcessStatus::Exited(exit_code)
         } else if entry.process.has_exited() {
-            ProcessStatus::OutputPending {
-                exit_code,
-                call_id: entry.call_id.clone(),
-                process_id,
-            }
+            ProcessStatus::OutputPending(exit_code)
         } else {
-            ProcessStatus::Running {
-                exit_code,
-                call_id: entry.call_id.clone(),
-                process_id,
-            }
+            ProcessStatus::Running(exit_code)
         }
     }
 
     fn process_can_retire(process: &UnifiedExecProcess, buffer: &HeadTailBuffer) -> bool {
-        process.has_exited()
-            && !process.shutdown_is_pending()
-            && process.output_is_closed()
-            && process.terminal_completion_is_ready()
-            && !buffer.has_unreported_output()
+        process.terminal_output_is_ready() && !buffer.has_unreported_output()
     }
 }

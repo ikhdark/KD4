@@ -134,67 +134,56 @@ impl Session {
         } else {
             (msg, true, None)
         };
-        // Native accepted-tool events were captured at their owners, on the
-        // process clock. Close/export that inventory before the same ordered
-        // terminal append; never synthesize unsupported AS capabilities.
-        if persist {
-            let timing = match &mut msg {
-                EventMsg::TurnComplete(event) => event.timing.as_mut().map(|timing| {
-                    let outcome = if event.error.is_some() { "failed" } else { "completed" };
-                    (timing, outcome)
-                }),
-                EventMsg::TurnAborted(event) => event.timing.as_mut().map(|timing| (timing, "cancelled")),
-                _ => None,
+        use codex_protocol::timing::observations::{self, CoreTerminalOutcome, TerminalPhase, TerminalSpan};
+        // The review/trace and execution packet use different success labels,
+        // but both describe the same operational outcome, not plan completion.
+        let terminal = match &mut msg {
+            EventMsg::TurnComplete(event) => {
+                let outcome = if event.error.is_some() {
+                    CoreTerminalOutcome::Failed
+                } else {
+                    CoreTerminalOutcome::Success
+                };
+                Some((&mut event.timing, outcome))
+            }
+            EventMsg::TurnAborted(event) => Some((
+                &mut event.timing,
+                CoreTerminalOutcome::Cancelled(event.reason.clone()),
+            )),
+            _ => None,
+        };
+        if let Some((timing, outcome)) = terminal {
+            let (review_outcome, execution_outcome) = match &outcome {
+                CoreTerminalOutcome::Success => ("completed", "success"),
+                CoreTerminalOutcome::Failed => ("failed", "failed"),
+                CoreTerminalOutcome::Cancelled(_) => ("cancelled", "cancelled"),
             };
-            if let Some((timing, outcome)) = timing {
-                let summary = review::snapshot(timing, outcome, &turn_context.sub_id);
+            // Close the native accepted-tool inventory only for a new append.
+            // Recovery reuses the original record, including its evidence.
+            if persist && let Some(timing) = timing.as_mut() {
+                let summary = review::snapshot(timing, review_outcome, &turn_context.sub_id);
                 let evidence = timing.measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion":1}));
                 if evidence.is_object() {
                     evidence["turnReview"] = summary;
                     evidence["causalIdentity"] = serde_json::json!({"session":self.thread_id.to_string(), "turn":turn_context.sub_id});
                     if let Some(trace) = turn_context.turn_timing_state.close_native_app_server_trace(
-                        &self.thread_id.to_string(), &turn_context.sub_id, outcome) {
+                        &self.thread_id.to_string(), &turn_context.sub_id, review_outcome) {
                         evidence["appServerTrace"] = trace;
                     }
                 }
             }
-        }
-        use codex_protocol::timing::observations::{self, CoreTerminalOutcome, TerminalPhase, TerminalSpan};
-
-        // Runner cohort metadata is qualified by the operational terminal, not
-        // by plan completion or a fabricated success at snapshot time.
-        match &mut msg {
-            EventMsg::TurnComplete(event) => {
-                turn_context.turn_timing_state.observe_core_terminal(
-                    &turn_context.sub_id,
-                    if event.error.is_some() {
-                        CoreTerminalOutcome::Failed
-                    } else {
-                        CoreTerminalOutcome::Success
-                    },
-                    persist,
-                );
-                if let Some(execution) = event.timing.as_mut()
-                    .and_then(|timing| timing.performance_observations.as_mut())
-                    .and_then(|packet| packet.get_mut("execution"))
-                    .filter(|execution| execution.is_object()) {
-                    execution["outcome"] = serde_json::json!(if event.error.is_some() { "failed" } else { "success" });
-                }
+            turn_context.turn_timing_state.observe_core_terminal(
+                &turn_context.sub_id,
+                outcome,
+                persist,
+            );
+            if let Some(execution) = timing.as_mut()
+                .and_then(|timing| timing.performance_observations.as_mut())
+                .and_then(|packet| packet.get_mut("execution"))
+                .filter(|execution| execution.is_object())
+            {
+                execution["outcome"] = serde_json::json!(execution_outcome);
             }
-            EventMsg::TurnAborted(event) => {
-                turn_context.turn_timing_state.observe_core_terminal(
-                    &turn_context.sub_id,
-                    CoreTerminalOutcome::Cancelled(event.reason.clone()),
-                    persist,
-                );
-                if let Some(execution) = event.timing.as_mut()
-                    .and_then(|timing| timing.performance_observations.as_mut())
-                    .and_then(|packet| packet.get_mut("execution"))
-                    .filter(|execution| execution.is_object()) {
-                    execution["outcome"] = serde_json::json!("cancelled");
-                }
-            }
-            _ => {}
         }
         // Stage the canonical terminal before the stable-storage barrier. Live
         // consumers may stop as soon as they see this event, so its persistence
@@ -308,14 +297,8 @@ impl Session {
             EventMsg::AgentMessageContentDelta(event) => !event.delta.is_empty(),
             EventMsg::ReasoningContentDelta(event) => !event.delta.is_empty(),
             EventMsg::ReasoningRawContentDelta(event) => self.show_raw_agent_reasoning() && !event.delta.is_empty(),
-            EventMsg::ItemStarted(event) => match &event.item {
-                codex_protocol::items::TurnItem::AgentMessage(message) => message.content.iter().any(|part| match part {
-                    codex_protocol::items::AgentMessageContent::Text { text } => !text.is_empty(),
-                }),
-                codex_protocol::items::TurnItem::Reasoning(reasoning) => reasoning.summary_text.iter().any(|text| !text.is_empty()),
-                _ => false,
-            },
-            EventMsg::ItemCompleted(event) => match &event.item {
+            EventMsg::ItemStarted(ItemStartedEvent { item, .. })
+            | EventMsg::ItemCompleted(ItemCompletedEvent { item, .. }) => match item {
                 codex_protocol::items::TurnItem::AgentMessage(message) => message.content.iter().any(|part| match part {
                     codex_protocol::items::AgentMessageContent::Text { text } => !text.is_empty(),
                 }),

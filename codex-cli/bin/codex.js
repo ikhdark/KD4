@@ -179,20 +179,17 @@ async function main() {
     return userAgent ? "npm" : null;
   }
 
-  const packageManager = detectPackageManager();
-  const packageManagerEnvVar =
-    packageManager === "bun"
-      ? "CODEX_MANAGED_BY_BUN"
-      : packageManager === "pnpm"
-        ? "CODEX_MANAGED_BY_PNPM"
-        : "CODEX_MANAGED_BY_NPM";
+  const managerEnvVars = {
+    npm: "CODEX_MANAGED_BY_NPM",
+    bun: "CODEX_MANAGED_BY_BUN",
+    pnpm: "CODEX_MANAGED_BY_PNPM",
+  };
+  const packageManager = detectPackageManager() ?? "npm";
   const env = { ...process.env };
   // Windows environment names are case-insensitive, so a stale variable with
   // different casing would otherwise still reach the native process.
   const managedEnvVars = new Set([
-    "CODEX_MANAGED_BY_NPM",
-    "CODEX_MANAGED_BY_BUN",
-    "CODEX_MANAGED_BY_PNPM",
+    ...Object.values(managerEnvVars),
     "CODEX_MANAGED_PACKAGE_ROOT",
   ]);
   for (const name of Object.keys(env)) {
@@ -201,7 +198,7 @@ async function main() {
     }
   }
   env.CODEX_MANAGED_PACKAGE_ROOT = codexPackageRoot;
-  env[packageManagerEnvVar] = "1";
+  env[managerEnvVars[packageManager]] = "1";
 
   const startupError = (error) =>
     new Error(

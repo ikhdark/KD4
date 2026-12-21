@@ -99,6 +99,26 @@ impl ProcessStartReservation {
     fn identity(&self) -> ProcessStartIdentity {
         ProcessStartIdentity(Arc::clone(&self.start))
     }
+
+    async fn release(&mut self) {
+        self.start.remove_reservation(&self.inner, &self.process_id).await;
+        self.active = false;
+    }
+}
+
+impl ProcessStart {
+    // An identity can also match a running generation. Reservation cleanup
+    // and publication must only ever act on the provisional entry.
+    fn is_reserved(self: &Arc<Self>, entry: Option<&ProcessEntry>) -> bool {
+        matches!(entry, Some(ProcessEntry::Starting(start)) if Arc::ptr_eq(start, self))
+    }
+
+    async fn remove_reservation(self: &Arc<Self>, inner: &Inner, process_id: &ProcessId) {
+        let mut processes = inner.processes.lock().await;
+        if self.is_reserved(processes.get(process_id)) {
+            processes.remove(process_id);
+        }
+    }
 }
 
 impl Drop for ProcessStartReservation {
@@ -111,13 +131,7 @@ impl Drop for ProcessStartReservation {
         let process_id = self.process_id.clone();
         let start = Arc::clone(&self.start);
         self.runtime.spawn(async move {
-            let mut processes = inner.processes.lock().await;
-            if matches!(
-                processes.get(&process_id),
-                Some(ProcessEntry::Starting(current)) if Arc::ptr_eq(current, &start)
-            ) {
-                processes.remove(&process_id);
-            }
+            start.remove_reservation(&inner, &process_id).await;
         });
     }
 }
@@ -215,23 +229,13 @@ impl LocalProcess {
         let (prepared, tty, pipe_stdin) = match preparation {
             Ok(prepared) => prepared,
             Err(err) => {
-                let mut process_map = self.inner.processes.lock().await;
-                if matches!(
-                    process_map.get(&process_id),
-                    Some(ProcessEntry::Starting(current)) if Arc::ptr_eq(current, &start)
-                ) {
-                    process_map.remove(&process_id);
-                }
-                reservation.active = false;
+                reservation.release().await;
                 return Err(err);
             }
         };
         {
             let process_map = self.inner.processes.lock().await;
-            if !matches!(
-                process_map.get(&process_id),
-                Some(ProcessEntry::Starting(current)) if Arc::ptr_eq(current, &start)
-            ) {
+            if !start.is_reserved(process_map.get(&process_id)) {
                 return Err(crate::error::process_start_cancelled_before_launch(format!(
                     "process {process_id} start was cancelled"
                 )));
@@ -247,14 +251,7 @@ impl LocalProcess {
         let spawned = match spawned_result {
             Ok(spawned) => spawned,
             Err(err) => {
-                let mut process_map = self.inner.processes.lock().await;
-                if matches!(
-                    process_map.get(&process_id),
-                    Some(ProcessEntry::Starting(current)) if Arc::ptr_eq(current, &start)
-                ) {
-                    process_map.remove(&process_id);
-                }
-                reservation.active = false;
+                reservation.release().await;
                 return Err(err);
             }
         };
@@ -274,10 +271,7 @@ impl LocalProcess {
                     "process {process_id} start deadline expired before publication"
                 )));
             }
-            if !matches!(
-                process_map.get(&process_id),
-                Some(ProcessEntry::Starting(current)) if Arc::ptr_eq(current, &start)
-            ) {
+            if !start.is_reserved(process_map.get(&process_id)) {
                 drop(process_map);
                 reservation.active = false;
                 let cleanup_process_id = process_id.clone();

@@ -473,10 +473,9 @@ impl ProcessStore {
             .iter()
             .find(|(id, _, _)| *id == request.process_id)?;
         if !request.input.is_empty() {
-            return Some(Err(UnifiedExecError::process_failed(format!(
-                "process {} has exited; input was not delivered",
-                request.process_id,
-            ))));
+            return Some(Err(UnifiedExecError::StdinProcessExited {
+                process_id: request.process_id,
+            }));
         }
         // Keep the closed owner snapshot for lifecycle facts and opt-in stream
         // recovery. remember_finished already removed the consumed ranges.

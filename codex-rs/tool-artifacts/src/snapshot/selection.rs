@@ -25,6 +25,23 @@ use crate::selector::ranges::{
 use crate::selector::search::{SearchBudget, search_logical_artifact};
 use crate::snapshot::authentication::validated_snapshot_range;
 
+fn individual_response(
+    metadata: &LogicalArtifactMetadata,
+    complete: bool,
+    results: Vec<ToolOutputSelectorResult>,
+) -> ReadToolOutputResult {
+    ReadToolOutputResult {
+        artifact_id: metadata.artifact_id.clone(),
+        canonical_sha256: metadata.canonical_sha256.clone(),
+        canonical_bytes: metadata.canonical_bytes,
+        retained_bytes: metadata.retained_bytes,
+        capture_complete: metadata.capture_complete,
+        complete,
+        unavailable_ranges: Vec::new(),
+        results,
+    }
+}
+
 /// Whether one selector would still come back complete.
 ///
 /// A merged range is acceptable when it fits the fragment ceiling outright, or
@@ -69,16 +86,7 @@ fn merged_selector_still_completes(
             else {
                 return false;
             };
-            let individual = ReadToolOutputResult {
-                artifact_id: metadata.artifact_id.clone(),
-                canonical_sha256: metadata.canonical_sha256.clone(),
-                canonical_bytes: metadata.canonical_bytes,
-                retained_bytes: metadata.retained_bytes,
-                capture_complete: metadata.capture_complete,
-                complete: true,
-                unavailable_ranges: Vec::new(),
-                results: vec![completed],
-            };
+            let individual = individual_response(metadata, true, vec![completed]);
             response_fits_recovery_retry_avoidance_ceiling(&individual, final_token_ceiling)
         }
         _ => false,
@@ -129,9 +137,7 @@ fn select_logical_artifact(
         // already selected in this transaction. Its projected JSON is also
         // charged against the caller's remaining source-byte budget, so that
         // budget shortens the page instead of discarding it.
-        let coverage_complete = metadata.capture_complete
-            && metadata.complete
-            && metadata.unavailable_ranges.is_empty();
+        let coverage_complete = metadata.coverage_complete();
         return structured::select_snapshot(
             snapshot, &metadata.line_starts, structured_cache, selector, coverage_complete, cancellation, |frame| {
             let tokens = previous_cost
@@ -161,16 +167,7 @@ fn select_logical_artifact(
         && let Ok(Some(range)) = selector_range(&selector, metadata)
         && let Ok(bytes) = validated_snapshot_range(snapshot, range)
     {
-        let mut individual = ReadToolOutputResult {
-            artifact_id: metadata.artifact_id.clone(),
-            canonical_sha256: metadata.canonical_sha256.clone(),
-            canonical_bytes: metadata.canonical_bytes,
-            retained_bytes: metadata.retained_bytes,
-            capture_complete: metadata.capture_complete,
-            complete: true,
-            unavailable_ranges: Vec::new(),
-            results: Vec::new(),
-        };
+        let mut individual = individual_response(metadata, true, Vec::new());
         // The empty envelope says "failed"; adding one complete success says
         // "complete" (two more bytes), with no comma inside the results array.
         let envelope_bytes = serde_json::to_vec(&individual)
@@ -214,16 +211,7 @@ fn select_logical_artifact(
     };
     let range = result.canonical_range;
     let children = result.child_selectors.clone();
-    let individual = ReadToolOutputResult {
-        artifact_id: metadata.artifact_id.clone(),
-        canonical_sha256: metadata.canonical_sha256.clone(),
-        canonical_bytes: metadata.canonical_bytes,
-        retained_bytes: metadata.retained_bytes,
-        capture_complete: metadata.capture_complete,
-        complete: result.status == ToolOutputSelectorStatus::Ok && result.complete,
-        unavailable_ranges: Vec::new(),
-        results: vec![result.clone()],
-    };
+    let individual = individual_response(metadata, result.is_complete(), vec![result.clone()]);
     if result.status == ToolOutputSelectorStatus::Ok
         // Try the whole exact selection under the unchanged final ceiling
         // before paying for display-sized fragments and reconstruction.
@@ -316,8 +304,7 @@ fn materialize_deferred_sections(
     let needs_item_index = selectors.iter().any(|selector|
         matches!(selector, ToolOutputSelector::Search { enclosing: true, .. }))
         && !metadata.sections.iter().any(|section| section.id == "_code_index");
-    if !(needs_missing_section || needs_item_index) || !metadata.capture_complete
-        || !metadata.complete || !metadata.unavailable_ranges.is_empty()
+    if !(needs_missing_section || needs_item_index) || !metadata.coverage_complete()
         || metadata.canonical_bytes != snapshot.len() as u64
     {
         return None;
@@ -425,17 +412,8 @@ pub(crate) fn select_tool_output_snapshot_indexed(
             selection_ceiling.min(RECOVERY_FRAGMENT_TOKEN_CEILING)
         };
         let mut selected =
-            if let Some(message) = pointers.and_then(|pointers| pointers.error(selector)) {
-                let mut result = ToolOutputSelectorResult::state(
-                    selector.clone(),
-                    ToolOutputSelectorStatus::Invalid,
-                );
-                result.message = Some(message.into());
-                result.child_selectors = vec![ToolOutputSelector::Bytes {
-                    start: 0,
-                    end: metadata.retained_bytes,
-                }];
-                result
+            if let Some(invalid) = pointers.and_then(|pointers| pointers.invalid_result(selector)) {
+                invalid
             } else {
                 select_logical_artifact(
                     metadata,
@@ -457,8 +435,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
         {
             let completed_cost = selector_serialized_cost(&completed);
             let complete = (response.results.is_empty() || response.complete)
-                && completed.status == ToolOutputSelectorStatus::Ok
-                && completed.complete;
+                && completed.is_complete();
             if cost.with_next(completed_cost, complete).tokens() <= retry_ceiling
                 || SelectorResponseCost::new(metadata, &[])
                     .with_next(completed_cost, true)
@@ -468,9 +445,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
                 selected = completed;
             }
         }
-        response.complete = (response.results.is_empty() || response.complete)
-            && selected.status == ToolOutputSelectorStatus::Ok
-            && selected.complete;
+        response.complete = (response.results.is_empty() || response.complete) && selected.is_complete();
         cost.push(selector_serialized_cost(&selected));
         response.results.push(selected);
         if cost.size(response.complete).tokens() <= retry_ceiling {
@@ -550,10 +525,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
             ));
         }
     }
-    response.complete = response
-        .results
-        .iter()
-        .all(|result| result.status == ToolOutputSelectorStatus::Ok && result.complete);
+    response.complete = response.results.iter().all(ToolOutputSelectorResult::is_complete);
     if !response_fits_recovery_retry_avoidance_ceiling(&response, token_ceiling) {
         return Err(ReadToolOutputError::InvalidRange(
             "selector response exceeds its final recovery ceiling".to_string(),

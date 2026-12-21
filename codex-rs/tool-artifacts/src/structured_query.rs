@@ -1,5 +1,5 @@
 //! Bounded analytical projections. A prefix digest is never an edit guard.
-use crate::structured::{Filter, Format, MalformedRows, Operator};
+use crate::structured::{Filter, Format, MalformedRows};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
@@ -101,7 +101,7 @@ impl Predicate {
                 paths.insert(pointer.clone());
             }
             Self::Leaf(f) => {
-                if matches!(f.op, Operator::Exists | Operator::Missing) == f.value.is_some() {
+                if !f.has_valid_operand() {
                     return Err("invalid filter operand".into());
                 }
                 paths.insert(f.pointer.clone());

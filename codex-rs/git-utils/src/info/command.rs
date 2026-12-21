@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use super::GIT_COMMAND_TIMEOUT;
 use super::get_git_repo_root;
 use crate::DISABLED_HOOKS_PATH;
-use crate::historical::GIT_ROUTING_ENV;
+use crate::operations::git_output_limit_error;
 
 /// Run a git command with a timeout to prevent blocking on large repositories
 pub(super) async fn run_git_command_with_timeout(args: &[&str], cwd: &Path) -> Option<std::process::Output> {
@@ -177,13 +177,6 @@ impl Drop for GitOutputReservation<'_> {
     }
 }
 
-fn git_output_limit_error() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "Git output exceeds the supported capture limit",
-    )
-}
-
 fn safe_directory_retry_args_os(
     args: &[OsString],
     cwd: &Path,
@@ -292,28 +285,12 @@ async fn run_git_command_attempt_with_options(
     reservation: &mut GitOutputReservation<'_>,
 ) -> Option<std::process::Output> {
     let mut command = Command::new(git);
-    for &name in GIT_ROUTING_ENV {
-        command.env_remove(name);
-    }
-    if let Some(index) = options.index {
-        command.env("GIT_INDEX_FILE", index);
-    }
+    crate::operations::configure_git_read(command.as_std_mut(), cwd, options.index, options.config);
     if let Some(objects) = options.object_directory {
         command.env("GIT_OBJECT_DIRECTORY", objects);
     }
-    if !options.config.is_empty() {
-        // Unlike -c key=value, the numbered environment keys preserve a
-        // driver name containing '='.
-        for (slot, (key, value)) in options.config.iter().enumerate() {
-            command.env(format!("GIT_CONFIG_KEY_{slot}"), key);
-            command.env(format!("GIT_CONFIG_VALUE_{slot}"), value);
-        }
-        command.env("GIT_CONFIG_COUNT", options.config.len().to_string());
-    }
     command
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
-        .current_dir(cwd)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

@@ -121,7 +121,7 @@ impl InputQueue {
         };
         input.append(&mut turn_state.pending_input);
         if let Some(mailbox) = mailbox.as_mut() {
-            self.transfer_mailbox_prefix(mailbox, &mut input);
+            self.transfer_mailbox_prefix(mailbox, &mut input, /*preceding_items*/ 0);
         }
         let mut selected = TransferredStartupInput {
             has_start_work: false,
@@ -184,9 +184,17 @@ impl InputQueue {
         earlier.items
     }
 
-    fn transfer_mailbox_prefix(&self, mailbox: &mut MailboxState, input: &mut TurnInputQueue) {
+    // The initial drain already charged preceding bytes to the output, but
+    // preceding items remain with the caller and still count towards the cap.
+    fn transfer_mailbox_prefix(
+        &self,
+        mailbox: &mut MailboxState,
+        input: &mut TurnInputQueue,
+        preceding_items: usize,
+    ) {
         while let Some((_, bytes)) = mailbox.pending_mails.front() {
-            if input.items.len() >= self.max_pending_turn_input_items
+            if preceding_items.saturating_add(input.items.len())
+                >= self.max_pending_turn_input_items
                 || input.bytes.saturating_add(*bytes) > self.max_pending_turn_input_bytes
             {
                 break;
@@ -200,35 +208,53 @@ impl InputQueue {
         }
     }
 
-
+    // Acquire every required queue before removing accepted input. Cancellation while
+    // waiting for any lock must leave all input available to the next consumer.
+    // Match active-turn injection's active -> recovery -> turn-state lock order.
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "Acquire all owners in recovery -> turn-state -> mailbox order before moving accepted mail"
+        reason = "Every queue owner must be held before draining so cancelled acquisition preserves accepted input"
     )]
+    async fn lock_drain_queues<'a>(
+        &'a self,
+        state: Option<&'a Mutex<TurnState>>,
+    ) -> (
+        tokio::sync::MutexGuard<'a, TurnInputQueue>,
+        Option<tokio::sync::MutexGuard<'a, TurnState>>,
+        Option<MailboxLease<'a>>,
+    ) {
+        loop {
+            {
+                let recovered = self.startup_recovery_items.lock().await;
+                let turn_state = match state {
+                    Some(state) => Some(state.lock().await),
+                    None => None,
+                };
+                if turn_state
+                    .as_ref()
+                    .is_some_and(|state| !state.accepts_mailbox_delivery_for_current_turn())
+                {
+                    break (recovered, turn_state, None);
+                }
+                if let Ok(mailbox) = self.mailbox.try_lock() {
+                    break (recovered, turn_state, Some(mailbox));
+                }
+            }
+            drop(self.mailbox.lock().await);
+        }
+    }
+
     pub(crate) async fn take_initial_mailbox_for_state(
         &self,
         state: Option<&Mutex<TurnState>>,
         initial_input: &[TurnInput],
         retain_for_recording: bool,
     ) -> Vec<TurnInput> {
-        let initial_bytes = initial_input.iter().map(turn_input_size_bytes)
-            .fold(0usize, usize::saturating_add);
+        let initial_bytes = turn_input_batch_bytes(initial_input);
         let mut output = TurnInputQueue { items: Vec::new(), bytes: initial_bytes };
-        let (mut recovered, mut turn, mut mailbox) = loop {
-            {
-                let recovered = self.startup_recovery_items.lock().await;
-                let turn = match state {
-                    Some(state) => Some(state.lock().await),
-                    None => None,
-                };
-                if turn.as_ref().is_some_and(|turn| !turn.accepts_mailbox_delivery_for_current_turn()) {
-                    return Vec::new();
-                }
-                if let Ok(mailbox) = self.mailbox.try_lock() {
-                    break (recovered, turn, mailbox);
-                }
-            }
-            drop(self.mailbox.lock().await);
+        let (mut recovered, mut turn, mailbox) = self.lock_drain_queues(state).await;
+        let Some(mut mailbox) = mailbox else {
+            return Vec::new();
         };
         let take_owned_mail = |source: &mut TurnInputQueue, output: &mut TurnInputQueue| {
             let mut admitted_items = initial_input.len().saturating_add(output.items.len());
@@ -255,33 +281,14 @@ impl InputQueue {
             output.bytes = admitted_bytes;
             fits
         };
-        if !take_owned_mail(&mut recovered, &mut output) {
-            if retain_for_recording && let Some(turn) = turn.as_mut() {
-                turn.input_in_flight.retain_batch(&output.items, output.bytes - initial_bytes);
-            }
-            return output.items;
-        }
-        if let Some(turn) = turn.as_mut()
-            && !take_owned_mail(&mut turn.pending_input, &mut output)
+        // A full earlier prefix blocks each later source. Retain the admitted
+        // prefix exactly once, whichever source reached the bound.
+        if take_owned_mail(&mut recovered, &mut output)
+            && turn
+                .as_mut()
+                .is_none_or(|turn| take_owned_mail(&mut turn.pending_input, &mut output))
         {
-            if retain_for_recording {
-                turn.input_in_flight.retain_batch(&output.items, output.bytes - initial_bytes);
-            }
-            return output.items;
-        }
-        while let Some((_, bytes)) = mailbox.pending_mails.front() {
-            if initial_input.len().saturating_add(output.items.len())
-                >= self.max_pending_turn_input_items
-                || output.bytes.saturating_add(*bytes) > self.max_pending_turn_input_bytes
-            {
-                break;
-            }
-            let Some((mail, bytes)) = mailbox.pending_mails.pop_front() else {
-                break;
-            };
-            mailbox.bytes -= bytes;
-            output.bytes += bytes;
-            output.items.push(TurnInput::InterAgentCommunication(mail));
+            self.transfer_mailbox_prefix(&mut mailbox, &mut output, initial_input.len());
         }
         if retain_for_recording && let Some(turn) = turn.as_mut() {
             turn.input_in_flight.retain_batch(&output.items, output.bytes - initial_bytes);
@@ -320,34 +327,12 @@ impl InputQueue {
     }
 
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Every queue owner must be held before draining so cancelled acquisition preserves accepted input"
-    )]
     pub(crate) async fn take_pending_for_state(
         &self,
         state: Option<&Mutex<TurnState>>,
         retain_for_recording: bool,
     ) -> Vec<TurnInput> {
-        // Acquire every required queue before removing accepted input. Cancellation while
-        // waiting for any lock must leave all input available to the next consumer.
-        // Match active-turn injection's active -> recovery -> turn-state lock order.
-        let (mut recovered, mut turn_state, mut mailbox) = loop {
-            {
-                let recovered = self.startup_recovery_items.lock().await;
-                let turn_state = match state {
-                    Some(state) => Some(state.lock().await),
-                    None => None,
-                };
-                if turn_state.as_ref().is_some_and(|state| !state.accepts_mailbox_delivery_for_current_turn()) {
-                    break (recovered, turn_state, None);
-                }
-                if let Ok(mailbox) = self.mailbox.try_lock() {
-                    break (recovered, turn_state, Some(mailbox));
-                }
-            }
-            drop(self.mailbox.lock().await);
-        };
+        let (mut recovered, mut turn_state, mut mailbox) = self.lock_drain_queues(state).await;
 
         let accepts_mailbox_delivery = mailbox.is_some();
         let mut input = if mailbox.is_some() {
@@ -363,7 +348,7 @@ impl InputQueue {
             }
         }
         if let Some(mailbox) = mailbox.as_mut() {
-            self.transfer_mailbox_prefix(mailbox, &mut input);
+            self.transfer_mailbox_prefix(mailbox, &mut input, /*preceding_items*/ 0);
         }
         input.retain_live_starts();
         if retain_for_recording && let Some(turn_state) = turn_state.as_mut() {

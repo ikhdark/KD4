@@ -1,10 +1,9 @@
-use std::future::Future;
-use std::pin::Pin;
-
 use codex_protocol::ThreadId;
 
+use crate::ExtensionFuture;
+
 /// Future returned by one injected subagent-spawn helper.
-pub type AgentSpawnFuture<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
+pub type AgentSpawnFuture<'a, T, E> = ExtensionFuture<'a, Result<T, E>>;
 
 /// Constructor-injected host helper for extensions that need to spawn subagents.
 ///

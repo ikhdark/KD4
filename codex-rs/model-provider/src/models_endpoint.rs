@@ -16,7 +16,6 @@ use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthEnvTelemetry;
 use codex_login::AuthManager;
-use codex_login::CodexAuth;
 use codex_login::collect_auth_env_telemetry;
 use codex_login::default_client::create_client_pool_with_headers;
 use codex_login::default_client::default_headers;
@@ -33,7 +32,7 @@ use tokio::time::Instant;
 use tokio::time::timeout_at;
 
 use crate::auth::catalog_identity;
-use crate::auth::resolve_unscoped_provider_auth;
+use crate::auth::resolve_provider_auth;
 
 const MODELS_NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
 const MODELS_ENDPOINT: &str = "/models";
@@ -77,22 +76,22 @@ impl OpenAiModelsEndpoint {
                 })?,
             );
         }
-        let (auth, api_auth) = resolve_unscoped_provider_auth(self.auth_manager.as_ref()).await?;
+        let (auth, resolved) = resolve_provider_auth(self.auth_manager.as_ref()).await?;
         let request_identity =
-            catalog_identity::for_auth(auth.as_ref(), self.auth_manager.as_deref());
+            catalog_identity::for_auth(Some(&auth), self.auth_manager.as_deref());
         if expected_identity != request_identity {
             return Err(CodexErr::InvalidRequest(
                 "model catalog authentication changed before dispatch".into(),
             ));
         }
-        let auth_mode = auth.as_ref().map(CodexAuth::auth_mode);
+        let api_auth = resolved.auth;
         let api_provider = crate::provider::request_api_provider(self.auth_manager.as_deref())?;
         let request_url =
             ModelsClient::<ReqwestTransport>::request_url(&api_provider, client_version);
         let auth_telemetry = auth_header_telemetry(api_auth.as_ref());
 
         let request_telemetry: Arc<dyn RequestTelemetry> = Arc::new(ModelsRequestTelemetry {
-            auth_mode: auth_mode.map(|_| "Chatgpt".to_string()),
+            auth_mode: Some(auth.auth_mode().to_string()),
             auth_header_attached: auth_telemetry.attached,
             auth_header_name: auth_telemetry.name,
             auth_env: self.auth_env(),
@@ -136,7 +135,7 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
     fn prepare_auth(&self) -> ModelsEndpointFuture<'_, CoreResult<()>> {
         Box::pin(async move {
             if self.auth_manager.as_ref().is_none_or(|manager| !manager.has_auth()) {
-                resolve_unscoped_provider_auth(self.auth_manager.as_ref()).await?;
+                resolve_provider_auth(self.auth_manager.as_ref()).await?;
             }
             Ok(())
         })

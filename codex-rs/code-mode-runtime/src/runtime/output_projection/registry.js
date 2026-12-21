@@ -117,6 +117,17 @@
       exitCode: descriptor(value, 'exit_code')?.value,
     });
   };
+  // Check the original dispatch, not the catalog in the cell restoring a
+  // receipt. Explicit external calls keep ordinary extraction provenance.
+  registerCommandEvidence.nativeReceipt = (receipt, name, field) => {
+    attributionRealmIntact();
+    const source = sourceOf(receipt);
+    if (!source?.nativeOwner || source.tool.namespace !== null || source.tool.name !== name)
+      throw new Error("expected an unmodified native " + name + " receipt");
+    return extractResult(receipt, {
+      fields: [{name: field, pointer: "/" + field}], format: "text",
+    }).provenance;
+  };
   // A diff preview deliberately hides oversized bodies from text(). Keep just
   // those bytes as optional, quota-charged history, never as source evidence.
   const histories = new WeakMap();

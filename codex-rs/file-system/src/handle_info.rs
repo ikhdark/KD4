@@ -22,9 +22,15 @@ pub(super) fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMA
     Ok(unsafe { info.assume_init() })
 }
 
-// Keep an all-zero ID distinct from a failed query: retention and ordinary
-// identity checks have different rules for using the legacy index.
-pub(super) fn file_id_info(file: &File) -> Option<FILE_ID_INFO> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeFileIdentity {
+    pub volume_serial_number: u64,
+    pub file_id: [u8; 16],
+}
+
+/// Raw FileIdInfo, without a legacy fallback. Keep an all-zero ID distinct
+/// from a failed query: snapshots, retention and output binding differ here.
+pub fn native_file_identity(file: &File) -> io::Result<NativeFileIdentity> {
     let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: the open handle is valid and FileIdInfo fills this exact structure on success.
     let success = unsafe {
@@ -36,17 +42,21 @@ pub(super) fn file_id_info(file: &File) -> Option<FILE_ID_INFO> {
         )
     };
     if success == 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: the call above succeeded.
-    Some(unsafe { info.assume_init() })
+    let info = unsafe { info.assume_init() };
+    Ok(NativeFileIdentity {
+        volume_serial_number: info.VolumeSerialNumber,
+        file_id: info.FileId.Identifier,
+    })
 }
 
 /// Full 128-bit file ID (ReFS needs it). Filesystems without FileIdInfo, such
 /// as FAT, fall back to the 64-bit index; an all-zero ID cannot identify a file.
 pub fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
-    let (volume, id) = if let Some(info) = file_id_info(file) {
-        (info.VolumeSerialNumber, info.FileId.Identifier)
+    let (volume, id) = if let Ok(info) = native_file_identity(file) {
+        (info.volume_serial_number, info.file_id)
     } else {
         let info = file_information(file)?;
         let mut id = [0u8; 16];

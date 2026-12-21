@@ -8,8 +8,11 @@ use codex_tools::CanonicalJsonPointer;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::{LogicalArtifactMetadata, RawJsonPointerIndex, ToolOutputSelector, selective_json};
+use crate::{LogicalArtifactMetadata, RawJsonPointerIndex, ToolOutputSelector, ToolOutputSelectorResult, selective_json};
+use crate::selector::ranges::invalid_selector_result;
 use crate::snapshot::authentication::validated_snapshot_range;
+
+pub(super) const MAX_FULL_JSON_INDEX_BYTES: usize = 16 * 1024;
 
 /// Index borrowed lexical values without collapsing duplicate decoded keys.
 fn lexical_json_pointer_index(contents: &[u8]) -> Option<RawJsonPointerIndex> {
@@ -105,8 +108,20 @@ pub fn raw_json_pointer_index(
     contents: &[u8],
 ) -> Option<BTreeMap<String, CanonicalJsonPointer>> {
     // Producer cache only; large selections get request-targeted indexes.
-    if contents.len() > 16 * 1024 { return None; }
+    if contents.len() > MAX_FULL_JSON_INDEX_BYTES { return None; }
     lexical_json_pointer_index(contents).map(|index| index.pointers)
+}
+
+impl LogicalArtifactMetadata {
+    // Raw payloads derive addresses from authenticated bytes, not a sidecar.
+    pub(super) fn derive_raw_json_addresses(&mut self, bytes: &[u8]) {
+        self.json_pointers = CanonicalJsonIndex::from_wire_map(
+            raw_json_pointer_index(bytes).unwrap_or_default(),
+        );
+        if !self.json_pointers.is_empty() {
+            self.canonical_kind = codex_tools::CanonicalToolResultKind::Json;
+        }
+    }
 }
 
 pub(super) struct ValidatedJsonPointers {
@@ -121,7 +136,7 @@ impl ValidatedJsonPointers {
         // Small complete indexes remain transaction-local and reusable. Large
         // documents use a bounded request-targeted index instead.
         let syntax = metadata.complete.then(|| selective_json::validate(bytes));
-        let index = (matches!(syntax, Some(Ok(()))) && bytes.len() <= 16 * 1024)
+        let index = (matches!(syntax, Some(Ok(()))) && bytes.len() <= MAX_FULL_JSON_INDEX_BYTES)
             .then(|| lexical_json_pointer_index(bytes)).flatten();
         let failure = match syntax {
             Some(Err(error)) => Some(error.message()),
@@ -254,7 +269,17 @@ impl ValidatedJsonPointers {
         }
     }
 
-    pub(super) fn error(&self, selector: &ToolOutputSelector) -> Option<&str> {
+    pub(super) fn invalid_result(&self, selector: &ToolOutputSelector) -> Option<ToolOutputSelectorResult> {
+        let message = self.error(selector)?;
+        let mut result = invalid_selector_result(selector.clone(), message);
+        result.child_selectors = vec![ToolOutputSelector::Bytes {
+            start: 0,
+            end: self.metadata.retained_bytes,
+        }];
+        Some(result)
+    }
+
+    fn error(&self, selector: &ToolOutputSelector) -> Option<&str> {
         let ToolOutputSelector::JsonPointer { pointer } = selector else {
             return None;
         };

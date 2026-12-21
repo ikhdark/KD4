@@ -22,22 +22,75 @@ fn delegation_settlement(task: &codex_agent_task_store::AgentTask) -> Option<Str
     ))
 }
 
+// The mailbox can return a prior acknowledgement. Serialize retries through
+// refusal settlement, including when a cancelled observer drops its waiter.
+#[derive(Default)]
+struct FollowupAdmission(Arc<tokio::sync::Mutex<()>>);
+
+struct UnlaunchedDispatch {
+    session: Arc<Session>,
+    turn_id: String,
+    call_id: String,
+    followup: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+pub(crate) struct PendingDelegation {
+    pub(crate) id: String,
+    owner: Option<UnlaunchedDispatch>,
+    // Keep the publication barrier live across handoff to the waiter. If
+    // dropped before dispatch, settlement joins it before this field drops.
+    pending: Option<DurableHistoryCommitInFlight>,
+}
+
+impl PendingDelegation {
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    /// After this boundary even a lost response is not proof of refusal.
+    pub(crate) fn begin_dispatch(&mut self) {
+        drop(self.pending.take());
+    }
+
+    pub(crate) async fn refused(mut self) -> std::io::Result<()> {
+        if let Some(owner) = self.owner.take() {
+            owner.settle().await.map_err(std::io::Error::other)??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingDelegation {
+    fn drop(&mut self) {
+        // A cancellation supervisor may drop the waiter while the retained
+        // plan publication is still running. No mailbox call has started.
+        if self.pending.is_some() && let Some(owner) = self.owner.take() {
+            drop(owner.settle());
+        }
+    }
+}
+
 impl Session {
-    /// Publish parent coverage before enabling a delegation effect.
     pub(crate) async fn retain_delegation_coverage(
         self: &Arc<Self>,
         turn: &TurnContext,
         call_id: &str,
     ) -> std::io::Result<Option<String>> {
-        self.retain_delegation_coverage_inner(turn, call_id, false).await
+        let mut coverage = self.retain_delegation_coverage_inner(turn, call_id, None).await?;
+        // The spawn handler now owns launch and its explicit failure cleanup.
+        coverage.begin_dispatch();
+        Ok(Some(std::mem::take(&mut coverage.id)))
     }
 
     pub(crate) async fn retain_typed_followup_coverage(
         self: &Arc<Self>,
         turn: &TurnContext,
         call_id: &str,
-    ) -> std::io::Result<Option<String>> {
-        self.retain_delegation_coverage_inner(turn, call_id, true).await
+        receiver: ThreadId,
+        attempt: crate::agent::task_coordinator::TypedFollowupAttempt,
+        message_id: String,
+    ) -> std::io::Result<PendingDelegation> {
+        self.retain_delegation_coverage_inner(turn, call_id, Some((receiver, attempt, message_id))).await
     }
 
     // Order durable delegation coverage with plan publication and steering.
@@ -45,35 +98,65 @@ impl Session {
         self: &Arc<Self>,
         turn: &TurnContext,
         call_id: &str,
-        native_followup: bool,
-    ) -> std::io::Result<Option<String>> {
+        followup: Option<(ThreadId, crate::agent::task_coordinator::TypedFollowupAttempt, String)>,
+    ) -> std::io::Result<PendingDelegation> {
+        let admission = if followup.is_some() {
+            let gate = turn.extension_data.get_or_init(FollowupAdmission::default);
+            Some(Arc::clone(&gate.0).lock_owned().await)
+        } else {
+            None
+        };
         let session = Arc::clone(self);
         let turn_id = turn.sub_id.clone();
         let call_id = call_id.to_string();
         let worker = turn.session_source.is_non_root_agent();
-        let id = self.terminal_tasks.spawn(async move {
+        let in_flight = self.retain_tool_dispatch_commit();
+        let coverage = self.terminal_tasks.spawn(async move {
             let store = &session.services.plan_store;
             let _publication = store.publication_guard().await;
             let (_history, inputs) = session.plan_scope_inputs_for_turn(Some(&turn_id)).await?;
             // Forked root messages are not the worker's scope.
             let inputs = if worker { Default::default() } else { inputs };
-            let (id, staged) = if native_followup {
-                store.stage_typed_followup_coverage(&turn_id, &call_id, inputs).await?
-            } else {
-                store.stage_delegation_coverage(&turn_id, &call_id, inputs, /*verified_evidence*/ None).await?
-            };
+            let (id, fresh, staged) = store.stage_delegation_dispatch(
+                &turn_id, &call_id, inputs, followup.is_some(),
+            ).await?;
+            if let Some((receiver, attempt, message_id)) = followup {
+                // A missing owner or refused binding drops the unpublished
+                // stage. The mailbox still requires BOTH durable publications.
+                let coordinator = session.services.agent_control.task_coordinator();
+                let (Some(tasks), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+                    return Err(std::io::Error::other("follow-up coverage owner is unavailable"));
+                };
+                tasks.register_followup_dispatch(codex_agent_task_store::FollowupCoverage {
+                    root_session_id: &root,
+                    sender_thread_id: &session.thread_id.to_string(),
+                    turn_id: &turn_id,
+                    call_id: &call_id,
+                    coverage_id: &id,
+                    receiver_thread_id: &receiver.to_string(),
+                    assignment_id: attempt.assignment_id,
+                    attempt_id: attempt.attempt_id,
+                    message_id: &message_id,
+                }, fresh).await.map_err(std::io::Error::other)?;
+            }
             if let Some(staged) = staged {
                 session.persist_rollout_items_then_sync(&[
                     RolloutItem::ResponseItem(staged.snapshot_item()),
                 ]).await?;
                 staged.commit_published();
             }
-            Ok::<_, std::io::Error>(id)
+            Ok::<_, std::io::Error>(PendingDelegation {
+                id,
+                owner: fresh.then(|| UnlaunchedDispatch {
+                    session: Arc::clone(&session), turn_id, call_id, followup: admission,
+                }),
+                pending: Some(in_flight),
+            })
         }).await.map_err(std::io::Error::other)??;
         let _ = turn.extension_data.get_or_init(
             crate::stream_events_utils::DeferredFinalOutput::default,
         );
-        Ok(Some(id))
+        Ok(coverage)
     }
 
     /// Close the coverage row of a dispatch that launched no worker.
@@ -83,28 +166,12 @@ impl Session {
         turn: &TurnContext,
         call_id: &str,
     ) -> std::io::Result<()> {
-        let session = Arc::clone(self);
-        let turn_id = turn.sub_id.clone();
-        let call_id = call_id.to_string();
-        self.terminal_tasks.spawn(async move {
-            let store = &session.services.plan_store;
-            let _publication = store.publication_guard().await;
-            let (_history, _inputs) = session.plan_scope_inputs_for_turn(Some(&turn_id)).await?;
-            let (_id, staged) = store
-                .stage_unlaunched_delegation(
-                    &turn_id,
-                    &call_id,
-                    "The dispatch returned an error before any worker launched; nothing was delegated.",
-                )
-                .await?;
-            if let Some(staged) = staged {
-                session.persist_rollout_items_then_sync(&[
-                    RolloutItem::ResponseItem(staged.snapshot_item()),
-                ]).await?;
-                staged.commit_published();
-            }
-            Ok::<_, std::io::Error>(())
-        }).await.map_err(std::io::Error::other)?
+        UnlaunchedDispatch {
+            session: Arc::clone(self),
+            turn_id: turn.sub_id.clone(),
+            call_id: call_id.to_string(),
+            followup: None,
+        }.settle().await.map_err(std::io::Error::other)?
     }
 
     /// Remember which assignment a coverage row was opened for, so the row can
@@ -304,5 +371,37 @@ impl Session {
         };
         self.services.plan_store.include_retained_input_sources(&mut inputs).await;
         Ok((guard, inputs))
+    }
+}
+
+impl UnlaunchedDispatch {
+    fn settle(self) -> tokio::task::JoinHandle<std::io::Result<()>> {
+        let tasks = self.session.terminal_tasks.clone();
+        let in_flight = self.session.retain_tool_dispatch_commit();
+        tasks.spawn(async move {
+            let _in_flight = in_flight;
+            let Self { session, turn_id, call_id, followup } = self;
+            let store = &session.services.plan_store;
+            let _publication = store.publication_guard().await;
+            let (_history, _inputs) = session.plan_scope_inputs_for_turn(Some(&turn_id)).await?;
+            let staged = if followup.is_some() {
+                store.stage_unlaunched_followup(
+                    &turn_id, &call_id,
+                    "The follow-up never entered the mailbox; no instruction was delegated.",
+                ).await?
+            } else {
+                store.stage_unlaunched_delegation(
+                    &turn_id, &call_id,
+                    "The dispatch returned an error before any worker launched; nothing was delegated.",
+                ).await?.1
+            };
+            if let Some(staged) = staged {
+                session.persist_rollout_items_then_sync(&[
+                    RolloutItem::ResponseItem(staged.snapshot_item()),
+                ]).await?;
+                staged.commit_published();
+            }
+            Ok(())
+        })
     }
 }

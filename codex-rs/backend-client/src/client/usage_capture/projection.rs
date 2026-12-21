@@ -13,6 +13,7 @@ pub(super) fn project_task_usage(body: &str) -> Option<serde_json::Value> {
     let mut raw: serde_json::Value = serde_json::from_str(body).ok()?;
     let root = raw.as_object_mut()?;
     root.retain(|key, _| matches!(key.as_str(), "data_as_of" | "threads"));
+    retain_date_field(root, "data_as_of");
     for thread in root.get_mut("threads")?.as_array_mut()? {
         let thread = thread.as_object_mut()?;
         thread.retain(|key, _| {
@@ -21,13 +22,12 @@ pub(super) fn project_task_usage(body: &str) -> Option<serde_json::Value> {
                 "thread_id" | "data_status" | "usage_source" | "groups"
             ) || is_amount_field(key)
         });
+        retain_label_fields(thread, &["usage_source"]);
+        const GROUP_LABELS: &[&str] = &["product_experience", "model", "reasoning_effort", "speed"];
         for group in thread.get_mut("groups")?.as_array_mut()? {
-            group.as_object_mut()?.retain(|key, _| {
-                matches!(
-                    key.as_str(),
-                    "product_experience" | "model" | "reasoning_effort" | "speed"
-                ) || is_amount_field(key)
-            });
+            let group = group.as_object_mut()?;
+            group.retain(|key, _| GROUP_LABELS.contains(&key.as_str()) || is_amount_field(key));
+            retain_label_fields(group, GROUP_LABELS);
         }
     }
     Some(raw)
@@ -308,15 +308,18 @@ pub(super) fn project_history(history: plan_history::PlanLimitHistory) -> serde_
             })
         }).collect::<Vec<_>>());
         json!({
-            "window_minutes": period.window_minutes, "plan_type": period.plan_type,
-            "starts_at": period.starts_at, "ends_at": period.ends_at,
+            "window_minutes": period.window_minutes,
+            "plan_type": safe_usage_label(&period.plan_type),
+            "starts_at": safe_usage_date_or_time(&period.starts_at).then_some(&period.starts_at),
+            "ends_at": safe_usage_date_or_time(&period.ends_at).then_some(&period.ends_at),
             "accounting_complete": period.accounting_complete,
             "used_basis_points": period.used_basis_points, "breakdowns": breakdowns,
         })
     }).collect();
     json!({
         "requested_days": 7,
-        "data_as_of": history.data_as_of, "coverage_start": history.coverage_start,
+        "data_as_of": history.data_as_of.as_deref().filter(|value| safe_usage_date_or_time(value)),
+        "coverage_start": history.coverage_start.as_deref().filter(|value| safe_usage_date_or_time(value)),
         "coverage_complete": history.coverage_complete, "approximate": history.approximate,
         "boundary_tolerance_seconds": history.boundary_tolerance_seconds,
         "periods": periods,

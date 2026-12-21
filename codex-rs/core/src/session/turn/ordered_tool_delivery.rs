@@ -17,6 +17,8 @@ use tracing::trace;
 
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::state::SamplingAdmission;
+use crate::state::TurnTerminalCoordinator;
 use crate::stream_events_utils::InFlightToolCall;
 use crate::stream_events_utils::InFlightToolResult;
 use crate::tools::context::RequiredToolTerminal;
@@ -158,6 +160,7 @@ pub(super) async fn drain_in_flight_with_buffer(
     in_flight: &mut FuturesOrdered<BoxFuture<'static, InFlightToolResult>>,
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
+    terminal: &TurnTerminalCoordinator,
     reconcile_interruption: bool,
 ) -> CodexResult<(
     Option<RequiredToolTerminal>,
@@ -321,18 +324,7 @@ pub(super) async fn drain_in_flight_with_buffer(
                 }
             }
             Err(err) => {
-                let interrupt_terminal = sess
-                    .active_turn
-                    .lock()
-                    .await
-                    .as_ref()
-                    .and_then(|active| active.terminal.clone())
-                    .filter(|terminal| terminal.interrupt_pending())
-                    .map(|terminal| {
-                        let generation = terminal.wake_generation_id();
-                        (terminal, generation)
-                    });
-                if let Some((terminal, generation)) = interrupt_terminal {
+                if let SamplingAdmission::Fenced(generation) = terminal.sampling_admission() {
                     let _ = terminal.mark_interrupt_persistence_failed(&generation);
                     return Err(CodexErr::Fatal(format!(
                         "failed to append interrupted tool output in order: {err}"

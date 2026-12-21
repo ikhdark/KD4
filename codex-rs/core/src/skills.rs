@@ -4,7 +4,7 @@ use crate::session::turn_context::TurnContext;
 use codex_analytics::InvocationType;
 use codex_analytics::SkillInvocation;
 use codex_analytics::build_track_events_context;
-use codex_plugin::PluginSkillRoot;
+use codex_core_plugins::PluginsManager;
 use codex_protocol::protocol::SkillScope;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
@@ -35,16 +35,26 @@ pub use codex_core_skills::render::SkillRenderSideEffects;
 pub use codex_core_skills::service;
 pub use codex_core_skills::system;
 
-pub(crate) fn skills_load_input_from_config(
+/// Startup warmup and turn discovery must use the same plugin snapshots and
+/// repository authority. Host-owned roots remain available without a workspace.
+pub(crate) async fn load_skills_snapshot(
     config: &Config,
-    effective_skill_roots: Vec<PluginSkillRoot>,
-) -> SkillsLoadInput {
-    SkillsLoadInput::new(
+    plugins_manager: &PluginsManager,
+    skills_service: &SkillsService,
+    environments: &crate::environment_selection::TurnEnvironmentSnapshot,
+) -> codex_core_skills::HostSkillsSnapshot {
+    let plugins_input = config.plugins_config_input();
+    let plugins = plugins_manager.plugins_for_config(&plugins_input).await;
+    let input = SkillsLoadInput::new(
         config.cwd.clone(),
-        effective_skill_roots,
+        plugins.effective_plugin_skill_roots(),
         config.config_layer_stack.clone(),
         config.bundled_skills_enabled(),
     )
+    .with_plugin_skill_snapshots(plugins_manager.plugin_skill_snapshots_for_config(&plugins_input));
+    let fs = environments.primary_host_path_filesystem();
+    let sandbox = fs.as_ref().map(|_| codex_file_system::FileSystemSandboxContext::default());
+    skills_service.snapshot_for_config(&input, fs, sandbox.as_ref()).await
 }
 
 pub(crate) async fn maybe_emit_implicit_skill_invocation(

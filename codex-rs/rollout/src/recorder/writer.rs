@@ -181,9 +181,8 @@ impl RolloutWriterState {
         if self.is_deferred() || self.last_logged_error.is_some() {
             return;
         }
-        if let Err(err) = self.write_pending_with_recovery("record").await {
-            self.enter_recovery_mode(&err);
-        }
+        // Every failed attempt already recorded either recovery or a terminal block.
+        let _ = self.write_pending_with_recovery("record").await;
     }
 
     async fn persist(&mut self) -> std::io::Result<()> {
@@ -191,10 +190,14 @@ impl RolloutWriterState {
     }
 
     async fn flush(&mut self) -> std::io::Result<()> {
+        self.drain_pending("flush").await
+    }
+
+    async fn drain_pending(&mut self, operation: &str) -> std::io::Result<()> {
         if self.is_deferred() && self.pending_items.is_empty() {
             return Ok(());
         }
-        self.write_pending_with_recovery("flush").await
+        self.write_pending_with_recovery(operation).await
     }
 
     async fn flush_durable(
@@ -297,10 +300,7 @@ impl RolloutWriterState {
     }
 
     async fn shutdown(&mut self) -> std::io::Result<()> {
-        if self.is_deferred() && self.pending_items.is_empty() {
-            return Ok(());
-        }
-        self.write_pending_with_recovery("shutdown").await
+        self.drain_pending("shutdown").await
     }
 
     async fn write_pending_with_recovery(&mut self, operation: &str) -> std::io::Result<()> {
@@ -308,38 +308,29 @@ impl RolloutWriterState {
             return Err(IoError::other(err.clone()));
         }
 
-        match self.write_pending_once().await {
-            Ok(()) => {
-                self.last_logged_error = None;
-                Ok(())
-            }
-            Err(first_err) => {
-                if is_unrecoverable_rollout_append_error(&first_err) {
-                    self.block_unsafe_retry(&first_err);
-                    return Err(first_err);
-                }
-                self.enter_recovery_mode(&first_err);
-                warn!(target: super::LOG_TARGET, "failed to {operation} rollout writer; reopening and retrying: {first_err}");
-                match self.write_pending_once().await {
-                    Ok(()) => {
-                        self.last_logged_error = None;
-                        Ok(())
-                    }
-                    Err(second_err) => {
-                        if is_unrecoverable_rollout_append_error(&second_err) {
-                            self.block_unsafe_retry(&second_err);
-                        } else {
-                            self.enter_recovery_mode(&second_err);
-                        }
-                        warn!(target: super::LOG_TARGET,
-                            "retrying rollout writer {operation} failed; first error: \
-                             {first_err}; final error: {second_err}"
-                        );
-                        Err(second_err)
-                    }
-                }
-            }
+        let Err(first_err) = self.write_pending_attempt().await else {
+            return Ok(());
+        };
+        if self.retry_blocked_error.is_some() {
+            return Err(first_err);
         }
+        warn!(target: super::LOG_TARGET, "failed to {operation} rollout writer; reopening and retrying: {first_err}");
+        self.write_pending_attempt().await.inspect_err(|second_err| {
+            warn!(target: super::LOG_TARGET,
+                "retrying rollout writer {operation} failed; first error: \
+                 {first_err}; final error: {second_err}"
+            );
+        })
+    }
+
+    async fn write_pending_attempt(&mut self) -> std::io::Result<()> {
+        let result = self.write_pending_once().await;
+        match &result {
+            Ok(()) => self.last_logged_error = None,
+            Err(err) if is_unrecoverable_rollout_append_error(err) => self.block_unsafe_retry(err),
+            Err(err) => self.enter_recovery_mode(err),
+        }
+        result
     }
 
     fn is_deferred(&self) -> bool {

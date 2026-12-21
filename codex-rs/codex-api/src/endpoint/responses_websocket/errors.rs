@@ -3,6 +3,7 @@
 use crate::error::ApiError;
 use crate::responses_stream::json_headers_to_http_headers;
 use codex_client::TransportError;
+use codex_protocol::error::WebsocketRecoveryReason;
 use http::HeaderMap;
 use http::StatusCode;
 use serde::Deserialize;
@@ -179,20 +180,20 @@ pub(super) fn map_wrapped_websocket_error_event(
 
     if let Some(error) = error.as_ref()
         && let Some(code) = error.code.as_deref()
-        && let Some(fallback_message) = match code {
-            WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE => {
-                Some(WEBSOCKET_CONNECTION_LIMIT_REACHED_MESSAGE)
-            }
-            PREVIOUS_RESPONSE_NOT_FOUND_CODE => Some(PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE),
+        && let Some((reason, fallback_message)) = match code {
+            WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE => Some((
+                WebsocketRecoveryReason::ConnectionLimitReached,
+                WEBSOCKET_CONNECTION_LIMIT_REACHED_MESSAGE,
+            )),
+            PREVIOUS_RESPONSE_NOT_FOUND_CODE => Some((
+                WebsocketRecoveryReason::PreviousResponseNotFound,
+                PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE,
+            )),
             _ => None,
         }
     {
         return Some(ApiError::WebsocketRejected {
-            reason: if code == PREVIOUS_RESPONSE_NOT_FOUND_CODE {
-                codex_protocol::error::WebsocketRecoveryReason::PreviousResponseNotFound
-            } else {
-                codex_protocol::error::WebsocketRecoveryReason::ConnectionLimitReached
-            },
+            reason,
             message: error
                 .message
                 .clone()

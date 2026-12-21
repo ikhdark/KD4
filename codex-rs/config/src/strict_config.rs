@@ -323,9 +323,7 @@ fn first_unknown_feature_path(
         .keys()
         .map(String::as_str)
         .find(|key| {
-            *key != codex_features::MULTI_AGENT_V2_CONFIG_KEY
-                && !is_known_feature_key(key)
-                && codex_features::feature_requirement_for_key(key).is_none()
+            *key != codex_features::MULTI_AGENT_V2_CONFIG_KEY && !is_known_feature_key(key)
         })?;
     let mut path = prefix
         .iter()

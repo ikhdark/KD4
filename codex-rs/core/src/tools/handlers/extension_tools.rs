@@ -41,7 +41,10 @@ impl ExtensionToolAdapter {
 
 impl ToolExecutor<ToolInvocation> for ExtensionToolAdapter {
     fn tool_name(&self) -> ToolName {
-        self.0.tool_name()
+        // Scheduling and hooks must use the same identity that passed registration.
+        self.1
+            .sole_callable_tool_name()
+            .unwrap_or_else(|| unreachable!("extension tool spec was validated at registration"))
     }
 
     fn spec(&self) -> ToolSpec {
@@ -105,24 +108,28 @@ struct CoreTurnItemEmitter {
     turn: Weak<TurnContext>,
 }
 
+impl CoreTurnItemEmitter {
+    fn target(&self) -> Option<(Arc<Session>, Arc<TurnContext>)> {
+        self.session.upgrade().zip(self.turn.upgrade())
+    }
+}
+
 impl TurnItemEmitter for CoreTurnItemEmitter {
     fn emit_started<'a>(&'a self, item: ExtensionItem) -> TurnItemEmissionFuture<'a> {
         Box::pin(async move {
-            let (Some(session), Some(turn)) = (self.session.upgrade(), self.turn.upgrade()) else {
-                return;
-            };
-            let item = TurnItem::Extension(item);
-            session.emit_turn_item_started(turn.as_ref(), &item).await;
+            if let Some((session, turn)) = self.target() {
+                let item = TurnItem::Extension(item);
+                session.emit_turn_item_started(turn.as_ref(), &item).await;
+            }
         })
     }
 
     fn emit_completed<'a>(&'a self, item: ExtensionItem) -> TurnItemEmissionFuture<'a> {
         Box::pin(async move {
-            let (Some(session), Some(turn)) = (self.session.upgrade(), self.turn.upgrade()) else {
-                return;
-            };
-            let item = TurnItem::Extension(item);
-            session.emit_turn_item_completed(turn.as_ref(), item).await;
+            if let Some((session, turn)) = self.target() {
+                let item = TurnItem::Extension(item);
+                session.emit_turn_item_completed(turn.as_ref(), item).await;
+            }
         })
     }
 }

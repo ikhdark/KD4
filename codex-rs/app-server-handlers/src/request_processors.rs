@@ -216,6 +216,8 @@ use codex_app_server_protocol_types::ThreadUnsubscribeParams;
 use codex_app_server_protocol_types::ThreadUnsubscribeResponse;
 use codex_app_server_protocol_types::ThreadUnsubscribeStatus;
 use codex_app_server_protocol_types::Turn;
+use codex_app_server_protocol_types::TurnCompactParams;
+use codex_app_server_protocol_types::TurnCompactResponse;
 use codex_app_server_protocol_types::TurnError;
 use codex_app_server_protocol_types::TurnInterruptParams;
 use codex_app_server_protocol_types::TurnInterruptResponse;
@@ -377,6 +379,7 @@ mod plugins;
 mod projects;
 mod remote_control_processor;
 mod search;
+mod thread_access;
 mod thread_processor;
 mod thread_queue;
 mod token_usage_replay;
@@ -413,6 +416,36 @@ use crate::thread_state::ThreadListenerCommand;
 use crate::thread_state::ThreadState;
 use crate::thread_state::ThreadStateManager;
 use token_usage_replay::send_thread_token_usage_update_to_connection;
+
+async fn load_latest_config(
+    config_manager: &ConfigManager,
+    fallback_cwd: Option<PathBuf>,
+) -> Result<Config, JSONRPCErrorError> {
+    config_manager
+        .load_latest_config(fallback_cwd)
+        .await
+        .map_config_load_error()
+}
+
+// Catalog reads refresh the on-disk configuration, but runtime feature flags
+// must still come from the active session when the request names a thread.
+async fn load_catalog_config(
+    config_manager: &ConfigManager,
+    thread_manager: &ThreadManager,
+    thread_id: Option<&str>,
+) -> Result<(Config, Option<Arc<Config>>), JSONRPCErrorError> {
+    let Some(thread_id) = thread_id else {
+        let config = load_latest_config(config_manager, /*fallback_cwd*/ None).await?;
+        return Ok((config, None));
+    };
+    let (_, thread) = thread_access::load_thread(thread_manager, thread_id).await?;
+    let active = thread.config().await;
+    let config = config_manager
+        .load_latest_config_for_thread(active.as_ref())
+        .await
+        .map_config_load_error()?;
+    Ok((config, Some(active)))
+}
 
 fn resolve_request_cwd(cwd: Option<PathBuf>) -> Result<Option<AbsolutePathBuf>, JSONRPCErrorError> {
     cwd.map(|cwd| {

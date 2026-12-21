@@ -29,9 +29,7 @@ impl DiffSourceRequest {
                 "source ranges require context_lines 0..100 and max_bytes 0..131072".into(),
             );
         }
-        if self.if_diff_sha256.as_ref().is_some_and(|hash| {
-            hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) {
+        if self.if_diff_sha256.as_deref().is_some_and(|hash| !crate::historical::valid_sha256(hash)) {
             return Err("if_diff_sha256 must be a 64-hex complete diff identity".into());
         }
         Ok(())

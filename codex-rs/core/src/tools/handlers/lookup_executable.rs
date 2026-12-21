@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Component;
 use std::path::Path;
 
@@ -58,6 +59,21 @@ fn lookup_failure(
     let mut failure = ToolFailure::no_effects(code, message).with_completed_execution();
     failure.details = Some(json!({"lookup_failure_reason": reason}));
     FunctionCallError::structured(failure)
+}
+
+async fn execute_lookup<T>(
+    invocation: &ToolInvocation,
+    request: impl Future<Output = Result<T, codex_exec_server::ExecServerError>>,
+) -> Result<T, FunctionCallError> {
+    tokio::select! {
+        biased;
+        _ = invocation.cancellation_token.cancelled() => Err(lookup_failure(
+            ToolFailureCode::Cancelled, "cancelled", "executable lookup cancelled",
+        )),
+        result = request => result.map_err(|error| lookup_failure(
+            ToolFailureCode::Failed, "executor_lookup_failed", error.to_string(),
+        )),
+    }
 }
 
 impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
@@ -188,15 +204,11 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                     names: names.clone(), cwd: environment.cwd().clone(),
                     sandbox: Some(codex_file_system::FileSystemSandboxContext::default()),
                 };
-                let results = tokio::select! {
-                    biased;
-                    _ = invocation.cancellation_token.cancelled() => return Err(lookup_failure(
-                        ToolFailureCode::Cancelled, "cancelled", "executable lookup cancelled",
-                    )),
-                    result = environment.environment.lookup_executables(params) => result.map_err(|error| lookup_failure(
-                        ToolFailureCode::Failed, "executor_lookup_failed", error.to_string(),
-                    ))?,
-                };
+                let results = execute_lookup(
+                    &invocation,
+                    environment.environment.lookup_executables(params),
+                )
+                .await?;
                 if results.len() != names.len() {
                     return Err(lookup_failure(
                         ToolFailureCode::Failed,
@@ -229,15 +241,11 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 cwd: environment.cwd().clone(),
                 sandbox: Some(codex_file_system::FileSystemSandboxContext::default()),
             };
-            let response = tokio::select! {
-                biased;
-                _ = invocation.cancellation_token.cancelled() => return Err(lookup_failure(
-                    ToolFailureCode::Cancelled, "cancelled", "executable lookup cancelled",
-                )),
-                result = environment.environment.lookup_executable(params) => result.map_err(|error| lookup_failure(
-                    ToolFailureCode::Failed, "executor_lookup_failed", error.to_string(),
-                ))?,
-            };
+            let response = execute_lookup(
+                &invocation,
+                environment.environment.lookup_executable(params),
+            )
+            .await?;
             let mut result = json!({
                 "name":name, "environment_id":environment.environment_id,
                 "cwd":environment.cwd().inferred_native_path_string(), "found":response.path.is_some(),

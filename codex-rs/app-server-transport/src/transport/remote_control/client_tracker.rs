@@ -7,6 +7,7 @@ use super::next_connection_id;
 use super::protocol::ClientEnvelope;
 pub use super::protocol::ClientEvent;
 pub use super::protocol::ClientId;
+use super::protocol::ClientStreamChange;
 use super::protocol::PongStatus;
 use super::protocol::StreamId;
 use crate::outgoing_message::ConnectionId;
@@ -355,7 +356,7 @@ impl ClientTracker {
             cursor: _,
         } = client_envelope;
         let is_legacy_stream_id = stream_id.is_none();
-        let is_initialize = matches!(&event, ClientEvent::ClientMessage { message } if remote_control_message_starts_connection(message));
+        let is_initialize = event.stream_change() == Some(ClientStreamChange::Initialize);
         let unknown_legacy_ping = is_legacy_stream_id
             && matches!(&event, ClientEvent::Ping)
             && self.legacy_stream_id(&client_id).is_none();
@@ -668,27 +669,16 @@ impl ClientTracker {
         let transport_event_tx = self.transport_event_tx.clone();
         let transport_shutdown_token = self.transport_shutdown_token.clone();
         let task = self.cleanup.spawn(async move {
-            let event = TransportEvent::ConnectionClosed { connection_id };
-            let result = match transport_event_tx.try_send_unreserved(event) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Full(event)) => {
-                    // Preserve cleanup across caller cancellation and reconnects, but
-                    // do not retain a sender after the transport itself shuts down.
-                    tokio::select! {
-                        biased;
-                        _ = transport_shutdown_token.cancelled() => return Ok(()),
-                        result = transport_event_tx.send_unreserved(event) => result,
-                    }
-                }
-                Err(mpsc::error::TrySendError::Closed(event)) => Err(mpsc::error::SendError(event)),
-            };
-            result.map_err(|_| {
-                warn!(
-                    transport_event = "connection_closed",
-                    "remote control transport event receiver dropped"
-                );
-                Stopped
-            })
+            transport_event_tx
+                .send_connection_closed(connection_id, &transport_shutdown_token)
+                .await
+                .map_err(|_| {
+                    warn!(
+                        transport_event = "connection_closed",
+                        "remote control transport event receiver dropped"
+                    );
+                    Stopped
+                })
         });
         self.closing.insert(task.id(), key);
     }
@@ -703,14 +693,6 @@ fn observe_retirement(connection_id: ConnectionId, retirement_reason: &'static s
                 "reason":retirement_reason, "boundary":"server_retirement_not_phone_cause"}),
         );
     }
-}
-
-fn remote_control_message_starts_connection(message: &JSONRPCMessage) -> bool {
-    matches!(
-        message,
-        JSONRPCMessage::Request(codex_app_server_protocol_types::JSONRPCRequest { method, .. })
-            if method == "initialize"
-    )
 }
 
 fn remote_control_client_is_alive(client: &ClientState, now: Instant) -> bool {

@@ -41,12 +41,8 @@ pub async fn read_complete_canonical_snapshot(
     artifact_id: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ReadToolOutputError> {
-    let id = artifact_id
-        .parse::<ToolOutputArtifactId>()
-        .map_err(|_| ReadToolOutputError::InvalidArtifactId)?;
-    if id.to_string() != artifact_id {
-        return Err(ReadToolOutputError::InvalidArtifactId);
-    }
+    let id = ToolOutputArtifactId::parse_canonical(artifact_id)
+        .ok_or(ReadToolOutputError::InvalidArtifactId)?;
     let path = codex_home
         .join("tool-output")
         .join(thread_id)
@@ -58,10 +54,8 @@ pub async fn read_complete_canonical_snapshot(
             |(metadata, _, _)| metadata.version == LOGICAL_ARTIFACT_METADATA_VERSION,
         )?;
         if metadata.version == 0
-            || !metadata.capture_complete
-            || !metadata.complete
+            || !metadata.coverage_complete()
             || metadata.canonical_bytes != metadata.retained_bytes
-            || !metadata.unavailable_ranges.is_empty()
             || metadata.canonical_bytes > max_bytes as u64
         {
             return Err(ReadToolOutputError::InvalidRange(
@@ -172,7 +166,7 @@ impl ToolOutputSnapshot {
                 .iter()
                 .any(|selector| matches!(selector, ToolOutputSelector::JsonPointer { .. }))
             {
-                if snapshot.bytes.len() <= 16 * 1024 {
+                if snapshot.bytes.len() <= crate::json_pointers::MAX_FULL_JSON_INDEX_BYTES {
                     Some(snapshot.indexed_metadata.get_or_init(|| {
                         ValidatedJsonPointers::new(&snapshot.metadata, &snapshot.bytes)
                     }))
@@ -367,12 +361,8 @@ pub(super) async fn load_tool_output_snapshot_with_limit(
     if let Some(limit) = &read_limit {
         limit.check_cancelled()?;
     }
-    let id = artifact_id
-        .parse::<ToolOutputArtifactId>()
-        .map_err(|_| ReadToolOutputError::InvalidArtifactId)?;
-    if id.to_string() != artifact_id {
-        return Err(ReadToolOutputError::InvalidArtifactId);
-    }
+    let id = ToolOutputArtifactId::parse_canonical(artifact_id)
+        .ok_or(ReadToolOutputError::InvalidArtifactId)?;
     let path = codex_home
         .join("tool-output")
         .join(thread_id)
@@ -551,10 +541,7 @@ pub async fn find_other_thread_artifact_owner(
     thread_id: &str,
     artifact_id: &str,
 ) -> Option<String> {
-    let id = artifact_id.parse::<ToolOutputArtifactId>().ok()?;
-    if id.to_string() != artifact_id {
-        return None;
-    }
+    let id = ToolOutputArtifactId::parse_canonical(artifact_id)?;
     let roots = [codex_home.join("tool-output"), codex_home.join("command-output")];
     let thread_id = thread_id.to_string();
     let file_name = format!("{id}.log");

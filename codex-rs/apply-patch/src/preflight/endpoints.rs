@@ -40,13 +40,7 @@ pub(crate) async fn resolve_mutation_endpoints(
             ).into());
         }
         let source_path = hunk.resolve_path(cwd)?;
-        let move_path = match hunk {
-            Hunk::UpdateFile {
-                move_path: Some(move_path),
-                ..
-            } => Some(cwd.join(&move_path.to_string_lossy())?),
-            _ => None,
-        };
+        let move_path = hunk.resolve_move_path(cwd)?;
         let in_place = matches!(
             hunk,
             Hunk::UpdateFile {

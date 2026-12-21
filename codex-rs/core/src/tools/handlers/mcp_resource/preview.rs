@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::MAX_PREDETERMINED_MCP_RESOURCE_POINTERS;
 use super::McpResourcePreviewPlan;
+use crate::tools::context::encoded_size_at_most;
 
 // The preview and artifact are projections of the same captured value. Charge each
 // candidate at most once per representation and account for delimiters and the
@@ -37,25 +38,6 @@ impl PreviewBudget {
         f(&mut restricted);
         self.remaining -= allowance - restricted.remaining;
     }
-}
-
-pub(super) fn encoded_size_at_most(value: &impl Serialize, remaining: usize) -> Option<usize> {
-    struct SizeWriter(usize);
-    impl std::io::Write for SizeWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
-                std::io::Error::other("MCP preview candidate exceeds its remaining budget")
-            })?;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = SizeWriter(remaining);
-    serde_json::to_writer(&mut writer, value).ok()?;
-    Some(remaining - writer.0)
 }
 
 #[derive(Default)]

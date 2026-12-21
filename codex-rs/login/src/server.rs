@@ -29,6 +29,7 @@ use crate::default_client::originator;
 use crate::error_page::oauth_callback_error_message;
 use crate::error_page::render_login_error_page;
 use crate::oauth_login::DEFAULT_PORT;
+use crate::oauth_login::LoginAdmission;
 use crate::oauth_login::ServerOptions;
 use crate::oauth_login::ensure_workspace_allowed;
 use crate::oauth_login::normalize_login_options;
@@ -121,7 +122,7 @@ impl Drop for CancelUnfinishedLogin {
 #[derive(Clone, Debug)]
 pub struct ShutdownHandle {
     shutdown_notify: Arc<tokio::sync::Notify>,
-    admission: Arc<std::sync::atomic::AtomicU8>,
+    admission: Arc<LoginAdmission>,
 }
 
 impl ShutdownHandle {
@@ -132,16 +133,7 @@ impl ShutdownHandle {
 
     /// Cancellation is accepted only before the credential commit is admitted.
     pub fn try_cancel(&self) -> bool {
-        if self
-            .admission
-            .compare_exchange(
-                0,
-                1,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_ok()
-        {
+        if self.admission.try_claim() {
             self.shutdown_notify.notify_one();
             true
         } else {
@@ -182,7 +174,7 @@ fn start_login_server(
 ) -> io::Result<LoginServer> {
     let actual_port = listener.local_addr()?.port();
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    let admission = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let admission = Arc::new(LoginAdmission::default());
     let (completion_tx, completion) = oneshot::channel();
     let pkce = generate_pkce();
     let state = opts.force_state.clone().unwrap_or_else(generate_state);
@@ -464,7 +456,7 @@ async fn process_request(
     state: &str,
     callback_completed: bool,
     prepared: Arc<PreparedAuthCommit>,
-    admission: Arc<std::sync::atomic::AtomicU8>,
+    admission: Arc<LoginAdmission>,
 ) -> HandledRequest {
     let parsed_url = match url::Url::parse(&format!("http://localhost{url_raw}")) {
         Ok(u) => u,
@@ -564,15 +556,8 @@ async fn process_request(
                             /*error_description*/ None,
                         );
                     }
-                    if let Err(err) = persist_tokens_async(
-                        opts,
-                        tokens.id_token.clone(),
-                        tokens.access_token.clone(),
-                        tokens.refresh_token.clone(),
-                        prepared,
-                        Some(admission),
-                    )
-                    .await
+                    if let Err(err) =
+                        persist_tokens_async(opts, tokens.clone(), prepared, Some(admission)).await
                     {
                         eprintln!("Persist error: {err}");
                         return login_error_response(

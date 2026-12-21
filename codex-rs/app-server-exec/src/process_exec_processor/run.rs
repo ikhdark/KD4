@@ -16,8 +16,6 @@ use codex_app_server_rpc::outgoing_message::OutgoingEnvelope;
 use codex_app_server_rpc::outgoing_message::OutgoingMessage;
 use codex_app_server_rpc::outgoing_message::OutgoingMessageSender;
 use codex_app_server_rpc::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
-use codex_core::exec::ExecExpirationOutcome;
-use codex_core::exec::IO_DRAIN_TIMEOUT_MS;
 use codex_protocol::exec_output::bytes_to_string_smart_with_truncation;
 use codex_utils_pty::SpawnedProcess;
 use tokio::sync::mpsc;
@@ -27,14 +25,15 @@ use tokio_util::sync::CancellationToken;
 use super::ProcessControl;
 use super::ProcessControlRequest;
 use super::RunProcessParams;
-use crate::native_process::EXEC_TIMEOUT_EXIT_CODE;
 use crate::native_process::NativeExitObservation;
 use crate::native_process::handle_process_resize;
 use crate::native_process::observe_process_exit;
 use crate::native_process::recover_unobserved_process_exit;
+use crate::native_process::reported_exit_code;
 use crate::native_process::request_terminate_off_runtime;
 use crate::output::OUTPUT_CHUNK_SIZE_HINT;
 use crate::output::OutputByteCap;
+use crate::output::drain_stdio;
 use crate::stdin::spawn_stdin_writer;
 
 struct SpawnProcessOutputParams {
@@ -256,18 +255,15 @@ pub(super) async fn run_process(params: RunProcessParams) {
         }
     };
     drop(control_rx);
-    stdin_writer_handle.abort();
-    let _ = stdin_writer_handle.await;
-
-    // Give stdout/stderr readers a bounded grace period to drain after process exit.
-    let timeout_handle = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(IO_DRAIN_TIMEOUT_MS)).await;
-        let _ = stdio_timeout_tx.send(true);
-    });
-
-    let stdout = stdout_handle.await.unwrap_or_default();
-    let stderr = stderr_handle.await.unwrap_or_default();
-    timeout_handle.abort();
+    let (stdout, stderr) = drain_stdio(
+        stdin_writer_handle,
+        stdio_timeout_tx,
+        stdout_handle,
+        stderr_handle,
+    )
+    .await;
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
 
     // Supervision and capped pipe draining must not wait for response delivery.
     // Only notification publication is ordered behind the spawn response.
@@ -290,11 +286,7 @@ pub(super) async fn run_process(params: RunProcessParams) {
     // Keep the client handle reserved until the terminal is accepted or its
     // connection explicitly fails; a successor must not overtake this result.
     if let Some(exit_code) = exit_code {
-        let exit_code = if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
-            EXEC_TIMEOUT_EXIT_CODE
-        } else {
-            exit_code
-        };
+        let exit_code = reported_exit_code(exit_code, expiration_outcome);
         let native_capture = session.output_capture();
         let notification = ServerNotification::ProcessExited(ProcessExitedNotification {
             process_handle: process_handle.clone(),
@@ -347,11 +339,7 @@ pub(super) async fn run_process(params: RunProcessParams) {
     {
         session.finish();
     }
-    terminal_cleanup
-        .sessions
-        .lock()
-        .await
-        .remove(&terminal_cleanup.process_key);
+    terminal_cleanup.release().await;
 }
 
 async fn publish_process_exit_unconfirmed(

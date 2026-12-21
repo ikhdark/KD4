@@ -1,6 +1,7 @@
 use super::PluginRequestProcessor;
 use super::hydrate_remote_plugin_local_versions;
 use super::plugin_share_principal_from_remote;
+use super::plugin_service_config;
 use super::remote_plugin_catalog_error_to_jsonrpc;
 use super::remote_plugin_share_discoverability_to_info;
 use super::remote_plugin_summary_to_info;
@@ -28,8 +29,15 @@ use crate::request_processors::PluginShareUpdateDiscoverability;
 use crate::request_processors::PluginShareUpdateTargetsParams;
 use crate::request_processors::PluginShareUpdateTargetsResponse;
 use crate::request_processors::RemoteCatalogPluginShareSummary;
-use crate::request_processors::RemotePluginServiceConfig;
 use crate::request_processors::Result;
+use crate::request_processors::load_latest_config;
+
+fn validate_share_plugin_id(plugin_id: &str) -> Result<(), JSONRPCErrorError> {
+    if !is_valid_remote_plugin_id(plugin_id) {
+        return Err(invalid_request("invalid remote plugin id"));
+    }
+    Ok(())
+}
 
 fn remote_plugin_share_discoverability(
     discoverability: PluginShareDiscoverability,
@@ -184,10 +192,8 @@ impl PluginRequestProcessor {
             discoverability,
             share_targets,
         } = params;
-        if let Some(remote_plugin_id) = remote_plugin_id.as_ref()
-            && (remote_plugin_id.is_empty() || !is_valid_remote_plugin_id(remote_plugin_id))
-        {
-            return Err(invalid_request("invalid remote plugin id"));
+        if let Some(remote_plugin_id) = remote_plugin_id.as_deref() {
+            validate_share_plugin_id(remote_plugin_id)?;
         }
         if remote_plugin_id.is_some() && (discoverability.is_some() || share_targets.is_some()) {
             return Err(invalid_request(
@@ -203,10 +209,7 @@ impl PluginRequestProcessor {
             .map(normalize_client_plugin_share_targets)
             .transpose()?;
 
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         let access_policy = codex_core_plugins::remote::RemotePluginShareAccessPolicy {
             discoverability: discoverability.map(remote_plugin_share_discoverability),
             share_targets: share_targets.map(remote_plugin_share_targets),
@@ -239,15 +242,10 @@ impl PluginRequestProcessor {
             discoverability,
             share_targets,
         } = params;
-        if remote_plugin_id.is_empty() || !is_valid_remote_plugin_id(&remote_plugin_id) {
-            return Err(invalid_request("invalid remote plugin id"));
-        }
+        validate_share_plugin_id(&remote_plugin_id)?;
         let share_targets = normalize_client_plugin_share_targets(share_targets)?;
 
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         let result = codex_core_plugins::remote::update_remote_plugin_share_targets(
             &remote_plugin_service_config,
             auth.as_ref(),
@@ -276,10 +274,7 @@ impl PluginRequestProcessor {
         _params: PluginShareListParams,
     ) -> Result<PluginShareListResponse, JSONRPCErrorError> {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         let mut data = codex_core_plugins::remote::list_remote_plugin_shares(
             &remote_plugin_service_config,
             auth.as_ref(),
@@ -314,14 +309,9 @@ impl PluginRequestProcessor {
     ) -> Result<PluginShareCheckoutResponse, JSONRPCErrorError> {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
         let PluginShareCheckoutParams { remote_plugin_id } = params;
-        if remote_plugin_id.is_empty() || !is_valid_remote_plugin_id(&remote_plugin_id) {
-            return Err(invalid_request("invalid remote plugin id"));
-        }
+        validate_share_plugin_id(&remote_plugin_id)?;
 
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         let result = codex_core_plugins::remote::checkout_remote_plugin_share(
             &remote_plugin_service_config,
             auth.as_ref(),
@@ -348,14 +338,9 @@ impl PluginRequestProcessor {
     ) -> Result<PluginShareDeleteResponse, JSONRPCErrorError> {
         let (config, auth) = self.load_plugin_share_config_and_auth().await?;
         let PluginShareDeleteParams { remote_plugin_id } = params;
-        if remote_plugin_id.is_empty() || !is_valid_remote_plugin_id(&remote_plugin_id) {
-            return Err(invalid_request("invalid remote plugin id"));
-        }
+        validate_share_plugin_id(&remote_plugin_id)?;
 
-        let remote_plugin_service_config = RemotePluginServiceConfig::new(
-            config.chatgpt_base_url.clone(),
-            config.http_client_factory(),
-        );
+        let remote_plugin_service_config = plugin_service_config(&config);
         codex_core_plugins::remote::delete_remote_plugin_share(
             &remote_plugin_service_config,
             auth.as_ref(),
@@ -371,7 +356,7 @@ impl PluginRequestProcessor {
     async fn load_plugin_share_config_and_auth(
         &self,
     ) -> Result<(Config, Option<CodexAuth>), JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
+        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
         let auth = self.auth_manager.auth().await;
         Ok((config, auth))
     }

@@ -25,7 +25,9 @@ impl PlanStore {
         // A revision is an opaque 64-hex identity the caller copies by hand.
         // A 16-character exact prefix still names one revision this owner
         // issued; do not refuse a truncated or mistyped tail as stale.
+        // Scope retirement and sealed worker proof require the literal current CAS.
         if args.superseded.is_empty()
+            && args.verified_worker_proofs.is_empty()
             && let Some(expected) = args.expected_revision.as_mut()
         {
             const IDENTIFYING_PREFIX: usize = 16;
@@ -223,12 +225,9 @@ impl PlanStore {
                     .map_err(|error| format!("could not identify pinned requirement: {error}"))?;
             }
         }
-        let inventory_changed = if let Some(inventory) = inventory {
+        if let Some(inventory) = inventory {
             Arc::make_mut(&mut lineage).reconcile_inventory(inventory, &validated_receipts, &verified_worker_proofs)?;
-            lineage != guard.lineage
-        } else {
-            false
-        };
+        }
         let next = if let Some(plan) = plan {
             let mut steps = HashSet::new();
             if plan.iter().any(|item| item.step.trim().is_empty()) {
@@ -414,9 +413,8 @@ impl PlanStore {
         }
         current.lineage = lineage;
         let mut update = Self::commit(&mut current, next);
-        if (lineage_changed && update.effect.is_no_progress())
-            || (inventory_changed && update.effect == PlanUpdateEffect::StatusOnly)
-        {
+        // Inventory is a separate action and cannot change checklist statuses.
+        if lineage_changed && update.effect.is_no_progress() {
             update.effect = PlanUpdateEffect::StructuralRevision;
         }
         if !std::sync::Arc::ptr_eq(&current.derived, &guard.derived) {

@@ -43,6 +43,13 @@ pub enum McpServerSource {
 }
 
 impl McpServerSource {
+    pub fn plugin_attribution(&self) -> Option<&McpPluginAttribution> {
+        match self {
+            Self::Plugin(plugin) | Self::SelectedPlugin(plugin) => Some(plugin),
+            Self::Config | Self::Extension { .. } => None,
+        }
+    }
+
     fn disabled_registration_is_name_veto(&self) -> bool {
         // A selected package's policy applies to its registration, not to a higher runtime source
         // that happens to use the same logical server name.
@@ -133,7 +140,7 @@ impl McpServerRegistration {
 
     /// Apply plugin-owner policy without losing source or precedence metadata.
     pub fn edit_plugin_config(&mut self, edit: impl FnOnce(&str, &str, &mut McpServerConfig)) {
-        if let McpServerSource::Plugin(plugin) | McpServerSource::SelectedPlugin(plugin) = &self.source {
+        if let Some(plugin) = self.source.plugin_attribution() {
             edit(plugin.plugin_id(), &self.name, &mut self.config);
         }
     }
@@ -397,10 +404,8 @@ impl ResolvedMcpCatalog {
     }
 
     pub(crate) fn plugin_attributions(&self) -> impl Iterator<Item = (&str, &McpPluginAttribution)> {
-        self.servers.iter().filter_map(|(name, server)| match server.source() {
-            McpServerSource::Plugin(attribution) | McpServerSource::SelectedPlugin(attribution) =>
-                Some((name.as_str(), attribution)),
-            _ => None,
+        self.servers.iter().filter_map(|(name, server)| {
+            Some((name.as_str(), server.source().plugin_attribution()?))
         })
     }
 

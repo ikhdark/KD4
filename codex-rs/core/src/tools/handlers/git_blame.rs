@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
+use crate::tools::handlers::git_inspection::GitRead;
 use crate::tools::handlers::git_inspection::git_observation_output;
 use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::handlers::parse_arguments;
@@ -92,23 +93,14 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
                     "git_blame requires 1-{MAX_BLAME_LINES} lines in a one-based inclusive range"
                 )));
             }
-            let environment = prepare_git_read(
-                &invocation,
-                "git_blame",
-                "remote/restricted Git reads are not supported",
-            )
-            .await?;
-            let cwd = environment
-                .cwd()
-                .to_abs_path()
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+            let (environment, cwd) = prepare_git_read(&invocation, GitRead::Blame).await?;
             let source = match args.source.unwrap_or(Source::Revision) {
                 Source::Revision => BlameSource::Revision,
                 Source::WorkingTree => BlameSource::WorkingTree,
             };
             let result = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("git_blame cancelled".into())),
-                result = codex_git_utils::blame_range(cwd.to_path_buf(), args.path,
+                result = codex_git_utils::blame_range(cwd, args.path,
                     args.revision.unwrap_or_else(|| "HEAD".into()), source, args.start, args.end) => result.map_err(FunctionCallError::RespondToModel)?,
             };
             let output = serde_json::to_value(result)

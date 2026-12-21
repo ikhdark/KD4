@@ -14,6 +14,7 @@ use codex_tools::ToolOutput;
 use codex_tools::ToolPayload;
 
 use super::attach_command_validation;
+use super::command_evidence;
 use super::command_failure_signature;
 use super::declared_lineage_evidence;
 use super::ExecCommandToolOutput;
@@ -21,9 +22,7 @@ use super::ExecOutputEncoding;
 use super::ExecSessionCapabilities;
 use super::ExecShutdownStatus;
 use super::executor_sandbox_denial_failure;
-use super::failed_command_evidence;
 use super::function_tool_response;
-use super::successful_command_evidence;
 use super::windows_abnormal_exit_notice;
 
 impl ExecCommandToolOutput {
@@ -43,6 +42,17 @@ impl ExecCommandToolOutput {
                 && self.error.is_none()
                 && !self.sandbox_denied
                 && !shutdown_confirmed)
+    }
+
+    fn response_from_raw(&self, call_id: &str, payload: &ToolPayload, raw_output: &str) -> ResponseInputItem {
+        function_tool_response(
+            call_id,
+            payload,
+            vec![FunctionCallOutputContentItem::InputText {
+                text: self.response_text_from_raw(raw_output),
+            }],
+            Some(self.success_for_logging()),
+        )
     }
 }
 
@@ -100,10 +110,10 @@ impl ToolOutput for ExecCommandToolOutput {
         let mut signal = match outcome {
             ToolOutputOutcome::Success => Some(serde_json::json!({
                 "kind": "semantic_evidence",
-                "semantic_evidence": successful_command_evidence(&self.raw_output, self.hook_command.as_deref()),
+                "semantic_evidence": command_evidence(&self.raw_output, self.hook_command.as_deref(), outcome),
             })),
             ToolOutputOutcome::Failure => {
-                let semantic_evidence = failed_command_evidence(&self.raw_output, self.hook_command.as_deref());
+                let semantic_evidence = command_evidence(&self.raw_output, self.hook_command.as_deref(), outcome);
                 Some(serde_json::json!({
                     "kind": "semantic_evidence",
                     "outcome": "failure",
@@ -193,28 +203,14 @@ impl ToolOutput for ExecCommandToolOutput {
     ) -> (ResponseInputItem, Option<ToolOutputProjectionMetadata>) {
         let raw_output = String::from_utf8_lossy(&self.raw_output);
         (
-            function_tool_response(
-                call_id,
-                payload,
-                vec![FunctionCallOutputContentItem::InputText {
-                    text: self.response_text_from_raw(raw_output.as_ref()),
-                }],
-                Some(self.success_for_logging()),
-            ),
+            self.response_from_raw(call_id, payload, raw_output.as_ref()),
             Some(self.projection_metadata_from_raw(raw_output.as_ref())),
         )
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
         let raw_output = String::from_utf8_lossy(&self.raw_output);
-        function_tool_response(
-            call_id,
-            payload,
-            vec![FunctionCallOutputContentItem::InputText {
-                text: self.response_text_from_raw(raw_output.as_ref()),
-            }],
-            Some(self.success_for_logging()),
-        )
+        self.response_from_raw(call_id, payload, raw_output.as_ref())
     }
 
     fn post_tool_use_id(&self, call_id: &str) -> String {

@@ -1,6 +1,7 @@
 mod additional_context;
 pub use additional_context::additional_context_rendered_bytes;
 mod auto_compact_window;
+mod permission_grants;
 mod service;
 mod session;
 mod turn;
@@ -27,3 +28,7 @@ pub(crate) use turn::TurnTerminalCoordinator;
 pub(crate) use turn::TurnTerminalPermit;
 pub(crate) use turn::UserInputDismissal;
 pub(crate) use turn::UserInputOutcome;
+
+fn lock_recovering_poison<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

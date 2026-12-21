@@ -235,7 +235,10 @@ fn load_cached_directory_connectors_from_disk(
             warn!(
                 target: "codex_connectors::directory_cache",
                 cache_path = %cache_path.display(),
-                "failed to parse connector directory disk cache: {err}"
+                category = ?err.classify(),
+                line = err.line(),
+                column = err.column(),
+                "failed to parse connector directory disk cache"
             );
             return CachedConnectorDirectoryDiskLoad::Invalid;
         }

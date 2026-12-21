@@ -10,7 +10,7 @@ function installFileBytes({owned, nativeCall, patchHash, fileOptions}) {
     return expected;
   };
   const readRawHex = (path, end) =>
-    tools.read_file({ path, encoding: "hex", selectors: [{kind:"bytes", start:0, end}] });
+    capability("read_file")({ path, encoding: "hex", selectors: [{kind:"bytes", start:0, end}] });
   const coversRawHex = (r, size) => {
     const row = r.results?.[0];
     return r.read_mode === "byte_ranges" && r.selector_coordinate_space === "source_bytes" &&
@@ -77,7 +77,7 @@ function installFileBytes({owned, nativeCall, patchHash, fileOptions}) {
         throw new TypeError("expected 1–32 exact local paths and a bounded observation timeout");
       const names = Array.from(paths);
       const observed = await Promise.allSettled(names.map(async path => {
-        const result = await tools.inspect_files({operation: "wait",
+        const result = await capability("inspect_files")({operation: "wait",
           arguments: {path, condition: "absent", timeout_ms}});
         if (result.path !== path || result.status !== "matched")
           throw Object.assign(new Error("absence not established for " + path + ": " + result.status), { evidence: result });

@@ -21,18 +21,17 @@ use crate::retention::eviction::{
     run_scan_only_retention_blocking,
 };
 use crate::retention::index::{
-    RetentionDeltaDisposition, RetentionIndex, RetentionIndexToken, RetentionRootMode,
-    capture_retention_token_async, indexing_disabled, insert_dirty_root, next_index_generation,
-    normalized_retention_path, normalized_tool_output_root, publish_known_record,
-    publish_known_remove, reject_stale_delta, retention_delta_disposition,
+    RetentionIndex, RetentionIndexToken, RetentionRootMode, capture_retention_token_async,
+    indexing_disabled, insert_dirty_root, next_index_generation, normalized_retention_path,
+    normalized_tool_output_root, publish_known_path, publish_observed_record, reject_stale_delta,
     tool_output_root_for_directory, transition_current_root_to_dirty,
 };
 use crate::retention::listing::artifact_retention_record_blocking;
 use crate::retention::locks::{
-    mark_retention_interprocess_index_stale, record_retention_sweep_permit_failure,
-    retention_shared_lock_held, retention_sweep_admission, retention_sweep_permit,
-    retention_sweep_permit_for_directory, take_retention_interprocess_index_stale,
-    without_shared_retention_lock,
+    RetentionSweepPermit, mark_retention_interprocess_index_stale,
+    record_retention_sweep_permit_failure, retention_shared_lock_held, retention_sweep_admission,
+    retention_sweep_permit, retention_sweep_permit_for_directory,
+    take_retention_interprocess_index_stale, without_shared_retention_lock,
 };
 use crate::retention::refresh::{
     MAX_UNFINISHED_DEFERRED_REBUILDS, begin_retention_refresh_blocking,
@@ -452,23 +451,8 @@ pub(super) async fn enforce_retention(directory: &Path, keep_path: &Path) {
             return;
         }
     };
-    let Some(permit) = retention_sweep_permit_for_directory(directory).await else {
-        reject_stale_delta(&token);
-        return;
-    };
-    let directory = directory.to_path_buf();
-    let keep_path = keep_path.to_path_buf();
-    let failure_token = token.clone();
-    if let Err(error) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        publish_observed_path_blocking(&token, &keep_path);
-        let _ = enforce_retention_locked_blocking(&directory, &keep_path, 0, 0);
-    })
-    .await
-    {
-        reject_stale_delta(&failure_token);
-        tracing::warn!(target: "codex_core::tools::command_output_artifact", %error, "artifact retention worker failed");
-    }
+    let permit = retention_sweep_permit_for_directory(directory).await;
+    enforce_with_permit(directory, keep_path, &token, permit, publish_observed_path_blocking).await;
 }
 
 pub(super) async fn enforce_retention_after_observation(
@@ -476,24 +460,8 @@ pub(super) async fn enforce_retention_after_observation(
     path: &Path,
     token: &RetentionIndexToken,
 ) {
-    let Some(permit) = retention_sweep_permit(&token.root).await else {
-        reject_stale_delta(token);
-        return;
-    };
-    let directory = directory.to_path_buf();
-    let path = path.to_path_buf();
-    let token = token.clone();
-    let failure_token = token.clone();
-    if let Err(error) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        publish_observed_path_blocking(&token, &path);
-        let _ = enforce_retention_locked_blocking(&directory, &path, 0, 0);
-    })
-    .await
-    {
-        reject_stale_delta(&failure_token);
-        tracing::warn!(target: "codex_core::tools::command_output_artifact", %error, "artifact retention worker failed");
-    }
+    let permit = retention_sweep_permit(&token.root).await;
+    enforce_with_permit(directory, path, token, permit, publish_observed_path_blocking).await;
 }
 
 pub(super) async fn enforce_retention_after_upsert(
@@ -501,63 +469,42 @@ pub(super) async fn enforce_retention_after_upsert(
     path: &Path,
     token: &RetentionIndexToken,
 ) {
-    let Some(permit) = retention_sweep_permit(&token.root).await else {
+    let permit = retention_sweep_permit(&token.root).await;
+    enforce_with_permit(directory, path, token, permit, |token, path| {
+        publish_known_path(token, path, artifact_retention_record_blocking(path));
+    })
+    .await;
+}
+
+async fn enforce_with_permit(
+    directory: &Path,
+    path: &Path,
+    token: &RetentionIndexToken,
+    permit: Option<RetentionSweepPermit>,
+    publish: fn(&RetentionIndexToken, &Path),
+) {
+    let Some(permit) = permit else {
         reject_stale_delta(token);
         return;
     };
     let directory = directory.to_path_buf();
     let path = path.to_path_buf();
-    let token = token.clone();
-    let failure_token = token.clone();
+    let worker_token = token.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        match artifact_retention_record_blocking(&path) {
-            Ok(Some(record)) => publish_known_record(&token, record),
-            Ok(None) => publish_known_remove(&token, &path, false),
-            Err(_) => reject_stale_delta(&token),
-        }
+        publish(&worker_token, &path);
         let _ = enforce_retention_locked_blocking(&directory, &path, 0, 0);
     })
     .await
     {
-        reject_stale_delta(&failure_token);
+        reject_stale_delta(token);
         tracing::warn!(target: "codex_core::tools::command_output_artifact", %error, "artifact retention worker failed");
     }
 }
 
 fn publish_observed_path_blocking(token: &RetentionIndexToken, path: &Path) {
     match artifact_retention_record_blocking(path) {
-        Ok(Some(record)) => {
-            let Some(generation) = token.generation else {
-                return;
-            };
-            let mut registry = lock_retention_registry();
-            let Some(state) = registry.roots.get_mut(&token.root) else {
-                transition_current_root_to_dirty(&mut registry, &token.root);
-                return;
-            };
-            debug_assert_eq!(token.generation, Some(generation));
-            match retention_delta_disposition(token, state) {
-                RetentionDeltaDisposition::ApplyIndexed => {}
-                RetentionDeltaDisposition::IgnoreScanOnly => return,
-                RetentionDeltaDisposition::RejectCurrent => {
-                    transition_current_root_to_dirty(&mut registry, &token.root);
-                    return;
-                }
-                RetentionDeltaDisposition::RejectStale => {
-                    transition_current_root_to_dirty(&mut registry, &token.root);
-                    return;
-                }
-            }
-            let invariant_failed = if let RetentionRootMode::Indexed(index) = &mut state.mode {
-                !index.insert(record)
-            } else {
-                false
-            };
-            if invariant_failed {
-                transition_current_root_to_dirty(&mut registry, &token.root);
-            }
-        }
+        Ok(Some(record)) => publish_observed_record(token, record),
         Ok(None) => {}
         Err(_) => reject_stale_delta(token),
     }

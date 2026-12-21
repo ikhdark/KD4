@@ -339,9 +339,8 @@ impl AppliedPatchChange {
         match (hunk, &self.change) {
             (Hunk::AddFile { contents, .. }, AppliedPatchFileChange::Add { content, overwritten_content: None }) => contents == content,
             (Hunk::DeleteFile { .. }, AppliedPatchFileChange::Delete { .. }) => true,
-            (Hunk::UpdateFile { move_path, chunks, .. }, AppliedPatchFileChange::Update { old_content, new_content, .. }) => {
-                move_path.as_ref().map(|path| cwd.join(&path.to_string_lossy())).transpose().ok()
-                    == Some(self.move_path_uri.clone())
+            (Hunk::UpdateFile { chunks, .. }, AppliedPatchFileChange::Update { old_content, new_content, .. }) => {
+                hunk.resolve_move_path(cwd).ok() == Some(self.move_path_uri.clone())
                     && new_contents_from_chunks(&self.path_uri, old_content, chunks, None).ok().as_ref() == Some(new_content)
             }
             _ => false,
@@ -440,26 +439,30 @@ pub struct ApplyPatchFileUpdate {
     content: Arc<str>,
 }
 
+fn large_approval_diff(before: &str, after: &str) -> bool {
+    before.len().saturating_add(after.len()) >= 256 * 1024
+}
 
+/// Render the one-line-context preview for approval, not committed-line diagnostics.
+pub fn approval_diff(before: &str, after: &str) -> String {
+    let mut config = TextDiff::configure();
+    if large_approval_diff(before, after) {
+        // Bound search, not formatting: a timeout produces a coarser but
+        // complete edit script retaining every displaced and new byte.
+        config.timeout(std::time::Duration::from_millis(100));
+    }
+    config.diff_lines(before, after).unified_diff().context_radius(1).to_string()
+}
 
 impl AppliedPatch {
     /// Renders an already derived update without reading its source again.
-    async fn into_file_update(
-        self,
-        context: usize,
-    ) -> std::result::Result<ApplyPatchFileUpdate, ApplyPatchError> {
+    async fn into_file_update(self) -> std::result::Result<ApplyPatchFileUpdate, ApplyPatchError> {
         // Small previews retain their existing algorithm and avoid a worker
         // handoff. Large comparisons must not monopolize an async polling
         // thread or multiply CPU/memory pressure across concurrent patches.
-        const OFFLOAD_BYTES: usize = 256 * 1024;
         static RENDER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        if self
-            .original_contents
-            .len()
-            .saturating_add(self.new_contents.len())
-            < OFFLOAD_BYTES
-        {
-            return Ok(self.render_file_update(context, false));
+        if !large_approval_diff(&self.original_contents, &self.new_contents) {
+            return Ok(self.render_file_update());
         }
         let permit = RENDER_SLOTS.acquire().await.map_err(|error| {
             ApplyPatchError::ComputeReplacements(format!("patch preview unavailable: {error}"))
@@ -469,7 +472,7 @@ impl AppliedPatch {
             // read-only renderer is still running. No filesystem work is done
             // here; all source identity checks and mutation stay with callers.
             let _permit = permit;
-            self.render_file_update(context, true)
+            self.render_file_update()
         })
         .await
         .map_err(|error| {
@@ -477,21 +480,9 @@ impl AppliedPatch {
         })
     }
 
-    fn render_file_update(self, context: usize, bounded: bool) -> ApplyPatchFileUpdate {
-        let mut config = TextDiff::configure();
-        if bounded {
-            // Bounds search, not formatting: similar falls back to a coarser
-            // complete edit script, retaining every old/new byte for approval.
-            // Authoritative inserted-line diagnostics do not use this preview.
-            config.timeout(std::time::Duration::from_millis(100));
-        }
-        let unified_diff = config
-            .diff_lines(self.original_contents.as_ref(), self.new_contents.as_ref())
-            .unified_diff()
-            .context_radius(context)
-            .to_string();
+    fn render_file_update(self) -> ApplyPatchFileUpdate {
         ApplyPatchFileUpdate {
-            unified_diff,
+            unified_diff: approval_diff(&self.original_contents, &self.new_contents),
             content: self.new_contents,
         }
     }

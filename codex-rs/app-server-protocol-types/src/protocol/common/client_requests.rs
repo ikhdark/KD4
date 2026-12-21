@@ -544,6 +544,11 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::TurnSteerResponse,
     },
+    TurnCompact => "turn/compact" {
+        params: v2::TurnCompactParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::TurnCompactResponse,
+    },
     TurnInterrupt => "turn/interrupt" {
         params: v2::TurnInterruptParams,
         // Interrupts observe and cancel in-flight turn state rather than extending the

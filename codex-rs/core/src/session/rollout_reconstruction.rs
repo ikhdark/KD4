@@ -19,6 +19,15 @@ pub(super) use process_invalidation::historical_process_ids;
 pub(crate) use process_invalidation::is_unified_exec_resume_invalidation;
 pub(super) use tool_recovery::*;
 
+const PLAN_GAP_ID: &str = "msg_plan_reconstruction_gap";
+const PLAN_GAP_TEXT: &str = "<plan_reconstruction_gap>Original plan scope could not be fully reconstructed from the surviving owner history. The restored checklist is not a complete original-requirement ledger. Recover the missing durable history before relying on checklist completion.</plan_reconstruction_gap>";
+
+pub(crate) fn is_plan_reconstruction_notice(item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::Message { id: Some(id), role, .. }
+        if role == "developer" && id.as_str().strip_prefix(PLAN_GAP_ID)
+            .is_some_and(|suffix| suffix.starts_with('_')))
+}
+
 // Return value of `Session::reconstruct_history_from_rollout`, bundling the rebuilt history with
 // the resume/fork hydration metadata derived from the same replay.
 #[derive(Debug)]
@@ -86,16 +95,16 @@ struct ReplacementCheckpoint<'a> {
     suffix: &'a [RolloutItem],
 }
 
-struct FinalizedReplayState<'items, 'state> {
-    plan: &'state mut Option<UpdatePlanArgs>,
-    base_replacement_history: &'state mut Option<ReplacementCheckpoint<'items>>,
-    rollout_suffix: &'state mut &'items [RolloutItem],
-    discarded_history_effect_indexes: &'state mut HashSet<usize>,
-    previous_turn_settings: &'state mut Option<PreviousTurnSettings>,
-    reference_context_item: &'state mut TurnReferenceContextItem,
-    world_state_replay: &'state mut Vec<&'items RolloutItem>,
-    window: &'state mut Option<ReconstructedWindow>,
-    pending_rollback_turns: &'state mut usize,
+#[derive(Default)]
+struct FinalizedReplayState<'a> {
+    plan: Option<UpdatePlanArgs>,
+    base_replacement_history: Option<ReplacementCheckpoint<'a>>,
+    discarded_history_effect_indexes: HashSet<usize>,
+    previous_turn_settings: Option<PreviousTurnSettings>,
+    reference_context_item: TurnReferenceContextItem,
+    world_state_replay: Vec<&'a RolloutItem>,
+    window: Option<ReconstructedWindow>,
+    pending_rollback_turns: usize,
 }
 
 fn turn_ids_are_compatible(active_turn_id: Option<&str>, item_turn_id: Option<&str>) -> bool {
@@ -122,12 +131,11 @@ fn is_validation_checkpoint(accepted: &TurnContextItem, checkpoint: &TurnContext
 
 fn finalize_active_segment<'a>(
     active_segment: ActiveReplaySegment<'a>,
-    state: FinalizedReplayState<'a, '_>,
+    state: &mut FinalizedReplayState<'a>,
 ) {
     let FinalizedReplayState {
         plan,
         base_replacement_history,
-        rollout_suffix,
         discarded_history_effect_indexes,
         previous_turn_settings,
         reference_context_item,
@@ -162,7 +170,6 @@ fn finalize_active_segment<'a>(
     if base_replacement_history.is_none()
         && let Some(checkpoint) = active_segment.replacement_checkpoint
     {
-        *rollout_suffix = checkpoint.suffix;
         *base_replacement_history = Some(checkpoint);
     }
 
@@ -235,8 +242,6 @@ impl Session {
                 .and_then(reconstructed_window_from_session_context_window),
             _ => None,
         });
-        let mut base_replacement_history = None;
-        let mut plan = None;
         let has_plan_updates = rollout_items.iter().any(|item| {
             matches!(item, RolloutItem::EventMsg(EventMsg::PlanUpdate(_)))
         });
@@ -245,10 +250,6 @@ impl Session {
             matches!(item, RolloutItem::ResponseItem(response)
                 if crate::plan_store::PlanHistoryReplay::is_record(response))
         });
-        let mut previous_turn_settings = None;
-        let mut reference_context_item = TurnReferenceContextItem::NeverSet;
-        let mut world_state_replay = Vec::new();
-        let mut window = None;
         let mut started_turn = None;
         let mut owned_user_item_indexes = HashSet::new();
         let mut implicit_user_boundaries = HashSet::new();
@@ -357,14 +358,9 @@ impl Session {
         review_marker_gap |= in_review;
         // Rollback is "drop the newest N user turns". While scanning in reverse, that becomes
         // "skip the next N user-turn segments we finalize".
-        let mut pending_rollback_turns = 0usize;
-        // Reverse replay owns rollback decisions. Track model-history effects from discarded
-        // segments so the forward materialization pass does not reapply those effects or the
-        // rollback event after metadata replay has already consumed it.
-        let mut discarded_history_effect_indexes = HashSet::new();
-        // Borrowed suffix of rollout items newer than the newest surviving replacement-history
-        // checkpoint. If no such checkpoint exists, this remains the full rollout.
-        let mut rollout_suffix = rollout_items;
+        // Explicit starts, implicit inputs and the oldest open segment share
+        // one rollback ledger and the same surviving checkpoint.
+        let mut replay = FinalizedReplayState::default();
         // Reverse replay accumulates rollout items into the newest in-progress turn segment until
         // we hit its matching `TurnStarted`, at which point the segment can be finalized.
         let mut active_segment: Option<ActiveReplaySegment<'_>> = None;
@@ -419,8 +415,8 @@ impl Session {
                     }
                 }
                 RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {
-                    discarded_history_effect_indexes.insert(index);
-                    pending_rollback_turns = pending_rollback_turns.saturating_add(
+                    replay.discarded_history_effect_indexes.insert(index);
+                    replay.pending_rollback_turns = replay.pending_rollback_turns.saturating_add(
                         usize::try_from(rollback.num_turns).unwrap_or(usize::MAX),
                     );
                 }
@@ -489,21 +485,7 @@ impl Session {
                         )
                     }) && let Some(active_segment) = active_segment.take()
                     {
-                        finalize_active_segment(
-                            active_segment,
-                            FinalizedReplayState {
-                                plan: &mut plan,
-                                base_replacement_history: &mut base_replacement_history,
-                                rollout_suffix: &mut rollout_suffix,
-                                discarded_history_effect_indexes:
-                                    &mut discarded_history_effect_indexes,
-                                previous_turn_settings: &mut previous_turn_settings,
-                                reference_context_item: &mut reference_context_item,
-                                world_state_replay: &mut world_state_replay,
-                                window: &mut window,
-                                pending_rollback_turns: &mut pending_rollback_turns,
-                            },
-                        );
+                        finalize_active_segment(active_segment, &mut replay);
                     }
                 }
                 RolloutItem::ResponseItem(response_item) => {
@@ -539,51 +521,39 @@ impl Session {
             if implicit_user_boundaries.contains(&index)
                 && let Some(active_segment) = active_segment.take()
             {
-                finalize_active_segment(
-                    active_segment,
-                    FinalizedReplayState {
-                        plan: &mut plan,
-                        base_replacement_history: &mut base_replacement_history,
-                        rollout_suffix: &mut rollout_suffix,
-                        discarded_history_effect_indexes:
-                            &mut discarded_history_effect_indexes,
-                        previous_turn_settings: &mut previous_turn_settings,
-                        reference_context_item: &mut reference_context_item,
-                        world_state_replay: &mut world_state_replay,
-                        window: &mut window,
-                        pending_rollback_turns: &mut pending_rollback_turns,
-                    },
-                );
+                finalize_active_segment(active_segment, &mut replay);
             }
 
             if !has_plan_history
-                && base_replacement_history.is_some()
-                && previous_turn_settings.is_some()
-                && !matches!(reference_context_item, TurnReferenceContextItem::NeverSet)
-                && window.is_some()
-                && (plan.is_some() || !has_plan_updates)
+                && replay.base_replacement_history.is_some()
+                && replay.previous_turn_settings.is_some()
+                && !matches!(replay.reference_context_item, TurnReferenceContextItem::NeverSet)
+                && replay.window.is_some()
+                && (replay.plan.is_some() || !has_plan_updates)
             {
                 break;
             }
         }
 
         if let Some(active_segment) = active_segment.take() {
-            finalize_active_segment(
-                active_segment,
-                FinalizedReplayState {
-                    plan: &mut plan,
-                    base_replacement_history: &mut base_replacement_history,
-                    rollout_suffix: &mut rollout_suffix,
-                    discarded_history_effect_indexes: &mut discarded_history_effect_indexes,
-                    previous_turn_settings: &mut previous_turn_settings,
-                    reference_context_item: &mut reference_context_item,
-                    world_state_replay: &mut world_state_replay,
-                    window: &mut window,
-                    pending_rollback_turns: &mut pending_rollback_turns,
-                },
-            );
+            finalize_active_segment(active_segment, &mut replay);
         }
 
+        let FinalizedReplayState {
+            mut plan,
+            base_replacement_history,
+            discarded_history_effect_indexes,
+            previous_turn_settings,
+            reference_context_item,
+            mut world_state_replay,
+            window,
+            ..
+        } = replay;
+        // Only the suffix after the newest surviving checkpoint contributes
+        // model history. Without one, replay the complete source.
+        let rollout_suffix = base_replacement_history
+            .as_ref()
+            .map_or(rollout_items, |checkpoint| checkpoint.suffix);
         let mut history = ContextManager::new();
         if let Some(checkpoint) = &base_replacement_history {
             history.replace(checkpoint.history.to_vec());
@@ -781,13 +751,19 @@ impl Session {
                 plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
             }
         }
-        if review_marker_gap || plan_lineage.as_ref().is_some_and(|lineage| !lineage.is_complete()) {
+        // Compaction preserves integrity notices verbatim, including their IDs.
+        // Reuse only our exact notice; a similar user message cannot suppress it.
+        if (review_marker_gap || plan_lineage.as_ref().is_some_and(|lineage| !lineage.is_complete()))
+            && !history.iter().any(|item| {
+                is_plan_reconstruction_notice(item)
+                    && matches!(item, ResponseItem::Message { content, .. }
+                        if matches!(content.as_slice(), [ContentItem::InputText { text }] if text == PLAN_GAP_TEXT))
+            })
+        {
             history.push(ResponseItem::Message {
-                id: Some(codex_protocol::ResponseItemId::new("msg_plan_reconstruction_gap")),
+                id: Some(codex_protocol::ResponseItemId::new(PLAN_GAP_ID)),
                 role: "developer".into(),
-                content: vec![codex_protocol::models::ContentItem::InputText {
-                    text: "<plan_reconstruction_gap>Original plan scope could not be fully reconstructed from the surviving owner history. The restored checklist is not a complete original-requirement ledger. Recover the missing durable history before relying on checklist completion.</plan_reconstruction_gap>".into(),
-                }],
+                content: vec![ContentItem::InputText { text: PLAN_GAP_TEXT.into() }],
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
             });

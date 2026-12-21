@@ -33,14 +33,18 @@ pub struct SkillInstructionRevision {
 
 impl SkillInstructionRevision {
     fn new(source_id: String, contents: &str) -> Self {
-        use sha2::Digest;
         Self {
             source_id,
-            revision: sha2::Sha256::digest(contents.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            revision: Self::content_digest(contents),
         }
+    }
+
+    fn content_digest(contents: &str) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(contents.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     pub fn message_id(&self) -> codex_protocol::ResponseItemId {
@@ -104,10 +108,8 @@ impl ContextualUserFragment for SkillInjection {
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
-        use sha2::Digest;
         let identity = self.source_id.as_ref().map(|source| {
-            let revision = sha2::Sha256::digest(self.contents.as_bytes());
-            let revision = revision.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            let revision = SkillInstructionRevision::content_digest(&self.contents);
             format!("<source_id>{source}</source_id>\n<revision>{revision}</revision>\nThis successful read replaces earlier instructions from this same source_id and authority role only; independent user constraints remain.\n")
         }).unwrap_or_default();
         std::borrow::Cow::Owned(format!(

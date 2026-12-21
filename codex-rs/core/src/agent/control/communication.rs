@@ -106,10 +106,7 @@ impl MailboxTaskMessage {
 
     pub(crate) fn accept(self) -> Option<Arc<FollowupWake>> {
         if let Some(registry) = self.registry.upgrade() {
-            match self.preview {
-                Some(preview) => registry.update_last_task_message(self.thread_id, preview),
-                None => registry.clear_last_task_message(self.thread_id),
-            }
+            registry.update_last_task_message(self.thread_id, self.preview);
         }
         self.followup_wake
     }
@@ -194,9 +191,10 @@ impl AgentControl {
         // Only the host's terminal publication may report up the agent tree.
         // Queue-only progress still interrupts an active parent's sampling;
         // reject it before loading a target, reserving capacity, or enqueuing.
-        let reports_to_ancestor = communication.author.as_str()
-            .strip_prefix(communication.recipient.as_str())
-            .is_some_and(|suffix| suffix.starts_with('/'));
+        let reports_to_ancestor = is_strict_descendant(
+            communication.author.as_str(),
+            communication.recipient.as_str(),
+        );
         if reports_to_ancestor && !agent_communication_context.is_terminal_result() {
             return Err(CodexErr::InvalidRequest(ANCESTOR_PROGRESS_REFUSAL.into()));
         }
@@ -233,14 +231,10 @@ impl AgentControl {
         followup_wake: Option<Arc<FollowupWake>>,
         typed_followup: Option<TypedFollowupAttempt>,
     ) -> CodexResult<String> {
-        let last_task_message = context
-            .tracks_last_task_message()
-            .then(|| last_task_message_from_communication(&communication))
-            .flatten();
         let task_message = context.tracks_last_task_message().then(|| MailboxTaskMessage {
             registry: Arc::downgrade(&self.state),
             thread_id: agent_id,
-            preview: last_task_message,
+            preview: last_task_message_from_communication(&communication),
             followup_wake,
             typed_followup: typed_followup.map(|attempt| (attempt, self.task_coordinator.clone())),
         });

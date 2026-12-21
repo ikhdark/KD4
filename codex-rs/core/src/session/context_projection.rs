@@ -187,34 +187,22 @@ impl Session {
             turn_context.config.include_environment_context,
             self.features.enabled(Feature::Personality),
         );
-        let fallback_context = if represented_digests.is_none() {
-            let state = self.state.lock().await;
-            state
-                .pending_context_baseline()
-                .map(|candidate| candidate.turn_context_item)
-                .or_else(|| state.reference_context_item())
+        let fallback_digests = if represented_digests.is_none() {
+            self.current_fragment_digests().await
         } else {
             None
         };
-        let retention_digests = represented_digests.or_else(|| {
-            fallback_context
-                .as_ref()
-                .and_then(|context| context.context_provenance.as_ref())
-                .map(|provenance| provenance.fragment_digests.as_slice())
-        });
+        let retention_digests = represented_digests.or(fallback_digests.as_deref());
         let mut retained_contributions = Vec::new();
+        let thread = self.poll_context_contributors(None, estimate);
+        let turn = self.poll_context_contributors(Some(turn_context), estimate);
         let (thread, turn) = if estimate {
             // Estimates are read-only by contract; poll both deadlines together.
             // Contribution methods can share mutable extension state and retain
             // their historical thread-before-turn ordering below.
-            tokio::join!(
-                self.poll_thread_context_contributors(true),
-                self.poll_turn_context_contributors(turn_context, true),
-            )
+            tokio::join!(thread, turn)
         } else {
-            let thread = self.poll_thread_context_contributors(false).await;
-            let turn = self.poll_turn_context_contributors(turn_context, false).await;
-            (thread, turn)
+            (thread.await, turn.await)
         };
         for (scope, batches) in [("thread", thread), ("turn", turn)] {
             for (producer, batch) in batches.into_iter().enumerate() {

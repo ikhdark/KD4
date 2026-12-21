@@ -54,8 +54,11 @@ impl Client {
             .as_ref()
             .and_then(|limit| limit.as_deref())
             .map(|limit| limit.allowed);
-        let mut rate_limits = Self::rate_limit_snapshots_from_payload(payload.rate_limits);
-        let plan_type = rate_limits.first().and_then(|snapshot| snapshot.plan_type);
+        let primary = Self::primary_rate_limit_snapshot(payload.rate_limits);
+        let plan_type = primary.plan_type;
+        let mut rate_limits = vec![primary];
+        // The extension owns additional_rate_limits on the wire; derive both
+        // snapshots and model positions from its single ordered list.
         let mut additional_rate_limit_models = Vec::new();
         for limit in payload.additional_rate_limits.into_iter().flatten() {
             if let Some(normal_model_slug) = limit.normal_model_slug {
@@ -94,16 +97,13 @@ impl Client {
         self.decode_json(url, &ct, &body)
     }
 
-    // rate limit helpers
-    fn rate_limit_snapshots_from_payload(
-        payload: RateLimitStatusPayload,
-    ) -> Vec<RateLimitSnapshot> {
+    fn primary_rate_limit_snapshot(payload: RateLimitStatusPayload) -> RateLimitSnapshot {
         let plan_type = Some(Self::map_plan_type(payload.plan_type));
         let rate_limit_reached_type = payload
             .rate_limit_reached_type
             .flatten()
             .and_then(|details| Self::map_rate_limit_reached_type(details.kind));
-        let mut snapshots = vec![Self::make_rate_limit_snapshot(
+        Self::make_rate_limit_snapshot(
             Some("codex".to_string()),
             /*limit_name*/ None,
             payload.rate_limit.flatten().map(|details| *details),
@@ -111,15 +111,7 @@ impl Client {
             payload.spend_control.flatten().map(|details| *details),
             plan_type,
             rate_limit_reached_type,
-        )];
-        if let Some(additional) = payload.additional_rate_limits.flatten() {
-            snapshots.extend(
-                additional
-                    .into_iter()
-                    .map(|details| Self::make_additional_rate_limit_snapshot(details, plan_type)),
-            );
-        }
-        snapshots
+        )
     }
 
     fn make_additional_rate_limit_snapshot(

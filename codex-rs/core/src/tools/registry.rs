@@ -6,9 +6,6 @@ mod hooks;
 pub(crate) use catalog::RegisteredTool;
 use catalog::tool_not_registered_failure;
 use catalog::unsupported_tool_call_message;
-use hooks::PREPARED_HOOK_INPUT;
-pub(crate) use hooks::with_prepared_hook_input;
-use hooks::HookInputError;
 
 mod feedback;
 mod output_projection;
@@ -130,14 +127,16 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// The router authorizes the final, prepared invocation. Never expand or run hooks again here.
     pub(crate) async fn dispatch_any_with_terminal_outcome(
         &self,
         invocation: ToolInvocation,
+        hook_input_notice: Option<String>,
         dispatch_state: Arc<ToolDispatchState>,
     ) -> Result<AnyToolResult, FunctionCallError> {
         let mut attempt = self.capture_operation_attempt(&invocation).await;
         let mut result = self.dispatch_with_operation_attempt(
-            invocation.clone(), Arc::clone(&dispatch_state), &mut attempt,
+            invocation.clone(), hook_input_notice, Arc::clone(&dispatch_state), &mut attempt,
         ).await;
         // This is a reused recovery receipt, not a new execution/failure. Do
         // not overwrite the unresolved owner attempt with the preflight refusal.
@@ -214,28 +213,13 @@ impl ToolRegistry {
     )]
     async fn dispatch_with_operation_attempt(
         &self,
-        mut invocation: ToolInvocation,
+        invocation: ToolInvocation,
+        hook_input_notice: Option<String>,
         dispatch_state: Arc<ToolDispatchState>,
         attempt: &mut crate::tools::operation_history::OperationAttempt,
     ) -> Result<AnyToolResult, FunctionCallError> {
-        // Direct registry callers do not pass through ToolCallRuntime's prepare
-        // phase. Resolve their executable before selecting its handler/schema.
-        let original_name = invocation.tool_name.clone();
-        let prepared = PREPARED_HOOK_INPUT.try_with(Clone::clone).ok();
-        if prepared.is_none()
-            && let Some(registered) = self.tools.get(&invocation.tool_name)
-        {
-            invocation = registered.runtime().prepare_invocation(invocation).await?;
-            *attempt = self.capture_operation_attempt(&invocation).await;
-        }
-        let expansion_notice = (original_name != invocation.tool_name).then(|| {
-            format!(
-                "Resolved `{original_name}` through `{}` with its normal execution policy.",
-                invocation.tool_name
-            )
-        });
         let tool_name = invocation.tool_name.clone();
-        let mut parsed_function_arguments =
+        let parsed_function_arguments =
             ParsedFunctionArguments::from_payload(&invocation.payload);
         let mut rewritten_source_dependencies = None;
         let tool_name_flat = flat_tool_name(&tool_name);
@@ -400,33 +384,9 @@ impl ToolRegistry {
             return Err(error);
         }
 
-        let prepared_before_validation = prepared.is_some();
-        let (prepared_invocation, hook_input_notice) = match prepared {
-            Some(notice) => (invocation, notice),
-            None => match self.prepare_hook_input_with_outcome(invocation.clone()).await {
-                Ok(prepared) => prepared,
-                Err(HookInputError { error, outcome }) => {
-                    notify_tool_finish_if_unclaimed(
-                        &invocation,
-                        dispatch_state.as_ref(),
-                        &error,
-                        outcome,
-                    )
-                    .await?;
-                    return Err(error);
-                }
-            },
-        };
-        invocation = prepared_invocation;
-        let hook_input_notice = hook_input_notice.or(expansion_notice);
         let hook_rewrote_input = hook_input_notice.is_some();
         if hook_rewrote_input {
             *attempt = self.capture_operation_attempt(&invocation).await;
-        }
-        if hook_rewrote_input {
-            if !prepared_before_validation {
-                parsed_function_arguments = ParsedFunctionArguments::from_payload(&invocation.payload);
-            }
             let name = flat_tool_name(&invocation.tool_name);
             if crate::tool_history::tool_observes_workspace(name.as_ref()) {
                 rewritten_source_dependencies = Some(
@@ -467,45 +427,6 @@ impl ToolRegistry {
             .step_context
             .turn
             .record_dispatched_tool_name(tool_name_flat.as_ref());
-
-        // The normal dispatch lane already parsed and validated the final
-        // post-hook input above. Only a registry-local hook ran after that
-        // check and can require another validation before handler entry.
-        if hook_rewrote_input
-            && !prepared_before_validation
-            && validate_arguments
-            && let Err(failure) = code_mode_argument_preflight.validate(
-                &tool_name,
-                input_schema,
-                &invocation.payload,
-                parsed_function_arguments.as_ref(),
-                !external_tool,
-            )
-        {
-            let message = failure.to_string();
-            let log_payload = invocation.payload.log_payload();
-            otel.tool_result_with_tags(
-                tool_name_flat.as_ref(),
-                &call_id_owned,
-                log_payload.as_ref(),
-                Duration::ZERO,
-                /*success*/ false,
-                &message,
-                &tool_result_tags,
-                &extra_trace_fields,
-            );
-            let err = FunctionCallError::structured(failure);
-            notify_tool_finish_if_unclaimed(
-                &invocation,
-                dispatch_state.as_ref(),
-                &err,
-                ToolCallOutcome::Failed {
-                    handler_executed: false,
-                },
-            )
-            .await?;
-            return Err(err);
-        }
 
         if let Some(notice) = hook_input_notice
             && let Err(error) = record_additional_contexts(

@@ -45,13 +45,13 @@ impl<M> LoadedPlugin<M> {
     }
 }
 
-fn plugin_capability_summary_from_loaded<M>(
+fn active_plugins<M>(plugins: &[LoadedPlugin<M>]) -> impl Iterator<Item = &LoadedPlugin<M>> {
+    plugins.iter().filter(|plugin| plugin.is_active())
+}
+
+fn plugin_capability_summary_from_active<M>(
     plugin: &LoadedPlugin<M>,
 ) -> Option<PluginCapabilitySummary> {
-    if !plugin.is_active() {
-        return None;
-    }
-
     let mut mcp_server_names: Vec<String> = plugin.mcp_servers.keys().cloned().collect();
     mcp_server_names.sort_unstable();
 
@@ -88,9 +88,8 @@ impl<M: Clone> Default for PluginLoadOutcome<M> {
 
 impl<M: Clone> PluginLoadOutcome<M> {
     pub fn from_plugins(plugins: Vec<LoadedPlugin<M>>) -> Self {
-        let capability_summaries = plugins
-            .iter()
-            .filter_map(plugin_capability_summary_from_loaded)
+        let capability_summaries = active_plugins(&plugins)
+            .filter_map(plugin_capability_summary_from_active)
             .collect::<Vec<_>>()
             .into();
         Self {
@@ -110,10 +109,7 @@ impl<M: Clone> PluginLoadOutcome<M> {
     }
 
     pub fn effective_skill_roots(&self) -> Vec<AbsolutePathBuf> {
-        let mut skill_roots: Vec<AbsolutePathBuf> = self
-            .plugins
-            .iter()
-            .filter(|plugin| plugin.is_active())
+        let mut skill_roots: Vec<AbsolutePathBuf> = active_plugins(&self.plugins)
             .flat_map(|plugin| plugin.skill_roots.iter().cloned())
             .collect();
         skill_roots.sort_unstable();
@@ -124,7 +120,7 @@ impl<M: Clone> PluginLoadOutcome<M> {
     pub fn effective_plugin_skill_roots(&self) -> Vec<PluginSkillRoot> {
         let mut skill_roots = Vec::new();
         let mut seen_paths = HashSet::new();
-        for plugin in self.plugins.iter().filter(|plugin| plugin.is_active()) {
+        for plugin in active_plugins(&self.plugins) {
             let Some(plugin_namespace) = &plugin.plugin_namespace else {
                 continue;
             };
@@ -146,7 +142,7 @@ impl<M: Clone> PluginLoadOutcome<M> {
 
     pub fn effective_mcp_servers(&self) -> HashMap<String, M> {
         let mut mcp_servers = HashMap::new();
-        for plugin in self.plugins.iter().filter(|plugin| plugin.is_active()) {
+        for plugin in active_plugins(&self.plugins) {
             for (name, config) in &plugin.mcp_servers {
                 mcp_servers
                     .entry(name.clone())
@@ -158,17 +154,13 @@ impl<M: Clone> PluginLoadOutcome<M> {
 
 
     pub fn effective_plugin_hook_sources(&self) -> Vec<PluginHookSource> {
-        self.plugins
-            .iter()
-            .filter(|plugin| plugin.is_active())
+        active_plugins(&self.plugins)
             .flat_map(|plugin| plugin.hook_sources.iter().cloned())
             .collect()
     }
 
     pub fn effective_plugin_hook_warnings(&self) -> Vec<String> {
-        self.plugins
-            .iter()
-            .filter(|plugin| plugin.is_active())
+        active_plugins(&self.plugins)
             .flat_map(|plugin| plugin.hook_load_warnings.iter().cloned())
             .collect()
     }

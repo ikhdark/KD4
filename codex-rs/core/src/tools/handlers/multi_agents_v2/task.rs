@@ -190,10 +190,10 @@ async fn handle_get_agent_task(
     let task = load_authorized_task(
         coordinator, &turn, assignment_id, observation_limit, GET_AGENT_TASK_TOOL,
     ).await?;
-    let (cold_review_context, receipt_handoffs) = if caller_binding
+    let reads_own_task = caller_binding
         .as_ref()
-        .is_some_and(|binding| binding.assignment_id == assignment_id)
-    {
+        .is_some_and(|binding| binding.assignment_id == assignment_id);
+    let (cold_review_context, receipt_handoffs) = if reads_own_task {
         build_evaluation_context(session.as_ref(), turn.config.cwd.as_path(), &task).await?
     } else {
         (None, Vec::new())
@@ -236,15 +236,11 @@ async fn handle_get_agent_task(
         let canonical = Arc::new(codex_tools::CanonicalToolResult::json(full));
         // Recovery is the only route to the full handoff. Publish its handle only
         // after the snapshot owner has protected and registered the complete source.
-        let artifact = session.create_source_snapshot_artifact(
-            call_id, Arc::clone(&canonical), None,
-        ).await;
-        let artifact_id = artifact.artifact_id().filter(|_| {
-            artifact.complete && artifact.retained_bytes == canonical.exact_bytes
-                && artifact.unavailable_ranges.is_empty()
-        }).ok_or_else(|| FunctionCallError::RespondToModel(format!(
-            "{GET_AGENT_TASK_TOOL}: complete evidence handoff could not be retained; retry this read"
-        )))?;
+        let artifact_id = retain_snapshot(&session, call_id, &canonical).await.map_err(|_| {
+            FunctionCallError::RespondToModel(format!(
+                "{GET_AGENT_TASK_TOOL}: complete evidence handoff could not be retained; retry this read"
+            ))
+        })?;
         result.handoff_recovery = Some(json!({
             "artifact_id": artifact_id,
             "canonical_sha256": canonical.sha256,
@@ -252,9 +248,7 @@ async fn handle_get_agent_task(
             "tool": "read_tool_output",
             "selector_kind": "json_pointer",
         }));
-    } else if caller_binding
-        .as_ref()
-        .is_some_and(|binding| binding.assignment_id == assignment_id)
+    } else if reads_own_task
         && let Some(capsule) = result.task.assignment.task_capsule.as_ref()
     {
         // The current contract and attempt are already returned in structured
@@ -264,10 +258,7 @@ async fn handle_get_agent_task(
         let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact(
             &turn.config.codex_home, &session.thread_id.to_string(), &canonical,
         ).await;
-        if let Some(artifact_id) = artifact.artifact_id().filter(|_| {
-            artifact.complete && artifact.retained_bytes == canonical.exact_bytes
-                && artifact.unavailable_ranges.is_empty()
-        })
+        if let Some(artifact_id) = complete_snapshot_id(&artifact, &canonical)
             && session
                 .try_register_tool_artifact_origin(
                     artifact_id.clone(),
@@ -706,32 +697,12 @@ struct AbandonAgentTaskResult {
     receipt: AgentReceipt,
 }
 
-macro_rules! impl_json_output {
-    ($output:ty, $tool_name:expr) => {
-        impl ToolOutput for $output {
-            fn log_preview(&self) -> String {
-                tool_output_json_text(self, $tool_name)
-            }
-
-            fn success_for_logging(&self) -> bool {
-                true
-            }
-
-            fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-                crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(
-                    self, true,
-                )
-            }
-
-            fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-                tool_output_response_item(call_id, payload, self, Some(true), $tool_name)
-            }
-
-            fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-                tool_output_code_mode_result(self, $tool_name)
-            }
-        }
-    };
+// Canonical task JSON keeps its pointer index; the generic ToolOutput
+// fallback can instead select a single spillable text fragment.
+fn canonical_task_json(value: &impl Serialize) -> Option<codex_tools::CanonicalToolResult> {
+    serde_json::to_value(value)
+        .ok()
+        .map(codex_tools::CanonicalToolResult::json)
 }
 
 impl ToolOutput for GetAgentTaskResult {
@@ -772,9 +743,7 @@ impl ToolOutput for GetAgentTaskResult {
         if !self.receipt_handoffs.is_empty() {
             return Some(codex_tools::CanonicalToolResult::json(task_projection(self)));
         }
-        serde_json::to_value(self)
-            .ok()
-            .map(codex_tools::CanonicalToolResult::json)
+        canonical_task_json(self)
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
@@ -796,13 +765,7 @@ impl ToolOutput for GetAgentTaskResult {
 }
 
 impl ToolOutput for SubmitAgentReceiptResult {
-    fn log_preview(&self) -> String {
-        tool_output_json_text(self, SUBMIT_AGENT_RECEIPT_TOOL)
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
+    json_output_methods!(SUBMIT_AGENT_RECEIPT_TOOL, Some(true));
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
         bounded_task_projection_metadata(
@@ -813,23 +776,7 @@ impl ToolOutput for SubmitAgentReceiptResult {
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
-        serde_json::to_value(self)
-            .ok()
-            .map(codex_tools::CanonicalToolResult::json)
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(
-            call_id,
-            payload,
-            self,
-            Some(true),
-            SUBMIT_AGENT_RECEIPT_TOOL,
-        )
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, SUBMIT_AGENT_RECEIPT_TOOL)
+        canonical_task_json(self)
     }
 }
 impl_json_output!(SetAgentGateResult, SET_AGENT_GATE_TOOL);

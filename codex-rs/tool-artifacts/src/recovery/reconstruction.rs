@@ -4,16 +4,28 @@ use base64::Engine as _;
 use super::ContinuationStopReason;
 use crate::{ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus};
 
+fn final_page(page: &ToolOutputSelectorResult) -> bool {
+    page.is_complete() && page.continuation.is_none()
+}
+
+fn byte_fragment(page: &ToolOutputSelectorResult) -> bool {
+    // JSON values and search metadata are not canonical byte fragments.
+    final_page(page) && (page.text.is_some() || page.data_base64.is_some())
+}
+
+pub(super) fn direct_page_index(
+    owner: &ToolOutputSelectorResult,
+    pages: &[ToolOutputSelectorResult],
+) -> Option<usize> {
+    pages.iter().position(|page| page.selector == owner.selector && final_page(page))
+}
+
 pub(super) fn merge_adjacent_recovery_pages(results: &mut Vec<ToolOutputSelectorResult>) {
     let mut merged: Vec<ToolOutputSelectorResult> = Vec::with_capacity(results.len());
     for page in std::mem::take(results) {
         if let Some(previous) = merged.last_mut()
-            && previous.status == ToolOutputSelectorStatus::Ok
-            && page.status == ToolOutputSelectorStatus::Ok
-            && previous.complete
-            && page.complete
-            && previous.continuation.is_none()
-            && page.continuation.is_none()
+            && final_page(previous)
+            && final_page(&page)
             && matches!(previous.selector, ToolOutputSelector::Bytes { .. })
             && matches!(page.selector, ToolOutputSelector::Bytes { .. })
             && let (Some(left), Some(right)) = (previous.canonical_range, page.canonical_range)
@@ -40,39 +52,15 @@ pub(super) fn merge_adjacent_recovery_pages(results: &mut Vec<ToolOutputSelector
 
 // Check only range metadata until coverage is complete. Incomplete owners must
 // not repeatedly decode/copy all previously accepted fragments.
-pub(super) fn selection_has_coverage(
-    owner: &ToolOutputSelectorResult,
-    pages: &[ToolOutputSelectorResult],
-) -> bool {
-    let mut cursor = owner.canonical_range.map_or(0, |range| range.start);
-    selection_has_coverage_from(owner, pages, &mut cursor)
-}
-
-pub(super) fn selection_has_coverage_from(
-    owner: &ToolOutputSelectorResult,
+fn selection_has_coverage_from(
+    range: codex_tools::CanonicalByteRange,
     pages: &[ToolOutputSelectorResult],
     cursor: &mut u64,
 ) -> bool {
-    if pages.iter().any(|page| {
-        page.selector == owner.selector
-            && page.status == ToolOutputSelectorStatus::Ok
-            && page.complete
-            && page.continuation.is_none()
-    }) {
-        return true;
-    }
-    let Some(range) = owner.canonical_range else {
-        return false;
-    };
     while *cursor < range.end {
         let next = pages
             .iter()
-            .filter(|page| {
-                page.status == ToolOutputSelectorStatus::Ok
-                    && page.complete
-                    && page.continuation.is_none()
-                    && (page.text.is_some() || page.data_base64.is_some())
-            })
+            .filter(|page| byte_fragment(page))
             .filter_map(|page| page.canonical_range)
             .filter(|page| page.start <= *cursor && *cursor < page.end)
             .map(|page| page.end)
@@ -88,25 +76,20 @@ pub(super) fn selection_has_coverage_from(
 pub(super) fn reconstruct_selection(
     owner: &ToolOutputSelectorResult,
     pages: &[ToolOutputSelectorResult],
+    direct_index: Option<usize>,
+    covered_until: &mut u64,
 ) -> Option<ToolOutputSelectorResult> {
-    if let Some(page) = pages.iter().find(|page| {
-        page.selector == owner.selector
-            && page.status == ToolOutputSelectorStatus::Ok
-            && page.complete
-            && page.continuation.is_none()
-    }) {
-        return Some(page.clone());
+    if let Some(index) = direct_index {
+        return pages.get(index).cloned();
     }
     let range = owner.canonical_range?;
+    if !selection_has_coverage_from(range, pages, covered_until) {
+        return None;
+    }
     let mut pages = pages
         .iter()
         .filter(|page| {
-            page.status == ToolOutputSelectorStatus::Ok
-                && page.complete
-                && page.continuation.is_none()
-                // JSON values and search metadata are not canonical byte
-                // fragments, even when their selected ranges overlap.
-                && (page.text.is_some() || page.data_base64.is_some())
+            byte_fragment(page)
                 && page
                     .canonical_range
                     .is_some_and(|r| r.start < range.end && range.start < r.end)

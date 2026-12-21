@@ -58,13 +58,7 @@ async fn identities(
     for hunk in hunks {
         check_cancelled(is_cancelled())?;
         let source = hunk.resolve_path(cwd)?;
-        let destination = match hunk {
-            Hunk::UpdateFile {
-                move_path: Some(destination),
-                ..
-            } => Some(cwd.join(&destination.to_string_lossy())?),
-            _ => None,
-        };
+        let destination = hunk.resolve_move_path(cwd)?;
         for path in std::iter::once(source).chain(destination) {
             check_cancelled(is_cancelled())?;
             if seen.insert(path.clone()) {

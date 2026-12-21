@@ -391,10 +391,6 @@ impl ManagedRootProcess {
 
 #[cfg(windows)]
 impl crate::process::ChildTerminator for ManagedRootProcess {
-    fn signal(&mut self, signal: crate::process::ProcessSignal) -> io::Result<()> {
-        Err(crate::process::unsupported_signal(signal))
-    }
-
     fn kill(&mut self) -> io::Result<()> {
         self.terminate()
     }
@@ -499,23 +495,10 @@ type NtResumeProcess =
 #[cfg(windows)]
 fn nt_resume_process() -> Option<NtResumeProcess> {
     use winapi::shared::minwindef::FARPROC;
-    use winapi::um::libloaderapi::GetModuleHandleW;
-    use winapi::um::libloaderapi::GetProcAddress;
 
     static RESUME: OnceLock<Option<NtResumeProcess>> = OnceLock::new();
     *RESUME.get_or_init(|| {
-        let module_name = "ntdll.dll\0".encode_utf16().collect::<Vec<_>>();
-        // SAFETY: module_name is NUL-terminated. ntdll is a process-lifetime system
-        // module; this borrowed module handle must not be passed to FreeLibrary.
-        let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
-        if module.is_null() {
-            return None;
-        }
-        // SAFETY: module is live and the export name is NUL-terminated.
-        let address = unsafe { GetProcAddress(module, c"NtResumeProcess".as_ptr()) };
-        if address.is_null() {
-            return None;
-        }
+        let address = crate::win::system_export("ntdll.dll", c"NtResumeProcess")?;
         // SAFETY: NtResumeProcess takes a process HANDLE and returns NTSTATUS using
         // the Windows system ABI. ntdll remains loaded for the cached pointer's lifetime.
         Some(unsafe { std::mem::transmute::<FARPROC, NtResumeProcess>(address) })

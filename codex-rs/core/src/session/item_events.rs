@@ -77,12 +77,7 @@ impl Session {
         item: TurnItem,
     ) -> (EventMsg, Option<JoinHandle<std::io::Result<()>>>) {
         debug_assert!(matches!(&item, TurnItem::CommandExecution(_)));
-        let event = EventMsg::ItemStarted(ItemStartedEvent {
-            thread_id: self.thread_id,
-            turn_id: turn_context.sub_id.clone(),
-            item,
-            started_at_ms: now_unix_timestamp_ms(),
-        });
+        let event = self.turn_item_started_event(turn_context, item);
         let append = self.live_thread().should_persist_event(&event).then(|| {
                 let session = Arc::clone(self);
                 let item = RolloutItem::EventMsg(event.clone());

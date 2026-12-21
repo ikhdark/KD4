@@ -178,11 +178,17 @@ fn push_rendered_prompt_fragment(
 }
 
 impl Session {
-    pub(super) async fn poll_thread_context_contributors(
+    pub(super) async fn poll_context_contributors(
         &self,
+        turn_context: Option<&TurnContext>,
         estimate: bool,
     ) -> Vec<Option<Vec<PromptFragment>>> {
         // Poll contributors concurrently, but yield their fragments in registration order.
+        let scope = if turn_context.is_some() {
+            "turn"
+        } else {
+            "thread"
+        };
         let mut pending = FuturesOrdered::new();
         let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
         for (contributor_index, contributor) in self
@@ -192,7 +198,21 @@ impl Session {
             .iter()
             .enumerate()
         {
-            let contribution = if estimate {
+            let contribution = if let Some(turn_context) = turn_context {
+                let input = TurnContextContributionInput {
+                    thread_id: self.thread_id(),
+                    turn_id: turn_context.sub_id.as_str(),
+                    session_store: &self.services.session_extension_data,
+                    thread_store: &self.services.thread_extension_data,
+                    turn_store: turn_context.extension_data.as_ref(),
+                    model_context_window: turn_context.model_context_window(),
+                };
+                if estimate {
+                    contributor.estimate_turn_context(input)
+                } else {
+                    contributor.contribute_turn_context(input)
+                }
+            } else if estimate {
                 contributor.estimate_thread_context(
                     &self.services.session_extension_data,
                     &self.services.thread_extension_data,
@@ -210,7 +230,7 @@ impl Session {
                     Err(_) => {
                         warn!(target: "codex_core::session",
                             contributor_index,
-                            scope = "thread",
+                            scope,
                             timeout = ?EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT,
                             "extension context contributor timed out; omitting its fragments"
                         );
@@ -226,59 +246,6 @@ impl Session {
         }
         fragments
     }
-
-    pub(super) async fn poll_turn_context_contributors(
-        &self,
-        turn_context: &TurnContext,
-        estimate: bool,
-    ) -> Vec<Option<Vec<PromptFragment>>> {
-        // Poll contributors concurrently, but yield their fragments in registration order.
-        let mut pending = FuturesOrdered::new();
-        let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
-        for (contributor_index, contributor) in self
-            .services
-            .extensions
-            .context_contributors()
-            .iter()
-            .enumerate()
-        {
-            let input = TurnContextContributionInput {
-                thread_id: self.thread_id(),
-                turn_id: turn_context.sub_id.as_str(),
-                session_store: &self.services.session_extension_data,
-                thread_store: &self.services.thread_extension_data,
-                turn_store: turn_context.extension_data.as_ref(),
-                model_context_window: turn_context.model_context_window(),
-            };
-            let contribution = if estimate {
-                contributor.estimate_turn_context(input)
-            } else {
-                contributor.contribute_turn_context(input)
-            };
-            pending.push_back(async move {
-                match tokio::time::timeout_at(deadline, contribution).await {
-                    Ok(fragments) if fragments.iter().any(PromptFragment::is_unavailable) => None,
-                    Ok(fragments) => Some(fragments),
-                    Err(_) => {
-                        warn!(target: "codex_core::session",
-                            contributor_index,
-                            scope = "turn",
-                            timeout = ?EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT,
-                            "extension context contributor timed out; omitting its fragments"
-                        );
-                        None
-                    }
-                }
-            });
-        }
-
-        let mut fragments = Vec::new();
-        while let Some(contributed_fragments) = pending.next().await {
-            fragments.push(contributed_fragments);
-        }
-        fragments
-    }
-
 
     pub(super) fn build_context_contribution_items_from_rendered_fragments(
         rendered_fragments: Vec<(PromptSlot, String)>,

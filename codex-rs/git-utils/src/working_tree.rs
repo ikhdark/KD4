@@ -251,10 +251,7 @@ pub async fn observe_working_tree_with_wait_observer(
             "working-tree observation requires at most 64 paths and max_files 1..1000".into(),
         );
     }
-    if baseline
-        .as_ref()
-        .is_some_and(|hash| hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
+    if baseline.as_deref().is_some_and(|hash| !crate::historical::valid_sha256(hash)) {
         return Err(
             "baseline must be a state_sha256 from the same repository and path selection".into(),
         );

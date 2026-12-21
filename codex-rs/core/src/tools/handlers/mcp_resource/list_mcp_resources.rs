@@ -12,9 +12,7 @@ use serde_json::Value;
 
 use super::list_mcp_resource_templates::list_resource_templates;
 use super::ListResourcesArgs;
-use super::ListResourcesPayload;
-use super::canonical_all_list_resources;
-use super::canonical_single_list_resources;
+use super::RESOURCES;
 use super::execute_resource_call;
 use super::list_mcp_server_page;
 use super::parse_args_with_default;
@@ -130,7 +128,7 @@ impl ListMcpResourcesHandler {
         let invocation = McpInvocation {
             server: server.clone().unwrap_or_else(|| "codex".to_string()),
             tool: "list_mcp_resources".to_string(),
-            arguments: arguments.clone(),
+            arguments,
         };
 
         let truncation_policy = turn.model_info.truncation_policy.into();
@@ -141,9 +139,9 @@ impl ListMcpResourcesHandler {
             invocation,
             cancellation_token,
             async {
-                let (payload, canonical) = if let Some(server_name) = server.clone() {
+                let (payload, canonical) = if let Some(server_name) = server {
                     let result = list_mcp_server_page(
-                        cursor.clone(),
+                        cursor,
                         page_only,
                         || async {
                             let collection = if let Some(prefix) = stop_after_uri_prefix.as_deref() {
@@ -173,21 +171,12 @@ impl ListMcpResourcesHandler {
                         },
                     )
                     .await?;
-                    let canonical = canonical_single_list_resources(&server_name, &result)?;
-                    let payload = ListResourcesPayload::from_single_server(
-                        server_name,
-                        result,
-                        truncation_policy,
-                    )?;
-                    (payload, canonical)
+                    RESOURCES.single(&server_name, &result)?
                 } else {
                     let collection = manager
                         .list_all_resources(|_| true)
                         .await;
-                    let canonical = canonical_all_list_resources(&collection)?;
-                    let payload =
-                        ListResourcesPayload::from_all_servers(collection, truncation_policy)?;
-                    (payload, canonical)
+                    RESOURCES.all(&collection)?
                 };
                 serialize_function_output(payload, canonical, truncation_policy)
             },

@@ -70,9 +70,8 @@ impl ToolOrchestrator {
         let permissions = command_permission_profile(turn_ctx);
 
         // 1) Approval. Existing prohibitions and approval policy remain in force.
-        let file_system_sandbox_policy = permissions.file_system_sandbox_policy();
         let requirement = tool.exec_approval_requirement(req).unwrap_or_else(|| {
-            default_exec_approval_requirement(approval_policy, &file_system_sandbox_policy)
+            default_exec_approval_requirement(approval_policy, &permissions.file_system_sandbox_policy())
         });
         match &requirement {
             ExecApprovalRequirement::Skip { .. } => {
@@ -115,7 +114,7 @@ impl ToolOrchestrator {
         // Approval and effective policy admission are independent gates.
         let initial_attempt = SandboxAttempt {
             codex_home: &turn_ctx.config.codex_home,
-            permission_profile: turn_ctx.permission_profile(),
+            permission_profile: permissions,
         };
 
         let initial_attempt_start = Instant::now();

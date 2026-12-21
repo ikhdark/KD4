@@ -52,6 +52,13 @@ impl GitCommandControl {
     }
 }
 
+pub(crate) fn git_output_limit_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "Git output exceeds the supported capture limit",
+    )
+}
+
 pub(crate) fn check_git_output_limits(
     stdout: &std::fs::File,
     stderr: &std::fs::File,
@@ -60,8 +67,7 @@ pub(crate) fn check_git_output_limits(
     if stdout.metadata()?.len() > stdout_limit as u64
         || stderr.metadata()?.len() > GIT_STDERR_LIMIT as u64
     {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-            "Git output exceeds the supported capture limit"));
+        return Err(git_output_limit_error());
     }
     Ok(())
 }

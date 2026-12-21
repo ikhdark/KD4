@@ -74,6 +74,10 @@ impl Drop for AdmittedLaunchGuard {
     }
 }
 
+pub(super) fn spawn_cancelled() -> FunctionCallError {
+    FunctionCallError::RespondToModel("spawn_agent cancelled".to_string())
+}
+
 // Park only an already authorized request, before reserving a slot or
 // creating an assignment. No deferred job survives its caller.
 const LIVE_SPAWN_DEPENDENCY_WAIT: Duration = Duration::from_secs(3);
@@ -141,9 +145,7 @@ pub(super) async fn wait_for_live_spawn_dependency(
     };
     tokio::select! {
         biased;
-        _ = cancellation.cancelled() => Err(FunctionCallError::RespondToModel(
-            "spawn_agent cancelled".to_string(),
-        )),
+        _ = cancellation.cancelled() => Err(spawn_cancelled()),
         // Every outcome flows through the existing admission oracle. A watch,
         // timeout or terminal state alone is never permission to launch.
         _ = tokio::time::timeout(LIVE_SPAWN_DEPENDENCY_WAIT, ready) => Ok(()),
@@ -251,9 +253,7 @@ pub(super) async fn await_spawn_read_only<T: Send + 'static>(
 ) -> Result<Result<T, tokio::task::JoinError>, FunctionCallError> {
     tokio::select! {
         biased;
-        _ = cancellation_token.cancelled() => Err(FunctionCallError::RespondToModel(
-            "spawn_agent cancelled".to_string(),
-        )),
+        _ = cancellation_token.cancelled() => Err(spawn_cancelled()),
         result = async {
             AbortOnDropHandle::new(session.terminal_tasks.spawn_blocking(probe)).await
         } => Ok(result),

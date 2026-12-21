@@ -1,3 +1,25 @@
+// Private to the orchestration factory. Collection can settle exceptional
+// exits, but only a clean exit can certify a successful stream save.
+function closedCommand(receipt) {
+  return receipt?.execution_state === "exited" && receipt.process_exited === true &&
+    receipt.session_id == null;
+}
+
+function commandNeedsDecision(receipt) {
+  if (!receipt || receipt.error != null) return true;
+  const pending = receipt.pending_deferred_completions;
+  return pending != null && (!Array.isArray(pending) || pending.length !== 0);
+}
+
+function canCheckCommandExit(receipt) {
+  return receipt.output_drained === true && receipt.status_only !== true &&
+    receipt.tool_failure == null && receipt.session_capabilities?.shutdown !== "shutdown_confirmed";
+}
+
+function cleanCommandExit(receipt) {
+  return receipt.exit_code === 0 && receipt.success !== false && canCheckCommandExit(receipt);
+}
+
 function installCommandCollection({
   integer, capped, bytes, capability, nativeIsArray, arrayPush, arrayMap, arrayEvery,
   defineProperty, nativeStringify,
@@ -183,7 +205,7 @@ function installCommandCollection({
         } else if (current?.stream_ranges?.some(range => range.end !== range.start) || current?.output) {
           streamsExact = false;
         }
-        if (current?.execution_state === "exited" && current?.process_exited === true && current.session_id == null) {
+        if (closedCommand(current)) {
           if (current.completion_recovered === true ||
               (hasChunks && current.streams_complete === true && current.output_drained === true)) {
             // Both live recover_streams and the retired ledger can return
@@ -226,15 +248,7 @@ function installCommandCollection({
           reject("could not account for command evidence; retain and resume only the owner handle",
             evidence, "failed", cause);
         }
-        if (
-          !current ||
-          current.error != null ||
-          (current.pending_deferred_completions != null &&
-            (!Array.isArray(current.pending_deferred_completions) ||
-              current.pending_deferred_completions.length))
-        ) {
-          reject("command needs a decision", evidence);
-        }
+        if (commandNeedsDecision(current)) reject("command needs a decision", evidence);
         // Reuse is settled evidence, not a process observation. Preserve the
         // native receipt and do not register it as a completed command.
         if (prior.length === 0 && observations.length === 1 &&
@@ -277,18 +291,15 @@ function installCommandCollection({
             const accepted = expected_exit_code === undefined
               ? current.exit_code === 0 || (current.exit_code === 1 && (current.search_no_match === true ||
                 (current.outcome === "differences_found" && current.success === true && current.output_drained === true))) || shutdownConfirmed
-              : current.exit_code === expected_exit_code && current.output_drained === true &&
-                current.status_only !== true && current.completion_recovered !== true &&
-                current.tool_failure == null && !shutdownConfirmed;
+              : current.exit_code === expected_exit_code && current.completion_recovered !== true &&
+                canCheckCommandExit(current);
             if (accepted) {
               if (recover_streams && (current.status_only === true ||
                   shutdownConfirmed || current.output_drained !== true || evidence.streams_complete !== true))
                 reject("exact separate command streams are unavailable from the closed owner; retain these observations, do not restart the command", evidence);
               if (retainedBytes > max_bytes)
                 reject("command settled but its completed evidence exceeded the byte limit; retain these observations, do not restart the command", evidence);
-              evidence.ok = current.exit_code === 0 && current.output_drained === true &&
-                current.success !== false && !shutdownConfirmed && current.status_only !== true &&
-                current.tool_failure == null && current.error == null;
+              evidence.ok = cleanCommandExit(current);
               evidence.success = current.success ?? evidence.ok;
               if (current.outcome) evidence.outcome = current.outcome;
               registerCommandEvidence(evidence, true);

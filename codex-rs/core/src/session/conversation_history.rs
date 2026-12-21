@@ -13,6 +13,15 @@ fn response_item_needs_turn_id(item: &ResponseItem) -> bool {
     ) && item.turn_id().is_none()
 }
 
+fn tool_output_call_id(item: &ResponseItem) -> Option<&str> {
+    match item {
+        ResponseItem::FunctionCallOutput { call_id, .. }
+        | ResponseItem::CustomToolCallOutput { call_id, .. }
+        | ResponseItem::ToolSearchOutput { call_id: Some(call_id), .. } => Some(call_id.as_str()),
+        _ => None,
+    }
+}
+
 impl Session {
     /// Records conversation items: append to history, persist to rollout, and
     /// notify clients observing raw response items.
@@ -77,15 +86,7 @@ impl Session {
     }
 
     async fn record_model_visible_tool_outputs(turn_context: &TurnContext, items: &[ResponseItem]) {
-        let call_ids = items.iter().filter_map(|item| match item {
-            ResponseItem::FunctionCallOutput { call_id, .. }
-            | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id.as_str()),
-            ResponseItem::ToolSearchOutput {
-                call_id: Some(call_id),
-                ..
-            } => Some(call_id.as_str()),
-            _ => None,
-        });
+        let call_ids = items.iter().filter_map(tool_output_call_id);
         turn_context
             .turn_timing_state
             .record_tool_outputs_model_visible(call_ids)
@@ -204,12 +205,7 @@ impl Session {
     ) -> std::io::Result<()> {
         let session = Arc::clone(self);
         let turn = Arc::clone(turn_context);
-        session
-            .durable_history_commits_in_flight
-            .fetch_add(1, Ordering::AcqRel);
-        let in_flight = DurableHistoryCommitInFlight {
-            session: Arc::clone(&session),
-        };
+        let in_flight = DurableHistoryCommitInFlight::begin(&session);
         tokio::spawn(async move {
             let _in_flight = in_flight;
             let _permit = session
@@ -320,28 +316,14 @@ impl Session {
         codex_rollout::RolloutRecorder::validate_response_items(items)?;
         let executions = items
             .iter()
-            .filter_map(|item| match item {
-                ResponseItem::FunctionCallOutput { call_id, .. }
-                | ResponseItem::CustomToolCallOutput { call_id, .. }
-                | ResponseItem::ToolSearchOutput {
-                    call_id: Some(call_id),
-                    ..
-                } => turn_context
-                    .turn_timing_state
-                    .tool_result_execution_id(call_id),
-                _ => None,
-            })
+            .filter_map(tool_output_call_id)
+            .filter_map(|call_id| turn_context.turn_timing_state.tool_result_execution_id(call_id))
             .collect::<Vec<_>>();
         let persistence_timing = Arc::clone(&turn_context.turn_timing_state);
         let mut raw_items = items.to_vec();
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
-        session
-            .durable_history_commits_in_flight
-            .fetch_add(1, Ordering::AcqRel);
-        let in_flight = DurableHistoryCommitInFlight {
-            session: Arc::clone(&session),
-        };
+        let in_flight = DurableHistoryCommitInFlight::begin(&session);
         let owner_timing = Arc::clone(&persistence_timing);
         let commit = tokio::spawn(async move {
             let _in_flight = in_flight;
@@ -518,14 +500,12 @@ impl Session {
             }
             result
         });
-        let result = commit
-            .await
-            .map_err(|err| std::io::Error::other(format!("durable history commit failed: {err}")))
-            .and_then(|result| result);
-        if result.is_err() {
+        // The owner already reported any ordinary failure before releasing
+        // its barrier. A late observer must not overwrite a successful retry.
+        commit.await.map_err(|err| {
             persistence_timing.record_tool_result_persistence_barrier_failed();
-        }
-        result
+            std::io::Error::other(format!("durable history commit failed: {err}"))
+        })?
     }
 
     pub(crate) async fn persist_missing_call_outputs_durable(
@@ -547,15 +527,8 @@ impl Session {
 
         let missing_call_ids = missing_outputs
             .iter()
-            .filter_map(|item| match item {
-                ResponseItem::FunctionCallOutput { call_id, .. }
-                | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id.clone()),
-                ResponseItem::ToolSearchOutput {
-                    call_id: Some(call_id),
-                    ..
-                } => Some(call_id.clone()),
-                _ => None,
-            })
+            .filter_map(tool_output_call_id)
+            .map(str::to_owned)
             .collect::<Vec<_>>();
         self.services
             .unified_exec_manager

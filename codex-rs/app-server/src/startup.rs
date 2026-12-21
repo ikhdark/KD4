@@ -10,7 +10,6 @@ use codex_rollout::state_integration as rollout_state_integration;
 #[cfg(debug_assertions)]
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashSet;
-use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::path::Path;
 use std::sync::Arc;
@@ -215,7 +214,7 @@ pub(super) fn loader_overrides_with_test_user_config_file(
     if let Some(path) = test_user_config_file {
         let path = AbsolutePathBuf::from_absolute_path(path).map_err(|err| {
             std::io::Error::new(
-                ErrorKind::InvalidInput,
+                std::io::ErrorKind::InvalidInput,
                 format!("invalid test user config path: {err}"),
             )
         })?;

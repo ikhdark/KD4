@@ -241,6 +241,13 @@ struct LogicalArtifactMetadata {
     segments: Vec<LogicalArtifactSegment>,
 }
 
+impl LogicalArtifactMetadata {
+    // Coverage alone does not authenticate a snapshot or bind a caller's expected length.
+    fn coverage_complete(&self) -> bool {
+        self.capture_complete && self.complete && self.unavailable_ranges.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CanonicalOutputArtifact {
     pub id: Option<ToolOutputArtifactId>,
@@ -288,6 +295,12 @@ impl Default for ToolOutputArtifactId {
 impl ToolOutputArtifactId {
     pub fn new() -> Self {
         Self(uuid::Uuid::now_v7())
+    }
+
+    // FromStr also accepts alternate UUID spellings. Public handles used as
+    // storage keys must match the exact spelling issued by the owner.
+    fn parse_canonical(value: &str) -> Option<Self> {
+        value.parse::<Self>().ok().filter(|id| id.to_string() == value)
     }
 }
 

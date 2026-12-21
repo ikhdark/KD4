@@ -5,7 +5,6 @@ use codex_protocol::account::PlanType as AccountPlanType;
 use codex_protocol::auth::AuthMode;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use super::AuthDotJson;
@@ -31,7 +30,7 @@ pub struct CodexAuth {
 
 #[derive(Debug, Clone)]
 pub(super) struct ChatgptAuthState {
-    auth_dot_json: Arc<Mutex<Arc<AuthDotJson>>>,
+    auth_dot_json: Arc<AuthDotJson>,
     // Refresh constructs a new state, so the expiry is stable per snapshot.
     access_expiration: Arc<OnceLock<Result<Option<chrono::DateTime<Utc>>, crate::token_data::IdTokenInfoError>>>,
 }
@@ -39,14 +38,13 @@ pub(super) struct ChatgptAuthState {
 impl ChatgptAuthState {
     pub(super) fn new(auth: AuthDotJson) -> Self {
         Self {
-            auth_dot_json: Arc::new(Mutex::new(Arc::new(auth))),
+            auth_dot_json: Arc::new(auth),
             access_expiration: Arc::new(OnceLock::new()),
         }
     }
 
     pub(super) fn snapshot(&self) -> Arc<AuthDotJson> {
-        #[expect(clippy::unwrap_used)]
-        Arc::clone(&self.auth_dot_json.lock().unwrap())
+        Arc::clone(&self.auth_dot_json)
     }
 }
 
@@ -61,7 +59,7 @@ impl CodexAuth {
                 "ChatGPT credentials are missing token data",
             )
         })?;
-        validate_chatgpt_tokens(&tokens.access_token, Some(tokens.refresh_token.as_str()))?;
+        validate_chatgpt_tokens(&tokens.access_token, &tokens.refresh_token)?;
         if let Some(context) = &auth_dot_json.oauth_context {
             context.endpoint("/oauth/token")?;
         }

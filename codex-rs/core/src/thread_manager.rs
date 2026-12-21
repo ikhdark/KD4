@@ -7,11 +7,8 @@ mod spawn;
 mod startup;
 
 use registry::ThreadRegistryLeases;
-use settings::apply_reconstructed_settings_to_config_async;
 pub(crate) use settings::capture_inherited_user_instructions;
 use settings::invalid_reconstructed_setting;
-use settings::remove_explicit_overrides_and_retarget_roots;
-use settings::resolve_persisted_thread_settings;
 
 mod fork_history;
 mod removal;

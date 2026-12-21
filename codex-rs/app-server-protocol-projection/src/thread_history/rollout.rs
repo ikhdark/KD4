@@ -142,9 +142,7 @@ fn build_rollout_turn_window<'a>(
             TurnItemsView::Full => {}
             TurnItemsView::NotLoaded => turn.items = Vec::new(),
             TurnItemsView::Summary => {
-                let user = turn.items.iter().position(|item| matches!(item, ThreadItem::UserMessage { .. }));
-                let agent = turn.items.iter().rposition(|item| matches!(item, ThreadItem::AgentMessage { interruption: None, .. }))
-                    .filter(|&index| user.is_none_or(|user| turn.items[user].id() != turn.items[index].id()));
+                let (user, agent) = super::turn_summary_item_indices(&turn.items, |item| item);
                 turn.items = user.into_iter().chain(agent).map(|item| {
                     let source = message_sources[&ItemLocation { turn: position, item }];
                     ThreadItem::from((*source).clone())

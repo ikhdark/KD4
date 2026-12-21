@@ -1,5 +1,24 @@
 use super::*;
 
+/// Missing owners or incomplete log metadata do not establish a conflict.
+/// A match compares the recorded fields only, not historical authenticity.
+pub(super) fn recorded_identity_match(
+    audit: &Value,
+    bytes: Option<u64>,
+    sha256: Option<&str>,
+) -> Option<bool> {
+    if audit["access"] != "readable" {
+        return None;
+    }
+    let observed = &audit["identity"];
+    let size = bytes.zip(observed["canonical_bytes"].as_u64());
+    let digest = sha256.zip(observed["canonical_sha256"].as_str());
+    if size.is_some_and(|(a, b)| a != b) || digest.is_some_and(|(a, b)| a != b) {
+        return Some(false);
+    }
+    (size.is_some() && digest.is_some()).then_some(true)
+}
+
 impl Session {
     pub(super) async fn acquire_tool_history_io_permit(
         &self,
@@ -227,20 +246,10 @@ impl Session {
             bytes,
             sha256,
         };
-        let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
-        let mut writer = self.tool_history_persistence.writer().await;
-        writer
-            .enqueue_prepared_mutation(command, retained_bytes, "internal artifact provenance")
-            .map_err(|error| {
-                CodexErr::Fatal(format!(
-                    "failed to enqueue internal artifact provenance: {error}"
-                ))
-            })?;
-        self.state
-            .lock()
+        let prepared = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
+        self.publish_required_tool_history_mutation(prepared, "internal artifact provenance")
             .await
-            .apply_tool_history_mutation(&mutation);
-        Ok(())
+            .map_err(|error| CodexErr::Fatal(format!("failed to enqueue internal artifact provenance: {error}")))
     }
 
     /// Retain exact host-owned context through the existing artifact lifecycle.
@@ -306,6 +315,22 @@ impl Session {
         }))
     }
 
+    pub(super) async fn audit_history_artifact(
+        &self,
+        home: &std::path::Path,
+        id: &str,
+        recovery_bytes: usize,
+        descendants: &mut Option<Vec<ThreadId>>,
+    ) -> Value {
+        let (mut audit, _) = crate::tools::command_output_artifact::audit_tool_output_reference(
+            home, &self.thread_id.to_string(), id, recovery_bytes,
+        ).await;
+        // History can reference a descendant's handle. Reuse one bounded
+        // lineage lookup per batch; recovery still verifies access itself.
+        crate::tools::handlers::route_audit_to_readable_owner(self, &mut audit, id, descendants).await;
+        audit
+    }
+
     async fn check_compaction_artifact_pin(
         &self,
         pin: &mut serde_json::Value,
@@ -317,35 +342,35 @@ impl Session {
         let mut check = if let Some(check) = checks.get(&id) {
             check.clone()
         } else {
-            let (mut check, _) = crate::tools::command_output_artifact::audit_tool_output_reference(
-                self.codex_home().await.as_path(), &self.thread_id.to_string(), &id,
+            let check = self.audit_history_artifact(
+                self.codex_home().await.as_path(), &id,
                 crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_BYTES,
-            ).await;
-            // History can reference a descendant's handle, such as a foreign
-            // read result. One bounded lineage lookup serves every such pin.
-            crate::tools::handlers::route_audit_to_readable_owner(
-                self,
-                &mut check,
-                &id,
                 descendants,
-            )
-            .await;
+            ).await;
             checks.insert(id, check.clone());
             check
         };
         let expected_bytes = pin["bytes"].as_u64();
         let expected_hash = pin["sha256"].as_str();
+        let comparison = recorded_identity_match(&check, expected_bytes, expected_hash);
+        // A readable handle missing a required field remains unusable even
+        // though we cannot conclude that its contents differ.
         let observed = &check["identity"];
-        let mismatch = check["access"] == "readable"
-            && (expected_bytes.is_some_and(|bytes| observed["canonical_bytes"].as_u64() != Some(bytes))
-                || expected_hash.is_some_and(|hash| observed["canonical_sha256"].as_str() != Some(hash)));
-        check["identity_match"] = if mismatch {
-            check["reason"] = "recorded_identity_mismatch".into();
+        let incomplete = check["access"] == "readable"
+            && ((expected_bytes.is_some() && !observed["canonical_bytes"].is_u64())
+                || (expected_hash.is_some() && !observed["canonical_sha256"].is_string()));
+        check["identity_match"] = if comparison == Some(false) || incomplete {
+            let mismatch = comparison == Some(false);
+            check["reason"] = if mismatch {
+                "recorded_identity_mismatch"
+            } else {
+                "recorded_identity_unavailable"
+            }.into();
             check["recovery"] = serde_json::json!({
                 "instruction": "Do not use this handle as the recorded artifact. Preserve both identities and original selectors; use already delivered evidence or resolve the mismatch with the storage owner. Do not replay the producer.",
             });
-            "mismatched"
-        } else if check["access"] != "readable" || expected_bytes.is_none() || expected_hash.is_none() {
+            if mismatch { "mismatched" } else { "unknown" }
+        } else if comparison.is_none() {
             "unknown"
         } else if check["identity"]["historical_authenticity"] != "authenticated" {
             "unverified"
@@ -410,20 +435,15 @@ impl Session {
                 artifact_id,
                 members,
             };
-            let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
+            let prepared = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
             let _permit = self
                 .tool_history_reconciliation_gate
                 .acquire()
                 .await
                 .map_err(|error| CodexErr::Fatal(error.to_string()))?;
-            let mut writer = self.tool_history_persistence.writer().await;
-            writer
-                .enqueue_prepared_mutation(command, retained_bytes, "artifact directory membership")
-                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
-            self.state
-                .lock()
+            self.publish_required_tool_history_mutation(prepared, "artifact directory membership")
                 .await
-                .apply_tool_history_mutation(&mutation);
+                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
             payload["directory"] = directory;
             payload["instruction"] = format!("{} Older references and check results are in directory; read its /items only when needed. Retaining this directory does not retain or deliver its referenced content.", payload["instruction"].as_str().unwrap_or_default()).into();
             while codex_utils_string::approx_token_count(&payload.to_string())

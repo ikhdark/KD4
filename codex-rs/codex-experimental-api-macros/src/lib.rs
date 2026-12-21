@@ -6,7 +6,6 @@ use syn::Data;
 use syn::DataEnum;
 use syn::DataStruct;
 use syn::DeriveInput;
-use syn::Field;
 use syn::Fields;
 use syn::Ident;
 use syn::LitStr;
@@ -41,101 +40,61 @@ fn derive_for_struct(
     let name = &input.ident;
     let type_name_lit = LitStr::new(&name.to_string(), Span::call_site());
 
-    let (checks, registrations) = match &data.fields {
-        Fields::Named(named) => {
-            let mut checks = Vec::new();
-            let mut registrations = Vec::new();
-            for field in &named.named {
-                let (reason, nested) = experimental_annotations(&field.attrs)?;
-                if let Some(reason) = reason {
-                    let expr = experimental_presence_expr(field);
-                    checks.push(quote! {
-                        if #expr {
-                            return Some(#reason);
-                        }
-                    });
+    let mut checks = Vec::new();
+    let mut registrations = Vec::new();
+    for (index, field) in data.fields.iter().enumerate() {
+        let (reason, nested) = experimental_annotations(&field.attrs)?;
+        if reason.is_none() && !nested {
+            continue;
+        }
 
-                    if let Some(field_name) = field_serialized_name(field) {
-                        let field_name_lit = LitStr::new(&field_name, Span::call_site());
-                        registrations.push(quote! {
-                            ::inventory::submit! {
-                                crate::experimental_api::ExperimentalField {
-                                    type_name: #type_name_lit,
-                                    field_name: #field_name_lit,
-                                    reason: #reason,
-                                }
-                            }
-                        });
+        let access = match &field.ident {
+            Some(ident) => quote!(self.#ident),
+            None => {
+                let index = syn::Index::from(index);
+                quote!(self.#index)
+            }
+        };
+        if let Some(reason) = reason {
+            let expr = presence_expr_for_access(access, &field.ty);
+            checks.push(quote! {
+                if #expr {
+                    return Some(#reason);
+                }
+            });
+
+            let field_name = match &field.ident {
+                Some(ident) => snake_to_camel(&ident.to_string()),
+                None => index.to_string(),
+            };
+            let field_name_lit = LitStr::new(&field_name, Span::call_site());
+            registrations.push(quote! {
+                ::inventory::submit! {
+                    crate::experimental_api::ExperimentalField {
+                        type_name: #type_name_lit,
+                        field_name: #field_name_lit,
+                        reason: #reason,
                     }
-                } else if nested {
-                    let Some(ident) = field.ident.as_ref() else {
-                        continue;
-                    };
-                    checks.push(quote! {
-                        if let Some(reason) =
-                            crate::experimental_api::ExperimentalApi::experimental_reason(&self.#ident)
-                        {
-                            return Some(reason);
-                        }
-                    });
                 }
-            }
-            (checks, registrations)
-        }
-        Fields::Unnamed(unnamed) => {
-            let mut checks = Vec::new();
-            let mut registrations = Vec::new();
-            for (index, field) in unnamed.unnamed.iter().enumerate() {
-                let (reason, nested) = experimental_annotations(&field.attrs)?;
-                if let Some(reason) = reason {
-                    let expr = index_presence_expr(index, &field.ty);
-                    checks.push(quote! {
-                        if #expr {
-                            return Some(#reason);
-                        }
-                    });
-
-                    let field_name_lit = LitStr::new(&index.to_string(), Span::call_site());
-                    registrations.push(quote! {
-                        ::inventory::submit! {
-                            crate::experimental_api::ExperimentalField {
-                                type_name: #type_name_lit,
-                                field_name: #field_name_lit,
-                                reason: #reason,
-                            }
-                        }
-                    });
-                } else if nested {
-                    let index = syn::Index::from(index);
-                    checks.push(quote! {
-                        if let Some(reason) =
-                            crate::experimental_api::ExperimentalApi::experimental_reason(&self.#index)
-                        {
-                            return Some(reason);
-                        }
-                    });
+            });
+        } else if nested {
+            checks.push(quote! {
+                if let Some(reason) =
+                    crate::experimental_api::ExperimentalApi::experimental_reason(&#access)
+                {
+                    return Some(reason);
                 }
-            }
-            (checks, registrations)
+            });
         }
-        Fields::Unit => (Vec::new(), Vec::new()),
-    };
-
-    let checks = if checks.is_empty() {
-        quote! { None }
-    } else {
-        quote! {
-            #(#checks)*
-            None
-        }
-    };
+    }
 
     let expanded = quote! {
         #(#registrations)*
 
         impl crate::experimental_api::ExperimentalApi for #name {
             fn experimental_reason(&self) -> Option<&'static str> {
-                #checks
+                #(#checks)*
+                None
             }
         }
     };
@@ -206,12 +165,6 @@ fn experimental_annotations(attrs: &[Attribute]) -> syn::Result<(Option<LitStr>,
     Ok((reason, nested))
 }
 
-fn field_serialized_name(field: &Field) -> Option<String> {
-    let ident = field.ident.as_ref()?;
-    let name = ident.to_string();
-    Some(snake_to_camel(&name))
-}
-
 fn snake_to_camel(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut upper = false;
@@ -228,16 +181,6 @@ fn snake_to_camel(s: &str) -> String {
         }
     }
     out
-}
-
-fn experimental_presence_expr(field: &Field) -> Option<proc_macro2::TokenStream> {
-    let ident = field.ident.as_ref()?;
-    Some(presence_expr_for_access(quote!(self.#ident), &field.ty))
-}
-
-fn index_presence_expr(index: usize, ty: &Type) -> proc_macro2::TokenStream {
-    let index = syn::Index::from(index);
-    presence_expr_for_access(quote!(self.#index), ty)
 }
 
 fn presence_expr_for_access(

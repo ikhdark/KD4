@@ -4,6 +4,7 @@ use super::CheckStatus;
 use super::Config;
 use super::DoctorCheck;
 use super::DoctorIssue;
+use super::state::rollout_file_plain_path;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_rollout::RolloutRecorder;
@@ -12,7 +13,6 @@ use codex_utils_absolute_path::normalize_for_path_comparison;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -23,6 +23,7 @@ const SAMPLE_LIMIT: usize = 5;
 const SUMMARY_LIMIT: usize = 8;
 const CHECK_ID: &str = "state.rollout_db_parity";
 const CHECK_CATEGORY: &str = "threads";
+const SCAN_ISSUE: &str = "rollout scan was incomplete or found bad files";
 
 #[derive(Clone, Debug)]
 struct RolloutAuditFile {
@@ -74,6 +75,23 @@ impl RolloutScan {
 
     fn traversal_complete(&self) -> bool {
         !self.reached_scan_cap && self.scan_errors.is_empty()
+    }
+
+    fn scan_issue(&self) -> Option<DoctorIssue> {
+        if self.traversal_complete() && self.malformed_names.is_empty() {
+            return None;
+        }
+        Some(
+            DoctorIssue::new(CheckStatus::Warning, SCAN_ISSUE)
+                .measured(format!(
+                    "{} scan errors, {} malformed names, scan cap reached: {}",
+                    self.scan_errors.len(),
+                    self.malformed_names.len(),
+                    self.reached_scan_cap
+                ))
+                .expected("rollout directories are fully scannable")
+                .remedy("Check file permissions and unexpected files under CODEX_HOME sessions."),
+        )
     }
 
     fn observed_suffix(&self) -> &'static str {
@@ -210,11 +228,8 @@ fn state_db_read_error(mut details: Vec<String>, error: String) -> DoctorCheck {
 }
 
 fn missing_state_db_check(scan: RolloutScan, details: Vec<String>) -> DoctorCheck {
-    if scan.files.is_empty()
-        && scan.scan_errors.is_empty()
-        && scan.malformed_names.is_empty()
-        && !scan.reached_scan_cap
-    {
+    let scan_issue = scan.scan_issue();
+    if scan.files.is_empty() && scan_issue.is_none() {
         return DoctorCheck::new(
             CHECK_ID,
             CHECK_CATEGORY,
@@ -225,7 +240,7 @@ fn missing_state_db_check(scan: RolloutScan, details: Vec<String>) -> DoctorChec
     }
 
     let summary = if scan.files.is_empty() {
-        "rollout scan was incomplete or found bad files"
+        SCAN_ISSUE
     } else {
         "state DB is missing while rollout files exist"
     };
@@ -251,21 +266,8 @@ fn missing_state_db_check(scan: RolloutScan, details: Vec<String>) -> DoctorChec
                 "Start Codex with no state DB present so startup backfill can create it from rollout files.",
             );
     }
-    if !scan.scan_errors.is_empty() || !scan.malformed_names.is_empty() || scan.reached_scan_cap {
-        check = check.issue(
-            DoctorIssue::new(
-                CheckStatus::Warning,
-                "rollout scan was incomplete or found bad files",
-            )
-            .measured(format!(
-                "{} scan errors, {} malformed names, scan cap reached: {}",
-                scan.scan_errors.len(),
-                scan.malformed_names.len(),
-                scan.reached_scan_cap
-            ))
-            .expected("rollout directories are fully scannable")
-            .remedy("Check file permissions and unexpected files under CODEX_HOME sessions."),
-        );
+    if let Some(issue) = scan_issue {
+        check = check.issue(issue);
     }
     check
 }
@@ -305,8 +307,8 @@ fn parity_check_from_scan_and_rows(
     let mut stale_rows = Vec::new();
     let mut unverified_rows = Vec::new();
     let mut archive_mismatches = Vec::new();
-    let active_root = path_key(&codex_home.join("sessions"));
-    let archived_root = path_key(&codex_home.join("archived_sessions"));
+    let active_root = path_key(&codex_home.join(codex_rollout::SESSIONS_SUBDIR));
+    let archived_root = path_key(&codex_home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR));
     for (row, key) in rows.iter().zip(&row_keys) {
         if let Some(file) = rollout_by_key.get(key) {
             if row.id != file.thread_id {
@@ -406,8 +408,8 @@ fn parity_check_from_scan_and_rows(
         duplicate_db_paths.iter().map(PathBuf::as_path),
     );
 
-    let comparison_complete =
-        scan_complete && scan.malformed_names.is_empty() && unverified_rows.is_empty();
+    let scan_issue = scan.scan_issue();
+    let comparison_complete = scan_issue.is_none() && unverified_rows.is_empty();
     let found_differences = !missing_active.is_empty()
         || !missing_archived.is_empty()
         || !stale_rows.is_empty()
@@ -496,21 +498,8 @@ fn parity_check_from_scan_and_rows(
             .remedy("Attach the doctor report to a bug report so support can inspect samples."),
         );
     }
-    if !scan.scan_errors.is_empty() || !scan.malformed_names.is_empty() || scan.reached_scan_cap {
-        check = check.issue(
-            DoctorIssue::new(
-                CheckStatus::Warning,
-                "rollout scan was incomplete or found bad files",
-            )
-            .measured(format!(
-                "{} scan errors, {} malformed names, scan cap reached: {}",
-                scan.scan_errors.len(),
-                scan.malformed_names.len(),
-                scan.reached_scan_cap
-            ))
-            .expected("rollout directories are fully scannable")
-            .remedy("Check file permissions and unexpected files under CODEX_HOME sessions."),
-        );
+    if let Some(issue) = scan_issue {
+        check = check.issue(issue);
     }
     check
 }
@@ -518,13 +507,13 @@ fn parity_check_from_scan_and_rows(
 async fn scan_rollout_files(codex_home: &Path) -> RolloutScan {
     let mut scan = RolloutScan::default();
     scan_rollout_root(
-        &codex_home.join("sessions"),
+        &codex_home.join(codex_rollout::SESSIONS_SUBDIR),
         /*archived*/ false,
         &mut scan,
     )
     .await;
     scan_rollout_root(
-        &codex_home.join("archived_sessions"),
+        &codex_home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR),
         /*archived*/ true,
         &mut scan,
     )
@@ -575,16 +564,17 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
                 dirs.push(path);
                 continue;
             }
-            if !file_type.is_file() || !is_rollout_file(&path) {
+            if !file_type.is_file() {
                 continue;
             }
+            let Some(plain) = rollout_file_plain_path(&path) else {
+                continue;
+            };
             // Readers ignore a compressed sibling while its plain `.jsonl` exists.
-            if path != codex_rollout::plain_rollout_path(&path)
-                && codex_rollout::plain_rollout_path(&path).exists()
-            {
+            if path != plain && plain.exists() {
                 continue;
             }
-            if scan.candidate_count() >= MAX_PARITY_SCAN_FILES {
+            if scan.reached_candidate_cap() {
                 scan.reached_scan_cap = true;
                 return;
             }
@@ -641,16 +631,6 @@ async fn thread_id_from_rollout(path: &Path) -> RolloutThreadId {
     codex_rollout::builder_from_items(&first_meta, path)
         .map(|builder| RolloutThreadId::Id(builder.id.to_string()))
         .unwrap_or(RolloutThreadId::MalformedName)
-}
-
-fn is_rollout_file(path: &Path) -> bool {
-    // Old rollouts are compressed to `.jsonl.zst` in place; temporaries keep other extensions.
-    let path = codex_rollout::plain_rollout_path(path);
-    path.extension() == Some(OsStr::new("jsonl"))
-        && path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with("rollout-"))
 }
 
 fn count_or_skipped(count: usize, complete: bool) -> String {

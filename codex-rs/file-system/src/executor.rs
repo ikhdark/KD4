@@ -337,52 +337,16 @@ pub trait ExecutorFileSystem: Send + Sync {
     ) -> ExecutorFileSystemFuture<'a, Option<PathUri>> {
         Box::pin(async move {
             for candidate in candidates {
-                let metadata = match self.get_metadata(candidate, sandbox).await {
-                    Ok(metadata) => metadata,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => {
-                        // Wrapping the diagnostic drops raw_os_error; retain
-                        // Windows sharing-denial semantics in the portable kind.
-                        let kind = if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
-                            io::ErrorKind::PermissionDenied
-                        } else {
-                            error.kind()
-                        };
-                        return Err(io::Error::new(
-                            kind,
-                            format!(
-                                "unable to inspect candidate {}: {error}",
-                                candidate.inferred_native_path_string()
-                            ),
-                        ));
-                    }
-                };
-                if !metadata.is_file {
+                let probe = self.get_metadata(candidate, sandbox).await;
+                let Some(metadata) = crate::regular_file_candidate(candidate, probe)? else {
                     continue;
-                }
-                // Report git.exe rather than a PATHEXT spelling such as git.EXE.
-                // A link keeps its own name; canonicalization names its target.
-                let stored = if metadata.is_symlink {
-                    None
-                } else {
-                    self.canonicalize(candidate, sandbox)
-                        .await
-                        .ok()
-                        .and_then(|canonical| canonical.basename())
-                        .zip(candidate.basename())
-                        .filter(|(stored, requested)| {
-                            stored != requested && stored.eq_ignore_ascii_case(requested)
-                        })
-                        .and_then(|(stored, _)| candidate.parent()?.join(&stored).ok())
                 };
-                return Ok(Some(stored.unwrap_or_else(|| candidate.clone())));
+                let path = if metadata.is_symlink {
+                    candidate.clone()
+                } else {
+                    crate::stored_file_spelling(candidate, self.canonicalize(candidate, sandbox).await)
+                };
+                return Ok(Some(path));
             }
             Ok(None)
         })

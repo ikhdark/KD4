@@ -99,6 +99,7 @@ struct WebsocketState {
 
 impl WebsocketState {
     fn invalidate_client_message_stream(&mut self, client_id: &ClientId, stream_id: &StreamId) {
+        self.client_segment_reassembler.invalidate_stream(client_id, stream_id);
         self.last_ack_activity_by_stream.remove(&(client_id.clone(), stream_id.clone()));
     }
 
@@ -419,9 +420,9 @@ impl RemoteControlWebsocket {
                 continue;
             }
             if !desired_state.is_enabled() {
-            self.status_publisher.lifecycle = Some(Arc::clone(&lifecycle));
                 continue;
             }
+            self.status_publisher.lifecycle = Some(Arc::clone(&lifecycle));
 
             let status = self.status_publisher.status();
             info!(

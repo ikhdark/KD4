@@ -1,7 +1,6 @@
 //! The hello and both frame pumps share the original buffered streams.
 //! A partial frame retires the connection; neither pump restarts it.
 
-use codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY;
 use codex_code_mode_protocol::host::CapabilitySet;
 use codex_code_mode_protocol::host::ClientHello;
 use codex_code_mode_protocol::host::ClientToHost;
@@ -9,8 +8,13 @@ use codex_code_mode_protocol::host::FramedReader;
 use codex_code_mode_protocol::host::FramedWriter;
 use codex_code_mode_protocol::host::HostRequest;
 use codex_code_mode_protocol::host::HostToClient;
+use codex_code_mode_protocol::host::NAMED_STATE_CAPABILITY;
+use codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY;
 use codex_code_mode_protocol::host::ProtocolVersion;
+use codex_code_mode_protocol::host::RECEIPT_RECOVERY_CAPABILITY;
 use codex_code_mode_protocol::host::SupportedProtocolVersions;
+use codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY;
+use codex_code_mode_protocol::host::TOOL_CATALOG_CAPABILITY;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -32,45 +36,12 @@ pub(super) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut FramedReader<R>,
     writer: &mut FramedWriter<W>,
 ) -> Result<NegotiatedCapabilities, String> {
-    let catalog_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::TOOL_CATALOG_CAPABILITY,
-    )
-    .map_err(|error| error.to_string())?;
-    let state_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::NAMED_STATE_CAPABILITY,
-    )
-    .map_err(|error| error.to_string())?;
-    let receipt_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::RECEIPT_RECOVERY_CAPABILITY,
-    )
-    .map_err(|error| error.to_string())?;
-    let interrupt_capability =
-        codex_code_mode_protocol::host::Capability::new(HostRequest::INTERRUPT_CAUSE_CAPABILITY)
-            .map_err(|error| error.to_string())?;
-    let nested_join_capability = codex_code_mode_protocol::host::Capability::new(
-        codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY,
-    ).map_err(|error| error.to_string())?;
     let hello = ClientHello::new(
-        // Timeout pause is optional so older matched hosts remain usable.
+        // No V1 extension is required: keep older hosts usable.
         SupportedProtocolVersions::try_new([ProtocolVersion::V1])
             .map_err(|err| err.to_string())?,
         CapabilitySet::empty(),
-        CapabilitySet::try_new([
-            catalog_capability.clone(),
-            state_capability.clone(),
-            receipt_capability.clone(),
-            interrupt_capability.clone(),
-            nested_join_capability.clone(),
-            codex_code_mode_protocol::host::Capability::new(OUTPUT_ATTRIBUTION_CAPABILITY)
-                .map_err(|error| error.to_string())?,
-            codex_code_mode_protocol::host::Capability::new(
-                codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
-            ).map_err(|error| error.to_string())?,
-            codex_code_mode_protocol::host::Capability::new(
-                codex_code_mode_protocol::host::CAUSAL_INPUTS_CAPABILITY,
-            ).map_err(|error| error.to_string())?,
-        ])
-        .map_err(|error| error.to_string())?,
+        CapabilitySet::supported_v1()?,
     )
     .map_err(|err| err.to_string())?;
     writer
@@ -85,15 +56,16 @@ pub(super) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         Some(HostToClient::HostHello(hello))
             if hello.selected_version() == ProtocolVersion::V1 =>
         {
+            let enabled = |name: &str| {
+                hello.capabilities().contains_name(name).map_err(|err| err.to_string())
+            };
             Ok(NegotiatedCapabilities {
-                tool_catalog_references: hello.capabilities().contains(&catalog_capability),
-                named_state_snapshots: hello.capabilities().contains(&state_capability),
-                receipt_recovery: hello.capabilities().contains(&receipt_capability),
-                timeout_pause: hello.capabilities().contains(&codex_code_mode_protocol::host::Capability::new(
-                    codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
-                ).map_err(|error| error.to_string())?),
-                interrupt_cause_supported: hello.capabilities().contains(&interrupt_capability),
-                nested_parent_join: hello.capabilities().contains(&nested_join_capability),
+                tool_catalog_references: enabled(TOOL_CATALOG_CAPABILITY)?,
+                named_state_snapshots: enabled(NAMED_STATE_CAPABILITY)?,
+                receipt_recovery: enabled(RECEIPT_RECOVERY_CAPABILITY)?,
+                timeout_pause: enabled(TIMEOUT_PAUSE_CAPABILITY)?,
+                interrupt_cause_supported: enabled(HostRequest::INTERRUPT_CAUSE_CAPABILITY)?,
+                nested_parent_join: enabled(NESTED_PARENT_JOIN_CAPABILITY)?,
             })
         }
         Some(HostToClient::HandshakeRejected { reason }) => {

@@ -19,6 +19,7 @@ use crate::pkce::PkceCodes;
 const LOG_TARGET: &str = "codex_login::server";
 
 /// Tokens returned by the OAuth authorization-code exchange.
+#[derive(Clone, serde::Deserialize)]
 pub(crate) struct ExchangedTokens {
     pub id_token: String,
     pub access_token: String,
@@ -173,13 +174,6 @@ async fn exchange_code_for_tokens_unbounded(
     code: &str,
     auth_route_config: &AuthRouteConfig,
 ) -> io::Result<ExchangedTokens> {
-    #[derive(serde::Deserialize)]
-    struct TokenResponse {
-        id_token: String,
-        access_token: String,
-        refresh_token: String,
-    }
-
     let client = create_raw_auth_client_pool(auth_route_config);
     let token_endpoint = format!("{}/oauth/token", issuer.trim_end_matches('/'));
     info!(target: LOG_TARGET,
@@ -255,14 +249,10 @@ async fn exchange_code_for_tokens_unbounded(
     let resp = bounded_auth_response(resp, "OAuth token exchange", OAUTH_TOKEN_BODY_LIMIT)
         .await
         .map_err(io::Error::other)?;
-    let tokens: TokenResponse = resp.json().await.map_err(io::Error::other)?;
-    crate::token_data::validate_chatgpt_tokens(&tokens.access_token, Some(&tokens.refresh_token))?;
+    let tokens: ExchangedTokens = resp.json().await.map_err(io::Error::other)?;
+    crate::token_data::validate_chatgpt_tokens(&tokens.access_token, &tokens.refresh_token)?;
     info!(target: LOG_TARGET, %status, "oauth token exchange succeeded");
-    Ok(ExchangedTokens {
-        id_token: tokens.id_token,
-        access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token,
-    })
+    Ok(tokens)
 }
 
 pub(crate) fn oauth_error_category(code: Option<&str>) -> &'static str {

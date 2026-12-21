@@ -12,12 +12,10 @@ use tokio::task::JoinHandle;
 use super::ChildTerminator;
 use super::OutputCapture;
 use super::ProcessHandle;
-use super::ProcessSignal;
 use super::ResizeFn;
 use super::SpawnedProcess;
 use super::StdinCloseReceipt;
 use super::publish_exit_status;
-use super::unsupported_signal;
 
 /// Adapts a closure into a `ChildTerminator` implementation.
 struct ClosureTerminator {
@@ -25,10 +23,6 @@ struct ClosureTerminator {
 }
 
 impl ChildTerminator for ClosureTerminator {
-    fn signal(&mut self, signal: ProcessSignal) -> io::Result<()> {
-        Err(unsupported_signal(signal))
-    }
-
     fn kill(&mut self) -> io::Result<()> {
         let inner = self.inner.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "process driver does not support cancellation")

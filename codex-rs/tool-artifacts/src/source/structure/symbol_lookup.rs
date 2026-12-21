@@ -57,10 +57,6 @@ fn shell_equal(a: &str, b: &str) -> bool {
     a.chars().map(fold).eq(b.chars().map(fold))
 }
 
-fn is_import(item: &CodeItem) -> bool {
-    matches!(item.kind, "use" | "import")
-}
-
 // A qualifier may itself contain paths, e.g. <Type as de::Visitor<'de>>.
 // Only split a path at the outer level, never inside a trait or computed key.
 fn qualified_suffix(qualified: &str, suffix: &str) -> bool {
@@ -154,7 +150,7 @@ impl<'a> SymbolRequest<'a> {
 
     fn match_rank(&self, item: &CodeItem) -> Option<MatchRank> {
         let qualified = &item.qualified_name;
-        if is_import(item) || qualified.is_empty() || (item.kind == "impl" && !self.impl_request) {
+        if item.is_import() || qualified.is_empty() || (item.kind == "impl" && !self.impl_request) {
             return None;
         }
         if self.powershell {
@@ -326,8 +322,8 @@ pub(super) fn lookup_candidates(
     let mut count = 0;
     let mut push = |item: &CodeItem| {
         count += 1;
-        let identity = if is_import(item) { &item.signature } else { &item.qualified_name };
-        let truncated = is_import(item) && item.signature_truncated;
+        let identity = if item.is_import() { &item.signature } else { &item.qualified_name };
+        let truncated = item.is_import() && item.signature_truncated;
         if candidates.len() < 8 && identity.len() <= 1024 {
             candidates.push(serde_json::json!({"qualified_name":if truncated { format!("{identity}…") } else { identity.clone() },
                 "selector":{"kind":"lines", "start":item.start_line, "end":item.end_line}}));
@@ -345,7 +341,7 @@ pub(super) fn lookup_candidates(
             request.name.rsplit_once("::").or_else(|| request.name.rsplit_once('.'))
         {
             for item in within_deadline(items, deadline)
-                .filter(|item| !item.qualified_name.is_empty() && !is_import(item)
+                .filter(|item| !item.qualified_name.is_empty() && !item.is_import()
                     && item.kind != "impl" && if request.powershell {
                         shell_equal(&item.name, last)
                     } else {
@@ -358,7 +354,7 @@ pub(super) fn lookup_candidates(
         }
         if !found {
             let mut skipped = false;
-            for item in within_deadline(items, deadline).filter(|item| is_import(item)) {
+            for item in within_deadline(items, deadline).filter(|item| item.is_import()) {
                 // Rust doc comments and cfg attributes precede the declaration.
                 // The section ID records the parser node's original byte start.
                 let Some(start) = item.id.rsplit_once(':')
@@ -403,7 +399,7 @@ pub(super) fn lookup_candidates(
         }
     } else if let FileSelector::Structure(StructureSelector::Enclosing { line }) = selector {
         let mut nearest = Vec::with_capacity(8);
-        for item in within_deadline(items, deadline).filter(|item| !is_import(item) && item.kind != "impl") {
+        for item in within_deadline(items, deadline).filter(|item| !item.is_import() && item.kind != "impl") {
             count += 1;
             if item.qualified_name.is_empty() || item.qualified_name.len() > 1024 {
                 continue;

@@ -8,7 +8,7 @@
 mod allocation;
 mod receipts;
 
-use allocation::append_bounded_agent_messages_with_indices;
+use allocation::append_bounded_agent_messages;
 use allocation::append_bounded_user_messages;
 
 use receipts::compaction_text_omission_receipt;
@@ -40,10 +40,11 @@ const MAX_RETAINED_USER_IMAGE_BYTES: usize =
 const COMPACT_IMAGE_OMISSION_MARKER: &str =
     "[codex-local-compaction omitted user images: limits exceeded]";
 
-pub(crate) struct CompactedUserMessage<'a> {
-    source_item_id: Option<String>,
+struct CompactedUserMessage<'a> {
+    source_index: usize,
+    source_item_id: Option<&'a codex_protocol::ResponseItemId>,
     content: Vec<&'a ContentItem>,
-    internal_chat_message_metadata_passthrough: Option<InternalChatMessageMetadataPassthrough>,
+    internal_chat_message_metadata_passthrough: Option<&'a InternalChatMessageMetadataPassthrough>,
 }
 
 pub(crate) struct TaskInputCheckpoint {
@@ -134,77 +135,73 @@ pub fn content_items_to_text(content: &[ContentItem]) -> Option<String> {
     }
 }
 
-fn collect_user_messages_with_indices(
-    items: &[ResponseItem],
-) -> Vec<(usize, CompactedUserMessage<'_>)> {
-    let mut seen_task_state = false;
-    let mut messages = items
+// task_compaction_items already resolved trusted task-state fragments. Preserve
+// its indexes, including positions occupied by tools and recovery sidecars.
+fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage<'_>> {
+    items
         .iter()
         .enumerate()
-        .rev()
-        .filter_map(|(index, item)| match item {
-            ResponseItem::Message {
+        .filter_map(|(source_index, item)| {
+            let ResponseItem::Message {
                 id,
                 role,
                 content,
                 internal_chat_message_metadata_passthrough,
                 ..
-            } if role == "user" => {
-                if is_selected_skill_item(item)
-                    || is_compaction_text_bookkeeping_item(item)
-                    || image_omission_count(item).is_some()
-                {
-                    return None;
-                }
-                // A fragment supersedes only older task-state fragments, never
-                // other user text or images sharing the same message.
-                let mut retained = content
-                    .iter()
-                    .rev()
-                    .filter(|part| {
-                        !is_trusted_stable_context_item(item)
-                            || retain_latest_task_state_fragment(part, &mut seen_task_state)
-                    })
-                    .collect::<Vec<_>>();
-                retained.reverse();
-                if retained.is_empty() && !content.is_empty() {
-                    return None;
-                }
-                // Compaction is not a UI projection: path/number wrappers are
-                // part of the image's model-visible source identity.
-                let content = retained
-                    .into_iter()
-                    .filter(|part| {
-                        matches!(part, ContentItem::InputText { .. } | ContentItem::InputImage { .. })
-                    })
-                    .collect();
-                Some((
-                    index,
-                    CompactedUserMessage {
-                        source_item_id: id.as_ref().map(ToString::to_string),
-                        content,
-                        internal_chat_message_metadata_passthrough:
-                            internal_chat_message_metadata_passthrough.clone(),
-                    },
-                ))
+            } = item
+            else {
+                return None;
+            };
+            if role != "user"
+                || is_selected_skill_item(item)
+                || is_compaction_text_bookkeeping_item(item)
+                || image_omission_count(item).is_some()
+            {
+                return None;
             }
-            _ => None,
+            // Path/number wrappers are part of the image's model-visible source identity.
+            let content = content
+                .iter()
+                .filter(|part| {
+                    matches!(part, ContentItem::InputText { .. } | ContentItem::InputImage { .. })
+                })
+                .collect();
+            Some(CompactedUserMessage {
+                source_index,
+                source_item_id: id.as_ref(),
+                content,
+                internal_chat_message_metadata_passthrough:
+                    internal_chat_message_metadata_passthrough.as_ref(),
+            })
         })
-        .collect::<Vec<_>>();
-    messages.reverse();
-    messages
+        .collect()
+}
+
+fn is_task_state_fragment(part: &ContentItem) -> bool {
+    use crate::context::ContextualUserFragment;
+    use crate::context::world_state::TaskState;
+    matches!(part, ContentItem::InputText { text } if TaskState::matches_text(text))
 }
 
 // Call in reverse chronological order, including within mixed-content messages.
 fn retain_latest_task_state_fragment(part: &ContentItem, seen: &mut bool) -> bool {
-    use crate::context::ContextualUserFragment;
-    use crate::context::world_state::TaskState;
-    if let ContentItem::InputText { text } = part
-        && TaskState::matches_text(text)
-    {
-        return !std::mem::replace(seen, true);
-    }
-    true
+    !is_task_state_fragment(part) || !std::mem::replace(seen, true)
+}
+
+fn latest_assistant_index(items: &[ResponseItem]) -> Option<usize> {
+    items.iter().rposition(
+        |item| matches!(item, ResponseItem::Message { role, .. } if role == "assistant"),
+    )
+}
+
+// These items cross consumed boundaries and bypass the ordinary message budgets.
+// Interruption markers also survive in the unread tail, but are archived once consumed.
+fn is_verbatim_task_input(item: &ResponseItem) -> bool {
+    crate::session::is_unified_exec_resume_invalidation(item)
+        || codex_rollout::is_rollout_reconstruction_notice(item)
+        || crate::stable_context::is_unsettled_tool_recovery_notice(item)
+        || is_selected_skill_item(item)
+        || codex_conversation::user_decision::AcceptedUserDecision::is_native_snapshot(item)
 }
 
 fn ambiguous_compaction_calls(
@@ -288,6 +285,46 @@ fn compaction_tail_start(items: &[ResponseItem]) -> usize {
         .iter()
         .rposition(is_compaction_model_generated_item)
         .map_or(0, |index| index + 1)
+}
+
+/// Last-resort summarizer view only. These inputs arrived after the model's
+/// last response. The checkpoint carries them independently, inline or with
+/// exact recovery, so they need not also fit in the summarization request.
+pub(super) fn defer_unread_compaction_items(items: &[ResponseItem]) -> Option<Vec<ResponseItem>> {
+    const DEFERRED: &str = r#"{"unread_result_deferred_to_checkpoint":true,"outcome_unknown":true,"retry_safe":false}"#;
+
+    let start = compaction_tail_start(items);
+    if start == 0 || start == items.len() {
+        return None;
+    }
+    let pairs = crate::tool_occurrence::pairs(items);
+    let reused = crate::tool_occurrence::reused_call_ids(items);
+    let mut changed = false;
+    let mut tail = Vec::new();
+    for (index, item) in items.iter().enumerate().skip(start) {
+        // Don't synthesize agent speech. Native messages keep their original
+        // authors, recipients and omission accounting in the retained input.
+        if matches!(item, ResponseItem::AgentMessage { content, .. }
+            if content.iter().all(|part| matches!(part, AgentMessageInputContent::InputText { .. })))
+        {
+            changed = true;
+            continue;
+        }
+        let mut view = item.clone();
+        if pairs[index].is_some()
+            && !crate::tool_occurrence::is_missing_result(item)
+            && let Some((id, text)) = crate::tool_history::canonical_textual_output_identity(item)
+            && !reused.contains(id)
+            && text.len() > DEFERRED.len()
+            && let ResponseItem::FunctionCallOutput { output, .. }
+                | ResponseItem::CustomToolCallOutput { output, .. } = &mut view
+        {
+            crate::tool_history::replace_model_visible_output_text(&mut output.body, DEFERRED.into());
+            changed = true;
+        }
+        tail.push(view);
+    }
+    changed.then(|| items[..start].iter().cloned().chain(tail).collect())
 }
 
 fn compaction_tail_dependencies(items: &[ResponseItem], tail_start: usize) -> HashSet<usize> {
@@ -381,9 +418,7 @@ pub(crate) fn compaction_context_message(text: String) -> ResponseItem {
 pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem> {
     let tail_start = compaction_tail_start(items);
     let tail_dependencies = compaction_tail_dependencies(items, tail_start);
-    let latest_assistant = items.iter().rposition(
-        |item| matches!(item, ResponseItem::Message { role, .. } if role == "assistant"),
-    );
+    let latest_assistant = latest_assistant_index(items);
     let mut retained = strip_compaction_startup_envelopes(
         crate::context_manager::current_turn_advice_items(items)
             .filter(|(index, item)| {
@@ -398,12 +433,8 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
                     // Admit all native directions conservatively: this selector
                     // has no authenticated session ancestry context.
                     || matches!(item, ResponseItem::AgentMessage { .. })
-                    || crate::session::is_unified_exec_resume_invalidation(item)
-                    || codex_rollout::is_rollout_reconstruction_notice(item)
-                    || crate::stable_context::is_unsettled_tool_recovery_notice(item)
+                    || is_verbatim_task_input(item)
                     || Some(*index) == latest_assistant
-                    || is_selected_skill_item(item)
-                    || codex_conversation::user_decision::AcceptedUserDecision::is_native_snapshot(item)
                     || matches!(item, ResponseItem::Message { role, .. } if role == "user")
             })
             .map(|(_, item)| item.clone())
@@ -444,34 +475,15 @@ fn is_artifact_pin_text(text: &str) -> bool {
             .is_ok_and(|value| value["kind"] == "tool_history_artifact_pins")
 }
 
-pub(super) fn build_task_input_checkpoint_with_details(
-    task_items: &[ResponseItem],
-    has_source_observations: bool,
-) -> TaskInputCheckpoint {
-    let (mut history, retained_images, omitted_images, _, omitted_text, overflow_omissions) =
-        build_bounded_input_history(task_items, true, has_source_observations);
-    let total_omitted_images =
-        inherited_image_omission_count(task_items).saturating_add(omitted_images);
-    if total_omitted_images > 0 {
-        history.push(compaction_context_message(
-            compaction_image_omission_marker(total_omitted_images),
-        ));
-    }
-    TaskInputCheckpoint {
-        items: history,
-        retained_images,
-        omitted_images,
-        omitted_text,
-        overflow_omissions,
-    }
+// The archive and its /items selectors must count exactly the same sources.
+pub(super) fn is_recovery_message(item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::Message { .. } | ResponseItem::AgentMessage { .. })
 }
 
-pub(super) fn build_bounded_input_history(
-    unresolved: impl AsRef<[ResponseItem]>,
-    retain_handoff: bool,
+pub(super) fn build_task_input_checkpoint_with_details(
+    unresolved: &[ResponseItem],
     has_source_observations: bool,
-) -> (Vec<ResponseItem>, usize, usize, bool, bool, Vec<serde_json::Value>) {
-    let unresolved = unresolved.as_ref();
+) -> TaskInputCheckpoint {
     // Recovery stores only messages. Compute its indexes from the same input
     // before tool calls are filtered, rather than treating source indexes as
     // positions in the compact recovery array.
@@ -480,34 +492,20 @@ pub(super) fn build_bounded_input_history(
         .iter()
         .map(|item| {
             let index = recovery_count;
-            recovery_count += usize::from(matches!(
-                item,
-                ResponseItem::Message { .. } | ResponseItem::AgentMessage { .. }
-            ));
+            recovery_count += usize::from(is_recovery_message(item));
             index
         })
         .collect::<Vec<_>>();
-    let (user_source_indices, messages): (Vec<_>, Vec<_>) =
-        collect_user_messages_with_indices(unresolved)
-            .into_iter()
-            .unzip();
-    let (user_items, retained_image_count, omitted_image_count, selected_user_indices) =
-        append_bounded_user_messages(
-            Vec::new(),
-            &messages,
-            COMPACT_USER_MESSAGE_MAX_TOKENS,
-            MAX_RETAINED_USER_IMAGES,
-            MAX_RETAINED_USER_IMAGE_BYTES,
-        );
-    let (agent_items, agent_source_indices) =
-        append_bounded_agent_messages_with_indices(unresolved, COMPACT_AGENT_MESSAGE_MAX_TOKENS);
-    let selected_user_source_indices = selected_user_indices
-        .iter()
-        .map(|user_index| user_source_indices[*user_index]);
-    let mut indexed_items = selected_user_source_indices
-        .zip(user_items)
-        .chain(agent_source_indices.into_iter().zip(agent_items))
-        .collect::<Vec<_>>();
+    let messages = collect_user_messages(unresolved);
+    let mut indexed_items = Vec::new();
+    let (retained_images, omitted_images) = append_bounded_user_messages(
+        &mut indexed_items,
+        &messages,
+        COMPACT_USER_MESSAGE_MAX_TOKENS,
+        MAX_RETAINED_USER_IMAGES,
+        MAX_RETAINED_USER_IMAGE_BYTES,
+    );
+    append_bounded_agent_messages(&mut indexed_items, unresolved, COMPACT_AGENT_MESSAGE_MAX_TOKENS);
 
     let retained_tokens_by_index = indexed_items
         .iter()
@@ -525,45 +523,23 @@ pub(super) fn build_bounded_input_history(
         unresolved
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
-                crate::session::is_unified_exec_resume_invalidation(item)
-                    || is_interruption_boundary(item)
-                    || codex_rollout::is_rollout_reconstruction_notice(item)
-                    || crate::stable_context::is_unsettled_tool_recovery_notice(item)
-                    || is_selected_skill_item(item)
-                    || codex_conversation::user_decision::AcceptedUserDecision::is_native_snapshot(
-                        item,
-                    )
-            })
+            .filter(|(_, item)| is_verbatim_task_input(item) || is_interruption_boundary(item))
             // Keep developer boundaries and native provenance intact. Receipt
             // projection still controls which metadata reaches the model.
             .map(|(index, item)| (index, item.clone())),
     );
-    let latest_assistant = unresolved.iter().rposition(
-        |item| matches!(item, ResponseItem::Message { role, .. } if role == "assistant"),
-    );
-    for (source_index, item) in unresolved.iter().enumerate().filter(|(index, _)| {
-        retain_handoff && Some(*index) == latest_assistant
-    }) {
-        let ResponseItem::Message { role, content, .. } = item else {
-            continue;
-        };
-        let Some(text) = content_items_to_text(content) else {
-            continue;
-        };
+    if let Some(source_index) = latest_assistant_index(unresolved)
+        && let ResponseItem::Message { content, .. } = &unresolved[source_index]
+        && let Some(text) = content_items_to_text(content)
+    {
+        let item = &unresolved[source_index];
         let bounded = truncate_text_to_token_ceiling(&text, COMPACT_TASK_STATE_MAX_TOKENS);
         let mut retained = item.clone();
         if bounded != text
             && let ResponseItem::Message { content, .. } = &mut retained
         {
-            *content = vec![if role == "assistant" {
-                ContentItem::OutputText {
-                    text: bounded.clone(),
-                }
-            } else {
-                ContentItem::InputText {
-                    text: bounded.clone(),
-                }
+            *content = vec![ContentItem::OutputText {
+                text: bounded.clone(),
             }];
         }
         indexed_items.push((source_index, retained));
@@ -571,11 +547,7 @@ pub(super) fn build_bounded_input_history(
             new_receipts.push((
                 source_index,
                 compaction_text_omission_receipt(
-                    if role == "assistant" {
-                        "assistant"
-                    } else {
-                        "user"
-                    },
+                    "assistant",
                     item.id().map(ToString::to_string),
                     source_index,
                     recovery_indexes[source_index],
@@ -586,21 +558,19 @@ pub(super) fn build_bounded_input_history(
             ));
         }
     }
-    let mut omitted_user_text = false;
-    for (user_index, message) in messages.iter().enumerate() {
-        let source_index = user_source_indices[user_index];
+    for message in &messages {
+        let source_index = message.source_index;
         let original_tokens = compacted_user_message_text_tokens(message);
         let retained_tokens = retained_tokens_by_index
             .get(&source_index)
             .copied()
             .unwrap_or(0);
         if retained_tokens < original_tokens {
-            omitted_user_text = true;
             new_receipts.push((
                 source_index,
                 compaction_text_omission_receipt(
                     "user",
-                    message.source_item_id.clone(),
+                    message.source_item_id.map(ToString::to_string),
                     source_index,
                     recovery_indexes[source_index],
                     message
@@ -649,7 +619,7 @@ pub(super) fn build_bounded_input_history(
     let (omitted_text, overflow_omissions) = retain_omission_receipts(
         unresolved,
         new_receipts,
-        has_source_observations || omitted_image_count > 0,
+        has_source_observations || omitted_images > 0,
         &mut indexed_items,
     );
     let pairs = crate::tool_occurrence::pairs(unresolved);
@@ -664,15 +634,21 @@ pub(super) fn build_bounded_input_history(
         }
     }
     indexed_items.sort_by_key(|(index, _)| *index);
-    let history = indexed_items.into_iter().map(|(_, item)| item).collect();
-    (
-        history,
-        retained_image_count,
-        omitted_image_count,
-        omitted_user_text,
+    let mut items = indexed_items.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
+    let total_omitted_images =
+        inherited_image_omission_count(unresolved).saturating_add(omitted_images);
+    if total_omitted_images > 0 {
+        items.push(compaction_context_message(
+            compaction_image_omission_marker(total_omitted_images),
+        ));
+    }
+    TaskInputCheckpoint {
+        items,
+        retained_images,
+        omitted_images,
         omitted_text,
         overflow_omissions,
-    )
+    }
 }
 
 fn compacted_user_message_text_tokens(message: &CompactedUserMessage<'_>) -> usize {
@@ -717,11 +693,12 @@ fn agent_message_text_tokens(item: &ResponseItem) -> usize {
 }
 
 pub(crate) fn has_authoritative_task_state_context(items: &[ResponseItem]) -> bool {
+    // A trusted developer bundle can contain arbitrary instruction text. Only
+    // a complete task-state fragment at its native role supersedes the plan.
     items.iter().any(|item| {
         is_trusted_stable_context_item(item)
-            && matches!(item,
-        ResponseItem::Message { content, .. } if content.iter().any(|part| matches!(part,
-            ContentItem::InputText { text } if text.starts_with("<codex_task_state>"))))
+            && matches!(item, ResponseItem::Message { role, content, .. }
+                if role == "user" && content.iter().any(is_task_state_fragment))
     })
 }
 
@@ -738,13 +715,16 @@ pub(crate) fn insert_compaction_initial_context(
             if !is_trusted_stable_context_item(item) {
                 return true;
             }
-            let ResponseItem::Message { content, .. } = item else {
+            let ResponseItem::Message { role, content, .. } = item else {
                 return true;
             };
+            if role != "user" {
+                return true;
+            }
             content.retain(|part| {
-                !matches!(part, ContentItem::InputText { text }
-                if text.starts_with("<codex_task_state>")
-                    || text.starts_with("<codex_internal_context source=\"compaction_plan\">"))
+                !is_task_state_fragment(part)
+                    && !matches!(part, ContentItem::InputText { text }
+                        if text.starts_with("<codex_internal_context source=\"compaction_plan\">"))
             });
             !content.is_empty()
         });

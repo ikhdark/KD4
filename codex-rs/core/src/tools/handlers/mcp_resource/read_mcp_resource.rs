@@ -11,7 +11,7 @@ use codex_tools::ToolSpec;
 use rmcp::model::ReadResourceRequestParams;
 
 use super::ReadResourceArgs;
-use super::ReadResourcePayload;
+use super::McpResourcePreviewPlan;
 use super::canonical_read_resource;
 use super::execute_resource_call;
 use super::normalize_required_string;
@@ -73,7 +73,7 @@ impl ReadMcpResourceHandler {
         let invocation = McpInvocation {
             server: server.clone(),
             tool: "read_mcp_resource".to_string(),
-            arguments: arguments.clone(),
+            arguments,
         };
 
         let truncation_policy = turn.model_info.truncation_policy.into();
@@ -91,8 +91,9 @@ impl ReadMcpResourceHandler {
                         FunctionCallError::RespondToModel(format!("resources/read failed: {err:#}"))
                     })?;
                 let canonical = canonical_read_resource(&server, &uri, &result)?;
-                let payload = ReadResourcePayload::new(server, uri, result, truncation_policy)?;
-                serialize_function_output(payload, canonical, truncation_policy)
+                // Release the original resource bodies before budgeting the canonical copy.
+                drop(result);
+                serialize_function_output(McpResourcePreviewPlan::Read, canonical, truncation_policy)
             },
         )
         .await

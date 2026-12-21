@@ -11,6 +11,7 @@ use std::path::Path;
 use super::Attempt;
 use super::DependencyAdmission;
 use super::evidence::NativeCommandResult;
+use super::evidence::is_inspection_requirement;
 use super::evidence::required_command_argv;
 use crate::AssignmentId;
 use crate::AttemptId;
@@ -120,13 +121,7 @@ impl AcceptanceCriterion {
             ))?;
         match policy.kind {
             CriterionEvidenceRequirement::SourceInspection => {
-                if !requirement.strip_prefix("inspect:").is_some_and(|path| {
-                    !path.is_empty()
-                        && path.trim() == path
-                        && !path.contains(['\0', '\\', ':'])
-                        && !path.starts_with(['/', '~'])
-                        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
-                }) {
+                if !is_inspection_requirement(requirement) {
                     return Err(StoreError::InvalidAssignment(
                         "source_inspection requires inspect:<normalized repository-relative file>".into(),
                     ));

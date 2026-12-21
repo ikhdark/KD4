@@ -97,6 +97,7 @@ $CodexDesktopAppId = "OpenAI.Codex_2p2nqsd0c76g0!App"
 $script:CodexDesktopPackageCacheResolved = $false
 $script:CodexDesktopPackageCache = $null
 . (Join-Path $PSScriptRoot "../build/common-rust-env.ps1")
+. (Join-Path $PSScriptRoot "install.ps1") -ImportSharedHelpersOnly
 
 # Hashing helpers.
 function Get-FileSha256 {
@@ -138,7 +139,7 @@ $script:LocalPublishContentHashCache = @{}
 # and patches. Use this same Git scope for embedded dirty metadata.
 $script:LocalPublishBuildInputPathspec = @(
     "codex-rs", "third_party", "scripts/build", "scripts/common", ".cargo", "rust-toolchain", "rust-toolchain.toml",
-    "scripts/install/publish-local-codex.ps1", "scripts/install/publish-local-codex-pgo.ps1", "justfile",
+    "scripts/install/install.ps1", "scripts/install/publish-local-codex.ps1", "scripts/install/publish-local-codex-pgo.ps1", "justfile",
     ":(exclude)codex-rs/target", ":(exclude)codex-rs/codex-rs/target", ":(glob,exclude)third_party/*/target/**"
 )
 $script:LocalPublishBuildTargetCache = @{}
@@ -575,35 +576,6 @@ function Get-DefaultInstallDir {
     )
 }
 
-function ConvertTo-BundleIdentityJsonString {
-    param([string]$Value)
-
-    # Match the package producer's json.dumps(..., ensure_ascii=True), not
-    # PowerShell's version-dependent Unicode/HTML escaping. UTF-16 surrogate
-    # pairs deliberately become two \u escapes, as Python serializes them.
-    $encoded = [Text.StringBuilder]::new()
-    [void]$encoded.Append('"')
-    foreach ($character in $Value.ToCharArray()) {
-        $code = [int]$character
-        $escaped = switch ($code) {
-            8 { '\b' }
-            9 { '\t' }
-            10 { '\n' }
-            12 { '\f' }
-            13 { '\r' }
-            34 { '\"' }
-            92 { '\\' }
-            default {
-                if ($code -lt 32 -or $code -gt 126) { '\u' + $code.ToString('x4') }
-                else { [string]$character }
-            }
-        }
-        [void]$encoded.Append($escaped)
-    }
-    [void]$encoded.Append('"')
-    return $encoded.ToString()
-}
-
 function Resolve-ManifestBuildReceipt {
     param(
         [object]$Entry,
@@ -653,37 +625,6 @@ function Resolve-ManifestBuildReceipt {
         }
     }
     return $Entry
-}
-
-function Get-PeMachine {
-    param([string]$Path)
-
-    $stream = $null
-    $reader = $null
-    try {
-        $stream = [IO.File]::OpenRead($Path)
-        $reader = [IO.BinaryReader]::new($stream)
-        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
-            return $null
-        }
-        $stream.Position = 0x3C
-        $peOffset = $reader.ReadUInt32()
-        if ($peOffset -gt $stream.Length - 6) {
-            return -1
-        }
-        $stream.Position = $peOffset
-        if ($reader.ReadUInt32() -ne 0x00004550) {
-            return -1
-        }
-        return [int]$reader.ReadUInt16()
-    }
-    catch {
-        return -1
-    }
-    finally {
-        if ($null -ne $reader) { $reader.Dispose() }
-        elseif ($null -ne $stream) { $stream.Dispose() }
-    }
 }
 
 function Resolve-SourceBundleManifest {
@@ -760,19 +701,9 @@ function Resolve-SourceBundleManifest {
             }
             $receiptEntries[$receiptPath] = [pscustomobject]@{ Path = $receiptPath; Sha256 = $digest }
         }
-        $canonicalInventory += '{"path":' + (ConvertTo-BundleIdentityJsonString $relative) +
-            ',"role":' + (ConvertTo-BundleIdentityJsonString $role) +
-            ',"sha256":' + (ConvertTo-BundleIdentityJsonString ([string]$file.sha256)) +
-            ',"size":' + ([long]$file.size).ToString([Globalization.CultureInfo]::InvariantCulture) + '}'
+        $canonicalInventory += ConvertTo-BundleInventoryEntry $relative $role $file.sha256 ([long]$file.size)
     }
-    $canonicalJson = '[' + ($canonicalInventory -join ',') + ']'
-    $sha256 = [Security.Cryptography.SHA256]::Create()
-    try {
-        $bundleBytes = [Text.Encoding]::UTF8.GetBytes($canonicalJson)
-        $expectedBundleId = ([BitConverter]::ToString($sha256.ComputeHash($bundleBytes))).Replace("-", "").ToLowerInvariant()
-    } finally {
-        $sha256.Dispose()
-    }
+    $expectedBundleId = Get-BundleInventoryId $canonicalInventory
     if ([string]$metadata.bundleId -cne $expectedBundleId) {
         throw "Source bundle identity does not match its canonical file inventory."
     }
@@ -2738,11 +2669,7 @@ function Read-CodexDesktopRoutingJournal {
 }
 
 function Enter-CodexUserActivationMutex {
-    # The standalone installer uses this same per-user mutex for its User PATH
-    # read/modify/write. Keep the name and SID format in sync with install.ps1.
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    try { $name = 'Global\OpenAI.Codex.StandaloneInstaller.' + $identity.User.Value }
-    finally { $identity.Dispose() }
+    $name = Get-CodexUserActivationMutexName
 
     $mutex = [Threading.Mutex]::new($false, $name)
     try {
