@@ -56,7 +56,12 @@ pub(super) async fn read_ranges(
         && invocation.step_context.environments.primary().is_some_and(|primary| {
             primary.environment_id == environment_id
         });
-    let result = JsonToolOutput::with_success(output.clone(), Some(true)).with_model_value(output);
+    // A bounded raw page with a recovery cursor remains a successful read.
+    // As with snapshots, report failed selections without rejecting the cell.
+    let success = output["complete"] == true || output["range_recovery"].is_object();
+    let result = JsonToolOutput::with_success(output.clone(), Some(success))
+        .with_code_mode_failure_as_data()
+        .with_model_value(output);
     crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
     if let Some(uri) = result.value()["canonical_uri"].as_str()
         && !result.value()["unchanged"].as_bool().unwrap_or(false)

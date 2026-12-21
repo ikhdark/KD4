@@ -109,6 +109,7 @@ impl BackgroundTerminalAppend {
             let phase = match self.owner {
                 TerminalAppendOwner::ExitWatcher => "terminal rollout append",
                 TerminalAppendOwner::AbandonedStartup => "startup command rollout custody",
+                TerminalAppendOwner::ShutdownCorrection => "shutdown correction append",
             };
             let outcome = if was_observed { "failed" } else { "is unknown" };
             let message = format!("process {process_id} ({incarnation}) {phase} {outcome}: {error}");
@@ -139,6 +140,7 @@ impl Drop for BackgroundTerminalAppend {
         if !self.settled.is_cancelled() {
             let reason = match self.owner {
                 TerminalAppendOwner::ExitWatcher => "exit watcher ended without an append receipt",
+                TerminalAppendOwner::ShutdownCorrection => "shutdown correction ended without an append receipt",
                 TerminalAppendOwner::AbandonedStartup => {
                     "abandoned startup finalizer ended without an append receipt"
                 }
@@ -157,6 +159,7 @@ impl Drop for BackgroundTerminalAppend {
                     if pending.process_id == self.process_id
                         && pending.incarnation == self.incarnation
                         && pending.owner == self.owner
+                        && pending.settled.is_cancelled()
             ));
     }
 }
@@ -417,6 +420,16 @@ pub(super) async fn cleanup_pending_process_registration(
 }
 
 impl UnifiedExecProcessManager {
+    pub(in crate::unified_exec) fn track_shutdown_correction(
+        &self, process_id: u32, incarnation: Uuid,
+    ) -> BackgroundTerminalAppend {
+        let owners = &self.pending_cleanup_owners;
+        let mut retained = owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        BackgroundTerminalAppend::register(
+            owners, &mut retained, process_id, incarnation, TerminalAppendOwner::ShutdownCorrection,
+        )
+    }
+
     pub(crate) async fn terminate_all_processes(&self) -> Result<(), String> {
         let processes: Vec<(u32, Arc<UnifiedExecProcess>)> = {
             let processes = self.process_store.lock().await;
@@ -426,7 +439,7 @@ impl UnifiedExecProcessManager {
                 .processes
                 .iter()
                 .map(|(process_id, entry)| {
-                    entry.process.request_cancellation();
+                    entry.process.request_cleanup();
                     (*process_id, Arc::clone(&entry.process))
                 })
                 .collect()
@@ -493,7 +506,7 @@ impl UnifiedExecProcessManager {
         process_id: u32,
         process: &UnifiedExecProcess,
     ) -> Result<(), UnifiedExecError> {
-        process.terminate_confirmed().await?;
+        process.confirm_cleanup().await?;
         note_background_termination(&self.pending_cleanup_owners, process_id, process);
         Ok(())
     }
@@ -583,7 +596,7 @@ impl UnifiedExecProcessManager {
                             .upgrade()
                             .map(|session| session.terminal_tasks.clone());
                     }
-                    entry.process.request_cancellation();
+                    entry.process.request_cleanup();
                     (
                         *process_id,
                         entry.call_id.clone(),
@@ -702,7 +715,7 @@ impl UnifiedExecProcessManager {
                     entry.process.request_cancellation();
                 }
             } else {
-                entry.process.request_cancellation();
+                entry.process.request_cleanup();
             }
             Arc::clone(&entry.process)
         };

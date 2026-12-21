@@ -77,16 +77,46 @@ function installPatchPlans({
     },
   });
 
+  // Resolve chained hunks from the guarded disk revision, not by asking
+  // the filesystem for an intermediate hash that has not been published.
+  function rangeChain(path, edits, original, deletion) {
+    const check = (ok, message) => { if (!ok) throw new Error(message); };
+    let text = original;
+    for (let i = 0; i < edits.length;) {
+      const hash = edits[i][1];
+      check(snapshotBytes(text) === hash, "stale range revision: " + path);
+      const offsets = [0];
+      for (let n = 0; n < text.length; ++n) {
+        if (text[n] === "\n") offsets.push(n + 1);
+        check(offsets.length <= 250001, "range chain line limit: " + path);
+      }
+      if (offsets.at(-1) < text.length) offsets.push(text.length);
+      const start = i;
+      while (i < edits.length && edits[i][1] === hash) {
+        const edit = edits[i++];
+        if (!edit[4].length && deletion) {
+          check(edit[3] < offsets.length, "deletion outside source: " + path);
+          deletion(edit, text.slice(offsets[edit[2] - 1], offsets[edit[3]]));
+        }
+      }
+      text = renderRangeUpdates(edits.slice(start, i), () => ({text, offsets}), check)[0].text;
+    }
+    return {path, source_sha256: edits[0][1], text};
+  }
+
   // One builder for staging and publication. Staging resolves fresh literals
   // once. Publishing the resulting tuples never refreshes their guards.
   const planBuilder = {
+    rangeChain,
     async prepare(options, preview = false) {
       const { update = [], replace = [], add = [], remove = [], guard = [] } =
         fileOptions("apply_patch_plan", options, ["update", "replace", "add", "remove", "guard"]);
-      if (![update, replace, add, remove, guard].every(Array.isArray) ||
-          (!update.length && !replace.length && !add.length && !remove.length) ||
-          update.length + replace.length + add.length + 2 * remove.length + guard.length > patchLimit)
-        throw new TypeError("expected 1–64 total edit and guard rows, including an edit");
+      if (![update, replace, add, remove, guard].every(Array.isArray))
+        throw new TypeError("expected arrays of edit and guard rows");
+      const count = update.length + replace.length + add.length + 2 * remove.length + guard.length;
+      if ((!update.length && !replace.length && !add.length && !remove.length) || count > patchLimit)
+        throw new TypeError("expected 1–" + patchLimit + " edit and guard rows including an edit; got " +
+          count + " (removals count twice); consolidate related ranges against the original source");
       const tuple = (row, size) => {
         if (!Array.isArray(row) || row.length !== size || !patchPath(row[0]))
           throw new TypeError("expected a patch-safe path and exactly " + size + " tuple fields");
@@ -149,10 +179,9 @@ function installPatchPlans({
         if (!body) {
           // Never send a bare header. Bind explicit '-' lines to the caller's
           // full guard; the patch owner checks both again at publication.
-          const group = deletions.get(path) ?? {hash, ranges: []};
-          if (group.hash !== hash) throw new TypeError("deletions require one original revision per file");
-          deletions.set(path, group);
-          group.ranges.push({start, end, parts, position: parts.length - 1});
+          const ranges = deletions.get(path) ?? [];
+          deletions.set(path, ranges);
+          ranges.push({edit, start, end, parts, position: parts.length - 1});
         }
       }
       // Native range and literal chunks cannot share a hunk.
@@ -190,29 +219,48 @@ function installPatchPlans({
         guards.push("*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n");
         return "*** Delete File: " + path + "\n";
       });
-      const paths = preview ? [] : [...deletions.keys()];
+      // Use the actual group selected by appendChunk, including path spelling
+      // aliases and guard changes. Reject before deletion reads or fresh guards.
+      requireRangeOrder(draft.update, edit => updateOrdinals.get(edit), () => ({
+        ...draft,
+        replace: literals.map(({path, hash, from, to, count}) =>
+          hash === undefined ? {path, from, to, count} : [path, hash, from, to, count]),
+      }));
+      const paths = [];
+      const bindDeletion = ({start, end, parts, position}, text) => {
+        const old = text.replace(/\r?\n$/, "").split(/\r?\n/);
+        if (start === 1) old[0] = old[0].replace(/^\uFEFF/, "");
+        if (old.length !== end - start + 1 || old.some(line => /[\r\0]/.test(line)))
+          throw new Error("invalid deletion preimage");
+        parts[position] += old.map(line => "-" + line + "\n").join("");
+      };
+      if (!preview) for (const [path, ranges] of deletions) {
+        const edits = draft.update.filter(edit => edit[0] === path);
+        const hash = edits[0][1];
+        if (edits.every(edit => edit[1] === hash)) {
+          paths.push(path);
+          continue;
+        }
+        const [row] = await read_files([path], {full:true, source_hashes:{[path]:hash}});
+        if (row.status === "rejected") throw row.reason;
+        const byEdit = new Map(ranges.map(range => [range.edit, range]));
+        rangeChain(path, edits, full_read_text(row), (edit, text) => bindDeletion(byEdit.get(edit), text));
+      }
       for (let i = 0; i < paths.length; i += 32) {
         const batch = paths.slice(i, i + 32);
         const rows = await read_files(batch, {
           intent: "exact",
-          source_hashes: Object.fromEntries(batch.map(path => [path, deletions.get(path).hash])),
+          source_hashes: Object.fromEntries(batch.map(path => [path, deletions.get(path)[0].edit[1]])),
           line_ranges: Object.fromEntries(batch.map(path =>
-            [path, deletions.get(path).ranges.map(({start, end}) => [start, end])])),
+            [path, deletions.get(path).map(({start, end}) => [start, end])])),
         });
         for (const row of rows) {
           if (row.status === "rejected") throw row.reason;
-          const {ranges} = deletions.get(row.path);
+          const ranges = deletions.get(row.path);
           if (!row.value.selection_complete || row.value.line_windows.length !== ranges.length)
             throw new Error("incomplete deletion preimage: " + row.path);
-          for (const [j, {start, end, parts, position}] of ranges.entries()) {
-            const old = row.value.line_windows[j].text.replace(/\r?\n$/, "").split(/\r?\n/);
-            // Generated deletion lines are logical preimages, not an
-            // explicit request to remove the file's UTF-8 signature.
-            if (start === 1) old[0] = old[0].replace(/^\uFEFF/, "");
-            if (old.length !== end - start + 1 || old.some(line => /[\r\0]/.test(line)))
-              throw new Error("invalid deletion preimage: " + row.path);
-            parts[position] += old.map(line => "-" + line + "\n").join("");
-          }
+          for (const [j, range] of ranges.entries())
+            bindDeletion(range, row.value.line_windows[j].text);
         }
       }
       const sources = acquire.size ? await acquirePatchSources([...acquire]) : new Map();

@@ -19,14 +19,10 @@ use self::delivery::SpawnProcessOutputParams;
 use self::delivery::UndeliveredOutput;
 use self::delivery::spawn_output_delivery_relay;
 use self::delivery::spawn_process_output;
-use super::CommandControl;
-use super::CommandControlRequest;
 use super::RunCommandParams;
-use crate::native_process::NativeExitObservation;
-use crate::native_process::handle_process_resize;
+use crate::native_process::Supervision;
 use crate::native_process::observe_process_exit;
 use crate::native_process::recover_unobserved_process_exit;
-use crate::native_process::reported_exit_code;
 use crate::native_process::request_terminate_off_runtime;
 use crate::output::drain_stdio;
 use crate::stdin::spawn_stdin_writer;
@@ -45,6 +41,7 @@ pub(super) async fn run_command(params: RunCommandParams) {
         output_bytes_cap,
         connection_cancellation,
     } = params;
+    let reusable = process_id.is_some();
     let mut control_rx = control_rx;
     let mut control_open = true;
     let expiration = expiration
@@ -61,9 +58,7 @@ pub(super) async fn run_command(params: RunCommandParams) {
     let native_exit = observe_process_exit(&session, exit_rx);
     let recovery = recover_unobserved_process_exit(&session);
     tokio::pin!(native_exit, recovery);
-    let mut observation_lost = false;
-    let mut expiration_outcome = None;
-    let mut termination_deadline = None;
+    let mut supervision = Supervision::default();
     let mut termination_reported = false;
     let mut termination_error = None;
     let mut termination_delivery: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>> = None;
@@ -111,51 +106,28 @@ pub(super) async fn run_command(params: RunCommandParams) {
     let exit_code = loop {
         tokio::select! {
             biased;
-            exit = &mut native_exit, if !observation_lost => {
-                match exit {
-                    NativeExitObservation::Exited(code) => break Some(code),
-                    NativeExitObservation::Lost => {
-                        observation_lost = true;
-                        termination_deadline = Some(tokio::time::Instant::now());
-                    }
-                }
+            exit = &mut native_exit, if !supervision.observation_lost => {
+                if let Some(code) = supervision.observe(exit) { break Some(code); }
+                // Command delivery must report observation loss before recovery.
+                supervision.schedule(Duration::ZERO);
             }
-            exit = &mut recovery, if observation_lost && termination_reported => break exit,
+            exit = &mut recovery, if supervision.observation_lost && termination_reported => break exit,
             _ = async { if let Some(delivery) = termination_delivery.as_mut() { delivery.await; } },
                 if termination_delivery.is_some() => {
                 termination_delivery = None;
             }
-            outcome = &mut expiration, if expiration_outcome.is_none() && !observation_lost => {
-                if let Some(code) = session.exit_code() { break Some(code); }
-                expiration_outcome = Some(outcome);
+            outcome = &mut expiration, if supervision.can_expire() => {
+                if let Some(code) = supervision.expire(&session, outcome) { break Some(code); }
                 termination_error = request_terminate_off_runtime(&session).await.err().map(|error| error.to_string());
-                termination_deadline = Some(tokio::time::Instant::now() + codex_app_server_rpc::outgoing_message::RESOURCE_DELIVERY_TIMEOUT);
+                supervision.schedule(codex_app_server_rpc::outgoing_message::RESOURCE_DELIVERY_TIMEOUT);
             }
-            _ = async {
-                if let Some(deadline) = termination_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if termination_deadline.is_some() => {
+            _ = supervision.deadline() => {
                 // A failed kill remains retryable in ProcessHandle. Report an
                 // honest unknown outcome, but keep this run, process ID, native
                 // waiter and admission owned until exit is actually observed.
-                let retry_error = if observation_lost {
-                    // Recovery now owns automatic termination requests.
-                    termination_deadline = None;
-                    None
-                } else {
-                    let error = request_terminate_off_runtime(&session)
-                        .await
-                        .err()
-                        .map(|error| error.to_string());
-                    termination_deadline =
-                        Some(tokio::time::Instant::now() + Duration::from_secs(1));
-                    error
-                };
+                let retry_error = supervision.retry(&session).await.err().map(|error| error.to_string());
                 if termination_reported { continue; }
-                let reason = if observation_lost {
+                let reason = if supervision.observation_lost {
                     "native command exit observation was lost"
                 } else {
                     "command expiration requested termination, but process exit is not confirmed"
@@ -183,28 +155,18 @@ pub(super) async fn run_command(params: RunCommandParams) {
                     {
                         outgoing.fail_connection_delivery(request_id.connection_id).await;
                     }
-                    outgoing.send_error(request_id, error).await;
+                    crate::publication::command_terminal(&outgoing, request_id, reusable, Err(error)).await;
                 }));
                 termination_reported = true;
             }
             control = control_rx.recv(), if control_open => {
                 match control {
-                    Some(CommandControlRequest { control, response_tx }) => {
-                        let result = match control {
-                            CommandControl::Resize { size } => {
-                                handle_process_resize(&session, size).await
-                            }
-                            CommandControl::Terminate => request_terminate_off_runtime(&session)
-                                .await
-                                .map_err(|error| internal_error(error.to_string())),
-                        };
-                        if let Some(response_tx) = response_tx {
-                            let _ = response_tx.send(result);
-                        }
-                    },
+                    Some(request) => {
+                        let _ = request.execute(&session).await;
+                    }
                     None => {
                         control_open = false;
-                        if !observation_lost {
+                        if !supervision.observation_lost {
                             let _ = request_terminate_off_runtime(&session).await;
                         }
                     }
@@ -223,22 +185,8 @@ pub(super) async fn run_command(params: RunCommandParams) {
     )
     .await;
     let native_capture = session.output_capture();
-    let stdout_capture =
-        stdout.as_ref().ok().map(
-            |output| codex_app_server_protocol_types::ProcessOutputCaptureState {
-                reached_eof: output.reached_eof && native_capture.stdout_complete(),
-                cap_reached: output.cap_reached,
-                drain_timed_out: output.drain_timed_out,
-            },
-        );
-    let stderr_capture =
-        stderr.as_ref().ok().map(
-            |output| codex_app_server_protocol_types::ProcessOutputCaptureState {
-                reached_eof: output.reached_eof && native_capture.stderr_complete(),
-                cap_reached: output.cap_reached,
-                drain_timed_out: output.drain_timed_out,
-            },
-        );
+    let stdout_capture = stdout.as_ref().ok().map(|output| output.capture.state(native_capture.stdout_complete()));
+    let stderr_capture = stderr.as_ref().ok().map(|output| output.capture.state(native_capture.stderr_complete()));
     drop(delivery_relay);
     let undelivered = if let Some(delivery_handle) = delivery_handle {
         let result = delivery_handle.await;
@@ -265,17 +213,16 @@ pub(super) async fn run_command(params: RunCommandParams) {
             if termination_reported {
                 if let Some(delivery) = termination_delivery.take() { delivery.await; }
             } else {
-                outgoing.send_error(request_id, internal_error(format!("command output capture failed: {err}"))).await;
+                crate::publication::command_terminal(
+                    &outgoing, request_id, reusable,
+                    Err(internal_error(format!("command output capture failed: {err}"))),
+                ).await;
             }
             return;
         }
     };
 
-    if (!observation_lost && expiration_outcome.is_none())
-        || (observation_lost && session.termination_is_confirmed())
-    {
-        session.finish();
-    }
+    supervision.finish(&session, false);
     if termination_reported {
         if let Some(delivery) = termination_delivery { delivery.await; }
         return;
@@ -283,17 +230,16 @@ pub(super) async fn run_command(params: RunCommandParams) {
     let Some(exit_code) = exit_code else {
         return;
     };
-    let exit_code = reported_exit_code(exit_code, expiration_outcome);
+    let exit_code = supervision.reported_exit_code(exit_code);
     let stdout_truncated = stdout_capture
         .as_ref()
         .is_some_and(|capture| capture.cap_reached || !capture.reached_eof);
     let stderr_truncated = stderr_capture
         .as_ref()
         .is_some_and(|capture| capture.cap_reached || !capture.reached_eof);
-    outgoing
-        .send_response(
-            request_id,
-            CommandExecResponse {
+    crate::publication::command_terminal(
+            &outgoing, request_id, reusable,
+            Ok(CommandExecResponse {
                 exit_code,
                 stdout_base64: (stream_stdout_stderr && !undelivered.stdout.is_empty())
                     .then(|| STANDARD.encode(&undelivered.stdout)),
@@ -303,7 +249,7 @@ pub(super) async fn run_command(params: RunCommandParams) {
                 stderr_capture,
                 stdout: bytes_to_string_smart_with_truncation(&undelivered.stdout, stdout_truncated),
                 stderr: bytes_to_string_smart_with_truncation(&undelivered.stderr, stderr_truncated),
-            },
+            }),
         )
         .await;
 }

@@ -80,7 +80,7 @@ machineDurationNs: number, machineDurationMs: number, exclusive: TurnTimingExclu
  * Per-sampling-request milestones, ordered by request. Times are offsets
  * from turn start and are diagnostic only; they are not additive buckets.
  */
-modelRequests?: Array<TurnTimingModelRequest>,
+modelRequests: Array<TurnTimingModelRequest>,
 /**
  * True qualifies all history-derived purpose, failure, wait-signature and
  * nonprogress aggregates as retained-tail lower bounds. None is legacy unknown.
@@ -96,7 +96,7 @@ terminalPublicationDurationExcluded?: boolean,
  * turn start; phase durations are diagnostics and are not additive with
  * the canonical `exclusive` partition.
  */
-toolCalls?: Array<TurnTimingToolCall>,
+toolCalls: Array<TurnTimingToolCall>,
 /**
  * Optional full per-call lifecycle detail in the thread's tool-output
  * artifact store. Subject to that store's retention policy; aggregate

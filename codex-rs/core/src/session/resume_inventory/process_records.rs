@@ -14,6 +14,7 @@ fn checkpoint_records(
     index: usize,
     records: &mut BTreeMap<String, Value>,
     terminal_handles: Option<&ProcessHandles>,
+    corrections: &mut super::shutdown_corrections::ShutdownCorrections,
 ) {
     let Some(inventory) = crate::unified_exec::process_inventory::recorded_inventory(item) else {
         return;
@@ -22,6 +23,13 @@ fn checkpoint_records(
         let Some(id) = entry["session_id"].as_u64() else {
             continue;
         };
+        if entry["status"] != "exited" {
+            corrections.observe_state(
+                terminal_handles, u32::try_from(id).ok(), entry["incarnation"].as_str(),
+                entry["shutdown"].as_str().and_then(codex_protocol::items::ExecShutdownStatus::from_wire),
+                None,
+            );
+        }
         if let Some(handles) = terminal_handles
             && (entry["status"] != "exited"
                 || !is_requested_process(
@@ -37,17 +45,20 @@ fn checkpoint_records(
         {
             continue;
         }
-        records.insert(key, json!({
+        let record = json!({
             "kind": "durable_process_checkpoint", "rollout_item_index": index,
             "session_id": id, "incarnation": entry["incarnation"], "call_id": entry["call_id"],
             "recorded_status": entry["status"],
             "terminal_receipt": (entry["status"] == "exited").then(|| json!({
                 "source": "durable_process_checkpoint", "exit_code": entry["exit_code"],
                 "execution_state": "exited", "process_exited": true,
+                "shutdown": entry["shutdown"],
                 "raw_output_artifact_id": entry["raw_output_artifact_id"], "output_drained": null,
             })),
             "raw_output_artifact_id": entry["raw_output_artifact_id"],
-        }));
+        });
+        corrections.observe_terminal(&record);
+        records.insert(key, record);
     }
 }
 
@@ -56,12 +67,14 @@ pub(super) fn observe_command_record(
     item: &RolloutItem,
     records: &mut BTreeMap<String, Value>,
     terminal_handles: Option<&ProcessHandles>,
+    corrections: &mut super::shutdown_corrections::ShutdownCorrections,
 ) {
+        corrections.observe(item, terminal_handles);
         match item {
-            RolloutItem::ResponseItem(item) => checkpoint_records(item, index, records, terminal_handles),
+            RolloutItem::ResponseItem(item) => checkpoint_records(item, index, records, terminal_handles, corrections),
             RolloutItem::Compacted(item) => {
                 for item in &item.replacement_history {
-                    checkpoint_records(item, index, records, terminal_handles);
+                    checkpoint_records(item, index, records, terminal_handles, corrections);
                 }
             }
             _ => {}
@@ -75,6 +88,12 @@ pub(super) fn observe_command_record(
             return;
         };
         let metadata = command.output_metadata.as_ref();
+        if let Some(metadata) = metadata.filter(|metadata| !metadata.process_exited) {
+            corrections.observe_state(
+                terminal_handles, command.process_id.as_deref().and_then(|id| id.parse().ok()),
+                metadata.incarnation.as_deref(), metadata.shutdown, metadata.failure_cause.as_deref(),
+            );
+        }
         if let Some(handles) = terminal_handles
             && (metadata.is_none_or(|metadata| !metadata.process_exited)
                 || !is_requested_process(
@@ -107,7 +126,7 @@ pub(super) fn observe_command_record(
         if previous.is_some() && metadata.is_none_or(|metadata| !metadata.process_exited) {
             return;
         }
-        records.insert(key, json!({
+        let record = json!({
             "kind": "durable_command", "call_id": command.id,
             "rollout_item_index": index, "execution_id": command.execution_id,
             "parent_call_id": command.parent_call_id, "parent_cell_id": command.parent_cell_id,
@@ -119,13 +138,16 @@ pub(super) fn observe_command_record(
                 json!({"source": "durable_command_lifecycle", "exit_code": command.exit_code,
                     "execution_state": "exited", "process_exited": true,
                     "output_drained": metadata.output_drained,
+                    "shutdown": metadata.shutdown,
                     "search_no_match": metadata.search_no_match,
                     "outcome":metadata.outcome,
                     "sandbox_denied": metadata.sandbox_denied,
                     "failure_cause": metadata.failure_cause,
                     "raw_output_artifact_id": metadata.raw_output_artifact_id})).or(previous),
             "raw_output_artifact_id": metadata.and_then(|metadata| metadata.raw_output_artifact_id.as_deref()),
-        }));
+        });
+        corrections.observe_terminal(&record);
+        records.insert(key, record);
 }
 
 pub(super) fn reconcile(record: &mut Value, owners: &[Value]) {
@@ -166,10 +188,14 @@ pub(super) fn reconcile(record: &mut Value, owners: &[Value]) {
     .into();
 }
 
-fn durable_process_key(record: &Value) -> Option<(u32, uuid::Uuid)> {
+pub(super) fn durable_process_key(record: &Value) -> Option<(u32, uuid::Uuid)> {
     if !record["terminal_receipt"].is_object() {
         return None;
     }
+    process_key(record)
+}
+
+pub(super) fn process_key(record: &Value) -> Option<(u32, uuid::Uuid)> {
     Some((
         u32::try_from(record["session_id"].as_u64()?).ok()?,
         uuid::Uuid::parse_str(record["incarnation"].as_str()?).ok()?,
@@ -206,6 +232,7 @@ pub(super) fn recent_terminals(operations: &Value) -> Vec<Value> {
             "session_id": record["session_id"], "incarnation": record["incarnation"],
             "call_id": record["call_id"], "source": receipt["source"],
             "exit_code": receipt["exit_code"], "output_drained": receipt["output_drained"],
+            "shutdown": receipt["shutdown"],
             "outcome": receipt["outcome"], "raw_output_artifact_id": receipt["raw_output_artifact_id"],
         })
     }).collect()
@@ -308,8 +335,9 @@ impl Session {
         });
         let terminal_handles = widened_handles.as_ref().unwrap_or(terminal_handles);
         let mut history_records = BTreeMap::new();
+        let mut corrections = super::shutdown_corrections::ShutdownCorrections::default();
         let observe = |index, item| {
-            observe_command_record(index, &item, &mut history_records, Some(terminal_handles));
+            observe_command_record(index, &item, &mut history_records, Some(terminal_handles), &mut corrections);
         };
         let scanned = if source.is_some() {
             codex_rollout::RolloutRecorder::visit_rollout_history_with_dependencies(&path, observe).await
@@ -344,6 +372,9 @@ impl Session {
                             }
                         }
                     }
+                }
+                for record in records.values_mut() {
+                    corrections.apply(record);
                 }
                 records
             },
@@ -381,10 +412,14 @@ impl Session {
         let receipt = &record["terminal_receipt"];
         let detailed = receipt["source"] == "durable_command_lifecycle";
         let sandbox_denied = receipt["sandbox_denied"] == true;
-        let success = (detailed && (sandbox_denied || receipt["exit_code"].is_i64() || receipt["failure_cause"].is_string()))
-            .then(|| !sandbox_denied && receipt["failure_cause"].is_null()
-            && (receipt["exit_code"] == 0 || receipt["search_no_match"] == true
-                || (receipt["exit_code"] == 1 && receipt["output_drained"] == true && receipt["outcome"] == "differences_found")));
+        let mut facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(receipt);
+        facts.exit = codex_code_mode::command_outcome::CommandExit::classify(
+            receipt["exit_code"].as_i64(),
+            receipt["search_no_match"] == true,
+            facts.result.filter(|_| facts.drained == Some(true)),
+        );
+        facts.failure |= sandbox_denied || !receipt["failure_cause"].is_null();
+        let success = if detailed || facts.failure { facts.success() } else { None };
         let artifact_id = receipt["raw_output_artifact_id"].clone();
         let mut result = json!({
             "completion_recovered": true, "polled_session_id": process_id,
@@ -396,8 +431,9 @@ impl Session {
             },
             "execution_state": "exited", "process_exited": true,
             "exit_code": receipt["exit_code"], "output_drained": receipt["output_drained"],
-            "success": success, "search_no_match": !sandbox_denied && receipt["search_no_match"] == true,
-            "outcome":receipt["outcome"],
+            "shutdown": facts.shutdown,
+            "success": success, "search_no_match": success == Some(true) && receipt["search_no_match"] == true,
+            "outcome": facts.result.filter(|_| facts.shutdown.is_none()),
             "error": receipt["failure_cause"], "terminal_facts_available": detailed,
             "output": "", "output_complete": false, "output_reduced": true,
             "raw_output_artifact_retention_limit_hit": null, "retained_artifact_complete": false,

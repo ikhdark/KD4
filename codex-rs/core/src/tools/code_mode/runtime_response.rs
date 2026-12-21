@@ -11,7 +11,7 @@ use crate::tools::context::FunctionToolOutput;
 use super::ExecContext;
 use super::MAX_LISTED_UNSETTLED_NESTED_CALLS;
 use super::VISIBLE_OUTPUT_TRUNCATED_KEY;
-use super::command_control::cancellation_confirmed;
+use codex_code_mode::command_outcome::{CommandOutcome, ExecutionState};
 use super::command_control::refresh_ready_command_states;
 use super::delivery::ValidatedDelivery;
 use super::response_adapter::runtime_response_cell_id;
@@ -29,6 +29,7 @@ use super::response_projection::merge_code_mode_signal;
 mod lifecycle;
 mod recovery_index;
 
+pub(super) use lifecycle::bounded_failed_cell_error;
 pub(super) use lifecycle::emit_failed_code_mode_cell_item;
 pub(super) use lifecycle::failed_code_mode_cell_item;
 pub(super) use lifecycle::observation_error_response;
@@ -65,7 +66,7 @@ async fn retain_edit_draft(
         text: serde_json::json!({"edit_draft_source": {
             "artifact_id": id, "sha256": draft.sha256, "bytes": draft.exact_bytes,
             "selectors": [{"kind":"bytes", "start":0, "end":draft.exact_bytes}],
-            "notice": "No nested mutation observed. If a guard skipped an edit, reuse needed text from this cell's input via tools.read_tool_output({artifact_id,selectors}). Do not execute the source or replay the cell. Recheck anchors and hashes before applying."
+            "notice": "Historical cell input only; no nested mutation observed. Recover draft text with tools.read_tool_output({artifact_id,selectors}). Do not execute the source or replay the cell. Recheck anchors and hashes before applying."
         }}).to_string(),
     })
 }
@@ -312,9 +313,16 @@ pub(super) async fn handle_runtime_response(
                 }
                 if let Some(pending) = raw.get("pending").and_then(JsonValue::as_object) {
                     for (id, row) in pending {
-                        summary["pending"][id] = serde_json::json!({
-                            "kind":row["kind"], "next_operation":row["next_operation"]
-                        });
+                        // Never replace the exact dispatch binding or recovery
+                        // guidance with a lossy summary marked as complete. If
+                        // this does not fit, retain the normal directory below.
+                        summary["pending"][id] = if row["kind"] == serde_json::json!(
+                            codex_protocol::plan_tool::pending::Kind::Delegation
+                        ) {
+                            row.clone()
+                        } else {
+                            serde_json::json!({"kind":row["kind"], "next_operation":row["next_operation"]})
+                        };
                     }
                 }
                 let (text, truncated, _) = bounded_serialized_json(&summary);
@@ -541,7 +549,15 @@ pub(super) async fn handle_runtime_response(
     }
     // Host lifecycle state stays in the canonical record. Only live handles
     // need a separate inline receipt when the script did not print them.
-    let canonical_states = packet.command_states;
+    let mut canonical_states = packet.command_states;
+    let mut observations = Vec::new();
+    for state in &mut canonical_states {
+        if let Some(JsonValue::Array(prior)) = state.as_object_mut()
+            .and_then(|fields| fields.remove("prior_command_observations"))
+        {
+            observations.extend(prior);
+        }
+    }
     let completed_cleanly = matches!(
         &response,
         RuntimeResponse::Result {
@@ -550,29 +566,43 @@ pub(super) async fn handle_runtime_response(
             ..
         }
     );
-    let mut draft_available = false;
-    if completed_cleanly && !observation_failed && packet.owner_observed
-        && packet.unsettled_nested_calls.is_empty()
-        && packet.settled_no_effect_calls == packet.nested_calls_admitted
+    // A failed helper can return plain text or an envelope, and the local
+    // store can decline a draft. Neither error shape proves draft custody.
+    // Retain only the bounded historical input, never executable retry state.
+    let settled_without_effects = !observation_failed
+        && packet.owner_observed
         && canonical_states.is_empty()
+        && packet.unsettled_nested_calls.is_empty()
+        && packet.settled_no_effect_calls == packet.nested_calls_admitted;
+    let mut draft_available = false;
+    if settled_without_effects
         && let Some(source) = packet.edit_draft
+        && matches!(&response, RuntimeResponse::Result { output_loss: None, .. })
         && let Some(notice) = retain_edit_draft(exec, cell_id, source).await
     {
         post_tool_use_feedback.push(notice);
         draft_available = true;
     }
-    for state in &canonical_states {
+    for state in observations.iter().chain(&canonical_states) {
         // A script printing only result.output must not hide a crashed or
         // unstarted command behind later successful output.
-        let missing_exit = state["execution_state"] == "exited"
-            && state["session_id"].is_null() && state["exit_code"].is_null();
-        if state["success"] == false
-            || ((missing_exit || state["exit_code"].as_i64().is_some_and(|code| code != 0))
-                && !super::command_control::expected_nonzero_exit(state)
-                && !cancellation_confirmed(state))
-            || state["execution_state"] == "unknown"
-            || state["execution_state"] == "not_started"
-            || state.get("error").is_some_and(|error| !error.is_null())
+        let facts = CommandOutcome::from_receipt(state);
+        if facts.closed() && !facts.failure
+            && (facts.drained == Some(false) || facts.shutdown_pending()
+                || (!facts.cancelled() && state["completion_recovered"] == true && state["success"].is_null()))
+        {
+            post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
+                text: serde_json::json!({"nested_command_unverified": {
+                    "call_id": state["call_id"], "exit_code": state["exit_code"],
+                    "completion_recovered": state["completion_recovered"],
+                    "success": state["success"], "shutdown": facts.shutdown,
+                    "output_drained": facts.drained,
+                }}).to_string(),
+            });
+        } else if facts.failure
+            || (facts.closed() && !facts.control_succeeded())
+            || matches!(state["execution_state"].as_str().and_then(ExecutionState::from_wire),
+                Some(ExecutionState::Unknown | ExecutionState::NotStarted))
         {
             let mut failure = serde_json::json!({
                 "call_id": state["call_id"],
@@ -614,6 +644,12 @@ pub(super) async fn handle_runtime_response(
         .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
         .max(packet.output_budget.unwrap_or_default())
         .min(hard_limit);
+    // Keep earlier call-specific evidence in the canonical record as well
+    // as the visible controls, without restoring superseded live handles.
+    if !observations.is_empty() {
+        observations.append(&mut canonical_states);
+        canonical_states = observations;
+    }
     let completed_cell_id = cell_id.to_string();
     let (mut output, mut budget) = format_runtime_response(
         response,
@@ -651,12 +687,7 @@ pub(super) async fn handle_runtime_response(
     );
     // A terminal cell is not proof that nested callbacks or processes settled.
     // The existing cumulative owner accounting can prove the no-effects case.
-    if packet.owner_observed
-        && completed_cleanly
-        && !observation_failed
-        && canonical_states.is_empty()
-        && packet.unsettled_nested_calls.is_empty()
-        && packet.settled_no_effect_calls == packet.nested_calls_admitted
+    if completed_cleanly && settled_without_effects
         && let Some(signal) = output.sampling_request_signal.as_mut()
     {
         signal[super::INTERRUPTION_CHECKPOINT_SIGNAL] = JsonValue::Bool(true);

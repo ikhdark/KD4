@@ -61,6 +61,7 @@ pub(crate) mod process_inventory;
 mod process_manager;
 mod process_state;
 
+pub(crate) use process::shutdown_receipt::{SHUTDOWN_OBSERVATION, ShutdownReceipt};
 pub(crate) use errors::UnifiedExecError;
 pub(crate) use process::ObservedSpawnLifecycle;
 pub(crate) use process::ProcessOutputSnapshot;

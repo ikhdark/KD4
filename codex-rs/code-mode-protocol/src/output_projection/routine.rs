@@ -101,13 +101,10 @@ impl RoutineSuccess {
                 {
                     printed.insert("streams_complete".into(), Value::Bool(true));
                 }
-                // Unusual launches keep their receipt, and so does a command that really failed:
-                // what ran can be the cause. A search miss or a confirmed cancellation did not.
-                let shutdown = raw.pointer("/session_capabilities/shutdown");
+                // Keep launch evidence for failures, not expected results or cancellation.
+                let facts = crate::command_outcome::CommandOutcome::from_receipt(raw);
                 let failed = !matches!(self, Self::RunningCommand)
-                    && raw["exit_code"] != 0
-                    && raw["search_no_match"] != true
-                    && shutdown.is_none_or(|status| status != "shutdown_confirmed");
+                    && (facts.failure || (!facts.cancelled() && facts.exit.success() != Some(true)));
                 if !failed
                     && raw
                         .get("environment_receipt")
@@ -123,7 +120,7 @@ impl RoutineSuccess {
                 } else {
                     // A cancellation's nonzero exit code does not say the process is gone, and
                     // cells spent a generation asking. Every other finish needs no such word.
-                    if shutdown.is_none() {
+                    if facts.shutdown.is_none() {
                         printed.shift_remove("execution_state");
                     }
                     // A finished process has no capabilities left; its shutdown state is the

@@ -225,15 +225,18 @@ impl WriteStdinHandler {
                 .await;
             let observed = if observed.as_ref().map_or(true, |value| value["status"] == "unavailable") {
                 match session.retained_process_result(args.session_id, incarnation).await {
-                    Ok(Some(receipt)) => Ok(serde_json::json!({
-                        "status_only": true, "session_id": args.session_id, "incarnation": incarnation,
-                        "status": if receipt["process_exited"] == true { "exited" } else { "uncertain" },
-                        "exit_code": receipt["exit_code"],
-                        "error": receipt["error"].as_str().map(observation_error),
-                        "completion_provenance": receipt["completion_provenance"],
-                        "output_drained": receipt["output_drained"],
-                        "output_reference": receipt["output_reference"],
-                    })),
+                    Ok(Some(receipt)) => {
+                        let facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(&receipt);
+                        Ok(serde_json::json!({
+                            "status_only": true, "session_id": args.session_id, "incarnation": incarnation,
+                            "status": if facts.exited && !facts.shutdown_pending() { "exited" } else { "uncertain" },
+                            "shutdown": facts.shutdown, "exit_code": receipt["exit_code"],
+                            "error": receipt["error"].as_str().map(observation_error),
+                            "completion_provenance": receipt["completion_provenance"],
+                            "output_drained": receipt["output_drained"],
+                            "output_reference": receipt["output_reference"],
+                        }))
+                    }
                     Ok(None) => observed,
                     // Unreadable evidence is not an absent receipt: keep the
                     // owner's observation and say why history was not consulted.

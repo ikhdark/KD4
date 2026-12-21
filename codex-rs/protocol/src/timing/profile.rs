@@ -237,7 +237,7 @@ pub struct TurnTiming {
     pub counters: TurnTimingCounters,
     /// Per-sampling-request milestones, ordered by request. Times are offsets
     /// from turn start and are diagnostic only; they are not additive buckets.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub model_requests: Vec<TurnTimingModelRequest>,
     /// True qualifies all history-derived purpose, failure, wait-signature and
     /// nonprogress aggregates as retained-tail lower bounds. None is legacy unknown.
@@ -252,7 +252,7 @@ pub struct TurnTiming {
     /// Bounded per-call relay timings captured at delivery. Offsets are from
     /// turn start; phase durations are diagnostics and are not additive with
     /// the canonical `exclusive` partition.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub tool_calls: Vec<TurnTimingToolCall>,
     /// Optional full per-call lifecycle detail in the thread's tool-output
     /// artifact store. Subject to that store's retention policy; aggregate

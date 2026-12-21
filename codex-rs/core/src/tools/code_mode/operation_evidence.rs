@@ -227,6 +227,7 @@ fn publish_envelope(
                     "output_artifact_id": result["raw_output_artifact_id"],
                     "delivered_view_bytes": result["delivered_view_bytes"],
                 }));
+            let error = failed.then(|| super::failure_ui::nested_diagnostic(&result));
             let retained_text = exact_result.as_ref().and_then(|slot| slot.get()).and_then(
                 |(id, sha256, bytes)| {
                     let mut reference = serde_json::json!({
@@ -311,7 +312,7 @@ fn publish_envelope(
                         codex_protocol::items::DynamicToolCallStatus::Completed
                     },
                     success: Some(!failed),
-                    error: None,
+                    error,
                     duration: Some(duration),
                 },
             )).await;

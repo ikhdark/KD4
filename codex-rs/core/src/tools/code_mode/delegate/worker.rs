@@ -139,7 +139,12 @@ impl CodeModeDispatchBroker {
                                     _ = cancellation_token.cancelled() => {
                                         Err(super::NOTIFICATION_CANCELLED.to_string())
                                     }
-                                    response = host.notify(call_id, cell_id.clone(), text) => response,
+                                    response = host.notify(call_id.clone(), cell_id.clone(), text) => {
+                                        if let Err(message) = &response {
+                                            host.exec.report_failure("notification", &call_id, cell_id.as_str(), message);
+                                        }
+                                        response
+                                    },
                                 }
                             } else {
                                 Err(super::NOTIFICATION_CANCELLED.to_string())
@@ -212,10 +217,12 @@ impl CodeModeDispatchBroker {
                             if !scope_matches {
                                 observation.phase = "environment_gate";
                                 observation.outcome = "scope_refused";
+                                let message = "code mode cell execution directory or scope changed; start a new cell for the current scope";
+                                host.exec.report_failure(&observation.tool_name, &runtime_tool_call_id, cell_id.as_str(), message);
                                 let _ = response_tx.send((Err(nested_tool_failure(
                                     &cell_id,
                                     ToolFailureCode::StaleInput,
-                                    "code mode cell execution directory or scope changed; start a new cell for the current scope",
+                                    message,
                                     /*admitted*/ false,
                                 )), None));
                                 return;
@@ -242,8 +249,9 @@ impl CodeModeDispatchBroker {
                             let mut release_on_handoff = false;
                             let response = {
                                 let invocation = invoke_with_user_intent(
-                                    &host.exec.session.input_queue,
+                                    &host.exec,
                                     &cell_id,
+                                    &observation,
                                     authoring_epoch,
                                     host.invoke_tool(
                                         invocation,
@@ -353,8 +361,9 @@ fn duration_ms(duration: std::time::Duration) -> u64 {
 }
 
 async fn invoke_with_user_intent(
-    input_queue: &crate::session::InputQueue,
+    exec: &ExecContext,
     cell_id: &CellId,
+    observation: &NestedDispatchObservation,
     authoring_epoch: u64,
     invocation: impl std::future::Future<Output = Result<JsonValue, String>>,
 ) -> Result<JsonValue, String> {
@@ -364,7 +373,7 @@ async fn invoke_with_user_intent(
         if admitted {
             return std::future::Future::poll(invocation.as_mut(), cx);
         }
-        match input_queue.admit_code_mode_tool(authoring_epoch, || {
+        match exec.session.input_queue.admit_code_mode_tool(authoring_epoch, || {
             admitted = true;
             std::future::Future::poll(invocation.as_mut(), cx)
         }) {
@@ -379,6 +388,7 @@ async fn invoke_with_user_intent(
                     "cell_id": cell_id.as_str(), "authoring_epoch": authoring_epoch,
                     "current_epoch": current_epoch,
                 }));
+                exec.report_failure(&observation.tool_name, &observation.call_id, cell_id.as_str(), &failure.message);
                 std::task::Poll::Ready(Err(failure.model_message()))
             }
         }

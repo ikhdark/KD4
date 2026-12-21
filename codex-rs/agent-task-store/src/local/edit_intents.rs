@@ -1,4 +1,7 @@
 //! Advisory, attempt-scoped edit provenance. Declarations never gate mutation.
+mod baseline;
+pub use baseline::EditIntentRequest;
+
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -47,6 +50,21 @@ impl LocalAgentTaskStore {
         expected_attempt_id: AttemptId,
         intents: Vec<EditIntent>,
     ) -> StoreResult<Vec<EditIntentWarning>> {
+        self.declare_edit_intent_requests(
+            actor,
+            assignment_id,
+            expected_attempt_id,
+            intents.into_iter().map(EditIntentRequest::Explicit).collect(),
+        ).await
+    }
+
+    pub async fn declare_edit_intent_requests(
+        &self,
+        actor: TaskActor,
+        assignment_id: AssignmentId,
+        expected_attempt_id: AttemptId,
+        mut intents: Vec<EditIntentRequest>,
+    ) -> StoreResult<Vec<EditIntentWarning>> {
         let context = validation_context(&self.pool, expected_attempt_id).await?;
         if context.assignment.assignment_id != assignment_id {
             return Err(StoreError::InvalidAssignment(
@@ -59,21 +77,10 @@ impl LocalAgentTaskStore {
             if intents.len() > 128 {
                 return Err(StoreError::InvalidAssignment("at most 128 edit intents per declaration".into()));
             }
-            let mut seen = HashSet::new();
-            let mut unique = Vec::new();
-            for mut intent in intents {
-                intent.path = crate::normalize_repo_path(&normalization_root, &intent.path)?;
-                if intent.base_revision.trim().is_empty() || intent.base_revision.len() > 256
-                    || intent.base_revision.contains(['\0', '\r', '\n'])
-                    || intent.region.as_ref().is_some_and(|r| r.start == 0 || r.end < r.start)
-                {
-                    return Err(StoreError::InvalidAssignment("edit intent needs a bounded nonempty base revision and a valid inclusive region".into()));
-                }
-                if seen.insert(intent.clone()) {
-                    unique.push(intent);
-                }
+            for intent in &mut intents {
+                intent.normalize(&normalization_root)?;
             }
-            Ok::<_, StoreError>(unique)
+            Ok::<_, StoreError>(intents)
         }).await.map_err(|e| StoreError::CorruptData(e.to_string()))??;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let assignment = load_assignment_tx(&mut tx, assignment_id).await?;
@@ -91,6 +98,11 @@ impl LocalAgentTaskStore {
                 "edit intents require the current active unsealed attempt".into(),
             ));
         }
+        let lookup_root = root.clone();
+        let (intents, assignment) = tokio::task::spawn_blocking(move || {
+            baseline::resolve(intents, &assignment, &current, &lookup_root)
+                .map(|intents| (intents, assignment))
+        }).await.map_err(|e| StoreError::CorruptData(e.to_string()))??;
         sqlx::query("DELETE FROM edit_intents WHERE attempt_id = ?")
             .bind(expected_attempt_id.to_string())
             .execute(&mut *tx)

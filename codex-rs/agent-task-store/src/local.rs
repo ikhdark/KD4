@@ -17,8 +17,8 @@ mod terminal_outcomes;
 mod validation;
 mod wake;
 
-pub use edit_intents::{EditIntent, EditIntentRegion, EditIntentWarning};
-pub use followup_coverage::{FollowupCoverage, FollowupSettlement};
+pub use edit_intents::{EditIntent, EditIntentRegion, EditIntentRequest, EditIntentWarning};
+pub use followup_coverage::{FollowupCoverage, FollowupSettlement, FollowupStatus};
 pub use partial_results::AgentPartialResult;
 pub use partial_results::PartialResultDraft;
 pub use partial_results::PartialResultSource;

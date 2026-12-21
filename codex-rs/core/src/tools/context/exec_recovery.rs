@@ -44,11 +44,7 @@ impl ExecCommandToolOutput {
 
     fn quiet_success_candidate(&self) -> bool {
         self.quiet_on_success
-            && !self.sandbox_denied
-            && self.process_exited
-            && self.process_id.is_none()
-            && self.exit_code == Some(0)
-            && self.error.is_none()
+            && self.collected_command_passed() == Some(true)
             && self.process_output.as_ref().is_some_and(|snapshot| {
                 snapshot.output_closed
             })

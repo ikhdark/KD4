@@ -28,6 +28,68 @@ pub(crate) async fn drain_stdio<T>(
     (stdout, stderr)
 }
 
+/// The prefix advances only after admission to the endpoint's delivery lane.
+/// A cap notification may be pending even when the byte suffix is empty.
+#[derive(Default)]
+pub(crate) struct OutputSpool {
+    bytes: Vec<u8>,
+    delivered: usize,
+    cap_signal: bool,
+}
+
+impl OutputSpool {
+    pub(crate) fn pending(&self) -> bool {
+        self.delivered < self.bytes.len() || self.cap_signal
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8], cap_reached: bool) {
+        self.bytes.extend_from_slice(bytes);
+        self.cap_signal |= cap_reached;
+    }
+
+    pub(crate) fn next(&self) -> (&[u8], bool) {
+        let end = self.delivered.saturating_add(OUTPUT_CHUNK_SIZE_HINT).min(self.bytes.len());
+        (&self.bytes[self.delivered..end], self.cap_signal && end == self.bytes.len())
+    }
+
+    pub(crate) fn admitted(&mut self) {
+        self.delivered += self.next().0.len();
+        if self.delivered == self.bytes.len() {
+            self.bytes.clear();
+            self.delivered = 0;
+            self.cap_signal = false;
+        } else if self.delivered >= self.bytes.len() - self.delivered {
+            // Bound consumed-prefix retention by the pending suffix.
+            self.bytes.drain(..self.delivered);
+            self.delivered = 0;
+        }
+    }
+
+    pub(crate) fn into_suffix(mut self) -> Vec<u8> {
+        if self.delivered > 0 {
+            self.bytes.drain(..self.delivered);
+        }
+        self.bytes
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Capture {
+    pub(crate) reached_eof: bool,
+    pub(crate) cap_reached: bool,
+    pub(crate) drain_timed_out: bool,
+}
+
+impl Capture {
+    pub(crate) fn state(&self, native_complete: bool) -> codex_app_server_protocol_types::ProcessOutputCaptureState {
+        codex_app_server_protocol_types::ProcessOutputCaptureState {
+            reached_eof: self.reached_eof && native_complete,
+            cap_reached: self.cap_reached,
+            drain_timed_out: self.drain_timed_out,
+        }
+    }
+}
+
 pub(crate) struct OutputByteCap {
     limit: Option<usize>,
     retained: usize,

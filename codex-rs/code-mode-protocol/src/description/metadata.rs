@@ -542,6 +542,7 @@ fn add_focused_contracts<'a>(
             if definition.tool_name.name == "exec_command"
                 && let Some(fields) = selected_properties(properties, &[
                     "execution_state", "exit_code", "session_id", "process_exited", "output_drained",
+                    "success", "search_no_match", "outcome", "shutdown", "completion_recovered", "continuation", "pending_deferred_completions",
                     "produced_stdout_bytes", "delivered_view_bytes", "output_reference",
                     "raw_output_artifact_id", "recovery",
                 ])

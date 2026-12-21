@@ -8,7 +8,7 @@ pub(super) fn extract_cmd_command(command: &[String]) -> Option<Cow<'_, str>> {
         if trimmed.eq_ignore_ascii_case("/c") || trimmed.eq_ignore_ascii_case("/k") {
             return command_tail(command, index + 2);
         }
-        if let Some(script) = cmd_switch_inline_script(trimmed) {
+        if let Some(script) = codex_shell_command::cmd_lexer::cmd_switch_inline_script(trimmed) {
             // Inline /c and /k start the same command-line tail as a separate
             // switch. Later launch arguments remain part of that source.
             return Some(match command_tail(command, index + 2) {
@@ -18,15 +18,6 @@ pub(super) fn extract_cmd_command(command: &[String]) -> Option<Cow<'_, str>> {
         }
     }
     None
-}
-
-fn cmd_switch_inline_script(arg: &str) -> Option<&str> {
-    ["/c", "/k"].iter().find_map(|switch| {
-        arg.get(..switch.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(switch))
-            .then(|| arg[switch.len()..].trim_start())
-            .filter(|script| !script.is_empty())
-    })
 }
 
 fn command_tail(command: &[String], start: usize) -> Option<Cow<'_, str>> {
@@ -223,83 +214,33 @@ pub(super) fn possible_cmd_commands(script: &str) -> Option<Vec<Vec<String>>> {
 }
 
 fn split_cmd_commands(script: &str, require_plain: bool) -> Option<Vec<Vec<String>>> {
-    let mut commands = Vec::new();
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quoted = false;
-    let mut chars = script.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            // Expansion, blocks, CALL and non-plain builtins need a native
-            // grammar/state proof, not literal path or lint authority.
-            '%' | '!' | '(' | ')' if require_plain => return None,
-            '"' => {
-                quoted = !quoted;
-                started = true;
+    use codex_shell_command::cmd_lexer::{self, Action, Context};
+
+    let mut commands = cmd_lexer::split(script, |ch, context, chars| {
+        match (context, ch) {
+            (Context::Escaped, '\r' | '\n') => {
+                if require_plain {
+                    return None;
+                }
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                Some(Action::Skip)
             }
-            '^' if !quoted => {
-                let escaped = chars.next()?;
-                if matches!(escaped, '\r' | '\n') {
-                    if require_plain {
-                        return None;
-                    }
-                    if escaped == '\r' && chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    continue;
-                }
-                word.push(escaped);
-                started = true;
+            (Context::Escaped, _) => Some(Action::Literal),
+            // Expansion and blocks need native grammar/state proof even when
+            // quoted. A possible build is not authority to lower plain argv.
+            (_, '%' | '!' | '(' | ')') if require_plain => None,
+            (Context::Plain, '(' | ')') => Some(Action::Boundary),
+            (Context::Plain, '<' | '>') if require_plain => None,
+            (Context::Plain, '<' | '>') => {
+                chars.next_if_eq(&ch);
+                cmd_lexer::skip_cmd_redirection_target(chars)?;
+                Some(Action::Redirect)
             }
-            '<' | '>' if !quoted && require_plain => return None,
-            '<' | '>' if !quoted => {
-                if started {
-                    if word.chars().all(|ch| ch.is_ascii_digit()) {
-                        word.clear();
-                    } else {
-                        words.push(std::mem::take(&mut word));
-                    }
-                    started = false;
-                }
-                if chars.peek() == Some(&ch) {
-                    chars.next();
-                }
-                skip_cmd_redirection_target(&mut chars)?;
-            }
-            '&' | '|' | '(' | ')' | '\r' | '\n' if !quoted => {
-                if started {
-                    words.push(std::mem::take(&mut word));
-                    started = false;
-                }
-                if !words.is_empty() {
-                    commands.push(std::mem::take(&mut words));
-                }
-                if chars.peek() == Some(&ch) {
-                    chars.next();
-                }
-            }
-            ch if ch.is_whitespace() && !quoted => {
-                if started {
-                    words.push(std::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            _ => {
-                word.push(ch);
-                started = true;
-            }
+            _ => Some(Action::Literal),
         }
-    }
-    if quoted {
-        return None;
-    }
-    if started {
-        words.push(word);
-    }
-    if !words.is_empty() {
-        commands.push(words);
-    }
+    })?;
     if require_plain
         && commands.iter().any(|argv| {
             argv.first().is_some_and(|program| {
@@ -320,35 +261,6 @@ fn split_cmd_commands(script: &str, require_plain: bool) -> Option<Vec<Vec<Strin
         }
     }
     Some(commands)
-}
-
-fn skip_cmd_redirection_target(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
-    while chars.peek().is_some_and(|ch| matches!(*ch, ' ' | '\t')) {
-        chars.next();
-    }
-    // Descriptor duplication, such as `2>&1`, is not a command separator.
-    if chars.peek() == Some(&'&') {
-        chars.next();
-    }
-    let mut started = false;
-    let mut quoted = false;
-    while let Some(&ch) = chars.peek() {
-        match ch {
-            '"' => quoted = !quoted,
-            '^' if !quoted => {
-                chars.next();
-                chars.next()?;
-                started = true;
-                continue;
-            }
-            '&' | '|' | '(' | ')' | '<' | '>' | '\r' | '\n' if !quoted => break,
-            ch if ch.is_whitespace() && !quoted => break,
-            _ => {}
-        }
-        chars.next();
-        started = true;
-    }
-    (started && !quoted).then_some(())
 }
 
 pub(super) fn is_rg_program(program: &str) -> bool {

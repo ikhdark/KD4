@@ -250,12 +250,13 @@ impl TurnExecutionControl {
     pub(crate) fn settle_pre_capture_validation(
         &mut self,
         receipts: &[(u32, crate::tools::context::ExecCommandToolOutput)],
-    ) {
+    ) -> bool {
         if !receipts.is_empty() {
             // The new provider request has not run any tools. Settle only
             // observations of the original launches tracked on this turn.
-            self.settle(&SamplingRequestSignalCollector::default(), receipts);
+            return self.settle(&SamplingRequestSignalCollector::default(), receipts);
         }
+        false
     }
 
     pub(crate) fn obligation_stop_assessment(

@@ -279,6 +279,19 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
 pub fn dispatch_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
     -> StoreResult<SourceManifest>
 {
+    bound_manifest(assignment, amendment, false)
+}
+
+/// Diagnostic handles can supply advisory coordinates, never write authority.
+pub(crate) fn intent_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
+    -> StoreResult<SourceManifest>
+{
+    bound_manifest(assignment, amendment, assignment.write_scope.is_empty() && amendment.is_none())
+}
+
+fn bound_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>, diagnostic: bool)
+    -> StoreResult<SourceManifest>
+{
     let manifest = if let Some(amendment) = amendment {
         amendment.source_manifest.clone().ok_or_else(||
             StoreError::InvalidTaskCapsule("correction attempt has no host source baseline; create a replacement assignment".into()))?
@@ -295,7 +308,7 @@ pub fn dispatch_manifest(assignment: &Assignment, amendment: Option<&AttemptAmen
     };
     manifest.verify()?;
     if manifest.repository_id != assignment.repository_id || manifest.workspace_id != assignment.workspace_id
-        || manifest.scopes != assignment.write_scope
+        || (!diagnostic && manifest.scopes != assignment.write_scope)
     {
         return Err(StoreError::InvalidTaskCapsule("dispatch source manifest is not bound to this assignment".into()));
     }

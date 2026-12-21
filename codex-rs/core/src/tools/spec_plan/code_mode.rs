@@ -236,7 +236,7 @@ fn build_code_mode_executors(
                         Choose one action: set for status changes, plan to replace rows, nonempty pin to add requirements, or inventory. \
                         At most one step may be in_progress. \
                         Combine final status changes and resolve with the current expected_revision. \
-                        For stored rows needing no change, send only nonempty resolve and exact current expected_revision. \
+                        For resolve-only use set_plan_status(prior, [], verifiedIds) or send only nonempty resolve and the exact current expected_revision. \
                         Checklist statuses are not proof of task correctness. \
                         Use the latest update receipt and retained plan context for revision, step_ids and unresolved obligations. \
                         A blocker receipt gives blocked_prerequisite.plan_revision, not the full checklist. \

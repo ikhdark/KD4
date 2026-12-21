@@ -11,16 +11,14 @@ use codex_core::sandboxing::ExecRequest;
 use codex_utils_pty::SpawnedProcess;
 use codex_utils_pty::TerminalSize;
 use tokio::sync::Mutex;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::sessions::ConnectionSessionKey;
 use crate::sessions::ConnectionSessionMap;
 use crate::sessions::ExecRunTasks;
 use crate::sessions::SessionReservation;
-use crate::stdin::MAX_PENDING_STDIN_WRITES;
+use crate::controls::{ControlRequest, ProcessControls};
 use crate::stdin::StdinWriteRequest;
 use codex_app_server_rpc::connection_rpc_gate::ConnectionRpcGate;
 use codex_app_server_rpc::error_code::capacity_error;
@@ -34,7 +32,7 @@ use codex_app_server_rpc::outgoing_message::OutgoingMessageSender;
 // Leaves ample room for a coalesced output batch and its envelope, and for
 // the connection's control RPC envelope even with JSON escaping.
 const MAX_COMMAND_PROCESS_ID_BYTES: usize = 8 * 1024;
-type CommandExecSessions = ConnectionSessionMap<ConnectionProcessId, CommandExecSession>;
+type CommandExecSessions = ConnectionSessionMap<ConnectionProcessId, ProcessControls>;
 
 #[derive(Clone)]
 pub(crate) struct CommandExecManager {
@@ -80,26 +78,6 @@ impl ConnectionSessionKey for ConnectionProcessId {
     }
 }
 
-#[derive(Clone)]
-enum CommandExecSession {
-    Active {
-        control_tx: mpsc::Sender<CommandControlRequest>,
-        write_tx: mpsc::Sender<StdinWriteRequest>,
-        write_slots: Arc<Semaphore>,
-        tty: bool,
-    },
-}
-
-enum CommandControl {
-    Resize { size: TerminalSize },
-    Terminate,
-}
-
-struct CommandControlRequest {
-    control: CommandControl,
-    response_tx: Option<oneshot::Sender<Result<(), JSONRPCErrorError>>>,
-}
-
 pub(crate) struct StartCommandExecParams {
     pub(crate) outgoing: Arc<OutgoingMessageSender>,
     pub(crate) request_id: ConnectionRequestId,
@@ -117,7 +95,7 @@ struct RunCommandParams {
     request_id: ConnectionRequestId,
     process_id: Option<String>,
     spawned: SpawnedProcess,
-    control_rx: mpsc::Receiver<CommandControlRequest>,
+    control_rx: mpsc::Receiver<ControlRequest>,
     write_rx: mpsc::Receiver<StdinWriteRequest>,
     stream_stdin: bool,
     stream_stdout_stderr: bool,
@@ -201,11 +179,7 @@ impl CommandExecManager {
 
         let stream_stdin = tty || stream_stdin;
         let stream_stdout_stderr = tty || stream_stdout_stderr;
-        let (control_tx, control_rx) = mpsc::channel(32);
-        // Stdin writes preserve ordered backpressure on a dedicated worker so a
-        // slow child cannot block terminate, resize, expiration, or exit handling.
-        let (write_tx, write_rx) = mpsc::channel(MAX_PENDING_STDIN_WRITES);
-        let write_slots = Arc::new(Semaphore::new(MAX_PENDING_STDIN_WRITES));
+        let (controls, control_rx, write_rx) = ProcessControls::channels(tty);
         let notification_process_id = match &process_id {
             InternalProcessId::Generated(_) => None,
             InternalProcessId::Client(process_id) => Some(process_id.clone()),
@@ -215,37 +189,17 @@ impl CommandExecManager {
             &self.sessions,
             rpc_gate,
             process_key,
-            CommandExecSession::Active {
-                control_tx,
-                write_tx,
-                write_slots,
-                tty,
-            },
+            controls,
         )
         .await?;
         // Native spawn and handoff must survive cancellation of the RPC waiter.
         let spawn_owner = tokio::spawn(async move {
             let spawned = match command.split_first() {
                 Some((program, args)) => {
-                    let result = if tty {
-                        codex_utils_pty::spawn_pty_process(
-                            program,
-                            args,
-                            cwd.as_path(),
-                            &env,
-                            &arg0,
-                            size.unwrap_or_default(),
-                        )
-                        .await
-                    } else if stream_stdin {
-                        codex_utils_pty::spawn_pipe_process(program, args, cwd.as_path(), &env, &arg0)
-                            .await
-                    } else {
-                        codex_utils_pty::spawn_pipe_process_no_stdin(
-                            program, args, cwd.as_path(), &env, &arg0,
-                        )
-                        .await
-                    };
+                    let result = crate::native_process::spawn_native(
+                        program, args, cwd.as_path(), &env, &arg0,
+                        tty.then(|| size.unwrap_or_default()), stream_stdin,
+                    ).await;
                     result.map_err(|err| internal_error(format!("failed to spawn command: {err}")))
                 }
                 None => Err(internal_error("validated command unexpectedly empty")),
@@ -256,7 +210,9 @@ impl CommandExecManager {
                     let _run_owner = run_owner;
                     drop(control_rx);
                     drop(write_rx);
-                    outgoing.send_error(request_id, error).await;
+                    crate::publication::command_terminal(
+                        &outgoing, request_id, notification_process_id.is_some(), Err(error),
+                    ).await;
                     terminal_cleanup.release().await;
                     return;
                 }

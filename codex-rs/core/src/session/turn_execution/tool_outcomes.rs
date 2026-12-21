@@ -63,6 +63,7 @@ impl SamplingToolOutcome {
             canonical_artifact_required: false,
             nested_in_code_mode: false,
             scoped_artifact_recovery: false,
+            scoped_wait_recovery: false,
             code_mode_cell_id: None,
             wraps_nested_terminal: signal
                 .and_then(|signal| signal.get("nested_ordinal"))

@@ -202,6 +202,7 @@ struct SamplingToolOutcome {
     canonical_artifact_required: bool,
     nested_in_code_mode: bool,
     scoped_artifact_recovery: bool,
+    scoped_wait_recovery: bool,
     code_mode_cell_id: Option<String>,
     wraps_nested_terminal: bool,
     tests_executed: bool,
@@ -235,14 +236,18 @@ pub(crate) fn validation_scope_signal(
     _default_cwd: &std::path::Path,
     _environment_id: &str,
 ) -> Option<Value> {
-    if !tool_name_matches(tool_name, "write_stdin")
-        || !signal.as_ref().is_some_and(|signal| signal["collected_command_passed"].is_boolean())
-    {
+    if !tool_name_matches(tool_name, "write_stdin") {
         return signal;
     }
-    let arguments = canonical_tool_action(payload).value;
     let mut signal = signal?;
-    if let Some(process_id) = arguments.get("session_id").and_then(Value::as_u64) {
+    // A collection may carry the original command's public validation
+    // metadata, but cannot register a fresh launch (even across turns).
+    if let Some(fields) = signal.as_object_mut() {
+        fields.remove("command_validation");
+    }
+    if signal["collected_command_passed"].is_boolean()
+        && let Some(process_id) = canonical_tool_action(payload).value["session_id"].as_u64()
+    {
         signal["observed_process_id"] = serde_json::json!(process_id);
     }
     Some(signal)
@@ -390,6 +395,7 @@ struct ExplicitCompletion {
 struct SamplingRequestSignalState {
     runtime_semantics: HashMap<ToolName, crate::tools::registry::ToolSemanticCapabilities>,
     outcomes: Vec<SamplingToolOutcome>,
+    settled: bool,
     structured_actions: BTreeMap<u64, StructuredActionIdentity>,
     evidence_items: BTreeMap<u64, String>,
 
@@ -575,12 +581,19 @@ pub(crate) struct CodeModeToolResult<'a> {
     pub(crate) settlement: Option<&'a ToolDispatchSettlement>,
     pub(crate) canonical_artifact_required: bool,
     pub(crate) scoped_artifact_recovery: bool,
+    pub(crate) scoped_wait_recovery: bool,
 }
+
+// A live cell can deliver a nested result after its request was settled.
+// Keep the original ordinal and request-local classification until the next
+// turn settlement. The state does not own this queue.
+type LateCommandResults = Arc<Mutex<Vec<(u64, Arc<Mutex<SamplingRequestSignalState>>, usize)>>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct SamplingRequestSignalCollector {
     next_ordinal: Arc<AtomicU64>,
     state: Arc<Mutex<SamplingRequestSignalState>>,
+    late_commands: LateCommandResults,
     dispatch_ledger: Option<Arc<Mutex<DeterministicDispatchLedger>>>,
     request_state_revision: String,
     /// Attributed workspace, plan, input, instruction and tool exposure state
@@ -734,6 +747,8 @@ pub(crate) struct TurnExecutionControl {
     successful_compilation_scopes: BTreeMap<crate::validation::CompilationCheckScope, (u64, u64)>,
     next_validation_request: AtomicU64,
     pending_validation_processes: BTreeMap<u64, PendingValidation>,
+    pending_command_collections: BTreeMap<u64, bool>,
+    late_commands: LateCommandResults,
     validation_log_capture_incomplete: bool,
     /// Consecutive tool continuations that added no progress kind, plan or
     /// input change, delivered child event or process output.

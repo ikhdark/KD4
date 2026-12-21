@@ -553,8 +553,11 @@ impl ModelClientSession {
             delivery.awaiting_stream = true;
             self.request_entered_transport = true;
             self.dispatched_cache_scope = None;
+            let hint_target = self.client.models_manager.as_ref().and_then(|manager| {
+                manager.hint_target(model_info, self.client.http_client_factory.clone())
+            });
             let stream_result = websocket_connection
-                .stream_request_with_payload_observer(
+                .stream_request_with_catalog_observer(
                     &ws_request,
                     connection_reused,
                     Some(Arc::clone(&self.turn_state)),
@@ -642,6 +645,11 @@ impl ModelClientSession {
                             }
                     }) as Arc<dyn Fn() + Send + Sync>),
                     response_telemetry,
+                    move |hint| {
+                        if let Some(target) = &hint_target {
+                            target.observe(hint);
+                        }
+                    },
                 )
                 .await;
             // Payload preparation and queue admission precede the final auth

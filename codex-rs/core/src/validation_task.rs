@@ -522,13 +522,29 @@ pub(crate) async fn acquire_execution_resources(
     crate::validation_resources::acquire_python_test_resource(command, cwd, prepared_launch).await
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ValidationAdmissionError {
+    #[error("validation root turn is no longer active")]
+    InactiveRoot,
+    #[error("validation belongs to a different root turn")]
+    DifferentRoot,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for ValidationAdmissionError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 /// Checkpoint consumption before launch. Only proven nonexecution permits retry.
-pub(crate) async fn begin_policy_attempt(ctx: &ToolCtx) -> Result<(), String> {
+pub(crate) async fn begin_policy_attempt(ctx: &ToolCtx) -> Result<(), ValidationAdmissionError> {
     let Some(owner) = policy_attempt_owner(ctx) else { return Ok(()); };
     let budget = &ctx.turn.full_suite_budget;
     let checkpoint = budget.owned_checkpoint_guard().await;
     if budget.started_for(&owner) {
-        return Err("Validation already crossed the possible-start boundary for this call; retain its result or resume its live process instead of relaunching.".into());
+        return Err(ValidationAdmissionError::Other("Validation already crossed the possible-start boundary for this call; retain its result or resume its live process instead of relaunching.".into()));
     }
     if !budget.reserved_for(&owner) {
         return Ok(());
@@ -616,16 +632,20 @@ async fn persist_policy_settlement(
     call_id: &str,
     failure: &'static str,
 ) {
-    let root_result = session.services.agent_control.persist_root_validation_checkpoint(turn).await;
+    let root_result = session.services.agent_control.persist_root_validation_checkpoint(turn).await
+        .map_err(|error| error.to_string());
     let local_result = persist_local_policy_checkpoint(session, turn).await;
     for error in [root_result, local_result].into_iter().filter_map(Result::err) {
         tracing::warn!(%error, %call_id, "{failure}");
     }
 }
 
-async fn persist_policy_checkpoint(session: &Session, turn: &std::sync::Arc<TurnContext>) -> Result<(), String> {
+async fn persist_policy_checkpoint(
+    session: &Session,
+    turn: &std::sync::Arc<TurnContext>,
+) -> Result<(), ValidationAdmissionError> {
     session.services.agent_control.persist_root_validation_checkpoint(turn).await?;
-    persist_local_policy_checkpoint(session, turn).await
+    persist_local_policy_checkpoint(session, turn).await.map_err(Into::into)
 }
 
 async fn persist_local_policy_checkpoint(

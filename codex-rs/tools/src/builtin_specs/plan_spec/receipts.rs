@@ -1,3 +1,4 @@
+use codex_protocol::plan_tool::pending::{Kind, NextOperation, Owner};
 use serde_json::Value;
 use serde_json::json;
 
@@ -21,12 +22,13 @@ pub(super) fn update_plan_output_schema() -> Value {
         "type":"object",
         "description":"When no checklist step remains unfinished, open obligations by exact ID. For resolve-only use revision as expected_revision. For inventory.dispositions use the qualified key. No entry authorizes automatic closure.",
         "additionalProperties":{"type":"object","properties":{
-            "kind":{"enum":["pin","approved_plan","checklist","inventory","delegation","lineage"]},
-            "owner":{"enum":["agent","parent","native_followup","plan_store"]},
+            "kind":{"enum":Kind::ALL},
+            "owner":{"enum":Owner::ALL},
             "source":{"type":["object","string","null"],"description":"Input reference, external inventory ID, or null if unavailable."},
             "requirement":{"type":"string"},
             "required_evidence":{"type":"string"},
-            "next_operation":{"enum":["resolve","plan.continues","inventory.dispositions","await_owner","recover_history"]},
+            "next_operation":{"enum":NextOperation::ALL},
+            "followup":{"type":"object","description":"Original sender binding and observed attempt state. report_gap leaves coverage unresolved; it is not a settlement or a request to relaunch."},
             "validation_argv":{"type":"array","items":{"type":"string"}},
             "worker_evidence":{"type":"object"},
             "disposition":{"type":"object"}

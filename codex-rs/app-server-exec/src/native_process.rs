@@ -11,10 +11,93 @@ use codex_app_server_rpc::error_code::invalid_request;
 
 const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
 
-pub(crate) fn reported_exit_code(code: i32, expiration: Option<ExecExpirationOutcome>) -> i32 {
-    match expiration {
-        Some(ExecExpirationOutcome::TimedOut) => EXEC_TIMEOUT_EXIT_CODE,
-        Some(ExecExpirationOutcome::Cancelled) | None => code,
+pub(crate) async fn spawn_native(
+    program: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    arg0: &Option<String>,
+    terminal: Option<TerminalSize>,
+    stream_stdin: bool,
+) -> Result<codex_utils_pty::SpawnedProcess, String> {
+    match terminal {
+        Some(size) => codex_utils_pty::spawn_pty_process(program, args, cwd, env, arg0, size).await,
+        None if stream_stdin => codex_utils_pty::spawn_pipe_process(program, args, cwd, env, arg0).await,
+        None => codex_utils_pty::spawn_pipe_process_no_stdin(program, args, cwd, env, arg0).await,
+    }.map_err(|error| error.to_string())
+}
+
+/// The endpoint selects publication and cancellation events in its own order.
+/// This owner tracks the native exit/expiration race and termination retries.
+#[derive(Default)]
+pub(crate) struct Supervision {
+    pub(crate) observation_lost: bool,
+    expiration: Option<ExecExpirationOutcome>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl Supervision {
+    pub(crate) fn observe(&mut self, exit: NativeExitObservation) -> Option<i32> {
+        match exit {
+            NativeExitObservation::Exited(code) => Some(code),
+            NativeExitObservation::Lost => {
+                self.observation_lost = true;
+                self.deadline = None; // Recovery takes over automatic termination.
+                None
+            }
+        }
+    }
+
+    pub(crate) fn can_expire(&self) -> bool {
+        !self.observation_lost && self.expiration.is_none()
+    }
+
+    pub(crate) fn expire(&mut self, session: &ProcessHandle, outcome: ExecExpirationOutcome) -> Option<i32> {
+        if let Some(code) = session.exit_code() {
+            return Some(code);
+        }
+        self.expiration = Some(outcome);
+        None
+    }
+
+    pub(crate) fn schedule(&mut self, delay: Duration) {
+        self.deadline = Some(tokio::time::Instant::now() + delay);
+    }
+
+    pub(crate) fn schedule_retry(&mut self) {
+        self.schedule(Duration::from_secs(1));
+    }
+
+    pub(crate) async fn deadline(&self) {
+        match self.deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) async fn retry(&mut self, session: &Arc<ProcessHandle>) -> std::io::Result<()> {
+        if self.observation_lost {
+            self.deadline = None;
+            return Ok(());
+        }
+        let result = request_terminate_off_runtime(session).await;
+        self.schedule_retry();
+        result
+    }
+
+    pub(crate) fn finish(&self, session: &ProcessHandle, disconnected: bool) {
+        if (self.can_expire() && !disconnected)
+            || (self.observation_lost && session.termination_is_confirmed())
+        {
+            session.finish();
+        }
+    }
+
+    pub(crate) fn reported_exit_code(&self, code: i32) -> i32 {
+        match self.expiration {
+            Some(ExecExpirationOutcome::TimedOut) => EXEC_TIMEOUT_EXIT_CODE,
+            Some(ExecExpirationOutcome::Cancelled) | None => code,
+        }
     }
 }
 

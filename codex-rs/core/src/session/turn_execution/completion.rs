@@ -260,7 +260,12 @@ impl SamplingRequestSignalCollector {
                     && outcome.scoped_artifact_recovery
                     && outcome.background_process_id.is_none()
                     && admitted_cell(outcome);
-                (!successful_terminal && !consumed_process && !settled_reuse && !settled_read)
+                // The cell owner only verifies delivery once a later exact
+                // same-incarnation collection discharged the passive wait.
+                let settled_wait = *delivery_verified && outcome.scoped_wait_recovery
+                    && matches!(outcome.kind, SamplingToolOutcomeKind::RecoverableCancellation
+                        | SamplingToolOutcomeKind::Failure) && admitted_cell(outcome);
+                (!successful_terminal && !consumed_process && !settled_reuse && !settled_read && !settled_wait)
                         // The cell owner admits nested evidence using recovered
                         // coverage, which survives empty-yield packet rollover.
                         || (outcome.canonical_artifact_required && !admitted_cell(outcome))

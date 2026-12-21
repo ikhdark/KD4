@@ -167,6 +167,9 @@ impl CodeModeWaitHandler {
                 let dispatch_lease =
                     CellDispatchLease::new(Arc::clone(&exec.session), cell_id.clone());
                 let (wait_response, observation_failed) = dispatch_lease.observe(observation);
+                if observation_failed {
+                    exec.report_observation_failure(&call_id, &wait_response);
+                }
                 let authoritative_wait_signal = (!observation_failed)
                     .then(|| terminal_wait_owner_signal(&wait_response, &cell_id)).flatten();
                 let mut terminal_parent_call_id = None;
@@ -219,7 +222,7 @@ impl CodeModeWaitHandler {
                 if let Some(signal) = authoritative_wait_signal {
                     output = super::response_projection::merge_code_mode_signal(output, signal);
                 }
-                super::delivery::attach_delivery_decision(&mut output, delivery);
+                super::delivery::attach_delivery_decision(&exec, &call_id, &cell_id, &mut output, delivery);
                 super::delivery::attach_sealed_receipt_handoff(&mut output, &exec.turn);
                 exec.turn
                     .turn_timing_state

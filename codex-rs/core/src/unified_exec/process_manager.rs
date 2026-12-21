@@ -195,6 +195,7 @@ pub(super) enum PendingProcessOwner {
 pub(super) enum TerminalAppendOwner {
     ExitWatcher,
     AbandonedStartup,
+    ShutdownCorrection,
 }
 
 pub(super) struct BackgroundAppendPending {

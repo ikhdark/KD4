@@ -1,3 +1,4 @@
+mod compaction;
 mod preparation;
 mod prepared_cache;
 mod reasoning_estimates;

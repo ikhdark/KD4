@@ -461,8 +461,8 @@ pub(super) async fn prepared_prompt_admission(
         local_tokens,
         calibrated_tokens: total,
     } = prompt_token_estimates(sess, turn, prompt).await;
-    let (scope, local_scope) = match turn.config.model_auto_compact_token_limit_scope {
-        AutoCompactTokenLimitScope::Total => (total, local_tokens),
+    let (scope, local_scope, prefill) = match turn.config.model_auto_compact_token_limit_scope {
+        AutoCompactTokenLimitScope::Total => (total, local_tokens, None),
         // The window's first server-observed request input is its prefix. Until one is
         // observed, the admitted request establishes it: an estimated baseline covers
         // history only, so subtracting it from this full prepared request would charge
@@ -478,11 +478,12 @@ pub(super) async fn prepared_prompt_admission(
             (
                 server_prefill.map_or(0, |prefill| total.saturating_sub(prefill)),
                 server_prefill.map_or(0, |prefill| local_tokens.saturating_sub(prefill)),
+                server_prefill,
             )
         }
     };
     let (full_context_window_limit_reached, token_limit_reached) =
-        context_window::prepared_context_window_limits_reached(turn, total, scope);
+        context_window::prepared_context_window_limits_reached(turn, total, scope, prefill);
     // A selected one-request waiver preserves normal tool capability. Recheck
     // the reserve against the immutable prepared prompt, never just the prior receipt.
     let soft_limit_waived = prompt.soft_limit_waiver

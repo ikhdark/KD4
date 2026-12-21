@@ -14,6 +14,7 @@ export type { ContentItem } from "./ContentItem";
 export type { ConversationGitInfo } from "./ConversationGitInfo";
 export type { ConversationSummary } from "./ConversationSummary";
 export type { ExecOutputStream } from "./ExecOutputStream";
+export type { ExecShutdownStatus } from "./ExecShutdownStatus";
 export type { FileChangeEffect } from "./FileChangeEffect";
 export type { FileChangeEffects } from "./FileChangeEffects";
 export type { FileSystemAccessMode } from "./FileSystemAccessMode";

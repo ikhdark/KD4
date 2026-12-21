@@ -13,7 +13,6 @@ use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use codex_utils_pty::SpawnedProcess;
 use codex_utils_pty::TerminalSize;
 use tokio::sync::Mutex;
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -24,7 +23,7 @@ use crate::native_process::terminal_size_from_protocol;
 use crate::sessions::ConnectionSessionMap;
 use crate::sessions::ExecRunTasks;
 use crate::sessions::SessionReservation;
-use crate::stdin::MAX_PENDING_STDIN_WRITES;
+use crate::controls::{ControlRequest, ProcessControls};
 use crate::stdin::StdinWriteRequest;
 use codex_app_server_rpc::connection_rpc_gate::ConnectionRpcGate;
 use codex_app_server_rpc::error_code::capacity_error;
@@ -211,25 +210,7 @@ impl crate::sessions::ConnectionSessionKey for ConnectionProcessHandle {
     }
 }
 
-#[derive(Clone)]
-struct ProcessSession {
-    control_tx: mpsc::Sender<ProcessControlRequest>,
-    write_tx: mpsc::Sender<StdinWriteRequest>,
-    write_slots: Arc<Semaphore>,
-    tty: bool,
-}
-
-type ProcessSessions = ConnectionSessionMap<ConnectionProcessHandle, ProcessSession>;
-
-enum ProcessControl {
-    Resize { size: TerminalSize },
-    Kill,
-}
-
-struct ProcessControlRequest {
-    control: ProcessControl,
-    response_tx: Option<oneshot::Sender<Result<(), JSONRPCErrorError>>>,
-}
+type ProcessSessions = ConnectionSessionMap<ConnectionProcessHandle, ProcessControls>;
 
 struct StartProcessParams {
     outgoing: Arc<OutgoingMessageSender>,
@@ -251,14 +232,14 @@ struct RunProcessParams {
     request_id: ConnectionRequestId,
     process_handle: String,
     spawned: SpawnedProcess,
-    control_rx: mpsc::Receiver<ProcessControlRequest>,
+    control_rx: mpsc::Receiver<ControlRequest>,
     write_rx: mpsc::Receiver<StdinWriteRequest>,
     stream_stdin: bool,
     stream_stdout_stderr: bool,
     expiration: ExecExpiration,
     output_bytes_cap: Option<usize>,
     connection_cancellation: CancellationToken,
-    terminal_cleanup: SessionReservation<ConnectionProcessHandle, ProcessSession>,
+    terminal_cleanup: SessionReservation<ConnectionProcessHandle, ProcessControls>,
     response_publication: oneshot::Receiver<Option<RoutePublicationFence>>,
 }
 
@@ -287,11 +268,7 @@ impl ProcessExecRequestProcessor {
         let stream_stdin = tty || stream_stdin;
         let stream_stdout_stderr = tty || stream_stdout_stderr;
         let arg0 = None;
-        let (control_tx, control_rx) = mpsc::channel(32);
-        // Stdin writes preserve ordered backpressure on a dedicated worker so a
-        // slow child cannot block kill, resize, expiration, or exit handling.
-        let (write_tx, write_rx) = mpsc::channel(MAX_PENDING_STDIN_WRITES);
-        let write_slots = Arc::new(Semaphore::new(MAX_PENDING_STDIN_WRITES));
+        let (controls, control_rx, write_rx) = ProcessControls::channels(tty);
         let process_key = ConnectionProcessHandle {
             connection_id: request_id.connection_id,
             process_handle: process_handle.clone(),
@@ -301,12 +278,7 @@ impl ProcessExecRequestProcessor {
             &self.sessions,
             rpc_gate,
             process_key,
-            ProcessSession {
-                control_tx,
-                write_tx,
-                write_slots,
-                tty,
-            },
+            controls,
         )
         .await?;
         // An RPC cancellation drops only the waiter, never the reservation owner.
@@ -315,22 +287,10 @@ impl ProcessExecRequestProcessor {
             terminal_cleanup.release().await;
             return Err(internal_error("validated process command unexpectedly empty"));
         };
-        let spawned = if tty {
-            codex_utils_pty::spawn_pty_process(
-                program,
-                args,
-                cwd.as_path(),
-                &env,
-                &arg0,
-                size.unwrap_or_default(),
-            )
-            .await
-        } else if stream_stdin {
-            codex_utils_pty::spawn_pipe_process(program, args, cwd.as_path(), &env, &arg0).await
-        } else {
-            codex_utils_pty::spawn_pipe_process_no_stdin(program, args, cwd.as_path(), &env, &arg0)
-                .await
-        };
+        let spawned = crate::native_process::spawn_native(
+            program, args, cwd.as_path(), &env, &arg0,
+            tty.then(|| size.unwrap_or_default()), stream_stdin,
+        ).await;
         let spawned = match spawned {
             Ok(spawned) => spawned,
             Err(err) => {

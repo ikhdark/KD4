@@ -187,7 +187,7 @@ pub(crate) fn filter_unchanged_sampling_context_items(
     })
 }
 
-fn has_trusted_repository_diff(item: &ResponseItem) -> bool {
+pub(crate) fn has_trusted_repository_diff(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { role, content, .. }
         if role == "user" && is_trusted_stable_context_item(item)
             && content.iter().any(|part| matches!(part, ContentItem::InputText { text }

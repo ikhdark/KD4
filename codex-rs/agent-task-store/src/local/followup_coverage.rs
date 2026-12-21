@@ -15,6 +15,40 @@ pub struct FollowupCoverage<'a> {
     pub message_id: &'a str,
 }
 
+/// A sender-side observation, not a delivery receipt or settlement authority.
+#[derive(Serialize)]
+pub struct FollowupStatus {
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+    message_id: String,
+    consumed_turn_id: Option<String>,
+    attempt_state: Option<AttemptState>,
+    sealed_gate_rejected: bool,
+    pending_gates: Vec<GateKind>,
+    superseded: bool,
+    reviewed: bool,
+}
+
+impl FollowupStatus {
+    pub fn observed(&self) -> bool {
+        self.attempt_state.is_some()
+    }
+
+    pub fn needs_gate_review(&self) -> bool {
+        self.attempt_state == Some(AttemptState::Completed) && !self.pending_gates.is_empty()
+    }
+
+    /// Consumption only commits while active. Pending gates, replaceable
+    /// historical verdicts and restorable evidence do not prove a dead end.
+    pub fn requires_handoff(&self) -> bool {
+        self.superseded || self.reviewed || self.sealed_gate_rejected || match self.attempt_state {
+            Some(AttemptState::Active) | None => false,
+            Some(AttemptState::Completed) => self.consumed_turn_id.is_none(),
+            Some(AttemptState::NeedsMain | AttemptState::Violated | AttemptState::Abandoned) => true,
+        }
+    }
+}
+
 pub struct FollowupSettlement {
     pub turn_id: String,
     pub call_id: String,
@@ -261,6 +295,70 @@ impl LocalAgentTaskStore {
         }
         tx.commit().await?;
         Ok(results)
+    }
+    /// Read the original bindings even for unconsumed, superseded or already
+    /// reviewed dispatches. No newer receipt can stand in for the bound attempt.
+    pub async fn followup_statuses(
+        &self,
+        root_session_id: &str,
+        sender_thread_id: &str,
+        ids: &[&str],
+    ) -> StoreResult<BTreeMap<String, FollowupStatus>> {
+        let rows = sqlx::query(
+            "SELECT f.coverage_id, f.assignment_id, f.attempt_id, f.message_id,
+                    f.consumed_turn_id, f.reviewed, a.state,
+                    EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
+                            AND g.status IN (?, ?, ?)
+                            AND (g.kind NOT IN (?, ?) OR EXISTS (
+                                SELECT 1 FROM gate_verdicts v WHERE v.attempt_id = a.attempt_id
+                                  AND v.assignment_id = g.assignment_id AND v.kind = g.kind
+                                  AND v.body_json = g.body_json))) AS sealed_gate_rejected,
+                    (SELECT json_group_array(json(g.kind)) FROM gates g
+                     WHERE g.assignment_id = a.assignment_id AND g.kind IN (?, ?)
+                       AND (g.status = ? OR NOT EXISTS (
+                           SELECT 1 FROM gate_verdicts v WHERE v.attempt_id = a.attempt_id
+                              AND v.assignment_id = g.assignment_id AND v.kind = g.kind
+                              AND v.body_json = g.body_json))) AS pending_gates,
+                    EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
+                            AND newer.ordinal > a.ordinal) AS superseded
+             FROM followup_coverage f
+             LEFT JOIN assignments s ON s.assignment_id = f.assignment_id AND s.root_session_id = f.root_session_id
+               AND CASE WHEN json_valid(s.body_json)
+                        THEN json_extract(s.body_json, '$.assignment_record_version') = ?
+                        ELSE 0 END
+             LEFT JOIN attempts a ON a.attempt_id = f.attempt_id AND a.assignment_id = s.assignment_id
+             WHERE f.root_session_id = ? AND f.sender_thread_id = ?
+               AND f.coverage_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(encode(&GateStatus::Failed)?)
+        .bind(encode(&GateStatus::ChangesRequested)?)
+        .bind(encode(&GateStatus::Violated)?)
+        .bind(encode(&GateKind::Review)?)
+        .bind(encode(&GateKind::Verification)?)
+        .bind(encode(&GateKind::Review)?)
+        .bind(encode(&GateKind::Verification)?)
+        .bind(encode(&GateStatus::Pending)?)
+        .bind(ASSIGNMENT_RECORD_VERSION)
+        .bind(root_session_id)
+        .bind(sender_thread_id)
+        .bind(encode(&ids)?)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(|row| {
+            Ok((row.try_get("coverage_id")?, FollowupStatus {
+                assignment_id: AssignmentId::parse(row.try_get::<&str, _>("assignment_id")?)?,
+                attempt_id: AttemptId::parse(row.try_get::<&str, _>("attempt_id")?)?,
+                message_id: row.try_get("message_id")?,
+                consumed_turn_id: row.try_get("consumed_turn_id")?,
+                // A legacy registration is still owner-managed even when
+                // its exact attempt cannot be interpreted in this version.
+                attempt_state: row.try_get::<Option<&str>, _>("state")?.map(decode).transpose()?,
+                pending_gates: decode(row.try_get::<&str, _>("pending_gates")?)?,
+                sealed_gate_rejected: row.try_get("sealed_gate_rejected")?,
+                superseded: row.try_get("superseded")?,
+                reviewed: row.try_get("reviewed")?,
+            }))
+        }).collect()
     }
 
     /// Compatibility fence for a retained sender plan from before the

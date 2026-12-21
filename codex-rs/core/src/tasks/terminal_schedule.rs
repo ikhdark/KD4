@@ -129,8 +129,17 @@ impl Session {
     }
 
     /// A Stop can still address this turn while another outcome owns its
-    /// terminal event. Revoke the exact wakes without replacing that outcome.
-    fn stop_followups_of_terminalizing_turn(self: &Arc<Self>, turn_id: &str) {
+    /// terminal event. Revoke exact wakes immediately. An ordinary failure
+    /// publishes its spawn target later, before releasing the interaction.
+    fn stop_agents_of_terminalizing_turn(self: &Arc<Self>, coordinator: &Arc<TurnTerminalCoordinator>) {
+        let session = Arc::clone(self);
+        let terminal = Arc::clone(coordinator);
+        self.terminal_tasks.spawn(async move {
+            terminal.wait_completed().await;
+            session.interrupt_agents_left_running_by_failed_turn(Some(terminal.turn_id())).await;
+        });
+
+        let turn_id = coordinator.turn_id();
         let Some(owner) = self.services.agent_control.registry()
             .followup_turn(self.thread_id, turn_id)
         else {
@@ -176,12 +185,22 @@ impl Session {
         self: &Arc<Self>,
         registry: &AgentRegistry,
         root: codex_protocol::ThreadId,
-    ) -> bool {
-        self.schedule_turn_terminal_with_owner(
+    ) -> codex_protocol::error::Result<bool> {
+        match self.schedule_turn_terminal_with_owner(
             None,
             TurnTerminalOutcome::Aborted(TurnAbortReason::Interrupted),
             Some(OwnedInterrupt::SpawnBranch { registry, root }),
-        ).await.matched()
+        ).await {
+            TerminalSchedule::Started(_) | TerminalSchedule::AlreadyRunning(_) => Ok(true),
+            // The caller saw a running/initializing child. Cancelling MCP
+            // startup alone cannot fence a queued submission or a taskless
+            // reservation. Keep the exact failed-turn target available.
+            TerminalSchedule::StartupInterrupted | TerminalSchedule::NotFound => {
+                Err(codex_protocol::error::CodexErr::AgentDeliveryIncomplete {
+                    reason: "spawned child interrupt was not confirmed",
+                })
+            }
+        }
     }
 
     fn schedule_turn_terminal<'a>(
@@ -250,13 +269,13 @@ impl Session {
                             && !self.shutting_down.load(Ordering::Acquire);
                         let Some(permit) = permit else {
                             if user_interrupt {
-                                self.stop_followups_of_terminalizing_turn(coordinator.turn_id());
+                                self.stop_agents_of_terminalizing_turn(&coordinator);
                             }
                             return TerminalSchedule::AlreadyRunning(coordinator);
                         };
                         let Some(task) = active_turn.task.take() else {
                             if user_interrupt {
-                                self.stop_followups_of_terminalizing_turn(coordinator.turn_id());
+                                self.stop_agents_of_terminalizing_turn(&coordinator);
                             }
                             return TerminalSchedule::AlreadyRunning(coordinator);
                         };

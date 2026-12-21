@@ -77,8 +77,8 @@ function capability(name) {
   Object.defineProperty(globalThis, "set_plan_status", {
     value: async function set_plan_status(prior, updates, resolve = [], { compact = true } = {}) {
       if (typeof prior?.revision !== "string" || !/^[a-f0-9]{64}$/.test(prior.revision) ||
-          !Array.isArray(updates) || !updates.length || !Array.isArray(resolve))
-        throw new TypeError("expected a prior plan receipt, status pairs and optional resolution IDs");
+          !Array.isArray(updates) || !Array.isArray(resolve) || (!updates.length && !resolve.length))
+        throw new TypeError("expected a prior plan receipt and status pairs or explicit resolution IDs");
       const set = updates.map(pair => {
         if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) ||
             pair[0] < 0 || !["pending","in_progress","completed"].includes(pair[1]))
@@ -87,7 +87,8 @@ function capability(name) {
       });
       const closing = checked && arguments.length < 3 && set.every(row => row.status === "completed");
       checked = false;
-      return capability("update_plan")({expected_revision: prior.revision, set,
+      return capability("update_plan")({expected_revision: prior.revision,
+        ...(set.length && {set}),
         ...(resolve.length && {resolve}),
         ...(compact === true && {receipt: closing ? "checked_status_v1" : "status_v1"})});
     },

@@ -213,20 +213,17 @@ pub(super) struct UnavailableModelProjectionOutput {
 const MODEL_DELIVERY_UNAVAILABLE_PREFIX: &str = "<tool_result_delivery_unavailable>";
 
 /// A host control, not cell output. Only emitted for a durable, complete
-/// artifact when even its ID would exceed the per-cell text cap.
-pub(super) fn cell_recovery_receipt(call_id: &str, artifact_id: &str) -> ResponseItem {
+/// artifact whose exact recovery instructions could not fit inline.
+pub(super) fn cell_recovery_receipt(call_id: &str, mut recovery: Value) -> ResponseItem {
+    recovery["cell_output_truncated"] = call_id.into();
+    recovery["notice"] = "Recovery instructions did not fit inline. Use recovery.arguments for the retained artifact, not a replay. Process the selection in-cell if display is constrained.".into();
     ResponseItem::Message {
         id: None,
         role: "developer".into(),
         phase: None,
         internal_chat_message_metadata_passthrough: None,
         content: vec![codex_protocol::models::ContentItem::InputText {
-            text: serde_json::json!({
-                "cell_output_truncated":call_id,
-                "artifact_id":artifact_id,
-                "recovery_tool":"read_tool_output",
-                "notice":"Cell output omitted under the hard limit. Recover from this artifact; do not replay effects."
-            }).to_string(),
+            text: recovery.to_string(),
         }],
     }
 }

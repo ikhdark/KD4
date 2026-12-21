@@ -20,7 +20,7 @@ use super::declared_lineage_evidence;
 use super::ExecCommandToolOutput;
 use super::ExecOutputEncoding;
 use super::ExecSessionCapabilities;
-use super::ExecShutdownStatus;
+use codex_code_mode::command_outcome::{CommandExit, CommandResult, ExecutionState};
 use super::executor_sandbox_denial_failure;
 use super::function_tool_response;
 use super::windows_abnormal_exit_notice;
@@ -29,19 +29,8 @@ impl ExecCommandToolOutput {
     /// Only a definitive collection settles a validation launch. Successful
     /// termination acknowledges cancellation, not a passing check.
     pub(crate) fn collected_command_passed(&self) -> Option<bool> {
-        let shutdown_confirmed = self.session_capabilities.as_ref()
-            .and_then(|capabilities| capabilities.shutdown)
-            == Some(ExecShutdownStatus::ShutdownConfirmed);
-        (self.process_exited
-            && self.process_id.is_none()
-            && (self.exit_code.is_some()
-                || self.error.is_some()
-                || self.sandbox_denied
-                || shutdown_confirmed))
-            .then_some(self.exit_code == Some(0)
-                && self.error.is_none()
-                && !self.sandbox_denied
-                && !shutdown_confirmed)
+        // A check requires zero; no search or diff analysis is needed.
+        self.command_outcome(None).validation_passed()
     }
 
     fn response_from_raw(&self, call_id: &str, payload: &ToolPayload, raw_output: &str) -> ResponseInputItem {
@@ -75,28 +64,12 @@ impl ToolOutput for ExecCommandToolOutput {
     }
 
     fn outcome_for_logging(&self) -> ToolOutputOutcome {
-        // The owner confirmed the cancellation it was asked for, tree cleanup included,
-        // so the nonzero exit is that request's expected result rather than a failure.
-        let cancellation_confirmed = self.process_exited
-            && self.process_id.is_none()
-            && self.session_capabilities.as_ref().and_then(|capabilities| capabilities.shutdown)
-                == Some(ExecShutdownStatus::ShutdownConfirmed);
-        if self.sandbox_denied
-            || self.error.is_some()
-            || (self.process_exited
-                && self.exit_code != Some(0)
-                && !self.search_no_match_is_success()
-                && !self.comparison_completed()
-                && !cancellation_confirmed)
-        {
+        let facts = self.command_outcome(self.result_outcome());
+        if facts.failure {
             ToolOutputOutcome::Failure
-        } else if self.process_id.is_some() {
+        } else if facts.has_handle {
             ToolOutputOutcome::Yielded
-        } else if self.exit_code == Some(0)
-            || self.search_no_match_is_success()
-            || self.comparison_completed()
-            || cancellation_confirmed
-        {
+        } else if facts.control_succeeded() {
             ToolOutputOutcome::Success
         } else {
             ToolOutputOutcome::Failure
@@ -287,18 +260,20 @@ impl ToolOutput for ExecCommandToolOutput {
             chunk_id: Option<String>,
             wall_time_seconds: f64,
             exit_code: Option<i32>,
-            execution_state: &'static str,
+            execution_state: ExecutionState,
             #[serde(skip_serializing_if = "Option::is_none")]
             session_id: Option<u32>,
             #[serde(skip_serializing_if = "Option::is_none")]
             session_capabilities: Option<ExecSessionCapabilities>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            continuation: Option<codex_protocol::tool_failure::ToolOperationHandle>,
             process_exited: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             output_drained: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
             search_no_match: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            outcome: Option<&'static str>,
+            outcome: Option<CommandResult>,
             #[serde(skip_serializing_if = "Option::is_none")]
             mixed_search: Option<JsonValue>,
             output_complete: bool,
@@ -400,6 +375,7 @@ impl ToolOutput for ExecCommandToolOutput {
         // Never offer a truncated or lossy string as JSON. Larger/binary streams
         // remain unavailable here; the combined output artifact is still retained.
         let locator_only = self.exit_code == Some(0) && self.process_id.is_none()
+            && self.session_capabilities.is_none_or(|caps| caps.shutdown.is_none())
             && self.error.is_none() && !self.sandbox_denied
             && self.process_exited && self.raw_output_artifact.as_ref().is_some_and(RawOutputArtifact::capture_finalized_complete)
             && !self.raw_output_artifact.as_ref().is_some_and(RawOutputArtifact::retention_limit_hit)
@@ -461,6 +437,8 @@ impl ToolOutput for ExecCommandToolOutput {
                     }))
             })
         };
+        let outcome = self.result_outcome();
+        let facts = self.command_outcome(outcome);
         let result = UnifiedExecCodeModeResult {
             validation_receipt_id: self.validation_receipt_id.clone(),
             criterion_evidence: self.criterion_evidence.clone(),
@@ -472,13 +450,8 @@ impl ToolOutput for ExecCommandToolOutput {
             // A live handle, unknown exit or shutdown is not a completed check.
             success: if self.sandbox_denied {
                 Some(false)
-            } else if self.process_exited
-                && self.process_id.is_none()
-                && self.output_drained() == Some(true)
-                && self.session_capabilities.and_then(|caps| caps.shutdown).is_none()
-                && (self.exit_code.is_some() || self.error.is_some())
-            {
-                Some(self.success_for_logging())
+            } else if facts.closed() && facts.drained == Some(true) {
+                facts.success()
             } else {
                 None
             },
@@ -532,10 +505,20 @@ impl ToolOutput for ExecCommandToolOutput {
             execution_state: self.execution_state(),
             session_id: self.process_id,
             session_capabilities: self.session_capabilities,
+            // The same callable handle must survive storage in a cell and
+            // projection into the model's live-command receipt. An exited
+            // process may still have a session while its output drains.
+            continuation: self.process_id.zip(self.session_capabilities)
+                .filter(|(_, capabilities)| capabilities.polling)
+                .map(|(id, capabilities)| {
+                    codex_protocol::tool_failure::ToolOperationHandle::process_collection(
+                        id, capabilities.incarnation,
+                    )
+                }),
             process_exited: self.process_exited,
-            output_drained: self.output_drained(),
-            search_no_match: self.search_no_match_is_success().then_some(true),
-            outcome: self.result_outcome(),
+            output_drained: facts.drained,
+            search_no_match: (facts.exit == CommandExit::SearchMiss).then_some(true),
+            outcome,
             mixed_search: streams.filter(|_| streams_complete == Some(true))
                 .and_then(|[stdout, stderr]| self.mixed_search(stdout, stderr)),
             output_complete: self.process_exited

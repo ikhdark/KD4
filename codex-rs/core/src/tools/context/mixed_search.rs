@@ -96,23 +96,24 @@ impl BoundSearch {
     }
 
     pub(crate) fn outcome(&self, exit: Option<i32>, snapshot: &crate::unified_exec::ProcessOutputSnapshot)
-        -> Option<&'static str>
+        -> Option<codex_code_mode::command_outcome::CommandResult>
     {
         use codex_command_analysis::command_search::ExitOne;
+        use codex_code_mode::command_outcome::CommandResult;
         if !snapshot.output_closed || !snapshot.streams_are_exact { return None; }
         if exit == Some(1) && snapshot.stderr.is_empty() {
             match self {
-                Self::ExitOne(ExitOne::Differences) => return Some("differences_found"),
-                Self::ExitOne(ExitOne::NoMatch) if snapshot.stdout.is_empty() => return Some("no_match"),
+                Self::ExitOne(ExitOne::Differences) => return Some(CommandResult::Differences),
+                Self::ExitOne(ExitOne::NoMatch) if snapshot.stdout.is_empty() => return Some(CommandResult::NoMatch),
                 Self::ExitOne(ExitOne::FormatCheck) if snapshot.stdout.starts_with(b"Diff in ") =>
-                    return Some("format_differences"),
+                    return Some(CommandResult::FormatDifferences),
                 _ => {}
             }
         }
         if exit != Some(2) { return None; }
         let mixed = self.diagnostic(std::str::from_utf8(&snapshot.stdout).ok()?,
             std::str::from_utf8(&snapshot.stderr).ok()?)?;
-        (mixed["other_stderr_lines"] == 0).then_some("partial_paths")
+        (mixed["other_stderr_lines"] == 0).then_some(CommandResult::PartialPaths)
     }
 
     pub(crate) fn diagnostic(&self, stdout: &str, stderr: &str) -> Option<Value> {

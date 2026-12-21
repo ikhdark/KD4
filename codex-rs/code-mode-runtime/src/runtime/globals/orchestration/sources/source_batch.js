@@ -1,3 +1,53 @@
+// Render guarded postimages without treating intermediate text as a disk receipt.
+function renderRangeUpdates(updates, lines, check) {
+  const files = new Map();
+  let remaining = 8 * 1024 * 1024;
+  const append = (file, part, pending) => {
+    if (file.pending) {
+      file.parts.push(file.newline);
+      remaining -= file.newline.length;
+    }
+    remaining -= part.length;
+    check(remaining >= 0, previewLimitMessage);
+    file.parts.push(part);
+    file.pending = pending;
+  };
+  const keep = (file, end) => {
+    if (end <= file.cursor) return;
+    const {original, offsets, cursor, bom} = file;
+    const kept = original.slice(cursor ? offsets[cursor] : bom.length, offsets[end]);
+    append(file, kept, !kept.endsWith("\n"));
+  };
+  for (const [path, hash, start, end, replacement] of updates) {
+    const {text, offsets} = lines(path);
+    check(end < offsets.length, "range outside source: " + path);
+    let file = files.get(path);
+    if (!file) {
+      const newline = text.includes("\r\n") ? "\r\n" : "\n";
+      check(!/\r(?!\n)/.test(text) && (newline === "\n" || !/(?:^|[^\r])\n/.test(text)),
+        "preview needs uniform LF or CRLF line endings: " + path);
+      const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+      file = {path, hash, newline, original:text, offsets, bom, parts:[bom], cursor:0, pending:false};
+      files.set(path, file);
+      remaining -= bom.length;
+    }
+    keep(file, start === "after" ? end : start - 1);
+    for (const line of replacement) {
+      check(!line.startsWith("\uFEFF") && line.isWellFormed(), "ambiguous signature or malformed line: " + path);
+      append(file, line, true);
+    }
+    file.cursor = end;
+  }
+  return Array.from(files.values(), file => {
+    const {path, hash, original, offsets, parts} = file;
+    keep(file, offsets.length - 1);
+    if (file.pending && (!original || original.endsWith("\n"))) append(file, "", false);
+    const text = parts.join("");
+    check(text !== original, "unchanged postimage: " + path);
+    return {path, source_sha256:hash, text};
+  });
+}
+
 function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan) {
   // An index over existing receipts, never a replacement for their authority.
   // No cell-global cache: a new batch cannot inherit another read's coverage.
@@ -81,7 +131,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
       };
       const group = (requests, width, project) => {
         check(Array.isArray(requests) && requests.length > 0 && requests.length <= 64,
-          "expected 1–64 requests");
+          "expected 1–64 requests" + (Array.isArray(requests) ? "; got " + requests.length : ""));
         return Array.from(requests, tuple => {
           check(Array.isArray(tuple) && tuple.length === width, "invalid request tuple");
           return project(...tuple);
@@ -260,12 +310,9 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         ranges(requests) {
           // KDA prepare_edits: validate the original ranges before trimming.
           // Shared context must not conceal a conflict between two requests.
-          const before = [], last = new Map();
+          const before = [];
           const update = draft(requests, 4, (path, start, end, replacement) => {
             const { info } = entries.get(path);
-            const key = info.resolved;
-            // Like KDA workspace_edits, a gap consumes no original lines.
-            // Retain each insertion in request order, including equal positions.
             if (start === "after") {
               check(Number.isSafeInteger(end) && end >= 0 && end < lines(path).offsets.length,
                 "insertion outside source: " + path);
@@ -273,9 +320,6 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
             } else {
               before.push(window(path, start, end));
             }
-            check((start === "after" ? end : start - 1) >= (last.get(key) ?? 0),
-              "overlapping or unordered ranges: " + path);
-            last.set(key, end);
             check(Array.isArray(replacement) && (replacement.length || start !== "after"),
               "expected a line array; [] deletes an inclusive range only");
             return [start, end, Array.from(replacement, line => {
@@ -283,6 +327,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
               return line;
             })];
           });
+          requireRangeOrder(update, ([path]) => entries.get(path).info.resolved, () => ({update}));
           // Keep at least one line on each side of an ordinary replacement.
           // Explicit gap insertions already have no preimage to trim.
           for (const edit of update) {
@@ -317,51 +362,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         // separator at an unterminated EOF is only needed if another line follows.
         previewRanges(requests) {
           const result = batch.ranges(requests);
-          const files = new Map();
-          let remaining = 8 * 1024 * 1024;
-          const append = (file, part, pending) => {
-            if (file.pending) {
-              file.parts.push(file.newline);
-              remaining -= file.newline.length;
-            }
-            remaining -= part.length;
-            check(remaining >= 0, previewLimitMessage);
-            file.parts.push(part);
-            file.pending = pending;
-          };
-          const keep = (file, end) => {
-            if (end <= file.cursor) return;
-            const {original, offsets, cursor, bom} = file;
-            const kept = original.slice(cursor ? offsets[cursor] : bom.length, offsets[end]);
-            append(file, kept, !kept.endsWith("\n"));
-          };
-          for (const [path, hash, start, end, replacement] of result.plan.update) {
-            const {text, offsets} = lines(path);
-            let file = files.get(path);
-            if (!file) {
-              const newline = text.includes("\r\n") ? "\r\n" : "\n";
-              check(!/\r(?!\n)/.test(text) && (newline === "\n" || !/(?:^|[^\r])\n/.test(text)),
-                "preview needs uniform LF or CRLF line endings: " + path);
-              const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
-              file = {path, hash, newline, original:text, offsets, bom, parts:[bom], cursor:0, pending:false};
-              files.set(path, file);
-              remaining -= bom.length;
-            }
-            keep(file, start === "after" ? end : start - 1);
-            for (const line of replacement) {
-              check(!line.startsWith("\uFEFF") && line.isWellFormed(), "ambiguous signature or malformed line: " + path);
-              append(file, line, true);
-            }
-            file.cursor = end;
-          }
-          const expected = Array.from(files.values(), file => {
-            const {path, hash, original, offsets, parts} = file;
-            keep(file, offsets.length - 1);
-            if (file.pending && (!original || original.endsWith("\n"))) append(file, "", false);
-            const text = parts.join("");
-            check(text !== original, "unchanged postimage: " + path);
-            return {path, source_sha256:hash, text};
-          });
+          const expected = renderRangeUpdates(result.plan.update, lines, check);
           return {...result, expected};
         },
         compose(path, start, end, parts) {

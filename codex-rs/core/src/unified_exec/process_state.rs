@@ -10,11 +10,7 @@ pub(crate) struct ProcessState {
 
 impl ProcessState {
     pub(super) fn shutdown_is_pending(&self) -> bool {
-        use crate::tools::context::ExecShutdownStatus;
-        match self.shutdown {
-            Some(ExecShutdownStatus::CancellationRequested | ExecShutdownStatus::ShutdownUncertain) => true,
-            Some(ExecShutdownStatus::ShutdownConfirmed) | None => false,
-        }
+        self.shutdown.is_some_and(crate::tools::context::ExecShutdownStatus::is_pending)
     }
 
     pub(super) fn observation_status(&self) -> &'static str {

@@ -187,7 +187,14 @@ impl UnifiedExecProcess {
         &self,
         tty: bool,
     ) -> crate::tools::context::ExecSessionCapabilities {
-        let state = self.observed_state();
+        self.capabilities_for_state(tty, &self.observed_state())
+    }
+
+    pub(in crate::unified_exec) fn capabilities_for_state(
+        &self,
+        tty: bool,
+        state: &super::ProcessState,
+    ) -> crate::tools::context::ExecSessionCapabilities {
         let running = !state.has_exited;
         let pending = state.shutdown_is_pending();
         let output_drained = self.output_is_closed();
@@ -222,6 +229,24 @@ impl UnifiedExecProcess {
         self.termination_requested.load(Ordering::Acquire)
     }
 
+    /// A naturally completed, drained owner whose native job was already
+    /// observed empty needs only retirement, not a new cancellation verdict.
+    fn passive_retirement(&self) -> bool {
+        self.has_exited() && self.output_is_closed() && self.process_handle.termination_is_confirmed()
+            && self.shutdown_status().is_none() && !self.termination_was_requested()
+    }
+
+    pub(in crate::unified_exec) fn request_cleanup(&self) {
+        if !self.passive_retirement() {
+            self.request_cancellation();
+        }
+    }
+
+    pub(in crate::unified_exec) async fn confirm_cleanup(&self) -> Result<(), UnifiedExecError> {
+        if self.passive_retirement() { return Ok(()); }
+        self.terminate_confirmed().await
+    }
+
     /// Called while the manager still holds its store gate, before handing
     /// confirmation to an async worker. Retirement cannot race that handoff.
     pub(in crate::unified_exec) fn request_cancellation(&self) {
@@ -252,36 +277,38 @@ impl UnifiedExecProcess {
         });
     }
 
-    /// A root exit, a cancellation request or a failed observer alone is not
-    /// retry authority. Wait briefly for the native process-tree owner when its
-    /// output can close just before it publishes the verified shutdown.
-    pub(in crate::unified_exec) async fn confirmed_validation_interruption(&self) -> bool {
+    /// EOF can precede the tree owner's confirmation. Never infer shutdown
+    /// from root exit; retain the pending disposition if the wait expires.
+    pub(in crate::unified_exec) async fn settle_shutdown(&self) {
+        use crate::tools::context::ExecShutdownStatus;
+        let mut state = self.state_rx.clone();
+        if state.borrow().shutdown == Some(ExecShutdownStatus::CancellationRequested) {
+            let _ = tokio::time::timeout(CONFIRMED_TERMINATION_TIMEOUT,
+                state.wait_for(|state| state.shutdown != Some(ExecShutdownStatus::CancellationRequested))
+            ).await;
+        }
+    }
+
+    /// A root exit or cancellation request alone is not retry authority.
+    pub(in crate::unified_exec) fn confirmed_validation_interruption(&self) -> bool {
         use crate::tools::context::ExecShutdownStatus;
         let Some(interruption) = self.validation_interruption.get().copied() else {
             return false;
         };
-        let mut state = self.state_rx.clone();
-        tokio::time::timeout(CONFIRMED_TERMINATION_TIMEOUT, async {
-            let Ok(state) = state
-                .wait_for(|state| state.shutdown != Some(ExecShutdownStatus::CancellationRequested))
-                .await
-            else {
-                return false;
-            };
-            state.shutdown == Some(ExecShutdownStatus::ShutdownConfirmed)
-                && state.has_exited
-                && match interruption {
-                    ValidationInterruption::ExplicitCancellation => {
-                        state.exit_code != Some(0) && state.failure_message.is_none()
-                    }
-                    // The executor's typed cancellation branch also sets its
-                    // existing compatibility failure message.
-                    ValidationInterruption::ExecutorCancellation => state.exit_code != Some(0),
-                    ValidationInterruption::LocalExitObservationLost => {
-                        state.exit_code.is_none()
-                    }
+        let state = self.observed_state();
+        state.shutdown == Some(ExecShutdownStatus::ShutdownConfirmed)
+            && state.has_exited
+            && match interruption {
+                ValidationInterruption::ExplicitCancellation => {
+                    state.exit_code != Some(0) && state.failure_message.is_none()
                 }
-        }).await.unwrap_or(false)
+                // The executor's typed cancellation branch also sets its
+                // existing compatibility failure message.
+                ValidationInterruption::ExecutorCancellation => state.exit_code != Some(0),
+                ValidationInterruption::LocalExitObservationLost => {
+                    state.exit_code.is_none()
+                }
+            }
     }
 
     pub(crate) fn attach_cargo_reconciliation_probe(
@@ -338,23 +365,25 @@ impl UnifiedExecProcess {
         self.state_rx.borrow().shutdown
     }
 
-    pub(in crate::unified_exec) fn shutdown_error(&self) -> Option<String> {
-        self.state_rx.borrow().shutdown_error.clone()
-    }
-
     pub(in crate::unified_exec) fn shutdown_is_pending(&self) -> bool {
         self.state_rx.borrow().shutdown_is_pending()
     }
 
-    pub(in crate::unified_exec) async fn fail_and_terminate(&self, message: String) -> Result<(), UnifiedExecError> {
-        self.state_tx.send_if_modified(|state| {
+    pub(in crate::unified_exec) fn record_failure(&self, message: String) {
+        let changed = self.state_tx.send_if_modified(|state| {
             if state.failure_message.is_some() {
                 return false;
             }
             state.failure_message = Some(message);
             true
         });
-        self.terminate_confirmed().await
+        // A pending attempt publishes the latest state when it settles.
+        // If it already settled, its snapshot may predate this failure.
+        if changed && self.shutdown_status().is_some_and(|shutdown| {
+            shutdown != crate::tools::context::ExecShutdownStatus::CancellationRequested
+        }) {
+            self.publish_late_shutdown();
+        }
     }
 
     pub(in crate::unified_exec) fn failure_message(&self) -> Option<String> {

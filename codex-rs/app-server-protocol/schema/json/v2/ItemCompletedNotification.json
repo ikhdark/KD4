@@ -274,6 +274,17 @@
           "description": "Conservative owner-classified search miss; the raw exit code remains 1.",
           "type": "boolean"
         },
+        "shutdown": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExecShutdownStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Process owner disposition, independent of exit, drainage and validation."
+        },
         "streams_are_exact": {
           "type": "boolean"
         }
@@ -375,6 +386,14 @@
         "failed",
         "cancelled",
         "unknown"
+      ],
+      "type": "string"
+    },
+    "ExecShutdownStatus": {
+      "enum": [
+        "cancellation_requested",
+        "shutdown_confirmed",
+        "shutdown_uncertain"
       ],
       "type": "string"
     },

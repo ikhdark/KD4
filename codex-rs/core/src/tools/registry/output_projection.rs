@@ -299,6 +299,25 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             result: result_value,
         }
     };
+    // A carrier, an inline truncation and a deferred host notice must all
+    // address the same retained gap, not guess coordinates from visible text.
+    let cell_recovery = |id: &str| {
+        let selector = if cell_pages.is_some() {
+            cell_recovery_section_selector(CELL_RECOVERY_START)
+        } else {
+            let mut selector = missing_selector.cloned().unwrap_or_else(|| {
+                serde_json::json!({"kind":"bytes","start":0,"end":canonical.exact_bytes.min(4096)})
+            });
+            // `ranges` is internal paging input, not a read_tool_output field.
+            if let Some(selector) = selector.as_object_mut() {
+                selector.remove("ranges");
+            }
+            selector
+        };
+        serde_json::json!({"tool":"read_tool_output", "arguments":{
+            "artifact_id":id, "selectors":[selector],
+        }})
+    };
     let inline_carrier = materialization == ProjectionMaterialization::InlineCarrier;
     if inline_carrier {
         let mut essential_inline = essential_inline.clone();
@@ -308,21 +327,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         let artifact_id = persisted_artifact.as_ref().map(|(_, id, _)| id.clone());
         // Recovery belongs to the envelope, never to a substring of tool output.
         if let Some(id) = artifact_id.as_deref() {
-            let selector = if cell_pages.is_some() {
-                cell_recovery_section_selector(CELL_RECOVERY_START)
-            } else {
-                let mut selector = missing_selector.cloned().unwrap_or_else(|| {
-                    serde_json::json!({"kind":"bytes","start":0,"end":canonical.exact_bytes.min(4096)})
-                });
-                if let Some(selector) = selector.as_object_mut() {
-                    selector.remove("ranges");
-                }
-                selector
-            };
-            essential_inline["cell_output_recovery"] = serde_json::json!({
-                "tool": "read_tool_output",
-                "arguments": {"artifact_id": id, "selectors": [selector]},
-            });
+            essential_inline["cell_output_recovery"] = cell_recovery(id);
         } else if visible_output_truncated {
             essential_inline["cell_output_recovery"] = serde_json::json!({"status":"saved_output_unavailable"});
         }
@@ -458,29 +463,13 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         let mut deferred_cell_recovery = None;
         let (original_response, original_output_text) = if visible_output_truncated {
             let qualified = &original_output_text;
-            let selector = missing_selector.cloned().map(|mut selector| {
-                // `ranges` is internal paging input, not a read_tool_output field.
-                if let Some(selector) = selector.as_object_mut() {
-                    selector.remove("ranges");
-                }
-                selector
-            }).unwrap_or_else(|| {
-                serde_json::json!({"kind":"bytes", "start":0, "end":canonical.exact_bytes.min(4096)})
-            });
-            let compact_selector = if cell_pages.is_some() {
-                cell_recovery_section_selector(CELL_RECOVERY_START)
-            } else {
-                selector
-            };
             let scope = if missing_selector.is_some() { "omitted_output" } else { "prefix_discovery" };
             let compact = serde_json::json!({
                 "output_truncated": true,
                 "artifact_id": artifact_id,
                 "recovery_tool": "read_tool_output",
                 "recovery_scope": scope,
-                "recovery": {"tool":"read_tool_output", "arguments": {
-                    "artifact_id":artifact_id, "selectors":[compact_selector]
-                }}
+                "recovery": cell_recovery(&artifact_id),
             });
             let fits = fits_cell_packet;
             let mut compact_text = || {
@@ -488,24 +477,27 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 if fits(&full) {
                     return full;
                 }
+                // The ordered host receipt carries exact selectors when only
+                // the ID (or less) fits alongside the original output. A soft
+                // display cap is not evidence of physical context starvation.
+                let mut defer = |text| {
+                    deferred_cell_recovery = Some(super::feedback::cell_recovery_receipt(
+                        &origin_call_id, compact.clone(),
+                    ));
+                    text
+                };
                 let minimal = serde_json::json!({"output_truncated": true, "artifact_id": artifact_id}).to_string();
                 let Some(joined) = append_control(&minimal) else {
                     let id = serde_json::json!({"artifact_id":artifact_id}).to_string();
                     if let Some(text) = append_control(&id)
                         .or_else(|| append_control(&format!("artifact_id:{artifact_id}")))
                     {
-                        return text;
+                        return defer(text);
                     }
-                    // The existing ordered delivery receipt travels separately
-                    // from the bounded text. Never widen the packet or suggest
-                    // replaying a cell whose effects may already be committed.
-                    deferred_cell_recovery = Some(super::feedback::cell_recovery_receipt(
-                        &origin_call_id, &artifact_id,
-                    ));
-                    return append_control("[output truncated]").unwrap_or_else(|| qualified.clone());
+                    return defer(append_control("[output truncated]").unwrap_or_else(|| qualified.clone()));
                 };
                 if live_code_mode_output || !fits(&joined) {
-                    return joined;
+                    return defer(joined);
                 }
                 // A second cut can remove lines outside the producer's gaps.
                 // In that case offer the entire canonical output, not a stale
@@ -517,7 +509,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 ]);
                 let tail = recovery.to_string();
                 if !fits(&tail) {
-                    return joined;
+                    return defer(joined);
                 }
                 let mut budget = fit_limit.unwrap_or(usize::MAX).saturating_sub(
                     codex_utils_output_truncation::model_token_count(&tail),

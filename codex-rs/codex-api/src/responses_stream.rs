@@ -8,6 +8,7 @@ use crate::responses::SafetyBufferingTreatment;
 use crate::safety_buffering::X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER;
 use crate::safety_buffering::X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER;
 use crate::safety_buffering::treatment_from_headers;
+use codex_protocol::openai_models::ModelCatalogHint;
 use codex_protocol::protocol::ModelVerification;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::TurnModerationMetadataEvent;
@@ -23,6 +24,7 @@ use tokio::time::Instant;
 
 pub(crate) const X_REASONING_INCLUDED_HEADER: &str = "x-reasoning-included";
 pub(crate) const X_MODELS_ETAG_HEADER: &str = "x-models-etag";
+const X_MODEL_ETAG_HEADER: &str = "x-model-etag";
 pub const X_CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
 pub(crate) const OPENAI_MODEL_HEADER: &str = "openai-model";
 pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -63,7 +65,7 @@ impl Default for ScopedTokenReceiptLimit {
 pub(crate) struct ResponsesStreamMetadata {
     pub(crate) scoped_receipt_limit: ScopedTokenReceiptLimit,
     rate_limit_snapshots: Vec<RateLimitSnapshot>,
-    models_etag: Option<String>,
+    pub(crate) catalog_hint: Option<ModelCatalogHint>,
     server_model: Option<String>,
     reasoning_included: bool,
     upstream_request_id: Option<String>,
@@ -82,7 +84,7 @@ impl ResponsesStreamMetadata {
         Self {
             scoped_receipt_limit: ScopedTokenReceiptLimit::default(),
             rate_limit_snapshots: parse_all_rate_limits(headers),
-            models_etag: header_string(headers, X_MODELS_ETAG_HEADER),
+            catalog_hint: catalog_hint(|name| headers.get(name)?.to_str().ok()),
             server_model: header_string(headers, OPENAI_MODEL_HEADER),
             reasoning_included: headers
                 .get(X_REASONING_INCLUDED_HEADER)
@@ -141,11 +143,25 @@ impl ResponsesStreamMetadata {
     }
 
     pub(crate) fn models_etag_present(&self) -> bool {
-        self.models_etag.is_some()
+        matches!(self.catalog_hint, Some(ModelCatalogHint::Catalog(_) | ModelCatalogHint::Both { .. }))
     }
 
     pub(crate) fn server_model_present(&self) -> bool {
         self.server_model.is_some()
+    }
+}
+
+fn catalog_hint<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Option<ModelCatalogHint> {
+    let read = |name: &str| {
+        header(name)
+            .filter(|tag| !tag.trim().is_empty())
+            .map(str::to_owned)
+    };
+    match (read(X_MODELS_ETAG_HEADER), read(X_MODEL_ETAG_HEADER)) {
+        (Some(catalog), Some(model)) => Some(ModelCatalogHint::Both { catalog, model }),
+        (Some(tag), None) => Some(ModelCatalogHint::Catalog(tag)),
+        (None, Some(tag)) => Some(ModelCatalogHint::Model(tag)),
+        (None, None) => None,
     }
 }
 
@@ -237,6 +253,7 @@ impl ResponsesEventInterpreter {
         received_at: Instant,
         map_error: impl FnOnce(&Value, &Self) -> Option<ApiError>,
         observe: Option<impl FnOnce(crate::telemetry::ProviderObservation, bool)>,
+        observe_catalog: impl FnOnce(ModelCatalogHint),
         observe_frame_kind: impl FnOnce(Option<&str>),
     ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
         // Retain the allocation across frames, including when a previous frame
@@ -288,6 +305,7 @@ impl ResponsesEventInterpreter {
         }
         // Stage metadata until the entire frame is admitted. A rejected frame
         // must not poison caller-owned OnceLock state or model/treatment caches.
+        let hint = event.catalog_hint();
         let response_turn_state = event.turn_state();
         let updated_treatment = event.headers.as_ref().and_then(Value::as_object).and_then(|headers| {
             treatment_from_headers(&json_headers_to_http_headers(headers.iter().filter(|(name, _)| {
@@ -463,6 +481,9 @@ impl ResponsesEventInterpreter {
             }
         }
         let interpreted = interpreted?;
+        if let Some(hint) = hint {
+            observe_catalog(hint);
+        }
         self.model_progress = compaction_progress || scoped_progress;
         if let Some(event) = interpreted {
             self.events.push(event);
@@ -603,6 +624,18 @@ impl ResponsesStreamEvent<'_> {
                     .as_ref()
                     .and_then(header_openai_model_value_from_json)
             })
+    }
+
+    fn catalog_hint(&self) -> Option<ModelCatalogHint> {
+        if !matches!(self.kind(), "codex.response.metadata" | "response.metadata") {
+            return None;
+        }
+        let headers = self.headers.as_ref()?.as_object()?;
+        catalog_hint(|name| {
+            headers.iter().find_map(|(key, value)| {
+                key.eq_ignore_ascii_case(name).then(|| json_value_as_string(value)).flatten()
+            })
+        })
     }
 
     fn turn_state(&self) -> Option<String> {

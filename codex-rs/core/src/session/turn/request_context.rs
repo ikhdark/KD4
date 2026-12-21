@@ -317,7 +317,7 @@ pub(super) async fn record_sampling_notices(
         && let Some(revision) = plan.host_pin_revision()
     {
         let history = sess.clone_history().await;
-        let marker = "plan_input_receipt";
+        let marker = crate::plan_store::PlanSamplingRevision::HOST_PIN_MARKER;
         let opening = format!("<{marker}>");
         let already_visible = latest_context_notice(history.raw_items(), &opening)
             .and_then(|notice| notice.lines().nth(1))

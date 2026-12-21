@@ -310,7 +310,11 @@ function installFileReads({
           }
           if (line_ranges !== undefined) {
             const reject = message => fail("incomplete file selection: " + message, evidence);
-            if (typeof initial.source_sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(initial.source_sha256))
+            const live = initial.read_mode === "byte_ranges" &&
+              initial.selector_coordinate_space === "source_bytes" &&
+              typeof initial.file_revision === "string" && initial.file_revision.length > 0 &&
+              initial.file_complete === false && totalLines !== undefined;
+            if (!live && (typeof initial.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(initial.source_sha256)))
               reject("missing source identity");
             // Match the native EOF contract but never label an overhanging
             // window as complete at the originally requested coordinates.

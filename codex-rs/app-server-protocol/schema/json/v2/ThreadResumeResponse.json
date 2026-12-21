@@ -573,6 +573,17 @@
           "description": "Conservative owner-classified search miss; the raw exit code remains 1.",
           "type": "boolean"
         },
+        "shutdown": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExecShutdownStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Process owner disposition, independent of exit, drainage and validation."
+        },
         "streams_are_exact": {
           "type": "boolean"
         }
@@ -689,6 +700,14 @@
         "failed",
         "cancelled",
         "unknown"
+      ],
+      "type": "string"
+    },
+    "ExecShutdownStatus": {
+      "enum": [
+        "cancellation_requested",
+        "shutdown_confirmed",
+        "shutdown_uncertain"
       ],
       "type": "string"
     },
@@ -3891,6 +3910,7 @@
           ]
         },
         "modelRequests": {
+          "default": [],
           "description": "Per-sampling-request milestones, ordered by request. Times are offsets from turn start and are diagnostic only; they are not additive buckets.",
           "items": {
             "$ref": "#/definitions/TurnTimingModelRequest"
@@ -4014,6 +4034,7 @@
           "type": "integer"
         },
         "toolCalls": {
+          "default": [],
           "description": "Bounded per-call relay timings captured at delivery. Offsets are from turn start; phase durations are diagnostics and are not additive with the canonical `exclusive` partition.",
           "items": {
             "$ref": "#/definitions/TurnTimingToolCall"

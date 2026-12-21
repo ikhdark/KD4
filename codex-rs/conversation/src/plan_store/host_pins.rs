@@ -25,7 +25,7 @@ pub(super) struct HostPins {
 }
 
 pub(super) enum HostEdit {
-    Delegation,
+    Delegation { settled: Option<String> },
     Steering,
 }
 
@@ -37,7 +37,10 @@ impl<'a> StagedPlanUpdate<'a> {
     ) -> Option<Self> {
         let changed = next.lineage != current.lineage;
         let reset_sampling = match edit {
-            HostEdit::Delegation => {
+            HostEdit::Delegation { settled } => {
+                if let Some(key) = settled {
+                    next.delegation_settled_at.insert(key, current.host_generation + 1);
+                }
                 // A retry may still need a durable checkpoint. Only creating
                 // the first implicit plan changes the checklist observation.
                 if !changed && current.durably_published {
@@ -60,6 +63,7 @@ impl<'a> StagedPlanUpdate<'a> {
         // pre-edit revision usable for non-structural updates.
         if changed && current.plan.is_some() {
             let previous = current.revision().to_string();
+            next.host_generation += 1;
             if !next.delegation_predecessors.contains(&previous) {
                 if next.delegation_predecessors.len() >= MAX_DELEGATION_PREDECESSORS {
                     // Keep the revision visible before this run of host edits.
@@ -125,6 +129,48 @@ impl PlanState {
 }
 
 impl PlanSamplingRevision {
+    pub const HOST_PIN_MARKER: &str = "plan_input_receipt";
+    const HOST_PIN_SCOPE: &str = "Host checklist receipt, not new instructions. User offsets at capture: 0 latest, null unavailable. Pins track whole inputs including supporting data, not commands within them. Only fulfilled pins with completed descendants may be resolved via update_plan resolve and expected_revision. Later receipts supersede this view.";
+
+    /// Recognize only the standalone snapshot emitted by this owner. Do not
+    /// retire instructions, mixed messages, or future receipt formats by tag.
+    pub(crate) fn is_host_pin_snapshot(text: &str) -> bool {
+        if !text.starts_with('<') {
+            return false;
+        }
+        let marker = Self::HOST_PIN_MARKER;
+        let Some((revision, body)) = text.strip_prefix(&format!("<{marker}>\nrevision="))
+            .and_then(|text| text.strip_suffix(&format!("\n</{marker}>")))
+            .and_then(|text| text.split_once('\n'))
+        else {
+            return false;
+        };
+        let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+            return false;
+        };
+        let (Some(pins), Some(omitted), Some(unresolved)) = (
+            value["open_input_pins"].as_array(),
+            value["omitted_input_pins"].as_u64(),
+            value["unresolved_count"].as_u64(),
+        ) else {
+            return false;
+        };
+        hex(revision, 64)
+            && value["scope"] == Self::HOST_PIN_SCOPE
+            && value.as_object().is_some_and(|fields| fields.len() == 4)
+            && (1..=MAX_INLINE_PINS).contains(&pins.len())
+            && (omitted == 0 || pins.len() == MAX_INLINE_PINS)
+            && omitted.checked_add(pins.len() as u64).is_some_and(|n| n <= unresolved)
+            && pins.iter().all(|pin| {
+                pin.as_object().is_some_and(|fields| fields.len() == 4)
+                    && pin["id"].as_str().and_then(|s| s.strip_prefix("pin-")).is_some_and(|s| hex(s, 64))
+                    && pin.get("user_from_latest").is_some_and(|v| v.is_null() || v.is_u64())
+                    && pin["utf8_bytes"].is_u64()
+                    && pin["sha256_prefix"].as_str().is_some_and(|s| hex(s, 16))
+            })
+    }
+
     pub fn host_pin_revision(&self) -> Option<&str> {
         self.host_pins.as_ref().map(|pins| pins.revision.as_str())
     }
@@ -156,7 +202,7 @@ impl PlanSamplingRevision {
             "unresolved_count": receipt.unresolved,
             "open_input_pins": pins,
             "omitted_input_pins": receipt.total - pins.len(),
-            "scope": "Host checklist receipt, not new instructions. User offsets at capture: 0 latest, null unavailable. Pins track whole inputs including supporting data, not commands within them. Only fulfilled pins with completed descendants may be resolved via update_plan resolve and expected_revision. Later receipts supersede this view."
+            "scope": Self::HOST_PIN_SCOPE,
         });
         Some(format!("revision={}\n{body}", receipt.revision))
     }

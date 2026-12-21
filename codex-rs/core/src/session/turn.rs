@@ -778,13 +778,20 @@ pub(crate) fn run_turn<'a>(
                 // notice before we snapshot and normalize history, so source changes
                 // cannot discard a prematurely prepared snapshot.
                 let sampling_request_input = Box::pin(async {
+                    // A yielded cell can finish an admitted launch between
+                    // requests. Register it before selecting ready receipts.
+                    if turn_execution.settle_late_commands() {
+                        turn_diff_tracker.lock().await.settle_edit_audit(true);
+                    }
                     if turn_execution.has_pending_validation_for_stop() {
                         let receipts = collect_ready_validation_before_history(
                             &sess,
                             &turn_context,
                             turn_execution.pending_validation_process_ids(),
                         ).await?;
-                        turn_execution.settle_pre_capture_validation(&receipts);
+                        if turn_execution.settle_pre_capture_validation(&receipts) {
+                            turn_diff_tracker.lock().await.settle_edit_audit(true);
+                        }
                     }
                     let history_snapshot_guard = turn_context
                         .turn_timing_state

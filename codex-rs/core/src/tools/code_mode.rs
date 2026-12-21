@@ -10,6 +10,7 @@ mod delivery_recovery;
 mod dispatch_input;
 mod execute_handler;
 pub(crate) mod execute_spec;
+pub(super) mod failure_ui;
 mod nested_dispatch;
 mod nested_results;
 mod operation_evidence;

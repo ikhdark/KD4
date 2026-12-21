@@ -90,7 +90,7 @@ impl ToolCallRuntime {
 
     pub(crate) async fn record_code_mode_failure(
         &self,
-        (cell_id, call_id): (&str, &str),
+        (cell_id, call_id, scoped_wait_recovery): (&str, &str, bool),
         tool_name: &codex_tools::ToolName,
         payload: Option<&ToolPayload>,
         settlement: Option<&ToolDispatchSettlement>,
@@ -140,11 +140,24 @@ impl ToolCallRuntime {
             settlement,
             failure_message,
             failure,
+            scoped_wait_recovery,
         );
     }
 }
 
 impl ToolCallRuntime {
+    pub(super) fn report_code_mode_failure(
+        &self,
+        tool: &codex_tools::ToolName,
+        call_id: &str,
+        cell: Option<&str>,
+        message: &str,
+    ) {
+        crate::tools::code_mode::failure_ui::report(
+            &self.session, &self.step_context.turn, &tool.to_string(), call_id, cell, message,
+        );
+    }
+
     pub(super) fn reject_unresolved_model_tool_call(
         &self,
         call: ToolCall,
@@ -232,6 +245,11 @@ impl ToolCallRuntime {
         );
         timing.mark_first_poll();
 
+        if phase == "code_mode_admission"
+            || crate::tools::code_mode::is_orchestration_tool_name(&self.semantic_tool_name(&call.tool_name))
+        {
+            self.report_code_mode_failure(&call.tool_name, &call.call_id, None, &failure.message);
+        }
         failure.dispatch_state = Some(FailureDispatchState::NotAdmitted);
         if let Some(details) = failure
             .details

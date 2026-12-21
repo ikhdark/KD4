@@ -848,6 +848,7 @@ impl Session {
                     attestation_provider,
                     config.http_client_factory(),
                 )
+                .with_models_manager(Arc::clone(&models_manager))
                 .with_startup_timing(Arc::clone(&startup_timing)),
                 code_mode_service: crate::tools::code_mode::CodeModeService::new(Arc::clone(
                     &code_mode_session_provider,

@@ -267,10 +267,31 @@ fn invalid_catalog_identifier(id: &str) -> bool {
     id.is_empty() || id.trim() != id || id.chars().any(char::is_control)
 }
 
+/// Opaque response validators. A row validator never validates the entire catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelCatalogHint {
+    Catalog(String),
+    Model(String),
+    Both { catalog: String, model: String },
+}
+
+fn deserialize_model_etag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    // An unusable optional cache validator cannot invalidate discovery.
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(tag) if !tag.trim().is_empty() => Some(tag),
+        _ => None,
+    })
+}
+
 /// Model metadata returned by the Codex backend `/models` endpoint.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct ModelInfo {
     pub slug: String,
+    /// Discovery metadata retained in the local cache, not part of the picker schema.
+    #[serde(default, deserialize_with = "deserialize_model_etag", skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub model_etag: Option<String>,
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_specialty: Option<String>,
@@ -350,6 +371,11 @@ pub struct ModelInfo {
     #[schemars(skip)]
     #[ts(skip)]
     pub catalog_identity: Option<String>,
+    /// In-process scope fence for delayed hints across account switches.
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub catalog_generation: u64,
 }
 
 impl ModelInfo {
@@ -495,6 +521,26 @@ impl ModelInfo {
             );
         }
         config_limit
+    }
+
+    /// In body-after-prefix mode the carried input is not billable growth,
+    /// but it still occupies the physical window. Keep the model's normal
+    /// fraction of usable headroom in the remaining space. A lower configured
+    /// body limit is absolute, not a percentage and not charged for the prefix.
+    pub fn auto_compact_body_limit(&self, prefill: Option<i64>) -> Option<i64> {
+        let limit = self.auto_compact_token_limit()?;
+        let (Some(prefix), Some(window), Some(ceiling)) = (
+            prefill.filter(|n| *n > 0),
+            self.effective_context_window().filter(|n| *n > 0),
+            self.default_auto_compact_token_limit(),
+        ) else {
+            return Some(limit);
+        };
+        let remaining = window.saturating_sub(prefix).max(0);
+        let body = i128::from(remaining) * i128::from(ceiling) / i128::from(window);
+        // Zero growth never trips a soft limit just because the prefix is
+        // large. The independent physical check still covers the whole input.
+        Some(limit.min((body as i64).max(1)))
     }
 
     pub fn supports_personality(&self) -> bool {

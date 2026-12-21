@@ -17,6 +17,7 @@ use crate::telemetry::WebsocketTelemetry;
 use bytes::Bytes;
 use codex_client::TransportError;
 use codex_http_client::EncodedJsonBody;
+use codex_protocol::openai_models::ModelCatalogHint;
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -64,6 +65,29 @@ impl ResponsesWebsocketConnection {
         stream_established: impl FnOnce() + Send + 'static,
         transport_attempt: Option<Arc<dyn Fn() + Send + Sync>>,
         request_telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+    ) -> Result<ResponseStream, ApiError> {
+        self.stream_request_with_catalog_observer(
+            request, connection_reused, turn_state, response_idle_timeout, queue_started,
+            capture_digest, dispatch_ready, stream_established, transport_attempt,
+            request_telemetry, |_| {},
+        ).await
+    }
+
+    /// Catalog metadata belongs to this physical request, not the socket's next user.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_request_with_catalog_observer(
+        &self,
+        request: &ResponsesWsRequest,
+        connection_reused: bool,
+        turn_state: Option<Arc<OnceLock<String>>>,
+        response_idle_timeout: Option<Duration>,
+        queue_started: impl FnOnce(),
+        capture_digest: bool,
+        dispatch_ready: impl FnOnce(Bytes, Option<String>) + Send + 'static,
+        stream_established: impl FnOnce() + Send + 'static,
+        transport_attempt: Option<Arc<dyn Fn() + Send + Sync>>,
+        request_telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+        observe_catalog: impl Fn(ModelCatalogHint) + Send + Sync + 'static,
     ) -> Result<ResponseStream, ApiError> {
         let (tx_event, rx_event) = response_event_channel::<ApiError>(1600);
         let stream = Arc::clone(&self.stream);
@@ -214,6 +238,9 @@ impl ResponsesWebsocketConnection {
                             metadata.reused_websocket_initial_events()
                         } else {
                             ws_stream.handshake_metadata_emitted = true;
+                            if let Some(hint) = metadata.catalog_hint.clone() {
+                                observe_catalog(hint);
+                            }
                             metadata.initial_events()
                         };
                         for event in initial_events {
@@ -231,6 +258,7 @@ impl ResponsesWebsocketConnection {
                             telemetry,
                             metadata,
                             turn_state,
+                            observe_catalog,
                         )
                         .await
                     };

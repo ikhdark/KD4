@@ -12,6 +12,16 @@ use crate::ToolOutputSelector;
 use codex_tools::FunctionCallError;
 use tokio_util::sync::CancellationToken;
 
+mod live;
+mod scan;
+
+pub fn supports_live_text(selector: &FileSelector) -> bool {
+    matches!(selector, FileSelector::Exact(
+        ToolOutputSelector::Lines { .. } | ToolOutputSelector::Tail { .. }
+        | ToolOutputSelector::Search { regex: false, enclosing: false, .. }
+    ))
+}
+
 const MAX_SERIALIZED_RANGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
@@ -73,10 +83,20 @@ pub async fn read_ranges(
     if args.if_source_hash.is_some() {
         return Err(error("if_source_hash requires a whole-file snapshot (at most 8 MiB); use if_file_revision for large-file byte pages.".into()));
     }
+    let mut reader = scan::Reader {
+        fs, path, sandbox, cancellation_token,
+        revision: args.if_file_revision.map(str::to_owned), size: None,
+    };
+    if selectors.iter().any(|s| !matches!(s, FileSelector::Exact(ToolOutputSelector::Bytes { .. }))) {
+        if args.encoding.is_some() {
+            return Err(error("encoding requires bytes selectors".into()));
+        }
+        return live::select(&mut reader, selectors, &args, environment_id).await.map_err(error);
+    }
     let mut requested = Vec::new();
     for selector in selectors {
         let FileSelector::Exact(ToolOutputSelector::Bytes { start, end }) = selector else {
-            return Err(error("Files over 8 MiB support only bytes selectors; lines, search and structure still require a whole-file snapshot.".into()));
+            unreachable!("non-byte selections routed to live selection");
         };
         if end <= start {
             return Err(error("byte ranges require end > start".into()));
@@ -84,8 +104,6 @@ pub async fn read_ranges(
         requested.push((*start, *end));
     }
     let mut remaining = args.max_bytes;
-    let mut revision = args.if_file_revision.map(str::to_owned);
-    let mut file_bytes = None;
     let mut readback_sha256 = None;
     let mut results = Vec::new();
     let mut cursor = 0;
@@ -109,22 +127,11 @@ pub async fn read_ranges(
         );
         let mut acquired = Vec::with_capacity(merged.len());
         for (start, end) in merged {
-            let read = tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => return Err(cancelled()),
-                read = fs.read_file_range(path, start, (end - start) as usize, revision.as_deref(), Some(sandbox)) =>
-                    read.map_err(|err| error(format!("unable to read byte range: {err}")))?,
-            };
-            if file_bytes.is_some_and(|size| size != read.file_bytes)
-                || revision.as_ref().is_some_and(|expected| expected != &read.revision)
-                || read.bytes.len() as u64 != end.min(read.file_bytes).saturating_sub(start)
-            {
-                return Err(error("file revision changed or range incomplete during byte-range batch; no mixed-revision bytes delivered".into()));
-            }
-            file_bytes = Some(read.file_bytes);
-            revision = Some(read.revision);
-            acquired.push((start, end, read.bytes));
+            let bytes = reader.read(start, (end - start) as usize).await.map_err(error)?;
+            acquired.push((start, end, bytes));
         }
+        let file_bytes = reader.size;
+        let revision = &reader.revision;
         for (selector_index, start, end, planned_end) in group {
             // This union is ascending and nonoverlapping (all merges fit).
             // Look up the sole possible owner without rescanning the list.
@@ -161,6 +168,8 @@ pub async fn read_ranges(
     if cancellation_token.is_cancelled() {
         return Err(cancelled());
     }
+    let file_bytes = reader.size;
+    let revision = reader.revision;
     let mut output = json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
         "environment_id":environment_id, "read_mode":"byte_ranges",

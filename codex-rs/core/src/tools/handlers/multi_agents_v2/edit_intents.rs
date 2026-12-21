@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent_communication::{AgentCommunicationContext, AgentCommunicationKind};
-use codex_agent_task_store::{AssignmentId, AttemptId, EditIntent, TaskActor};
+use codex_agent_task_store::{AssignmentId, AttemptId, EditIntentRequest, TaskActor};
 use codex_protocol::ThreadId;
 use codex_tools::JsonToolOutput;
 use codex_tools::{JsonSchema, ToolSpec};
@@ -22,15 +22,16 @@ impl ToolExecutor<ToolInvocation> for Handler {
         let intent = schema::object_schema(
             [
                 ("path", JsonSchema::string(Some("Repository-relative declared edit path, not authority to edit.".into()))),
-                ("base_revision", JsonSchema::string(Some("Exact declared source hash or immutable revision; not authenticated by this declaration.".into()))),
+                ("base_revision", JsonSchema::string(Some("Omit for the active attempt's dispatch file hash. Supply an exact source hash or immutable revision for another base or a file without a dispatch hash.".into()))),
                 ("region", region),
             ],
-            &["path", "base_revision"],
+            &["path"],
         );
         schema::function_spec(
             TOOL,
             "Replace advisory edit intentions for an active assignment/attempt. \
-             Declare exact paths, optional inclusive line regions (omit for whole file), and base revisions before editing; \
+             Declare exact paths and optional inclusive line regions (omit for whole file) before editing. \
+             Omitted bases use that attempt’s dispatch hashes; explicit revisions are declarations, not verified. \
              use intents:[] to retire them. \
              Overlapping active declarations identify competing assignments and notify reachable peers. \
              Different bases have incomparable regions and warn conservatively. \
@@ -54,7 +55,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
             struct Args {
                 assignment_id: AssignmentId,
                 expected_attempt_id: AttemptId,
-                intents: Vec<EditIntent>,
+                intents: Vec<EditIntentRequest>,
             }
             let args: Args = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
             let control = &invocation.session.services.agent_control;
@@ -84,7 +85,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 FunctionCallError::RespondToModel("task store unavailable".into())
             })?;
             let warnings = store
-                .declare_edit_intents(
+                .declare_edit_intent_requests(
                     actor,
                     args.assignment_id,
                     args.expected_attempt_id,

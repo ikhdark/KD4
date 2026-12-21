@@ -201,7 +201,8 @@ impl PlanStore {
                 worker_proof: None,
             });
         }
-        Ok((id, StagedPlanUpdate::host(current, next, HostEdit::Delegation)))
+        let settled = verified_evidence.map(|_| format!("{INVENTORY_ID_PREFIX}{id}"));
+        Ok((id, StagedPlanUpdate::host(current, next, HostEdit::Delegation { settled })))
     }
 
     /// Stage authentic steering with the existing obligation owner. The caller

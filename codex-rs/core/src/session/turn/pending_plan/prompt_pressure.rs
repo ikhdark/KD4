@@ -162,6 +162,9 @@ pub(super) async fn projected_prompt_pressure(
         pending_token_estimate.has_real_user_boundary,
     );
     let model = &turn_context.model_info.slug;
+    let scope_limit = turn_context.model_info.auto_compact_body_limit(
+        auto_compact_window.and_then(|window| window.prefill_input_tokens),
+    );
     let calibrated_local_prompt = calibration.estimate(
         model,
         committed_history_tokens.unwrap_or(active_context_tokens)
@@ -220,7 +223,7 @@ pub(super) async fn projected_prompt_pressure(
                 revised
             };
             if turn_context.model_context_window().is_none_or(|limit| revised < limit)
-                && turn_context.model_info.auto_compact_token_limit().is_none_or(|limit| scoped < limit)
+                && scope_limit.is_none_or(|limit| scoped < limit)
             {
                 active = calibrated_active;
                 total_tokens = revised;
@@ -248,7 +251,7 @@ pub(super) async fn projected_prompt_pressure(
     // the local estimate into a pressure trigger on a fitting request.
     if body_after_prefix
         && (turn_context.model_context_window().is_some_and(|limit| total_tokens >= limit)
-            || turn_context.model_info.auto_compact_token_limit().is_some_and(|limit| auto_compact_scope_tokens >= limit))
+            || scope_limit.is_some_and(|limit| auto_compact_scope_tokens >= limit))
         && let (Some(local), Some(prefill)) = (committed_history_tokens, auto_compact_window.and_then(|window| window.prefill_input_tokens))
     {
         auto_compact_scope_tokens = auto_compact_scope_tokens.max(

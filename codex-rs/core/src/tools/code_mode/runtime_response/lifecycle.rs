@@ -130,7 +130,7 @@ fn failed_cell_diagnostic(call_id: &str, error: &str) -> String {
     bounded_failed_cell_error(error)
 }
 
-fn bounded_failed_cell_error(error: &str) -> String {
+pub(in crate::tools::code_mode) fn bounded_failed_cell_error(error: &str) -> String {
     if error.len() <= MAX_FAILED_CELL_ERROR_BYTES {
         return error.to_string();
     }

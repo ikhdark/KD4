@@ -7,10 +7,12 @@
 mod admission;
 mod command_exec;
 mod command_exec_processor;
+mod controls;
 mod environment;
 mod native_process;
 mod output;
 mod process_exec_processor;
+mod publication;
 mod sessions;
 mod stdin;
 

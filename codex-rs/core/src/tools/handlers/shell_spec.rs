@@ -11,7 +11,7 @@ pub(crate) use interaction::create_write_stdin_tool_with_max_timeout;
 use output::unified_exec_output_schema;
 pub(crate) use output::unified_exec_eager_output_schema;
 
-const OUTPUT_ENCODINGS: [&str; 2] = ["windows-1252", "utf-16le"];
+use crate::tools::context::ExecOutputEncoding;
 const SHELL_SCRIPT_DESCRIPTION: &str = "Explicit source for the environment's PowerShell 7 executable, for pipelines, redirection, expansion, compound statements, or builtins. Use `program`/`args` for executables; never concatenate executable arguments into shell source.";
 const EXECUTABLE_DESCRIPTION: &str = "Executable to launch directly through the existing process owner with `args`; PowerShell cmdlets and Windows batch files require explicit PowerShell source instead. Prefer this for executables. Normal approval and policy checks still apply.";
 const ARGUMENTS_DESCRIPTION: &str = "Literal arguments for `program`, excluding the program name. Pass each argument separately without shell quoting; the process owner handles Windows argument serialization. Shell operators and expansions remain literal data unless a shell is explicitly invoked.";
@@ -114,7 +114,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
         (
             "output_encoding".to_string(),
             JsonSchema::string_enum(
-                OUTPUT_ENCODINGS.map(serde_json::Value::from).into(),
+                ExecOutputEncoding::ALL.map(|encoding| serde_json::json!(encoding)).into(),
                 Some("Code Mode only: explicitly decode exact terminal stdout and stderr. Direct calls with this option are refused before launch. Requires complete non-PTY streams in this call. Raw output and artifacts are unchanged.".into()),
             ),
         ),

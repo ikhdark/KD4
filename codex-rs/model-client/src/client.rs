@@ -65,6 +65,7 @@ use codex_login::auth_env_telemetry::AuthEnvTelemetry;
 use codex_login::auth_env_telemetry::collect_auth_env_telemetry;
 use codex_model_provider::SharedModelProvider;
 use codex_model_provider::create_model_provider;
+use codex_models_manager::manager::SharedModelsManager;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::auth::AuthMode;
@@ -374,6 +375,7 @@ pub struct ModelClient {
     state: Arc<ModelClientState>,
     expected_managed_auth_epoch: Option<u64>,
     http_client_factory: HttpClientFactory,
+    models_manager: Option<SharedModelsManager>,
 }
 
 /// A turn-scoped streaming session created from a [`ModelClient`].
@@ -597,7 +599,13 @@ impl ModelClient {
             }),
             expected_managed_auth_epoch: None,
             http_client_factory,
+            models_manager: None,
         }
+    }
+
+    pub fn with_models_manager(mut self, manager: SharedModelsManager) -> Self {
+        self.models_manager = Some(manager);
+        self
     }
 
     /// Pin auxiliary work to its admitted managed identity. Provider-owned auth

@@ -24,6 +24,7 @@ use tracing::warn;
 mod changes;
 mod items;
 mod rollout;
+mod shutdown;
 
 use changes::ThreadHistoryChangeAccumulator;
 pub use changes::ThreadHistoryChangeSet;
@@ -76,6 +77,7 @@ pub struct ThreadHistoryBuilder {
     capture_summary_sources: bool,
     summary_source_location: Option<ItemLocation>,
     turns: Vec<Turn>,
+    shutdown: shutdown::CommandShutdowns,
     // Keep the earliest retained owner when a rollout reuses a turn ID.
     finished_turn_indexes: HashMap<String, Vec<usize>>,
     finished_item_indexes: Vec<HashMap<String, usize>>,
@@ -103,6 +105,7 @@ impl ThreadHistoryBuilder {
             capture_summary_sources: false,
             summary_source_location: None,
             turns: Vec::new(),
+            shutdown: shutdown::CommandShutdowns::default(),
             finished_turn_indexes: HashMap::new(),
             finished_item_indexes: Vec::new(),
             current_turn: None,
@@ -338,13 +341,17 @@ impl ThreadHistoryBuilder {
             | RolloutItem::InterAgentCommunicationMetadata { .. }
             | RolloutItem::ToolManifest(_)
             | RolloutItem::ContextReplay { .. }
-            | RolloutItem::SessionDiagnostics(_)
             | RolloutItem::SamplingBoundary(_)
             | RolloutItem::ReasoningGeneration(_)
             | RolloutItem::TurnContext(_)
             | RolloutItem::WorldState(_)
             | RolloutItem::AdditionalContextState { .. }
             | RolloutItem::SessionMeta(_) => {}
+            RolloutItem::SessionDiagnostics(diagnostics) => {
+                for row in &diagnostics.observations {
+                    self.observe_command_shutdown(row);
+                }
+            }
         }
     }
 
@@ -633,6 +640,7 @@ impl ThreadHistoryBuilder {
             }
         }
         self.finished_item_indexes.truncate(retained_len);
+        self.shutdown.rollback(retained_len);
         self.turns.truncate(retained_len);
         if let Some(sources) = self.page_sources.as_mut() {
             sources.truncate(retained_len);
@@ -723,6 +731,7 @@ impl ThreadHistoryBuilder {
     }
 
     fn record_changed_item(&mut self, turn_index: usize, item_index: usize) {
+        self.index_command_shutdown(ItemLocation { turn: turn_index, item: item_index });
         self.record_page_source(turn_index);
         if self.capture_summary_sources {
             let location = ItemLocation { turn: turn_index, item: item_index };

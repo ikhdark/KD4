@@ -489,6 +489,9 @@ impl CodeModeExecuteHandler {
             other => (other, Vec::new(), 0),
         };
         let (outcome, observation_failed) = dispatch_lease.observe(observation);
+        if observation_failed {
+            exec.report_observation_failure(&call_id, &outcome);
+        }
         let mut response = RuntimeResponse::from(outcome);
         if !initial_output.is_empty() {
             let tail = match &mut response {
@@ -545,7 +548,7 @@ impl CodeModeExecuteHandler {
         if !retention_settled {
             super::runtime_response::attach_pending_retention(&mut output, &cell_id, &call_id);
         }
-        attach_delivery_decision(&mut output, delivery);
+        attach_delivery_decision(&exec, &call_id, &cell_id, &mut output, delivery);
         attach_sealed_receipt_handoff(&mut output, &exec.turn);
         // Packaging and retention may overlap presentation, but accepted
         // finalization still joins every required lifecycle publication.

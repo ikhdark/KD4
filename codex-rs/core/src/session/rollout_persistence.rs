@@ -173,7 +173,11 @@ impl Session {
 
     /// Append one machine-readable diagnostic row. Readers key on `kind`.
     pub(crate) async fn record_diagnostic(&self, kind: &'static str, data: serde_json::Value) {
-        self.persist_rollout_items(&[RolloutItem::SessionDiagnostics(
+        self.persist_rollout_items(&[self.diagnostic_item(kind, data)]).await;
+    }
+
+    pub(crate) fn diagnostic_item(&self, kind: &'static str, data: serde_json::Value) -> RolloutItem {
+        RolloutItem::SessionDiagnostics(
             codex_protocol::protocol::SessionDiagnosticsItem {
                 schema_version: 1,
                 thread_id: self.thread_id,
@@ -182,7 +186,7 @@ impl Session {
                 observations: vec![serde_json::json!({"kind": kind, "data": data})],
                 runtime_journal: None,
             },
-        )]).await;
+        )
     }
 
     /// Names the harness-authored steering just recorded in this turn: the row

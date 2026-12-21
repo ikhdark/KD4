@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::output::OUTPUT_CHUNK_SIZE_HINT;
+use crate::output::{Capture, OutputSpool};
 use crate::output::OutputByteCap;
 use crate::output::coalesce_output_batch;
 
@@ -38,9 +38,7 @@ pub(super) struct SpawnProcessOutputParams {
 
 pub(super) struct CapturedOutput {
     pub(super) bytes: Vec<u8>,
-    pub(super) cap_reached: bool,
-    pub(super) drain_timed_out: bool,
-    pub(super) reached_eof: bool,
+    pub(super) capture: Capture,
 }
 
 #[derive(Clone)]
@@ -260,11 +258,9 @@ pub(super) fn spawn_process_output(
         output_bytes_cap,
     } = params;
     tokio::spawn(async move {
-        let mut buffer: Vec<u8> = Vec::new();
+        let mut spool = OutputSpool::default();
         // The spool shares the command's cumulative capture cap. Explicitly
         // uncapped commands retain their existing unlimited-capture policy.
-        let mut delivered_prefix = 0_usize;
-        let mut pending_cap_signal = false;
         let capacity_changed = delivery_relay.as_ref()
             .map(|relay| Arc::clone(&relay.capacity_changed)).unwrap_or_default();
         let mut cap = OutputByteCap::new(output_bytes_cap);
@@ -279,8 +275,7 @@ pub(super) fn spawn_process_output(
                 capture_abandoned = true;
                 delivery_relay = None;
                 stream_output = false;
-                buffer = Vec::new();
-                delivered_prefix = 0;
+                spool = OutputSpool::default();
             }
             if delivery_relay.as_ref().is_some_and(|relay| relay.tx.is_closed()) {
                 delivery_relay = None;
@@ -304,31 +299,21 @@ pub(super) fn spawn_process_output(
                     "command/exec output drain deadline"
                 );
             }
-            if stream_output && (delivered_prefix < buffer.len() || pending_cap_signal)
+            if stream_output && spool.pending()
                 && let (Some(relay), Some(process_id)) = (delivery_relay.as_ref(), process_id.as_ref())
             {
-                let end = delivered_prefix.saturating_add(OUTPUT_CHUNK_SIZE_HINT).min(buffer.len());
-                let encoded_len = (end - delivered_prefix).div_ceil(3).saturating_mul(4);
+                let (chunk, cap_reached) = spool.next();
+                let encoded_len = chunk.len().div_ceil(3).saturating_mul(4);
                 let accounted = encoded_len.saturating_add(process_id.len())
                     .saturating_add(OUTPUT_DELIVERY_EVENT_OVERHEAD_BYTES);
                 // Do not encode the same blocked suffix on every pipe read.
                 if accounted <= relay.byte_budget.available_permits() && relay.tx.capacity() > 0 {
-                    let delta_base64 = STANDARD.encode(&buffer[delivered_prefix..end]);
+                    let delta_base64 = STANDARD.encode(chunk);
                     if relay.enqueue(CommandExecOutputDeltaNotification {
                         process_id: process_id.clone(), stream, delta_base64,
-                        cap_reached: pending_cap_signal && end == buffer.len(),
+                        cap_reached,
                     }, accounted).is_ok() {
-                        delivered_prefix = end;
-                        if end == buffer.len() {
-                            buffer.clear();
-                            delivered_prefix = 0;
-                            pending_cap_signal = false;
-                        } else if delivered_prefix >= buffer.len() - delivered_prefix {
-                            // Amortized compaction bounds consumed-prefix retention
-                            // by the pending suffix rather than total process output.
-                            buffer.drain(..delivered_prefix);
-                            delivered_prefix = 0;
-                        }
+                        spool.admitted();
                         continue;
                     }
                 }
@@ -339,7 +324,7 @@ pub(super) fn spawn_process_output(
             }
             let chunk = tokio::select! {
                 _ = abandon_capture.cancelled(), if !capture_abandoned => continue,
-                _ = &mut capacity_ready, if stream_output && (delivered_prefix < buffer.len() || pending_cap_signal) => continue,
+                _ = &mut capacity_ready, if stream_output && spool.pending() => continue,
                 chunk = output_rx.recv() => match chunk {
                     Some(chunk) => chunk,
                     None => { reached_eof = !drain_timed_out; break; },
@@ -357,9 +342,8 @@ pub(super) fn spawn_process_output(
                 if capped_chunk.is_empty() && !cap_reached {
                     continue;
                 }
-                if delivered_prefix < buffer.len() || pending_cap_signal {
-                    buffer.extend_from_slice(capped_chunk);
-                    pending_cap_signal |= cap_reached;
+                if spool.pending() {
+                    spool.append(capped_chunk, cap_reached);
                     continue;
                 }
                 let delta_base64 = STANDARD.encode(capped_chunk);
@@ -378,25 +362,19 @@ pub(super) fn spawn_process_output(
                         )
                         .is_err()
                 {
-                    buffer.extend_from_slice(capped_chunk);
-                    pending_cap_signal |= cap_reached;
+                    spool.append(capped_chunk, cap_reached);
                     if accounted_payload_bytes > OUTPUT_DELIVERY_MAX_QUEUED_BYTES || relay.byte_budget.is_closed() || relay.tx.is_closed() {
                         delivery_relay = None;
                         stream_output = false;
                     }
                 }
             } else if !stream_output {
-                buffer.extend_from_slice(capped_chunk);
+                spool.append(capped_chunk, false);
             }
         }
-        if delivered_prefix > 0 {
-            buffer.drain(..delivered_prefix);
-        }
         CapturedOutput {
-            bytes: buffer,
-            cap_reached: cap.truncated(),
-            drain_timed_out,
-            reached_eof,
+            bytes: spool.into_suffix(),
+            capture: Capture { reached_eof, cap_reached: cap.truncated(), drain_timed_out },
         }
     })
 }

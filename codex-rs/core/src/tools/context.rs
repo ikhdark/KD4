@@ -15,6 +15,7 @@ use crate::session::step_context::StepContext;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::turn_diff_tracker::TurnDiffTracker;
 use codex_code_mode::CancellationCause;
+use codex_code_mode::command_outcome::{CommandExit, CommandOutcome, CommandResult, ExecutionState};
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
@@ -430,13 +431,7 @@ pub enum ExecObservationReason {
     NoOutputObserved,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecShutdownStatus {
-    CancellationRequested,
-    ShutdownConfirmed,
-    ShutdownUncertain,
-}
+pub use codex_code_mode::command_outcome::ExecShutdownStatus;
 
 #[derive(Debug, Clone, Copy, serde::Deserialize, Serialize)]
 pub(crate) enum ExecOutputEncoding {
@@ -447,6 +442,8 @@ pub(crate) enum ExecOutputEncoding {
 }
 
 impl ExecOutputEncoding {
+    pub(crate) const ALL: [Self; 2] = [Self::Windows1252, Self::Utf16Le];
+
     fn decode(self, bytes: &[u8]) -> Option<String> {
         match self {
             Self::Windows1252 => {
@@ -539,26 +536,40 @@ pub struct ExecCommandToolOutput {
 }
 
 impl ExecCommandToolOutput {
-    fn result_outcome(&self) -> Option<&'static str> {
+    fn result_outcome(&self) -> Option<CommandResult> {
         if self.sandbox_denied || self.error.is_some() || !self.process_exited || self.process_id.is_some()
             || self.session_capabilities.is_some_and(|caps| caps.shutdown.is_some()) { return None; }
         self.search_scope.as_ref()?.outcome(self.exit_code, self.process_output.as_deref()?)
     }
 
-    fn comparison_completed(&self) -> bool {
-        self.exit_code == Some(1) && self.result_outcome() == Some("differences_found")
-    }
-
-    pub(crate) fn search_no_match_is_success(&self) -> bool {
-        (self.exit_code == Some(1) && self.result_outcome() == Some("no_match")) ||
-        Self::classified_search_no_match_is_success(
-            self.search_no_match && !self.sandbox_denied,
+    fn command_outcome(&self, result: Option<CommandResult>) -> CommandOutcome {
+        let shutdown = self.session_capabilities.and_then(|caps| caps.shutdown);
+        let search_miss = result == Some(CommandResult::NoMatch) || Self::classified_search_no_match_is_success(
+            self.search_no_match && !self.sandbox_denied && shutdown.is_none(),
             self.exit_code,
             self.error.as_deref(),
             self.process_exited,
             self.process_id.is_none(),
             self.process_output.as_deref(),
-        )
+        );
+        CommandOutcome {
+            exit: CommandExit::classify(self.exit_code.map(i64::from), search_miss, result),
+            result,
+            exited: self.process_exited,
+            has_handle: self.process_id.is_some(),
+            drained: self.output_drained(),
+            failure: self.sandbox_denied || self.error.is_some(),
+            shutdown,
+            pending: !self.pending_deferred_completions.is_empty(),
+        }
+    }
+
+    pub(crate) fn terminal_success(&self) -> Option<bool> {
+        self.command_outcome(self.result_outcome()).success()
+    }
+
+    pub(crate) fn search_no_match_is_success(&self) -> bool {
+        self.command_outcome(self.result_outcome()).exit == CommandExit::SearchMiss
     }
 
     pub(crate) fn classified_search_no_match_is_success(
@@ -581,14 +592,8 @@ impl ExecCommandToolOutput {
                 .is_some_and(|snapshot| snapshot.streams_are_exact && snapshot.stderr.is_empty())
     }
 
-    fn execution_state(&self) -> &'static str {
-        if self.process_exited {
-            "exited"
-        } else if self.process_id.is_some() {
-            "running"
-        } else {
-            "unknown"
-        }
+    fn execution_state(&self) -> ExecutionState {
+        ExecutionState::observed(self.process_exited, self.process_id.is_some())
     }
 
     fn output_decoding_notice(&self) -> Option<&'static str> {

@@ -54,9 +54,14 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         && artifact.retained_bytes == canonical.exact_bytes && artifact.unavailable_ranges.is_empty())
         .ok_or_else(|| format!("Full child result retention failed; no lossy completion was published: {}",
             artifact.error.as_deref().unwrap_or("incomplete artifact")))?;
-    let recovery = serde_json::json!({"tool":"read_tool_output", "arguments":{
+    let mut recovery = serde_json::json!({"tool":"read_tool_output", "arguments":{
         "artifact_id":artifact_id, "selectors":[{"kind":"json_pointer", "pointer":""}],
     }, "canonical_sha256":canonical.sha256, "canonical_bytes":canonical.exact_bytes});
+    // The retained report has a text locator at /receipt, not the sealed
+    // object in agent_task/get. Distinguish them before any pointer read.
+    if binding.is_some() {
+        recovery["receipt_locator_only"] = "/receipt".into();
+    }
     let recovery = format!("{}\nFull result recovery: {recovery}", receipt.unwrap_or_default());
     // A terminal tool may return a value independent of its display text, or
     // no display text at all. Never synthesize prose from that value. A pure
@@ -82,7 +87,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         "Complete report below."
     };
     let receipt_note = if binding.is_some() {
-        " Receipt not inline; use pinned get for gaps."
+        " Receipt not inline. Use the pinned agent_task/get for criteria; /receipt in the report is only its text locator."
     } else {
         ""
     };

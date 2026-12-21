@@ -5,6 +5,7 @@ use codex_core::ModelClient;
 use codex_core::Prompt;
 use codex_core::ResponseEvent;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
+use codex_models_manager::manager::SharedModelsManager;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ContentItem;
@@ -81,6 +82,7 @@ impl TurnRequestProcessor {
             config,
             requested_model: route.requested_model.clone(),
             model_info,
+            models_manager: manager,
             session_source: route.session_source.clone(),
             originator: route.originator.clone(),
             shutdown: self.bug_worker_shutdown.clone(),
@@ -95,6 +97,7 @@ pub(super) struct BugClassifierContext {
     config: Arc<Config>,
     requested_model: String,
     model_info: ModelInfo,
+    models_manager: SharedModelsManager,
     session_source: SessionSource,
     originator: String,
     shutdown: CancellationToken,
@@ -325,7 +328,9 @@ async fn classify_bug_report(
         None,
         None,
         context.config.http_client_factory(),
-    ).with_expected_managed_auth_epoch(Some(context.managed_auth_epoch));
+    )
+    .with_models_manager(Arc::clone(&context.models_manager))
+    .with_expected_managed_auth_epoch(Some(context.managed_auth_epoch));
 
     let mut prompt = Prompt {
         base_instructions: Arc::from(BUG_CLASSIFIER_INSTRUCTIONS),

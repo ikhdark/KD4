@@ -66,6 +66,20 @@ pub(super) fn exec_command_error_output(
     use codex_protocol::tool_failure::ToolFailureCode;
     let failure = match error {
         UnifiedExecError::ApprovalRefused(failure) => failure.as_ref().clone(),
+        UnifiedExecError::StaleValidationRoot(_) if no_process_registered => {
+            // The command never reached spawn. Budget/checkpoint housekeeping
+            // has its own effects; do not promise rollback or authorize replay.
+            use codex_protocol::tool_failure::ToolDispatchState;
+            use codex_protocol::tool_failure::ToolExecutionState;
+            let mut failure = ToolFailure::new(ToolFailureCode::StaleInput, message);
+            failure.execution_state = ToolExecutionState::NotStarted;
+            failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
+            failure.details = Some(serde_json::json!({"handler_refusal": "stale_validation_root"}));
+            failure.safe_next_actions = vec![
+                "Report this check as unperformed. Only the active root can reconcile the missing validation against current inputs.".into(),
+            ];
+            failure
+        }
         UnifiedExecError::LaunchInputRefused { kind, .. } if no_process_registered => {
             ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, kind)
         }

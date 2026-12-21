@@ -71,6 +71,21 @@ enum Predicate {
     Regex { pointer: String, regex: String },
     In { pointer: String, r#in: Vec<Value> },
     Leaf(Filter),
+    Equality {
+        #[serde(deserialize_with = "equality_filter")]
+        eq: Filter,
+    },
+}
+
+fn equality_filter<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Filter, D::Error> {
+    let (pointer, value) = <(String, Value)>::deserialize(deserializer)?;
+    Ok(Filter {
+        pointer,
+        op: crate::structured::Operator::Eq,
+        value: Some(value),
+    })
 }
 
 type Patterns = BTreeMap<String, regex::Regex>;
@@ -100,7 +115,7 @@ impl Predicate {
             Self::In { pointer, .. } => {
                 paths.insert(pointer.clone());
             }
-            Self::Leaf(f) => {
+            Self::Leaf(f) | Self::Equality { eq: f } => {
                 if !f.has_valid_operand() {
                     return Err("invalid filter operand".into());
                 }
@@ -140,7 +155,7 @@ impl Predicate {
             Self::In { pointer, r#in } => {
                 Ok(row.pointer(pointer).is_some_and(|v| r#in.contains(v)))
             }
-            Self::Leaf(f) => crate::structured::matches(row, f),
+            Self::Leaf(f) | Self::Equality { eq: f } => crate::structured::matches(row, f),
         }
     }
 }

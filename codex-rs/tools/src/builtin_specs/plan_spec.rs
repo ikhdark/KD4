@@ -189,7 +189,11 @@ pub fn create_update_plan_tool() -> ToolSpec {
                     },
                 ]),
                 ..JsonSchema::object(BTreeMap::from([
-                    ("id".into(), inventory_id()),
+                    ("id".into(), JsonSchema {
+                        max_length: Some(128 + "inventory:".len() as u64),
+                        description: Some("External inventory ID (1–128 UTF-8 bytes) or its inventory:-qualified key.".into()),
+                        ..inventory_id()
+                    }),
                     ("status".into(), JsonSchema::string_enum(inventory_statuses.iter().map(|status| json!(status)).collect(), None)),
                     ("evidence".into(), bounded_text("Evidence reference or concrete rationale (nonblank, up to 2048 bytes).", 2048)),
                     ("validation_receipt_id".into(), JsonSchema::string(Some("For a verified validation_argv criterion, cite this thread's validation_receipt_id from an eligible successful exec, returned with exact drained output at launch or on ordinary final collection of the original handle. Live, status-only, event-filter, control and reuse results do not prove completion. Cite at most eight receipts per inventory update. The harness rechecks the source, binary and workload; copied text cannot substitute.".into())).allow_null()),
@@ -221,7 +225,8 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("set".into(), updates.allow_null()),
         ("pin".into(), pins),
         ("inventory".into(), inventory.allow_null()),
-        ("explanation".into(), JsonSchema::string(None).allow_null()),
+        ("explanation".into(), JsonSchema::string(Some(
+            "Checklist explanation; omit for resolve-only updates.".into())).allow_null()),
         ("expected_revision".into(), JsonSchema::string(Some(
             "Use the full returned revision for resolve, worker proof, scope retirement and blocker reporting. For ordinary changes after sampling supply the current revision or, for set by stable IDs, matching expected_step_revisions. Stale writes are rejected without mutation. An exact closure already durably satisfied in this turn may return already_satisfied; do not retry a stale write.".into())).allow_null()),
         ("expected_step_revisions".into(), JsonSchema {

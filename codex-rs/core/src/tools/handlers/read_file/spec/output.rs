@@ -10,7 +10,7 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
     // Only the echoed result variants relax input bounds; recipes retain the original schema.
     let mut output = read_tool_output_output_schema(selector.clone());
     output["properties"]["results"]["description"] = json!(
-        "Snapshot results are normalized: sorting, merging and deduplication can change order and count. Match echoed selectors and covered ranges, or use selector_bindings.selector_index and resolved_selectors for symbol/enclosing requests. Keep each result bound to its path and source hash; check status and completeness before using content. Sort resolved ranges before multi-range patches and recover only missing selections. Live byte pages instead carry each original selector_index."
+        "Snapshot results are normalized: sorting, merging and deduplication can change order and count. Match echoed selectors and covered ranges, or use selector_bindings.selector_index and resolved_selectors for symbol/enclosing requests. Keep each result bound to its path and source hash; check status and completeness before using content. Sort resolved ranges before multi-range patches and recover only missing selections. Live pages carry each original selector_index and bind to file_revision rather than a snapshot hash."
     );
     output["properties"]["path"] = json!({"type": "string"});
     output["properties"]["environment_id"] = json!({"type":"string", "description":"Actual resolved execution environment, or host-skills/host-context for host-owned sources."});
@@ -94,7 +94,7 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
     output["properties"]["readback_sha256"] = json!({"type":"string", "pattern":"^[0-9a-f]{64}$", "description":"Digest of original bytes delivered by a single complete byte range from zero through EOF. Omitted for partial, decoded, rendered, or non-byte selections. The digest alone is not a retention receipt."});
     output["properties"]["classification_scope"] = json!({"enum":["complete_file","prefix"], "description":"Bytes inspected for a non-display classification, not a format guarantee. Per-result live-page classification covers only canonical_range."});
     output["properties"]["inspected_bytes"] = json!({"type":"integer", "minimum":0});
-    output["properties"]["file_revision"] = json!({"type":"string", "description":"Opaque opened-file identity/size/timestamps/change-time revision, not a content hash or retained snapshot. Pass as if_file_revision on later byte pages."});
+    output["properties"]["file_revision"] = json!({"type":"string", "description":"Opaque opened-file identity/size/timestamps/change-time revision, not a content hash or retained snapshot. Pass as if_file_revision on later live pages."});
     output["properties"]["range_recovery"] = json!({"type":"object", "properties":{
         "tool":{"const":"read_file"}, "arguments":{"type":"object", "properties":{
             "path":{"type":"string"}, "if_file_revision":{"type":"string"},
@@ -102,7 +102,7 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
             "selectors":{"type":"array", "minItems":1, "maxItems":READ_TOOL_OUTPUT_MAX_SELECTORS, "items":selector}},
             "required":["path","if_file_revision","selectors"], "additionalProperties":false}},
         "required":["tool","arguments"], "additionalProperties":false,
-        "description":"Read current, revision-guarded byte pages via read_file, NOT read_tool_output; a change refuses the page. No snapshot was retained."});
+        "description":"Read current, revision-guarded live pages via read_file, NOT read_tool_output; a change refuses the page. No snapshot was retained."});
     output["properties"]["source_sha256"] = json!({"type": "string", "description": "SHA-256 of the complete original file bytes, including the UTF-16 BOM and bytes outside this page. For decoded UTF-16, canonical_sha256 hashes the distinct retained UTF-8 snapshot. Default attached UTF-8 HTML can still be rendered text: use explicit selectors for the original hash/bytes. A UTF-16 raw hash does not make decoded ranges suitable for codex-range patches."});
     output["properties"]["workspace_activity"] = json!({"type":"array", "description":"Advisory claims and recent intervening local session revisions. Never write authority."});
     output["properties"]["unchanged"] = json!({"const":true, "description":"The freshly read source representation matches if_source_hash and the requested selection resolved completely. No content, snapshot, recovery handle or acquisition evidence is delivered; complete and file_complete are false. This compares source identity, not prior selection coverage."});

@@ -12,9 +12,11 @@ use super::InventoryUpdate;
 use super::PlanLineage;
 use super::PlanRequirement;
 use super::WorkerEvidenceRequirement;
+use codex_agent_task_store::FollowupStatus;
 use codex_agent_task_store::PlanWorkerProofTarget;
 use codex_agent_task_store::VerifiedPlanWorkerProof;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::plan_tool::pending::{Kind, NextOperation, Owner};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
@@ -73,15 +75,28 @@ impl PlanLineage {
         format!("inventory ID {id:?}: exact native follow-up settlement is owner-managed; no changes were made")
     }
 
+    pub fn delegation_ids(unresolved: &[String]) -> Vec<&str> {
+        unresolved.iter().filter_map(|id| id.strip_prefix(INVENTORY_ID_PREFIX))
+            .filter(|id| id.starts_with(DELEGATION_ID_PREFIX)).collect()
+    }
+
     /// Receipt-only guidance for an exhausted checklist, including a pin- or
     /// inventory-only plan. Never treat absence of a row as proof of completion.
     pub fn pending_after_checklist(&self, unresolved: &[String]) -> BTreeMap<String, serde_json::Value> {
+        self.pending_with_followups(unresolved, None)
+    }
+
+    pub fn pending_with_followups(
+        &self,
+        unresolved: &[String],
+        followups: Option<&BTreeMap<String, FollowupStatus>>,
+    ) -> BTreeMap<String, serde_json::Value> {
         let mapped = mapped_requirement_ids(&self.step_requirements);
         unresolved.iter().map(|id| {
             let Some(row) = self.requirements.get(id) else {
                 return (id.clone(), serde_json::json!({
-                    "kind": "lineage", "owner": "plan_store", "source": null,
-                    "required_evidence": PLAN_LINEAGE_GAP_TEXT, "next_operation": "recover_history",
+                    "kind": Kind::Lineage, "owner": Owner::PlanStore, "source": null,
+                    "required_evidence": PLAN_LINEAGE_GAP_TEXT, "next_operation": NextOperation::RecoverHistory,
                 }));
             };
             let detail = if let Some(item) = &row.inventory {
@@ -89,38 +104,58 @@ impl PlanLineage {
                 // external IDs can themselves start with "inventory:".
                 let external = id.strip_prefix(INVENTORY_ID_PREFIX).unwrap_or(id);
                 let mut detail = self.render_inventory_row(id, row, item);
-                let (kind, owner, evidence, operation) = if item.native_followup {
-                    ("delegation", "native_followup", "exact native follow-up settlement", "await_owner")
+                let followup = followups.and_then(|rows| rows.get(external));
+                let (kind, owner, evidence, operation) = if item.native_followup || followup.is_some() {
+                    let followup = followup.filter(|status| status.observed());
+                    let (evidence, operation) = match followup {
+                        Some(status) if status.requires_handoff() => (
+                            "Original follow-up cannot settle by waiting. Report the open dispatch and reconcile remaining work separately; successor work cannot certify this attempt.",
+                            NextOperation::ReportGap,
+                        ),
+                        Some(status) if status.needs_gate_review() => (
+                            "Inspect the exact completed attempt and decide its pending review or verification gates before native settlement.",
+                            NextOperation::ReviewGates,
+                        ),
+                        Some(_) => ("exact native follow-up settlement", NextOperation::AwaitOwner),
+                        None => ("native follow-up status unavailable; recover the original dispatch", NextOperation::RecoverHistory),
+                    };
+                    if let Some(status) = followup {
+                        detail["followup"] = serde_json::json!(status);
+                    }
+                    let owner = if operation == NextOperation::ReviewGates { Owner::Parent } else { Owner::NativeFollowup };
+                    (Kind::Delegation, owner, evidence, operation)
+                } else if external.starts_with(DELEGATION_ID_PREFIX) && followups.is_none() {
+                    (Kind::Delegation, Owner::PlanStore, "dispatch ownership unavailable; recover the original dispatch", NextOperation::RecoverHistory)
                 } else if external.starts_with(DELEGATION_ID_PREFIX) {
-                    ("delegation", "parent", "reconcile assigned and remaining work; native follow-ups require owner settlement", "inventory.dispositions")
+                    (Kind::Delegation, Owner::Parent, "reconcile assigned and remaining work; native follow-ups require owner settlement", NextOperation::InventoryDispositions)
                 } else if item.validation_argv.is_some() {
-                    ("inventory", "agent", "verified with matching validation_receipt_id", "inventory.dispositions")
+                    (Kind::Inventory, Owner::Agent, "verified with matching validation_receipt_id", NextOperation::InventoryDispositions)
                 } else if item.worker_evidence.is_some() {
-                    ("inventory", "agent", "verified with matching worker_proof", "inventory.dispositions")
+                    (Kind::Inventory, Owner::Agent, "verified with matching worker_proof", NextOperation::InventoryDispositions)
                 } else {
-                    ("inventory", "agent", "verified or no_defect with evidence", "inventory.dispositions")
+                    (Kind::Inventory, Owner::Agent, "verified or no_defect with evidence", NextOperation::InventoryDispositions)
                 };
-                detail["kind"] = kind.into();
-                detail["owner"] = owner.into();
+                detail["kind"] = serde_json::json!(kind);
+                detail["owner"] = serde_json::json!(owner);
                 detail["source"] = external.into();
                 detail["required_evidence"] = evidence.into();
-                detail["next_operation"] = operation.into();
+                detail["next_operation"] = serde_json::json!(operation);
                 detail
             } else {
                 let kind = if id.starts_with(APPROVED_PLAN_ID_PREFIX) {
-                    "approved_plan"
+                    Kind::ApprovedPlan
                 } else if row.source.is_some() {
-                    "pin"
+                    Kind::Pin
                 } else {
-                    "checklist"
+                    Kind::Checklist
                 };
-                let operation = if kind == "pin" || mapped.contains(id.as_str()) {
-                    "resolve"
+                let operation = if kind == Kind::Pin || mapped.contains(id.as_str()) {
+                    NextOperation::Resolve
                 } else {
-                    "plan.continues"
+                    NextOperation::PlanContinues
                 };
                 serde_json::json!({
-                    "kind": kind, "owner": "agent", "source": row.source, "requirement": row.text,
+                    "kind": kind, "owner": Owner::Agent, "source": row.source, "requirement": row.text,
                     "required_evidence": "completed requirement and all mapped descendants",
                     "next_operation": operation,
                 })
@@ -238,7 +273,7 @@ impl PlanLineage {
         }
         if let Some(reference) = self.authorized_supersession(id) {
             row["disposition"] = serde_json::json!({
-                "status": "superseded", "evidence": requirement.superseded_reason, "source": reference,
+                "status": "superseded", "evidence": requirement.superseded_reason, "source": reference["source"],
             });
         } else if let Some(disposition) = &item.disposition {
             row["disposition"] = serde_json::json!(disposition);

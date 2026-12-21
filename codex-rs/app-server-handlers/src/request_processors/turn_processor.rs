@@ -383,7 +383,7 @@ impl TurnRequestProcessor {
                         let (_, claimed_compact) = thread.cancel_pending_manual_compacts(None);
                         // A stale app-server startup claim must not hide a
                         // different turn already installed in core.
-                        let target = thread.active_turn_id().await.or_else(|| pending_turn.clone()).or(active_turn);
+                        let target = thread.interrupt_target_id().await.or_else(|| pending_turn.clone()).or(active_turn);
                         for revoked in pending_turn.as_deref().into_iter().chain(
                             target.as_deref().filter(|id| Some(*id) != pending_turn.as_deref()),
                         ) {
@@ -402,7 +402,7 @@ impl TurnRequestProcessor {
                         // replacing the earlier active turn at the first snapshot.
                         // Recheck only this previously identified successor.
                         let target = if let Some(claimed) = claimed_compact
-                            && thread.active_turn_id().await.as_deref() == Some(claimed.as_str())
+                            && thread.interrupt_target_id().await.as_deref() == Some(claimed.as_str())
                         {
                             Some(claimed)
                         } else {
@@ -412,7 +412,7 @@ impl TurnRequestProcessor {
                             let interrupted = thread.interrupt_turn_if_active(&target).await.map_err(|error| {
                                 internal_error(format!("failed to interrupt startup turn: {error}"))
                             })?;
-                            if !interrupted && thread.active_turn_id().await.is_none() {
+                            if !interrupted {
                                 thread
                                     .interrupt_agents_left_running_by_failed_turn(Some(&target))
                                     .await;
@@ -450,7 +450,7 @@ impl TurnRequestProcessor {
         // Record active-turn interrupts so we can reply when the terminal event arrives.
         let interrupt_reservation = {
             let thread_state = self.thread_state_manager.thread_state(thread_uuid).await;
-            let core_turn_id = thread.active_turn_id().await;
+            let core_turn_id = thread.interrupt_target_id().await;
             // An idle Stop may retry the exact failed turn, but must never target
             // a different remembered turn or bypass the active-turn ID check.
             if core_turn_id.is_none()
@@ -505,13 +505,11 @@ impl TurnRequestProcessor {
         let state = self.thread_state_manager.thread_state(thread_uuid).await;
         let needs_response = state.lock().await.finish_interrupt(request_id);
         drop(interrupt_reservation);
-        // The exact target may have failed between validation and core's
-        // interrupt claim. Do not turn this into a Stop for its successor.
-        if needs_response && thread.active_turn_id().await.is_none() {
-            thread
-                .interrupt_agents_left_running_by_failed_turn(Some(&turn_id))
-                .await;
-        }
+        // Listener acknowledgment can win this race, as can a successor
+        // turn. Neither discharges the already validated Stop for this ID.
+        thread
+            .interrupt_agents_left_running_by_failed_turn(Some(&turn_id))
+            .await;
         Ok(needs_response.then_some(TurnInterruptResponse {}))
     }
 }

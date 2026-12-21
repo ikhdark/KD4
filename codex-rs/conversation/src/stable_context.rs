@@ -13,6 +13,7 @@ pub use filtering::turn_contribution_authority_retractions;
 pub(crate) use filtering::filter_unchanged_sampling_context_items;
 pub(crate) use filtering::retain_current_multi_agent_policy;
 pub(crate) use filtering::stable_content_sections;
+pub(crate) use filtering::has_trusted_repository_diff;
 pub use manifest::RequestScaffoldPrefix;
 pub use manifest::StableContextComponent;
 pub use manifest::StableContextIdentity;

@@ -312,16 +312,42 @@ impl AgentControl {
         }
     }
 
+    /// Only a loaded actor can be interrupted. Do not reconstruct a cold
+    /// receipt or treat a failed manager lookup as a confirmed idle child.
+    async fn running_spawn_thread(
+        &self,
+        child: ThreadId,
+    ) -> CodexResult<Option<Arc<crate::codex_thread::CodexThread>>> {
+        let thread = match self.upgrade()?.get_thread(child).await {
+            Ok(thread) => thread,
+            Err(CodexErr::ThreadNotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match thread.agent_status().await {
+            AgentStatus::PendingInit | AgentStatus::Running => Ok(Some(thread)),
+            AgentStatus::NotFound => Err(CodexErr::ThreadNotFound(child)),
+            AgentStatus::Interrupted
+            | AgentStatus::Completed(_)
+            | AgentStatus::CompletedWithSurface { .. }
+            | AgentStatus::Stopped { .. }
+            | AgentStatus::Errored(_)
+            | AgentStatus::Shutdown => Ok(None),
+        }
+    }
+
+    pub(crate) async fn spawn_child_running(&self, child: ThreadId) -> CodexResult<bool> {
+        Ok(self.running_spawn_thread(child).await?.is_some())
+    }
+
     pub(crate) async fn interrupt_spawn_owned_agent(
         &self,
         child: ThreadId,
         root: ThreadId,
     ) -> CodexResult<bool> {
-        match self.upgrade()?.get_thread(child).await {
-            Ok(thread) => Ok(thread.codex.session.interrupt_spawn_owned_agent(&self.state, root).await),
-            Err(CodexErr::ThreadNotFound(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        let Some(thread) = self.running_spawn_thread(child).await? else {
+            return Ok(false);
+        };
+        thread.codex.session.interrupt_spawn_owned_agent(&self.state, root).await
     }
 }
 

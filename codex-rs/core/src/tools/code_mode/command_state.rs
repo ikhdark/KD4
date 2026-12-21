@@ -23,7 +23,12 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         "exit_code",
         "execution_state",
         "session_capabilities",
+        "continuation",
+        "shutdown",
         "process_exited",
+        "output_drained",
+        "completion_recovered",
+        "tool_failure",
         "search_no_match",
         "outcome",
         "mixed_search",
@@ -55,17 +60,6 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
             .filter(|reason| reason.is_string())
     {
         state["missing_bytes_reason"] = reason.clone();
-    }
-    if let Some(session_id) = result.get("session_id").filter(|id| id.as_u64().is_some())
-        && let Some(incarnation) = result
-            .pointer("/session_capabilities/incarnation")
-            .and_then(JsonValue::as_str)
-    {
-        state["continuation"] = serde_json::json!({
-            "tool": "manage_process", "arguments": {"operation": "interact",
-                "arguments": {"session_id": session_id, "incarnation": incarnation, "chars": ""}
-            }
-        });
     }
     if let Some(recovery) = result.get("recovery").filter(|value| value.is_object()) {
         state["recovery"] = recovery.clone();

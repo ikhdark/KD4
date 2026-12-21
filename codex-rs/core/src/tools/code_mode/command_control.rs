@@ -56,7 +56,30 @@ pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut Code
                 "notice": "This ready-only owner settlement supersedes the earlier command snapshot; no command was rerun.",
             }}).to_string(),
         });
+        retain_observations(state, &mut refreshed);
         *state = refreshed;
+    }
+}
+
+pub(super) fn retain_observations(previous: &mut JsonValue, next: &mut JsonValue) {
+    let mut history = previous.as_object_mut()
+        .and_then(|fields| fields.remove("prior_command_observations"))
+        .unwrap_or_else(|| serde_json::json!([]));
+    let facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(previous);
+    if facts.failure || (previous["output_reduced"] == true && previous["display_suppressed"] != true) {
+        // The newer receipt owns liveness, not earlier per-call failures or
+        // omitted byte ranges. Never advertise an obsolete continuation.
+        if let Some(fields) = previous.as_object_mut() {
+            for key in ["session_id", "session_capabilities", "continuation", "environment_receipt"] {
+                fields.remove(key);
+            }
+        }
+        if let Some(history) = history.as_array_mut() {
+            history.push(previous.take());
+        }
+    }
+    if history.as_array().is_some_and(|values| !values.is_empty()) {
+        next["prior_command_observations"] = history;
     }
 }
 
@@ -80,21 +103,29 @@ pub(super) fn command_control_receipts(
         if command_owns_work(state) && !visible.shows_session_handle(state) {
             let has_capabilities = state["session_capabilities"].is_object();
             let running_receipt = has_capabilities && state["execution_state"] == "running";
-            if !running_receipt {
+            if !has_capabilities && state["execution_state"] == "running" {
                 items.push(FunctionCallOutputContentItem::InputText {
                     text: format!("Running command session_id: {}", state["session_id"]),
                 });
             }
-            if has_capabilities {
+            if has_capabilities || state["process_exited"] == true {
                 let mut receipt = serde_json::json!({
                     "session_id": state["session_id"],
                     "session_capabilities": state["session_capabilities"],
                     "continuation": state["continuation"],
                 });
+                receipt["execution_state"] = state["execution_state"].clone();
+                if state["process_exited"] == true {
+                    for key in ["process_exited", "exit_code", "output_drained"] {
+                        if let Some(value) = state.get(key) {
+                            receipt[key] = value.clone();
+                        }
+                    }
+                }
+                if !has_capabilities {
+                    receipt.as_object_mut().unwrap().remove("session_capabilities");
+                }
                 if running_receipt {
-                    // Rollout reconstruction recognizes the JSON session_id.
-                    // Keep the owned handle and state together in one item.
-                    receipt["execution_state"] = state["execution_state"].clone();
                     // Only non-PTY exits are delivered at the next ordered
                     // tool-result boundary; close_stdin is the non-PTY marker.
                     // The continuation omits yield_time_ms, so it already waits
@@ -233,7 +264,11 @@ impl<'a> VisibleCommandControls<'a> {
             .and_then(|id| self.sessions.get(&id))
             .is_some_and(|values| values.iter().any(|value| {
                 value.get("session_id") == state.get("session_id")
+                    && value.get("execution_state") == state.get("execution_state")
                     && value.get("session_capabilities") == state.get("session_capabilities")
+                    && (state["process_exited"] != true
+                        || ["process_exited", "exit_code", "output_drained"].iter()
+                            .all(|key| value.get(*key) == state.get(*key)))
                     && (value["execution_state"] == "running"
                         || value.get("continuation").is_some_and(|continuation| {
                             !continuation.is_null()
@@ -321,6 +356,7 @@ pub(super) fn nested_command_state(
     {
         if tool_name.name == "write_stdin" {
             state["polled_session_id"] = arguments["session_id"].clone();
+            state["incarnation"] = arguments["incarnation"].clone();
         }
         // Display intent is not a claim that the script consumed the result.
         if arguments["max_output_tokens"] == 0
@@ -336,32 +372,12 @@ pub(super) fn nested_command_state(
     Some(state)
 }
 
-/// The owner confirmed the cancellation it was asked for, tree cleanup included. The nonzero
-/// exit is then that cancellation's expected result, not a command failure to report.
-pub(super) fn cancellation_confirmed(state: &JsonValue) -> bool {
-    state["execution_state"] == "exited"
-        && state.pointer("/session_capabilities/shutdown")
-            == Some(&JsonValue::from("shutdown_confirmed"))
-}
-
-pub(super) fn expected_nonzero_exit(state: &JsonValue) -> bool {
-    (state["search_no_match"] == true
-        || (state["outcome"] == "differences_found" && state["success"] == true))
-        && state["exit_code"] == 1
-}
-
 /// Completed successful commands already have exact packet/history custody.
 pub(super) fn command_state_proven_success(state: &JsonValue) -> bool {
-    state["execution_state"] == "exited"
-        && state["process_exited"] == true
-        && state["session_id"].is_null()
-        && (state["exit_code"] == 0 || expected_nonzero_exit(state))
-        && state["error"].is_null()
+    codex_code_mode::command_outcome::CommandOutcome::from_receipt(state).settled_success()
         && state["streams_complete"] == true
         && state["unobserved_settlement_output"] != true
         && state["output_reduced"] != true
-        && state.get("pending_deferred_completions")
-            .is_none_or(|pending| pending.as_array().is_some_and(Vec::is_empty))
 }
 
 pub(super) fn command_state_session(state: &JsonValue) -> Option<&JsonValue> {

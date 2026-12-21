@@ -718,8 +718,14 @@ fn shell_visibly_builds(command: &[String], shell: CommandSyntax, depth: usize) 
 }
 
 fn visibly_builds_cmd(script: &str, depth: usize) -> bool {
+    fn possible(argv: &[String], depth: usize) -> bool {
+        if visibly_builds_argv(argv, depth) { return true; }
+        let Some((program, args)) = argv.split_first() else { return false };
+        codex_shell_command::cmd_lexer::conditional_body(program, args)
+            .is_some_and(|body| possible(body, depth + 1))
+    }
     possible_cmd_commands(script).is_none_or(|commands| {
-        commands.iter().any(|argv| visibly_builds_argv(argv, depth))
+        commands.iter().any(|argv| possible(argv, depth))
     })
 }
 

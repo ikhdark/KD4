@@ -240,7 +240,7 @@
 
   function processDelta(receipt) {
     // No caching, polling, or launching; preserve the owner's identity and recovery.
-    const {session_id, session_capabilities, output, stdout, stderr, streams_complete,
+    const {session_id, session_capabilities, continuation, output, stdout, stderr, streams_complete,
       stream_chunks_complete, raw_output_artifact_id, retained_artifact_complete,
       exit_code, execution_state, process_exited, output_reference, recovery, chunk_id,
       stream_ranges, current_chunk_display_complete, output_reduced, success, output_drained,
@@ -249,7 +249,7 @@
         !("exit_code" in receipt || "execution_state" in receipt || "process_exited" in receipt)) {
       return {kind:"unprojected", receipt};
     }
-    return {kind:"delta", session_id, session_capabilities, output, stdout, stderr,
+    return {kind:"delta", session_id, session_capabilities, continuation, output, stdout, stderr,
       streams_complete, stream_chunks_complete, raw_output_artifact_id, retained_artifact_complete,
       exit_code, execution_state, process_exited, output_reference, recovery, chunk_id, stream_ranges,
       current_chunk_display_complete, output_reduced, success, output_drained,

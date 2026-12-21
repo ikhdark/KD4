@@ -163,8 +163,10 @@ pub(super) async fn run_pending_input_pre_sampling_compact(
             )
             .max(0),
     };
-    if token_status
-        .auto_compact_scope_limit
+    // The reduced budget belongs to the old prefix. A fresh checkpoint
+    // may free that space; only the unadjusted limit proves input alone fails.
+    let input_limit = turn_context.model_info.auto_compact_token_limit();
+    if input_limit
         .is_some_and(|limit| pending_scope_floor_tokens >= limit)
         || token_status
             .full_context_window_limit
@@ -177,7 +179,7 @@ pub(super) async fn run_pending_input_pre_sampling_compact(
             incoming_tokens = pending_body_floor_tokens,
             scoped_floor_tokens = pending_scope_floor_tokens,
             scope = ?turn_context.config.model_auto_compact_token_limit_scope,
-            soft_limit = ?token_status.auto_compact_scope_limit,
+            soft_limit = ?input_limit,
             full_limit = ?token_status.full_context_window_limit,
             "pending-turn maintenance observation"
         );

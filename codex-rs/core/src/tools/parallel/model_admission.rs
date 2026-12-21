@@ -280,6 +280,10 @@ impl ToolCallRuntime {
                 },
             );
             let result = future.await;
+            let code_mode = crate::tools::code_mode::is_orchestration_tool_name(&semantic_tool_name);
+            if code_mode && let Err(error) = &result {
+                self.report_code_mode_failure(&semantic_tool_name, &error_call.call_id, None, &error.to_string());
+            }
             let (workspace_call_classification, rewritten_classification) =
                 direct_workspace_classifications
                     .and_then(|slot| {
@@ -326,6 +330,31 @@ impl ToolCallRuntime {
                     let required_terminal =
                         required_tool_terminal(&error_call, outcome_context, signal.as_ref());
                     let owner_key = response.deterministic_continuation_owner_key();
+                    if code_mode {
+                        // Runtime packets already publish their cell and nested
+                        // items. Wrapper failures and aborted dispatches do not.
+                        let report = |message: &str| self.report_code_mode_failure(
+                            &semantic_tool_name, &error_call.call_id, owner_key.as_deref(), message,
+                        );
+                        if let Some(signal) = &signal {
+                            for key in ["post_tool_context_error", "required_accounting_error"] {
+                                if let Some(message) = signal[key].as_str() {
+                                    report(message);
+                                }
+                            }
+                        }
+                        if response.result.model_delivery_unavailable() {
+                            report(crate::tools::registry::UNAVAILABLE_MODEL_PROJECTION);
+                        }
+                        if owner_key.is_none()
+                            && (matches!(outcome_context.outcome, ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut)
+                                || required_terminal.is_some())
+                        {
+                            let reason = response.result.tool_failure().map(|failure| failure.message)
+                                .unwrap_or_else(|| response.result.log_preview());
+                            report(&reason);
+                        }
+                    }
                     let mut pending_receipts = Vec::new();
                     let carried_identities = response.deterministic_continuation_receipts()
                         .iter()

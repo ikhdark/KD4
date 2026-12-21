@@ -219,7 +219,11 @@ impl FsRequestProcessor {
             .get_metadata(&path, /*sandbox*/ None)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
-            .map_err(map_fs_error)?;
+            .map_err(|error| {
+                let kind = metadata_error_kind(error.kind());
+                let os_error_code = error.raw_os_error();
+                with_metadata_error_data(map_fs_error(error), kind, os_error_code)
+            })?;
         finish_fs_observation(&mut observation, "metadata_read", || serde_json::json!({
             "file_bytes":metadata.size, "is_file":metadata.is_file,
             "is_directory":metadata.is_directory, "is_symlink":metadata.is_symlink}));
@@ -436,6 +440,35 @@ fn finish_fs_observation(
 fn observe_fs_error(observation: &mut Option<codex_protocol::timing::observations::Span>, error: &io::Error) {
     finish_fs_observation(observation, "io_error", || serde_json::json!({
         "io_error_kind":format!("{:?}", error.kind()), "os_error_code":error.raw_os_error()}));
+}
+
+fn metadata_error_kind(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::NotFound => "not_found",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::InvalidInput => "invalid_input",
+        io::ErrorKind::AlreadyExists => "already_exists",
+        io::ErrorKind::NotADirectory => "not_directory",
+        io::ErrorKind::IsADirectory => "is_directory",
+        io::ErrorKind::Unsupported => "unsupported",
+        io::ErrorKind::Interrupted => "interrupted",
+        io::ErrorKind::TimedOut => "timed_out",
+        _ => "other",
+    }
+}
+
+fn with_metadata_error_data(
+    mut error: JSONRPCErrorError,
+    kind: &'static str,
+    os_error_code: Option<i32>,
+) -> JSONRPCErrorError {
+    let data = error.data.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(data) = data.as_object_mut() {
+        data.insert("kdrFs".to_owned(), serde_json::json!({
+            "version": 1, "errorKind": kind, "osErrorCode": os_error_code
+        }));
+    }
+    error
 }
 
 fn app_directory_entry(entry: codex_file_system::ReadDirectoryEntry) -> FsReadDirectoryEntry {

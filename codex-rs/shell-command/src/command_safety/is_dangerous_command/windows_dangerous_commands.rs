@@ -352,57 +352,13 @@ fn split_cmd_script(script: &str) -> Option<Vec<Vec<String>>> {
     // delimiters, so `rd,/s,/q`, `rd;/s;/q` and `rd=/s=/q` run recursive quiet
     // removal just like the spaced form; split on them so the switches are not
     // hidden inside a single joined token.
-    let mut commands = Vec::new();
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quoted = false;
-    let mut chars = script.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                started = true;
-            }
-            '(' | ')' if !quoted => return None,
-            '^' if !quoted => {
-                word.push(chars.next()?);
-                started = true;
-            }
-            '&' | '|' | '\r' | '\n' if !quoted => {
-                if started {
-                    words.push(std::mem::take(&mut word));
-                    started = false;
-                }
-                if !words.is_empty() {
-                    commands.push(std::mem::take(&mut words));
-                }
-                if chars.peek() == Some(&ch) {
-                    chars.next();
-                }
-            }
-            ch if (ch.is_whitespace() || matches!(ch, ',' | ';' | '=')) && !quoted => {
-                if started {
-                    words.push(std::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            _ => {
-                word.push(ch);
-                started = true;
-            }
-        }
-    }
-    if quoted {
-        return None;
-    }
-    if started {
-        words.push(word);
-    }
-    if !words.is_empty() {
-        commands.push(words);
-    }
-    Some(commands)
+    use crate::cmd_lexer::{self, Action, Context};
+
+    cmd_lexer::split(script, |ch, context, _| match (context, ch) {
+        (Context::Plain, '(' | ')') => None,
+        (Context::Plain, ',' | ';' | '=') => Some(Action::Separator),
+        _ => Some(Action::Literal),
+    })
 }
 
 fn has_force_delete_cmdlet(tokens: &[String]) -> bool {

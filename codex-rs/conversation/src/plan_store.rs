@@ -230,6 +230,9 @@ struct PlanState {
     /// Those edits leave checklist rows, step IDs and step revisions intact;
     /// an actual tool edit clears these predecessors.
     delegation_predecessors: Vec<String>,
+    /// Last host settlement for each inventory row in this predecessor window.
+    delegation_settled_at: BTreeMap<String, u64>,
+    host_generation: u64,
     /// Host edits and replay do not return an update_plan receipt to the model.
     host_pins: Option<Arc<host_pins::HostPins>>,
 }

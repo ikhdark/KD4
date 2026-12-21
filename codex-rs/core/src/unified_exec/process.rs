@@ -2,6 +2,7 @@
 
 pub(super) mod events;
 mod output;
+pub(super) mod shutdown_receipt;
 mod termination;
 
 use std::sync::Arc;
@@ -100,6 +101,7 @@ impl Drop for TerminationAttempt<'_> {
                 state.shutdown_error = Some("shutdown confirmation was interrupted; process owner and recovery handles remain retained".into());
             }
         });
+        self.0.publish_late_shutdown();
     }
 }
 
@@ -115,6 +117,7 @@ pub(crate) struct UnifiedExecProcess {
     validation: std::sync::OnceLock<crate::validation::CommandValidation>,
     process_handle: Arc<ExecCommandSession>,
     owner_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
+    published_owner: std::sync::OnceLock<shutdown_receipt::PublishedOwner>,
     output_tx: broadcast::Sender<ProcessOutputChunk>,
     output_progress: watch::Sender<std::time::Instant>,
     initial_output_rx: StdMutex<Option<broadcast::Receiver<ProcessOutputChunk>>>,
@@ -128,6 +131,7 @@ pub(crate) struct UnifiedExecProcess {
     cancellation_token: CancellationToken,
     termination_requested: AtomicBool,
     validation_interruption: std::sync::OnceLock<ValidationInterruption>,
+    interrupted_check: std::sync::Mutex<Option<(Arc<crate::session::turn_context::TurnContext>, String)>>,
     silent_for_ms: AtomicU64,
     silence_notice_at: StdMutex<Option<std::time::Instant>>,
     stdin_closed: AtomicBool,
@@ -247,6 +251,7 @@ impl UnifiedExecProcess {
             result_scope: std::sync::OnceLock::new(),
             process_handle,
             owner_runtime: std::sync::OnceLock::new(),
+            published_owner: std::sync::OnceLock::new(),
             output_tx,
             output_progress,
             initial_output_rx: StdMutex::new(Some(output_rx)),
@@ -260,6 +265,7 @@ impl UnifiedExecProcess {
             cancellation_token,
             termination_requested: AtomicBool::new(false),
             validation_interruption: std::sync::OnceLock::new(),
+            interrupted_check: std::sync::Mutex::new(None),
             silent_for_ms: AtomicU64::new(0),
             silence_notice_at: StdMutex::new(None),
             stdin_closed: AtomicBool::new(false),

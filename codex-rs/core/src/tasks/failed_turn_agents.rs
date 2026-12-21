@@ -42,24 +42,35 @@ impl Drop for FailedTurnStopClaim<'_> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ChildFailure {
+    #[error("not_attempted_before_deadline")]
+    NotAttempted,
+    #[error("timed_out")]
+    TimedOut,
+    #[error("failed")]
+    Failed,
+}
+
 /// Bounded, caller-owned fanout. All attempts share the original deadline,
 /// including children waiting for a fanout slot. Identity order is stable.
-async fn collect_failed_turn_interrupts<F: Future<Output = &'static str>>(
+async fn collect_child_outcomes<F: Future<Output = codex_protocol::error::Result<bool>>>(
     mut children: Vec<codex_protocol::ThreadId>,
     deadline: tokio::time::Instant,
-    interrupt: impl Fn(codex_protocol::ThreadId) -> F,
-) -> Vec<(codex_protocol::ThreadId, &'static str)> {
+    observe: impl Fn(codex_protocol::ThreadId) -> F,
+) -> Vec<(codex_protocol::ThreadId, Result<bool, ChildFailure>)> {
     children.sort_unstable_by_key(ToString::to_string);
     children.dedup();
     let mut outcomes = futures::stream::iter(children.into_iter().map(|id| {
-        let interrupt = &interrupt;
+        let observe = &observe;
         async move {
             let outcome = if tokio::time::Instant::now() >= deadline {
-                "not_attempted_before_deadline"
+                Err(ChildFailure::NotAttempted)
             } else {
-                tokio::time::timeout_at(deadline, interrupt(id))
+                tokio::time::timeout_at(deadline, observe(id))
                     .await
-                    .unwrap_or("timed_out")
+                    .map_err(|_| ChildFailure::TimedOut)
+                    .and_then(|result| result.map_err(|_| ChildFailure::Failed))
             };
             (id, outcome)
         }
@@ -99,9 +110,14 @@ impl Session {
             .map_or_else(|| thread_id.to_string(), |path| path.as_str().to_string())
     }
 
-    async fn queued_agent_results_notice(&self) -> String {
+    async fn queued_agent_results_notice(&self, deadline: tokio::time::Instant) -> String {
+        // A storage-backed mailbox lock may outlive the interrupt budget.
+        // Missing a preview must not delay or change the stop disposition.
+        let Ok(authors) = tokio::time::timeout_at(deadline, self.input_queue.pending_mailbox_authors()).await else {
+            return " Queued agent messages could not be checked before the deadline.".into();
+        };
         let mut queued = Vec::new();
-        for author in self.input_queue.pending_mailbox_authors().await {
+        for author in authors {
             let author = author.as_str().to_string();
             if !queued.contains(&author) {
                 queued.push(author);
@@ -111,7 +127,7 @@ impl Session {
             return String::new();
         }
         format!(
-            " Results queued from {} will be delivered with your next message.",
+            " Messages from {} are queued for the next eligible turn.",
             crate::session::turn_execution::bounded_path_list(&queued)
         )
     }
@@ -128,14 +144,9 @@ impl Session {
         self.interrupt_turn_owned_agents(turn_context, true).await
     }
 
-    /// An ordinary failure of this turn says nothing about the agents it
-    /// started, so they finish the work they already have. The failed turn is
-    /// not restarted, their completions do not wake it and they cannot
-    /// delegate, so no new agent work or inference starts here. Each result is
-    /// sealed under its task assignment and queued for this thread's next
-    /// message; the queue is in memory, so after a restart the sealed receipt
-    /// is the copy a turn reads. The turn is remembered so a stop request can
-    /// still reach them.
+    /// Ordinary failures leave existing work intact. Completions cannot
+    /// restart this turn. Unread durable mail can be restored independently
+    /// of the task's sealed receipt and the in-memory stop target.
     pub(super) async fn leave_spawned_agents_running_after_failed_turn(&self, turn_context: &TurnContext) {
         let control = &self.services.agent_control;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -150,46 +161,36 @@ impl Session {
             Ok(Ok(subtree)) => {
                 let children = subtree.into_keys().collect();
                 for (thread_id, outcome) in
-                    collect_failed_turn_interrupts(children, deadline, |id| async move {
-                        if matches!(
-                            control.get_status(id).await,
-                            crate::agent::AgentStatus::PendingInit
-                                | crate::agent::AgentStatus::Running
-                        ) {
-                            "running"
-                        } else {
-                            "not_running"
-                        }
-                    })
+                    collect_child_outcomes(children, deadline, |id| control.spawn_child_running(id))
                     .await
                 {
                     match outcome {
-                        "running" => running.push(self.agent_notice_label(thread_id)),
-                        "not_running" => {}
-                        _ => unlisted = true,
+                        Ok(true) => running.push(self.agent_notice_label(thread_id)),
+                        Ok(false) => {}
+                        Err(_) => unlisted = true,
                     }
                 }
             }
             _ => unlisted = true,
         }
-        let queued = self.queued_agent_results_notice().await;
         let followup_work = turn_context.followup_owner().has_work();
         if !running.is_empty() || unlisted || followup_work {
             self.remember_failed_turn_stop_target(turn_context);
         }
+        let queued = self.queued_agent_results_notice(deadline).await;
         if running.is_empty() && queued.is_empty() && !unlisted && !followup_work {
             return;
         }
         let mut message = FAILED_TURN_NOTICE.to_string();
         if !running.is_empty() {
             message.push_str(&format!(
-                " Agents it started or reused keep running until their current work is done: {}. The failure does not request new agent work. Each result is stored with its task assignment and delivered with your next message; after a restart it is not delivered again, so read it with agent_task/get or agent_team/list. A stop request for this thread stops them.",
+                " Agents with work still in progress: {}. This failure did not request new work. You can request a stop for this turn while this session is open.",
                 crate::session::turn_execution::bounded_path_list(&running)
             ));
         }
         if unlisted {
             message.push_str(
-                " Not every agent could be listed in time; any still running were left running, and a stop request for this thread stops them.",
+                " Some agent statuses were unavailable. Any running agents were left running; you can request a stop for this turn while this session is open.",
             );
         }
         if followup_work {
@@ -198,6 +199,9 @@ impl Session {
             );
         }
         message.push_str(&queued);
+        message.push_str(
+            " Completions do not restart the failed turn. Unread saved messages can return after a restart; recorded messages are not replayed as new. For missing results, use agent_team/list and agent_task/get with the original assignment and attempt.",
+        );
         self.send_terminal_record_warning(&turn_context.sub_id, message)
             .await;
     }
@@ -325,21 +329,21 @@ impl Session {
         );
         // Exact follow-ups don't depend on graph I/O. A slow or failed legacy
         // discovery must not consume their delivery budget.
-        let exact_delivery = collect_failed_turn_interrupts(
+        let exact_delivery = collect_child_outcomes(
             exact.keys().copied().collect(),
             deadline,
             |id| {
                 let targets = &exact[&id];
                 async move {
-                    let mut failed = false;
+                    let mut failure = None;
                     for (child_turn, wake) in targets {
                         match control.interrupt_followup_turn(id, child_turn, wake).await {
-                            Ok(true) => return "enqueued",
+                            Ok(true) => return Ok(true),
                             Ok(false) => {}
-                            Err(_) => failed = true,
+                            Err(error) => failure = Some(error),
                         }
                     }
-                    if failed { "failed" } else { "not_running" }
+                    failure.map_or(Ok(false), Err)
                 }
             },
         );
@@ -353,21 +357,8 @@ impl Session {
                 Err(_) => return Err("descendant discovery timed out; children were not enumerated"),
             };
             let children = subtree.keys().copied().collect();
-            Ok(collect_failed_turn_interrupts(children, deadline, |id| {
-                let root = subtree[&id];
-                async move {
-                    if !matches!(
-                        control.get_status(id).await,
-                        crate::agent::AgentStatus::PendingInit | crate::agent::AgentStatus::Running
-                    ) {
-                        return "not_running";
-                    }
-                    match control.interrupt_spawn_owned_agent(id, root).await {
-                        Ok(true) => "enqueued",
-                        Ok(false) => "not_running",
-                        Err(_) => "failed",
-                    }
-                }
+            Ok(collect_child_outcomes(children, deadline, |id| {
+                control.interrupt_spawn_owned_agent(id, subtree[&id])
             }).await)
         };
         let (exact_outcomes, spawn_outcomes) = tokio::join!(exact_delivery, spawn_delivery);
@@ -377,12 +368,12 @@ impl Session {
         });
         for (thread_id, outcome) in exact_outcomes.into_iter().chain(spawn_outcomes) {
             match outcome {
-                "enqueued" => interrupted.push(self.agent_notice_label(thread_id)),
-                "not_running" => {}
-                _ => unconfirmed.push(format!("{} ({outcome})", self.agent_notice_label(thread_id))),
+                Ok(true) => interrupted.push(self.agent_notice_label(thread_id)),
+                Ok(false) => {}
+                Err(error) => unconfirmed.push(format!("{} ({error})", self.agent_notice_label(thread_id))),
             }
         }
-        let queued = self.queued_agent_results_notice().await;
+        let queued = self.queued_agent_results_notice(deadline).await;
         let needs_retry = !unconfirmed.is_empty();
         if interrupted.is_empty() && queued.is_empty() && !needs_retry {
             return (interrupted, None, false);

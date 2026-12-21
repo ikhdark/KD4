@@ -421,6 +421,16 @@ impl UnifiedExecProcess {
 }
 
 impl UnifiedExecProcessManager {
+    /// Observe a retained verdict without consuming the owner's streams.
+    pub(crate) async fn finished_success(&self, id: u32, incarnation: uuid::Uuid) -> Option<bool> {
+        let store = self.process_store.lock().await;
+        if store.issued_process_incarnation(id) != Some(incarnation) {
+            return None;
+        }
+        let (_, result, _) = store.finished.iter().find(|(key, _, _)| *key == id)?;
+        result.terminal_success()
+    }
+
     /// `bound` is the latest instant a nested caller can still receive a result.
     pub(crate) async fn filtered_process_events(
         &self,

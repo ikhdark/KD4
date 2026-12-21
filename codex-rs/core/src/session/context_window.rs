@@ -58,6 +58,7 @@ pub(crate) fn prepared_context_window_limits_reached(
     turn_context: &TurnContext,
     projected_context_tokens: i64,
     projected_auto_compact_scope_tokens: i64,
+    server_prefill: Option<i64>,
 ) -> (bool, bool) {
     context_window_limits_reached(
         turn_context,
@@ -66,7 +67,7 @@ pub(crate) fn prepared_context_window_limits_reached(
         projected_context_tokens.max(0),
         projected_auto_compact_scope_tokens.max(0),
         turn_context.model_context_window(),
-        turn_context.model_info.auto_compact_token_limit(),
+        turn_context.model_info.auto_compact_body_limit(server_prefill),
     )
 }
 
@@ -147,7 +148,7 @@ async fn context_window_token_status_for_pressure(
                 let window = sess.auto_compact_window_snapshot().await;
                 let baseline = window.prefill_input_tokens.unwrap_or(active_context_tokens);
 
-                let scope_limit = turn_context.model_info.auto_compact_token_limit();
+                let scope_limit = turn_context.model_info.auto_compact_body_limit(window.prefill_input_tokens);
 
                 (
                     projected_auto_compact_scope_tokens

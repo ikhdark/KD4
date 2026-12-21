@@ -104,7 +104,13 @@ pub(super) async fn emit_exec_stage(
     let failed = matches!(&stage, ToolEventStage::Failure(_))
         || ctx
             .output_metadata
-            .is_some_and(|metadata| metadata.failure_cause.is_some() || metadata.sandbox_denied == Some(true));
+            .is_some_and(|metadata| {
+                // A shutdown acknowledgment settles control, not the command,
+                // even if the root exited zero before descendants stopped.
+                metadata.shutdown.is_some()
+                    || metadata.failure_cause.is_some()
+                    || metadata.sandbox_denied == Some(true)
+            });
     match stage {
         ToolEventStage::Begin => {
 
@@ -139,13 +145,13 @@ pub(super) async fn emit_exec_stage(
                 exit_code,
                 duration: output.duration,
                 formatted_output,
-                status: if !failed
-                    && !output.timed_out
-                    && (exit_code == Some(0)
-                        || ctx
-                            .output_metadata
-                            .is_some_and(|metadata| metadata.search_no_match ||
-                                (exit_code == Some(1) && metadata.outcome.as_deref() == Some("differences_found"))))
+                status: if !failed && !output.timed_out
+                    && codex_code_mode::command_outcome::CommandExit::classify(
+                        exit_code.map(i64::from),
+                        ctx.output_metadata.is_some_and(|metadata| metadata.search_no_match),
+                        ctx.output_metadata.and_then(|metadata| metadata.outcome.as_deref())
+                            .and_then(codex_code_mode::command_outcome::CommandResult::from_wire),
+                    ).success() == Some(true)
                 {
                     ExecCommandStatus::Completed
                 } else {

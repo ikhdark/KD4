@@ -12,12 +12,106 @@ use tokio::sync::oneshot;
 use codex_app_server_rpc::error_code::invalid_params;
 use codex_app_server_rpc::error_code::invalid_request;
 
-pub(crate) const MAX_PENDING_STDIN_WRITES: usize = 32;
+use codex_app_server_protocol_types::ClientResponsePayload;
+use codex_app_server_rpc::connection_rpc_gate::ConnectionRpcGate;
+use codex_app_server_rpc::outgoing_message::{ConnectionRequestId, OutgoingMessageSender};
+
+const MAX_PENDING_STDIN_WRITES: usize = 32;
 // Decoded application-RPC input that has not yet reached PTY custody. The
 // command and process RPCs share this independently bounded staging budget.
 const MAX_PENDING_DECODED_STDIN_BYTES: usize = 32 * 1024 * 1024;
 static PENDING_DECODED_STDIN: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_PENDING_DECODED_STDIN_BYTES)));
+
+#[derive(Clone)]
+pub(crate) struct StdinQueue {
+    tx: mpsc::Sender<StdinWriteRequest>,
+    slots: Arc<Semaphore>,
+    tty: bool,
+}
+
+pub(crate) struct StdinInput<'a> {
+    encoded: Option<&'a str>,
+    close: bool,
+}
+
+impl<'a> StdinInput<'a> {
+    // Preserve request error precedence: shape and encoded length before lookup,
+    // PTY close and queue capacity before decoding and byte reservation.
+    pub(crate) fn validate(
+        encoded: Option<&'a str>,
+        close: bool,
+        method: &str,
+    ) -> Result<Self, JSONRPCErrorError> {
+        if encoded.is_none() && !close {
+            return Err(invalid_params(format!("{method} requires deltaBase64 or closeStdin")));
+        }
+        if let Some(delta) = encoded {
+            validate_stdin_delta_length(delta)?;
+        }
+        Ok(Self { encoded, close })
+    }
+}
+
+impl StdinQueue {
+    pub(crate) fn channel(tty: bool) -> (Self, mpsc::Receiver<StdinWriteRequest>) {
+        let (tx, rx) = mpsc::channel(MAX_PENDING_STDIN_WRITES);
+        let slots = Arc::new(Semaphore::new(MAX_PENDING_STDIN_WRITES));
+        (Self { tx, slots, tty }, rx)
+    }
+
+    pub(crate) fn submit(
+        self,
+        input: StdinInput<'_>,
+        rpc_gate: &ConnectionRpcGate,
+        outgoing: Arc<OutgoingMessageSender>,
+        request_id: ConnectionRequestId,
+        reply: impl Into<ClientResponsePayload> + Send + 'static,
+        endpoint: &'static str,
+        closed: impl Fn() -> JSONRPCErrorError + Send + 'static,
+    ) -> Result<(), JSONRPCErrorError> {
+        validate_stdin_close(self.tty, input.close)?;
+        let busy = || invalid_request(format!(
+            "{endpoint} stdin write queue is full; retry after a pending write completes"
+        ));
+        let slot = self.slots.try_acquire_owned().map_err(|_| busy())?;
+        let permit = self.tx.try_reserve_owned().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => busy(),
+            mpsc::error::TrySendError::Closed(_) => closed(),
+        })?;
+        let delta = input.encoded.map(decode_stdin_delta).transpose()?.unwrap_or_default();
+        let cancellation = rpc_gate.cancellation_token();
+        // Commit in the RPC lane under its close fence. The connection task
+        // retains the queue slot through response delivery, not just the write.
+        drop(rpc_gate.spawn_with_commit(|| {
+            let (response_tx, response_rx) = oneshot::channel();
+            permit.send(StdinWriteRequest {
+                delta,
+                close_stdin: input.close,
+                response_tx: Some(response_tx),
+            });
+            Ok::<_, JSONRPCErrorError>(async move {
+                let _slot = slot;
+                let result = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return,
+                    result = response_rx => result.unwrap_or_else(|_| Err(closed())),
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => {},
+                    _ = async {
+                        match result {
+                            Ok(()) => outgoing.send_response(request_id, reply).await,
+                            Err(error) => outgoing.send_error(request_id, error).await,
+                        }
+                    } => {},
+                }
+            })
+        })?.ok_or_else(|| invalid_request("connection is closed"))?);
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PendingStdinDelta {

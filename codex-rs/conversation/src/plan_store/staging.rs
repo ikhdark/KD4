@@ -108,15 +108,23 @@ impl PlanStore {
                 && guard.plan.is_some()
                 && expected_revision.is_none()
                 && !unchanged_since_sampling;
-        // Only host delegation coverage or steering pins separate this
-        // revision from the current one. Both add or settle inventory and
-        // input pins only, so the checklist the caller read is intact and an
-        // update addressing exact rows, inventory IDs or requirement IDs is
-        // not stale: every hidden addition stays open. Structural
-        // replacements keep the strict fence.
+        // Host edits leave checklist rows intact. A predecessor may still
+        // address disjoint inventory, but not overwrite a later settlement.
+        // Structural replacements keep the strict fence.
         let delegation_only_since_expected = plan.is_none()
             && expected_revision.as_ref().is_some_and(|expected| {
-                guard.delegation_predecessors.contains(expected)
+                let Some(index) = guard.delegation_predecessors.iter().position(|id| id == expected)
+                    else { return false };
+                // The oldest retained revision is pinned; intermediate revisions
+                // may have been evicted from the bounded tail.
+                let generation = if index == 0 { 0 } else {
+                    guard.host_generation - (guard.delegation_predecessors.len() - index) as u64
+                };
+                inventory.as_ref().is_none_or(|update| update.dispositions.iter().all(|row| {
+                    PlanLineage::existing_inventory_key(&guard.lineage.requirements, &row.id)
+                        .is_ok_and(|key| guard.delegation_settled_at.get(&key)
+                            .is_none_or(|changed| *changed <= generation))
+                }))
             });
         let missing_resolve_revision = !resolve.is_empty()
             && expected_revision.is_none()
@@ -421,6 +429,8 @@ impl PlanStore {
         if !std::sync::Arc::ptr_eq(&current.derived, &guard.derived) {
             // Earlier revisions no longer describe this checklist.
             current.delegation_predecessors.clear();
+            current.delegation_settled_at.clear();
+            current.host_generation = 0;
             current.host_pins = None;
             if update.effect != PlanUpdateEffect::ExplanationOnly {
                 current.checklist_observation = std::sync::Arc::new(());

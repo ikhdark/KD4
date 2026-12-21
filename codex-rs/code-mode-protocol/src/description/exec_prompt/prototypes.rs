@@ -2,6 +2,8 @@
 
 pub(super) const GUIDANCE: &str = concat!(
     "- Large logs: await query_structured({paths,format:'jsonl',select:{alias:'/pointer'},filter?,group_by?,measures?,correlate_by?,limit?,after?}). ",
+    "Older KD4 rollout timing objects can omit modelRequests and toolCalls; guard optional arrays before iteration or .length. ",
+    "Missing evidence is not a measured zero. ",
     "See ",
     exec_reference_locator!(),
     " /workflows/prototypes for query, register_workflow/run_workflow, verify_feature, revert_owned_changes and seal_workspace_build.",

@@ -424,7 +424,7 @@ fn compact_listing_cutoffs(raw: &Value) -> Option<Value> {
     let mut table = pack_evidence_sequence(stops)?;
     let shared = take_shared_listing_columns(&mut table, &["path"])?;
     table["shared"] = shared;
-    (table.to_string().len() < raw["unexplored"].to_string().len()).then_some(table)
+    listing_table(&raw["unexplored"], table, "script: unexplored is an array of {path, reason, ...}")
 }
 
 fn compact_listing_entries(raw: &Value) -> Option<Value> {
@@ -480,7 +480,15 @@ fn compact_listing_entries(raw: &Value) -> Option<Value> {
     if let Some(shared) = take_shared_listing_columns(&mut table, &["path", "metadata"]) {
         table["shared"] = shared;
     }
-    (table.to_string().len() < raw["entries"].to_string().len()).then_some(table)
+    listing_table(&raw["entries"], table, "script: entries is an array of {path, kind, ...}")
+}
+
+// Label the display before the rows: stored results still expose the original
+// array, not the table. Include the label in the existing size comparison.
+fn listing_table(raw: &Value, mut table: Value, shape: &str) -> Option<Value> {
+    let mut printed = serde_json::json!({"display_only": shape});
+    printed.as_object_mut()?.append(table.as_object_mut()?);
+    (printed.to_string().len() < raw.to_string().len()).then_some(printed)
 }
 
 /// Put common field values in the header; remaining cells still follow the

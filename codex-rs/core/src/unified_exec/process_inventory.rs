@@ -238,7 +238,9 @@ impl UnifiedExecProcessManager {
                 }
                 match store.finished.iter().find(|(id, _, _)| *id == process_id) {
                     Some((_, output, _)) => (
-                        if output.process_exited { "exited" } else { "uncertain" },
+                        if output.process_exited && !output.session_capabilities
+                            .and_then(|caps| caps.shutdown).is_some_and(crate::tools::context::ExecShutdownStatus::is_pending)
+                        { "exited" } else { "uncertain" },
                         output.process_exited.then_some(output.exit_code).flatten(),
                         output.error.clone(),
                         output.output_drained(),

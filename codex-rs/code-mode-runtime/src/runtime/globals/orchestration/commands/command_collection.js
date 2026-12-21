@@ -1,19 +1,10 @@
 // Private to the orchestration factory. Collection can settle exceptional
 // exits, but only a clean exit can certify a successful stream save.
-function closedCommand(receipt) {
-  return receipt?.execution_state === "exited" && receipt.process_exited === true &&
-    receipt.session_id == null;
-}
-
-function commandNeedsDecision(receipt) {
-  if (!receipt || receipt.error != null) return true;
-  const pending = receipt.pending_deferred_completions;
-  return pending != null && (!Array.isArray(pending) || pending.length !== 0);
-}
+const { closedCommand, commandNeedsDecision, shutdownConfirmed, expectedNonzeroExit } = commandFacts;
 
 function canCheckCommandExit(receipt) {
   return receipt.output_drained === true && receipt.status_only !== true &&
-    receipt.tool_failure == null && receipt.session_capabilities?.shutdown !== "shutdown_confirmed";
+    receipt.tool_failure == null && !shutdownConfirmed(receipt);
 }
 
 function cleanCommandExit(receipt) {
@@ -268,7 +259,8 @@ function installCommandCollection({
             reject("reused compilation evidence exceeded the byte limit; retain the original receipt", evidence);
           return current;
         }
-        if (current.completion_recovered === true && current.success !== true) {
+        if (current.completion_recovered === true && current.success !== true &&
+            !(shutdownConfirmed(current) && current.success == null && current.tool_failure == null)) {
           reject("retained command outcome is failed or unresolved; reuse its provenance and output reference, not a dead handle", evidence,
             current.success === false ? "failed" : "uncertain_effects");
         }
@@ -287,15 +279,15 @@ function installCommandCollection({
           if (current.session_id == null) {
             // An explicit exit contract settles collection, not native success.
             // Keep observation-only, recovered and cancelled outcomes separate.
-            const shutdownConfirmed = current.session_capabilities?.shutdown === "shutdown_confirmed";
+            const cancelled = shutdownConfirmed(current);
             const accepted = expected_exit_code === undefined
-              ? current.exit_code === 0 || (current.exit_code === 1 && (current.search_no_match === true ||
-                (current.outcome === "differences_found" && current.success === true && current.output_drained === true))) || shutdownConfirmed
+              ? current.exit_code === 0 || cancelled ||
+                (expectedNonzeroExit(current) && (current.search_no_match === true || current.output_drained === true))
               : current.exit_code === expected_exit_code && current.completion_recovered !== true &&
                 canCheckCommandExit(current);
             if (accepted) {
               if (recover_streams && (current.status_only === true ||
-                  shutdownConfirmed || current.output_drained !== true || evidence.streams_complete !== true))
+                  cancelled || current.output_drained !== true || evidence.streams_complete !== true))
                 reject("exact separate command streams are unavailable from the closed owner" + closedRecovery, evidence);
               if (retainedBytes > max_bytes)
                 reject("command settled but its completed evidence exceeded the byte limit" + closedRecovery, evidence);
@@ -333,7 +325,7 @@ function installCommandCollection({
         // unattended wait. Never extend a short or explicit collection later,
         // even if a subsequent receipt reports closed input.
         const caps = current.session_capabilities;
-        if (!exited && (current.tool_failure != null || caps.shutdown === "shutdown_uncertain"))
+        if (!exited && current.tool_failure != null)
           reject(decisionRequired, evidence);
         // Preserve the original bounded shutdown path. An exited owner may
         // still have unread bytes, including a nonzero exit's final output.

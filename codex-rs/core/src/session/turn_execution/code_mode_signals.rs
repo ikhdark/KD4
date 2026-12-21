@@ -60,6 +60,7 @@ impl SamplingRequestSignalCollector {
             settlement,
             canonical_artifact_required,
             scoped_artifact_recovery,
+            scoped_wait_recovery,
         } = result;
         let ordinal = self.next_ordinal.fetch_add(1, Ordering::Relaxed);
         let plan = sampling_plan(signal);
@@ -89,6 +90,7 @@ impl SamplingRequestSignalCollector {
         outcome.canonical_artifact_required = canonical_artifact_required;
         outcome.nested_in_code_mode = true;
         outcome.scoped_artifact_recovery = scoped_artifact_recovery;
+        outcome.scoped_wait_recovery = scoped_wait_recovery;
         outcome.code_mode_cell_id = Some(cell_id.to_string());
         let semantics = self.runtime_semantics(tool_name);
         let validation = Self::validation_semantics(semantics, &canonical.value);
@@ -119,6 +121,10 @@ impl SamplingRequestSignalCollector {
             state.dependency_wait_ordinals.insert(ordinal);
         }
         state.accumulate_code_mode_source_dependencies(cell_id, source_dependencies);
+        if state.settled && (semantics.native_command || tool_name_matches(tool_name, "write_stdin")) {
+            self.late_commands.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((self.request_ordinal, std::sync::Arc::clone(&self.state), state.outcomes.len()));
+        }
         state.record_response_outcome(outcome, signal, evidence_identity);
         if let Some(structured_action) = structured_action {
             state.structured_actions.insert(ordinal, structured_action);
@@ -163,10 +169,12 @@ impl SamplingRequestSignalCollector {
         settlement: Option<&ToolDispatchSettlement>,
         failure_message: &str,
         failure: Option<&codex_protocol::tool_failure::ToolFailure>,
+        scoped_wait_recovery: bool,
     ) {
         let ordinal = self.next_ordinal.fetch_add(1, Ordering::Relaxed);
         let mut outcome =
             SamplingToolOutcome::plain(ordinal, SamplingToolOutcomeKind::Failure, None);
+        outcome.scoped_wait_recovery = scoped_wait_recovery;
         let canonical = payload.map(canonical_tool_action);
         let structured_action = payload
             .zip(canonical.as_ref())

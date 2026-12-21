@@ -16,6 +16,15 @@ impl CodexThread {
             .map(|task| task.turn_context.sub_id.clone())
     }
 
+    /// Stop may still revoke a terminalizing turn's agents after the worker
+    /// has detached. This identity must not admit steering or compaction.
+    pub async fn interrupt_target_id(&self) -> Option<String> {
+        let active = self.codex.session.active_turn.lock().await;
+        let turn = active.as_ref()?;
+        turn.terminal.as_ref().map(|terminal| terminal.turn_id().to_owned())
+            .or_else(|| turn.task.as_ref().map(|task| task.turn_context.sub_id.clone()))
+    }
+
     /// Queue work on the exact model turn. Never submit a replacement task
     /// when the target has finished, changed, or started shutting down.
     pub async fn request_turn_compaction(&self, expected_turn_id: &str) -> CodexResult<()> {

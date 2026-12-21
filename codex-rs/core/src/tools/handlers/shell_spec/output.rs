@@ -1,3 +1,4 @@
+use codex_code_mode::command_outcome::{CommandResult, ExecShutdownStatus, ExecutionState};
 use codex_tools::JsonSchema;
 use serde_json::Value;
 use serde_json::json;
@@ -57,6 +58,10 @@ pub(super) fn process_output_cursor_schema() -> JsonSchema {
     )
 }
 
+fn nullable_enum(values: &[impl serde::Serialize]) -> Value {
+    Value::Array(values.iter().map(|value| json!(value)).chain([Value::Null]).collect())
+}
+
 pub(super) fn process_status_output_schema() -> Value {
     json!({
         "type":"object",
@@ -75,7 +80,7 @@ pub(super) fn process_status_output_schema() -> Value {
             "error":{"type":["string","null"],"maxLength":MAX_OBSERVATION_ERROR_CHARS},
             "tool_failure":{"type":"object","additionalProperties":true},
             "durable_evidence_error":{"type":"string"},
-            "shutdown":{"enum":["cancellation_requested","shutdown_confirmed","shutdown_uncertain",null]},
+            "shutdown":{"enum":nullable_enum(ExecShutdownStatus::ALL)},
             "shutdown_error":{"type":["string","null"]},
             "completion_provenance":{"type":"object","additionalProperties":true},
             "output_drained":{"type":["boolean","null"]},
@@ -160,7 +165,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "description": "Command failure, including watchdog or cleanup failure. Inspect execution_state and session_id; do not replay uncertain effects."
             },
             "tool_failure": {"type":"object","additionalProperties":true},
-            "output_encoding": {"enum":super::OUTPUT_ENCODINGS, "description":"Requested separate-stream decoding. Ranges count original bytes, not decoded characters."},
+            "output_encoding": {"enum":super::ExecOutputEncoding::ALL, "description":"Requested separate-stream decoding. Ranges count original bytes, not decoded characters."},
             "stream_decode_error": {"type":"string"},
             "stream_recovery_status": {"type":"string"},
             "stdout": stream("stdout", 0, " Independent of display budget; both slices must fit 1 MiB."),
@@ -196,7 +201,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                     "cancellation": {"type": "boolean"},
                     "polling": {"type": "boolean"},
                     "shutdown": {
-                        "enum": ["cancellation_requested", "shutdown_confirmed", "shutdown_uncertain"],
+                        "enum": ExecShutdownStatus::ALL,
                         "description": "Process-owner cancellation disposition, independent of root exit and descendant cleanup evidence. Uncertain/requested shutdown retains recovery custody."
                     },
                     "observation": {
@@ -228,7 +233,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
             },
             "execution_state": {
                 "type": "string",
-                "enum": ["running", "exited", "unknown", "not_started"],
+                "enum": ExecutionState::ALL,
                 "description": "Command process state, independent of the exec cell. Unknown means no live handle or terminal outcome is available; not_started confirms no command launched, including admission refusal or explicit compilation-evidence reuse."
             },
             "process_exited": { "type": "boolean" },
@@ -238,7 +243,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "additionalProperties": true
             },
             "search_no_match": { "type": "boolean" },
-            "outcome": {"enum":["no_match","differences_found","format_differences","partial_paths",null],
+            "outcome": {"enum":nullable_enum(CommandResult::ALL),
                 "description":"Direct result with original exit code. Formatting check failures and partial paths are not successes; see mixed_search.missing_operands for identified gaps."},
             "mixed_search": {
                 "type": "object",
@@ -272,6 +277,35 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "pending_deferred_completions": {
                 "type": "array", "items": { "type": "string" }
             },
+            "continuation": {
+                "type": "object",
+                "description": "Pass continuation.arguments unchanged to manage_process to poll or drain this handle.",
+                "properties": {
+                    "tool": {"const": "manage_process"},
+                    "arguments": {
+                        "type": "object",
+                        "properties": {
+                            "operation": {"const": "interact"},
+                            "arguments": {
+                                "type": "object",
+                                "properties": {
+                                    "session_id": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                                    "incarnation": {"type": "string"},
+                                    "chars": {"const": ""}
+                                },
+                                "required": ["session_id", "incarnation", "chars"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "required": ["operation", "arguments"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["tool", "arguments"],
+                "additionalProperties": false
+            },
+            "shutdown": {"enum": nullable_enum(ExecShutdownStatus::ALL),
+                "description": "Retired owner disposition, not a live capability or a passing validation."},
             "session_id": {
                 "type": "integer",
                 "description": "Continuation handle for manage_process/interact. If execution_state is exited, use it to drain pending output; it does not mean the process is still running."
@@ -341,7 +375,12 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "original_evidence": {"type":"object", "description":"Original successful command call_id, exact command context and output_reference, unchanged by reuse.", "additionalProperties":true},
             "success": {
                 "type": ["boolean", "null"],
-                "description": "Terminal command outcome when known, including ordinary, quiet and recovered receipts. Absent or null means unresolved, not failure or success."
+                "description": concat!(
+                    "Terminal command outcome when known, including ordinary, quiet and recovered receipts. ",
+                    "Absent or null means unresolved, not failure or success. ",
+                    "A confirmed search miss can succeed with exit 1. ",
+                    "Require exit_code 0 for a passing build."
+                )
             },
             "terminal_facts_available": {
                 "type": "boolean",
@@ -375,7 +414,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "type":"object",
                 "properties": {
                     "compilation_evidence_reused":{"const":true},
-                    "execution_state":{"const":"not_started"},
+                    "execution_state":{"const": ExecutionState::NotStarted},
                     "did_run":{"const":false},
                     "process_exited":{"const":false},
                     "exit_code":{"type":"null"},
@@ -389,7 +428,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "properties": {
                     "kind": {"const": "workspace_gate_timeout"},
                     "did_run": {"const": false},
-                    "execution_state": {"const": "not_started"},
+                    "execution_state": {"const": ExecutionState::NotStarted},
                     "process_exited": {"const": false},
                     "exit_code": {"type": "null"},
                     "output_complete": {"const": false}
@@ -400,7 +439,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
             {
                 "type": "object",
                 "properties": {
-                    "execution_state": {"const": "running"},
+                    "execution_state": {"const": ExecutionState::Running},
                     "process_exited": {"const": false},
                     "exit_code": {"type": "null"},
                     "output_complete": {"const": false}
@@ -410,14 +449,14 @@ pub(super) fn unified_exec_output_schema() -> Value {
             {
                 "type": "object",
                 "properties": {
-                    "execution_state": {"const": "exited"},
+                    "execution_state": {"const": ExecutionState::Exited},
                     "process_exited": {"const": true}
                 }
             },
             {
                 "type": "object",
                 "properties": {
-                    "execution_state": {"const": "unknown"},
+                    "execution_state": {"const": ExecutionState::Unknown},
                     "process_exited": {"const": false},
                     "exit_code": {"type": "null"},
                     "output_complete": {"const": false}
@@ -433,62 +472,60 @@ pub(super) fn unified_exec_output_schema() -> Value {
 /// The named shape replaces an `unknown` result in every exec prompt; the
 /// registered specs keep the complete lifecycle contract above for resolve_tool.
 pub(crate) fn unified_exec_eager_output_schema() -> Value {
-    let stream = |name: &str| {
-        json!({
-            "type": "string",
-            "description": format!(
-                "Exact {name}. \
-                 It can be a slice; streams_complete identifies whole-command streams."
-            )
-        })
-    };
-    let mut schema = json!({
+    // One field definition per wire value. Only presentation and the bounded
+    // TypeScript number hints differ; nested lifecycle unions remain deferred.
+    let full = unified_exec_output_schema();
+    let source = &full["properties"];
+    let mut fields = serde_json::Map::new();
+    for name in [
+        "incarnation", "output_reference", "success", "session_capabilities",
+        "output", "exit_code", "stdout", "stderr", "streams_complete", "session_id",
+        "continuation", "recovery", "execution_state", "process_exited", "error", "output_drained",
+        "search_no_match", "outcome", "shutdown", "completion_recovered", "mixed_search", "pending_deferred_completions",
+        "delivered_view_bytes", "produced_stdout_bytes", "validation_receipt_id",
+        "compilation_evidence_reused", "original_evidence",
+    ] {
+        fields.insert(name.into(), source[name].clone());
+    }
+    for name in ["output_reference", "session_capabilities"] {
+        let field = &mut fields[name];
+        if let Some(shape) = field.as_object_mut() {
+            shape.remove("properties");
+            shape.remove("required");
+        }
+        field["additionalProperties"] = true.into();
+    }
+    for name in ["incarnation", "streams_complete"] {
+        if let Some(shape) = fields[name].as_object_mut() {
+            shape.remove("description");
+        }
+    }
+    for (name, description) in [
+        ("output_reference", "Owned log: artifact_id, capture_complete, retained_bytes, missing_bytes, retrieval_availability. Exact field contract: resolve_tool(\"exec_command\").section(\"output_custody\")."),
+        ("session_capabilities", "Live handle capabilities: stdin, polling, close_stdin, interrupt, cancellation, incarnation, shutdown."),
+        ("output", "Combined display text; may be truncated."),
+        ("exit_code", "Exit status; null while running or when unavailable."),
+        ("session_id", "Present while the process runs, or after exit while output remains unread: pass the whole result to await_command, or use it with manage_process/interact."),
+    ] {
+        fields[name]["description"] = description.into();
+    }
+    for name in ["stdout", "stderr"] {
+        fields[name]["description"] = format!(
+            "Exact {name}. It can be a slice; streams_complete identifies whole-command streams."
+        ).into();
+    }
+    fields["exit_code"]["minimum"] = i32::MIN.into();
+    fields["exit_code"]["maximum"] = u32::MAX.into();
+    fields["session_id"]["minimum"] = 0.into();
+    fields["session_id"]["maximum"] = u32::MAX.into();
+    json!({
         "$ref": "#/$defs/ExecCommandResult",
         "$defs": {
             "ExecCommandResult": {
                 "type": "object",
-                "properties": {
-                    "incarnation": {"type":"string"},
-                    "output_reference": {"type":"object", "additionalProperties":true, "description":"Owned log: artifact_id, capture_complete, retained_bytes, missing_bytes, retrieval_availability. Exact field contract: resolve_tool(\"exec_command\").section(\"output_custody\")."},
-                    "success": {"type":["boolean","null"], "description":"Terminal command outcome when known; absent or null is unknown. A confirmed search miss can succeed with exit 1. Require exit_code 0 for a passing build."},
-                    "session_capabilities": {
-                        "type": "object",
-                        "description": "Live handle capabilities: stdin, polling, close_stdin, interrupt, cancellation, incarnation, shutdown.",
-                        "additionalProperties": true
-                    },
-                    "output": {
-                        "type": "string",
-                        "description": "Combined display text; may be truncated."
-                    },
-                    // Bounded so the declaration reads `number`: BigInt only carries unsafe integers.
-                    "exit_code": {
-                        "type": ["integer", "null"],
-                        "minimum": i32::MIN,
-                        "maximum": u32::MAX,
-                        "description": "Exit status; null while running or when unavailable."
-                    },
-                    "stdout": stream("stdout"),
-                    "stderr": stream("stderr"),
-                    "streams_complete": {"type": "boolean"},
-                    "session_id": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": u32::MAX,
-                        "description": "Present while the process runs, or after exit while output remains unread: pass the whole result to await_command, or use it with manage_process/interact."
-                    },
-                    "recovery": recovery_schema(Some(
-                        "Ready read_tool_output call for omitted output, present when output was truncated.",
-                    ))
-                },
+                "properties": fields,
                 "required": ["output", "exit_code"]
             }
         }
-    });
-    // Share the authoritative lifecycle field schemas, not the full result union.
-    let full = unified_exec_output_schema();
-    for field in ["execution_state", "process_exited", "error", "output_drained", "mixed_search", "delivered_view_bytes", "produced_stdout_bytes", "validation_receipt_id", "compilation_evidence_reused", "original_evidence"] {
-        schema["$defs"]["ExecCommandResult"]["properties"][field] =
-            full["properties"][field].clone();
-    }
-    schema
+    })
 }

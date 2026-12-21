@@ -75,14 +75,20 @@ static TEXT_ENCODING: BootstrapScript =
 static AGGREGATES: BootstrapScript =
     BootstrapScript::new(include_str!("globals/promise_aggregates.js"), "promise aggregate provenance");
 static GRAPH: BootstrapScript = BootstrapScript::new(
-    concat!(include_str!("globals/graph/dependency_graph.js"), "\n", include_str!("globals/graph/decision_frontier.js")),
+    concat!(
+        "((classifyCommandExit) => {\n",
+        include_str!("globals/command_facts.js"), "\n",
+        include_str!("globals/graph/dependency_graph.js"), "\n",
+        include_str!("globals/graph/decision_frontier.js"), "\n",
+        "return { closedCommand, commandNeedsDecision, shutdownConfirmed, expectedNonzeroExit };\n})",
+    ),
     "dependency graph helper",
 );
 // The domain folders below share one closure. Keep the include order and
 // separators stable: installers share bindings and V8 caches the combined source.
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, resolveNativeTool) => {\n",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, resolveNativeTool, commandFacts) => {\n",
         include_str!("globals/orchestration/search/search_pagination.js"), "\n",
         include_str!("globals/orchestration/sources/batch_workflows.js"), "\n",
         include_str!("globals/orchestration/files/guarded_line.js"), "\n",
@@ -91,6 +97,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("globals/orchestration/output/output_selection.js"), "\n",
         include_str!("globals/orchestration/sources/structured_reads.js"), "\n",
         include_str!("globals/orchestration/sources/file_reads.js"), "\n",
+        include_str!("globals/orchestration/files/range_order.js"), "\n",
         include_str!("globals/orchestration/sources/source_batch.js"), "\n",
         include_str!("globals/orchestration/sources/source_compose.js"), "\n",
         include_str!("globals/orchestration/sources/source_focus.js"), "\n",
@@ -263,8 +270,14 @@ pub(super) fn install_globals<'s>(
     set_global(scope, global, "__codex_aggregate_observation", observe_aggregate.into())?;
     prepared.aggregates.run(scope)
         .ok_or_else(|| "failed to install promise aggregate provenance".to_string())?;
-    prepared.graph.run(scope)
+    let graph = prepared.graph.run(scope)
         .ok_or_else(|| "failed to install dependency graph helper".to_string())?;
+    let graph = v8::Local::<v8::Function>::try_from(graph)
+        .map_err(|_| "invalid dependency graph factory".to_string())?;
+    let classify = helper_function(scope, "classifyCommandExit", classify_command_exit)?;
+    let receiver = v8::undefined(scope).into();
+    let command_facts = graph.call(scope, receiver, &[classify.into()])
+        .ok_or_else(|| "failed to initialize dependency graph helper".to_string())?;
     // Keep helper registration capabilities private to the owned closures.
     let factory = prepared.orchestration.run(scope)
         .ok_or_else(|| "failed to install orchestration helpers".to_string())?;
@@ -272,7 +285,6 @@ pub(super) fn install_globals<'s>(
         .map_err(|_| "invalid orchestration helper factory".to_string())?;
     let register = helper_function(scope, "registerSearchProjection",
         super::output_projection::register_search_projection_callback)?;
-    let receiver = v8::undefined(scope).into();
     let projector = scope.get_slot::<RuntimeState>()
         .map(|state| v8::Local::new(scope, &state.output_projector))
         .ok_or_else(|| super::output_projection::PROJECTOR_UNAVAILABLE.to_string())?;
@@ -289,7 +301,7 @@ pub(super) fn install_globals<'s>(
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
         callback_capacity.into(), expired_search_keys.into(),
-        snapshot_bytes.into(), resolve_native.into(),
+        snapshot_bytes.into(), resolve_native.into(), command_facts,
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())
@@ -309,6 +321,27 @@ fn install_console_shim<'s>(
         }
     }
     set_global(scope, global, "console", console.into())
+}
+
+// Only the exceptional exit path crosses into Rust. No object traversal,
+// coercion of user values or serialization of the command transcript.
+fn classify_command_exit(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    use codex_code_mode_protocol::command_outcome::{CommandExit, CommandResult};
+    let code = args.get(0);
+    let exit = if code.is_int32() { code.int32_value(scope).map(i64::from) } else { None };
+    let result = args.get(2);
+    let comparison = result.is_string()
+        && v8::String::new(scope, CommandResult::Differences.as_str())
+            .is_some_and(|name| result.strict_equals(name.into()));
+    let kind = CommandExit::from_receipt(
+        exit, args.get(1).is_true(), comparison.then_some(CommandResult::Differences),
+        Some(args.get(3).is_true()),
+    );
+    retval.set_bool(kind.expected_nonzero());
 }
 
 fn helper_function<'s, F>(

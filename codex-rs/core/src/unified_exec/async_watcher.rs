@@ -363,8 +363,8 @@ pub(super) fn spawn_exit_watcher(
                 .observe_repository_revision(&turn_ref.sub_id, observed_mutation_revision)
                 .await;
         }
-        if terminal_result.is_ok() && process.confirmed_validation_interruption().await {
-            crate::validation_task::policy_attempt_interrupted(&session_ref, &turn_ref, &call_id).await;
+        if terminal_result.is_ok() {
+            process.settle_interrupted_check(&session_ref, &turn_ref, &call_id).await;
         }
         // Terminal publication does not own unread output. Preserve the
         // registered incarnation until its final response is acknowledged.
@@ -454,6 +454,11 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     // quick and background completion, not collection/drain/publication time.
     // Without confirmed exit, retain the explicitly non-exited legacy interval.
     let duration = process.observed_lifetime().unwrap_or(duration);
+    let owner = process_id.as_deref().and_then(|id| id.parse::<u32>().ok())
+        .map(|id| (id, process.observe_shutdown(&session_ref, id)))
+        .zip(execution_id)
+        .map(|((id, receipt), parent)| (id, parent, receipt));
+    process.settle_shutdown().await;
     let snapshot = process.snapshot_completion_output().await;
     let exit_code = process.exit_code();
     let process_exited = process.has_exited();
@@ -462,18 +467,33 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     let output_drained = process.output_is_closed();
     let failure_cause = failure_cause.or_else(|| process.failure_message());
     let streams_are_exact = snapshot.streams_are_exact && !tty;
-    let outcome = if process_exited && output_drained && !tty && !timed_out && failure_cause.is_none() {
+    let shutdown = process.shutdown_status();
+    let outcome = if process_exited && output_drained && !tty && !timed_out
+        && failure_cause.is_none() && shutdown.is_none()
+    {
         process.result_scope.get().and_then(|scope| scope.outcome(exit_code, &snapshot))
     } else { None };
-    let search_no_match = outcome == Some("no_match") ||
+    let search_no_match = outcome == Some(codex_code_mode::command_outcome::CommandResult::NoMatch) ||
         crate::tools::context::ExecCommandToolOutput::classified_search_no_match_is_success(
-            classified_search,
+            classified_search && shutdown.is_none() && !timed_out,
             exit_code,
             failure_cause.as_deref(),
             process_exited,
             output_drained && !tty,
             Some(&snapshot),
         );
+    let facts = codex_code_mode::command_outcome::CommandOutcome {
+        exit: codex_code_mode::command_outcome::CommandExit::classify(
+            exit_code.map(i64::from), search_no_match, outcome,
+        ),
+        result: outcome,
+        exited: process_exited,
+        has_handle: false,
+        drained: Some(output_drained),
+        failure: failure_cause.is_some() || timed_out,
+        shutdown,
+        pending: false,
+    };
     // A drained terminal result must not lose its recovery locator to a busy
     // artifact mutex or an unfinished EOF publication. Reuse the process owner's
     // bounded readiness wait; events that precede drain remain nonblocking.
@@ -486,12 +506,13 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         incarnation: Some(process.incarnation().to_string()),
         process_exited,
         output_drained,
+        shutdown,
         aggregated_output_is_exact: snapshot.aggregated_output_is_exact,
         streams_are_exact,
         decoding_lossy: false,
         display_reduced: false,
         search_no_match,
-        outcome: outcome.map(str::to_owned),
+        outcome: outcome.map(|result| result.as_str().to_owned()),
         sandbox_denied: None,
         failure_cause,
         // Preserve a readable partial command-log locator too. Recovery
@@ -500,10 +521,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             .and_then(|artifact| artifact.model_projection().0)
             .map(|id| id.to_string()),
     };
-    if let (Some(process_id), Some(parent)) = (
-        process_id.as_deref().and_then(|id| id.parse::<u32>().ok()),
-        execution_id,
-    ) {
+    if let Some((process_id, parent, shutdown_receipt)) = owner {
         // The mixed log cannot authenticate the original stream routing.
         // Retain only the terminal owner's exact bounded separate snapshot.
         let exact_streams = if process_exited && output_drained && !tty && snapshot.output_closed {
@@ -519,17 +537,19 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             .command_execution
             .record_terminal_facts(
                 (process_id, parent, process.session_capabilities(tty).incarnation),
-                (exit_code, metadata.failure_cause.as_deref()),
-                false,
-                search_no_match,
-                outcome,
-                (process_exited, output_drained),
+                facts,
+                shutdown_receipt,
+                &metadata,
                 exact_streams,
             )
             .await;
         if process_exited && output_drained {
-            let mut signal = serde_json::json!({"outcome": if metadata.failure_cause.is_none()
-                && (exit_code == Some(0) || search_no_match || outcome == Some("differences_found")) { "success" } else { "failure" }});
+            let mut signal = serde_json::json!({
+                "outcome": if facts.control_succeeded() { "success" } else { "failure" },
+            });
+            if let Some(passed) = facts.validation_passed() {
+                signal["collected_command_passed"] = passed.into();
+            }
             let validation = process.validation();
             crate::tools::context::attach_command_validation(&mut signal,
                 snapshot.aggregated_output.as_slice(),

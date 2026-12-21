@@ -91,6 +91,7 @@ pub(super) async fn call_nested_tool(
             recovery_arguments,
         )
         .map_err(|mut failure| {
+            exec.report_failure(&tool_name.to_string(), &nested_call_id, cell_id.as_str(), &failure.message);
             if let Some(JsonValue::Object(details)) = failure.details.as_mut() {
                 details.insert("call_id".to_string(), serde_json::json!(&nested_call_id));
                 details.insert("cell_id".to_string(), serde_json::json!(cell_id.as_str()));
@@ -172,7 +173,7 @@ pub(super) async fn call_nested_tool(
             let (retained_output, output_truncated, _) = bounded_failed_nested_text(&error);
             tool_runtime
                 .record_code_mode_failure(
-                    (cell_id.as_str(), &nested_call_id),
+                    (cell_id.as_str(), &nested_call_id, false),
                     &tool_name,
                     None,
                     None,
@@ -308,9 +309,12 @@ pub(super) async fn call_nested_tool(
             let failure_payload = (!exec.session.hooks().has_handler_for(
                 codex_protocol::protocol::HookEventName::PreToolUse,
             )).then_some(&payload);
+            let delivery_observation = (no_dispatch_hooks && native_name == Some("write_stdin"))
+                .then(|| cancelled_passive_delivery_wait(&tool_name, &payload, &owner_failure))
+                .flatten();
             tool_runtime
                 .record_code_mode_failure(
-                    (cell_id.as_str(), &nested_call_id),
+                    (cell_id.as_str(), &nested_call_id, delivery_observation.is_some()),
                     &tool_name,
                     failure_payload,
                     dispatch_state.error_settlement(),
@@ -333,9 +337,7 @@ pub(super) async fn call_nested_tool(
                         output_fingerprints: Vec::new(),
                         printed_read_projection: None,
                         failure_identity,
-                        delivery_observation: (no_dispatch_hooks && native_name == Some("write_stdin"))
-                            .then(|| cancelled_passive_delivery_wait(&tool_name, &payload, &owner_failure))
-                            .flatten(),
+                        delivery_observation,
                         ordinal: packet_ordinal,
                         call_id: nested_call_id,
                         parent_call_id: parent_tool_call_id,
@@ -411,6 +413,11 @@ pub(super) async fn call_nested_tool(
         * 4
         / 5;
 
+    // Wrapper cancellation is an ordinary response carrying the same
+    // native live-operation identity as the structured error path.
+    let cancelled_wait = (no_dispatch_hooks && native_name == Some("write_stdin"))
+        .then(|| result.result.tool_failure()).flatten()
+        .and_then(|failure| cancelled_passive_delivery_wait(&tool_name, &payload, &failure));
     let (result_value, operation_history) = result.code_mode_result_with_budget(budget);
     tracing::info!(event.name = "codex.code_mode_nested_tool.semantic_result",
         turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
@@ -655,6 +662,7 @@ pub(super) async fn call_nested_tool(
     }
     let (retained_output, preview_truncated, overflow_controls) =
         retained_nested_output(native_command, &result_value, retained_output);
+    let cancelled_wait = cancelled_wait.filter(|_| nested_failed);
     let nested_result = CodeModeNestedResultEvidence {
         patch_advisory: (native_name == Some("apply_patch"))
             .then(|| patch_review_notice(&result_value))
@@ -678,7 +686,9 @@ pub(super) async fn call_nested_tool(
             .flatten()
             .map(|projection| projection.to_string()),
         failure_identity: None,
-        delivery_observation: if scoped_artifact_recovery && !cancellation.token().is_cancelled() {
+        delivery_observation: if cancelled_wait.is_some() {
+            cancelled_wait
+        } else if scoped_artifact_recovery && !cancellation.token().is_cancelled() {
             Some(DeliveryObservation::ScopedArtifactRecovery)
         } else {
             (no_dispatch_hooks && native_name == Some("write_stdin")
@@ -702,6 +712,9 @@ pub(super) async fn call_nested_tool(
         .and_then(|signal| signal.get("post_tool_context_error").or_else(|| signal.get("required_accounting_error")))
         .and_then(JsonValue::as_str)
         .map(|message| (RequiredToolTerminalCause::Failure, message.to_string()));
+    if let Some((_, message)) = &post_context_failure {
+        exec.report_failure(&tool_name.to_string(), &nested_call_id, cell_id.as_str(), message);
+    }
     let required_terminal = post_context_failure.or_else(|| {
         required_nested_tool_terminal_cause(outcome_context, signal.as_ref())
             .filter(|cause| failure_is_error || matches!(cause, RequiredToolTerminalCause::Blocked))
@@ -762,6 +775,7 @@ pub(super) async fn call_nested_tool(
             settlement: dispatch_state.result_settlement(),
             canonical_artifact_required,
             scoped_artifact_recovery,
+            scoped_wait_recovery: cancelled_wait.is_some(),
         },
         &receipts,
     );

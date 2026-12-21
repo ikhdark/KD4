@@ -258,6 +258,18 @@ impl PlanStore {
             return Err("scope reduction IDs must be distinct".into());
         }
         let targets = current.lineage.reduction_targets(&selectors)?;
+        for step in current.plan.iter().flat_map(|plan| &plan.plan) {
+            let id = current.lineage.step_id(&step.step);
+            if selectors.contains(&id) && step.status == codex_protocol::plan_tool::StepStatus::Completed {
+                return Err(format!("completed step {id:?} cannot be retired; reconcile its original obligations first"));
+            }
+            if !selectors.contains(&id)
+                && current.lineage.step_requirements.get(&id).is_some_and(|ids|
+                    ids.iter().any(|target| targets.contains_key(target)))
+            {
+                return Err(format!("step {id:?} still carries an obligation selected for retirement; reconcile the shared scope first"));
+            }
+        }
         let mut effect = String::from(
             "These original obligations will be retired without being performed or verified. All other obligations remain unchanged:\n"
         );

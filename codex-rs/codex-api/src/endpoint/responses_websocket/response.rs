@@ -14,6 +14,7 @@ use crate::responses_stream::ResponsesEventError;
 use crate::responses_stream::ResponsesEventInterpreter;
 use crate::responses_stream::ResponsesStreamMetadata;
 use crate::telemetry::WebsocketTelemetry;
+use codex_protocol::openai_models::ModelCatalogHint;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -31,6 +32,7 @@ pub(super) async fn run_websocket_response_stream(
     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
     metadata: ResponsesStreamMetadata,
     turn_state: Option<Arc<OnceLock<String>>>,
+    observe_catalog: impl Fn(ModelCatalogHint) + Send + Sync,
 ) -> Result<(), ApiError> {
     let history = std::mem::take(&mut ws_stream.response_history);
     let mut interpreter =
@@ -200,6 +202,7 @@ pub(super) async fn run_websocket_response_stream(
                         })
                     },
                     observe,
+                    &observe_catalog,
                     |kind| {
                         // These can precede the first consumer-visible event.
                         // They fence replay, but do not extend the progress deadline.

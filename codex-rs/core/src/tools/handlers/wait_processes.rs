@@ -90,11 +90,9 @@ fn outcome(handle: ProcessHandle, result: Result<Value, String>) -> Value {
             });
             if let Some(exited) = exited {
                 value["exit_code"] = exited["exit_code"].clone();
-                value["succeeded"] = json!(
-                    exited["exit_code"]
-                        .as_i64()
-                        .map(|code| failed.is_none() && code == 0)
-                );
+                // Exit-only evidence cannot classify an exceptional exit or
+                // certify a clean shutdown. A retained verdict is joined below.
+                value["succeeded"] = if failed.is_some() { json!(false) } else { Value::Null };
             }
             if let Some(failed) = failed {
                 value["error"] = failed["message"].clone();
@@ -175,7 +173,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                             "incarnation": {"type": "string"},
                             "status": {"enum": ["exited", "failed", "unavailable", "pending", "timed_out", "cancelled"]},
                             "exit_code": {"type": ["integer", "null"]},
-                            "succeeded": {"type": ["boolean", "null"]},
+                            "succeeded": {"type": ["boolean", "null"], "description": "Owner verdict when available; an exit event alone is not a verdict."},
                             "error": {"type": ["string", "null"]}
                         }
                     }}
@@ -284,6 +282,14 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                             )
                             .await,
                     );
+                    if value["status"] == "exited" {
+                        let verdict = match manager.finished_success(handle.session_id, handle.incarnation).await {
+                            Some(verdict) => Some(verdict),
+                            None => session.services.command_execution
+                                .observed_verdict(handle.session_id, handle.incarnation).await,
+                        };
+                        value["succeeded"] = json!(verdict);
+                    }
                     if let Some(cause) = durable_error {
                         value["durable_evidence_error"] = json!(cause);
                     }

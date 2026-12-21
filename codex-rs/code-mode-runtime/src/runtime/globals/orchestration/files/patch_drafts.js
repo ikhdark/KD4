@@ -3,16 +3,23 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
     value: async function stage_patch_plan(key, options, priorKey) {
       if (typeof key !== "string" || !key || load(key) !== undefined)
         throw new TypeError("expected a new draft key");
-      const {draft} = await planBuilder.prepare(options);
-      let plan = draft;
-      if (priorKey !== undefined) {
-        const prior = fileOptions("prior draft", load(priorKey), Object.keys(draft));
+      let plan;
+      if (priorKey === undefined) {
+        plan = (await planBuilder.prepare(options)).draft;
+      } else {
+        const kinds = ["guard", "update", "replace", "add", "remove"];
+        const prior = fileOptions("prior draft", load(priorKey), kinds);
+        const additions = fileOptions("patch draft", options, kinds);
         const combined = {};
-        for (const [kind, rows] of Object.entries(draft)) {
-          if (!Array.isArray(prior[kind]) || prior[kind].some(row => !Array.isArray(row)))
-            throw new TypeError("expected a complete guarded prior draft");
+        let count = 0;
+        for (const kind of kinds) {
+          const rows = additions[kind] === undefined ? [] : additions[kind];
+          if (!Array.isArray(rows) || !Array.isArray(prior[kind]) || prior[kind].some(row => !Array.isArray(row)))
+            throw new TypeError("expected patch arrays and a complete guarded prior draft");
+          if (kind !== "guard") count += rows.length;
           combined[kind] = prior[kind].concat(rows);
         }
+        if (!count) throw new TypeError("expected at least one appended edit");
         plan = (await planBuilder.prepare(combined)).draft;
       }
       if (load(key) !== undefined) throw new Error("draft key already taken");

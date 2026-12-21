@@ -16,6 +16,7 @@ use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
 use crate::outgoing_message::OutgoingWriteReceipt;
 use crate::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
+use crate::outgoing_message::RoutePublicationFence;
 use crate::outgoing_message::RequestContext;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 
@@ -77,15 +78,33 @@ impl OutgoingMessageSender {
         request_id: ConnectionRequestId,
         error: impl Into<JSONRPCErrorError>,
     ) {
+        self.enqueue_error(request_id, error.into(), None).await;
+    }
+
+    pub async fn send_error_with_publication_fence(
+        &self,
+        request_id: ConnectionRequestId,
+        error: JSONRPCErrorError,
+    ) -> Option<RoutePublicationFence> {
+        let (receipt, fence) = self.publication_fence(false);
+        self.enqueue_error(request_id, error, receipt).await.then_some(fence)
+    }
+
+    async fn enqueue_error(
+        &self,
+        request_id: ConnectionRequestId,
+        error: JSONRPCErrorError,
+        receipt: Option<OutgoingWriteReceipt>,
+    ) -> bool {
         let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let request_context = self.request_context(&request_id);
         let Some(route) = self.request_delivery_route(&request_id, request_context.as_ref()).await else {
             self.finish_request_context(request_context.as_ref());
-            return;
+            return false;
         };
-        let _ = self
-            .send_error_on_route(request_context, request_id, error.into(), Some(deadline), route)
-            .await;
+        matches!(self.enqueue_error_on_route(
+            request_context, request_id, error, Some(deadline), route, receipt,
+        ).await, Ok(true))
     }
 
     /// Rejections retain their ID and lease without occupying shared ingress.
@@ -176,6 +195,20 @@ impl OutgoingMessageSender {
         enqueue_deadline: Option<tokio::time::Instant>,
         route: DeliveryRoute,
     ) -> std::result::Result<bool, ResponseEnqueueDeadlineExpired> {
+        self.enqueue_error_on_route(
+            request_context, request_id, error, enqueue_deadline, route, None,
+        ).await
+    }
+
+    async fn enqueue_error_on_route(
+        &self,
+        request_context: Option<RequestContext>,
+        request_id: ConnectionRequestId,
+        error: JSONRPCErrorError,
+        enqueue_deadline: Option<tokio::time::Instant>,
+        route: DeliveryRoute,
+        receipt: Option<OutgoingWriteReceipt>,
+    ) -> std::result::Result<bool, ResponseEnqueueDeadlineExpired> {
         let resource_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let outgoing_message = OutgoingMessage::Error(OutgoingError {
             id: request_id.request_id,
@@ -185,7 +218,7 @@ impl OutgoingMessageSender {
             request_context,
             request_id.connection_id,
             outgoing_message,
-            None,
+            receipt,
             enqueue_deadline.map_or(resource_deadline, |deadline| deadline.min(resource_deadline)),
             route,
         )

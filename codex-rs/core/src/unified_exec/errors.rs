@@ -12,6 +12,8 @@ pub(crate) enum UnifiedExecError {
     },
     #[error("{message}")]
     LaunchInputRefused { message: String, kind: &'static str },
+    #[error("{0}; validation command was not started")]
+    StaleValidationRoot(crate::validation_task::ValidationAdmissionError),
     #[error("Command denied: {message}")]
     PermissionDenied { message: String },
     #[error("Command approval did not permit execution: {}", .0.message)]

@@ -402,13 +402,22 @@ impl CodeModeService {
                 })
             });
             if let Some(state) = &nested_result.command_state {
-                let session = command_state_session(state);
-                if let Some(session) = session {
-                    metrics
-                        .command_states
-                        .retain(|previous| command_state_session(previous) != Some(session));
+                let mut next = state.clone();
+                if let Some(session) = command_state_session(state) {
+                    let incarnation = |value: &JsonValue| {
+                        value.pointer("/session_capabilities/incarnation")
+                            .or_else(|| value.get("incarnation")).and_then(JsonValue::as_str)
+                            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    };
+                    if let Some(index) = metrics.command_states.iter().position(|previous| {
+                        command_state_session(previous) == Some(session)
+                            && incarnation(previous) == incarnation(state)
+                    }) {
+                        let mut previous = metrics.command_states.remove(index);
+                        super::command_control::retain_observations(&mut previous, &mut next);
+                    }
                 }
-                metrics.command_states.push(state.clone());
+                metrics.command_states.push(next);
             }
             if metrics.nested_results.len() == MAX_RETAINED_NESTED_RESULTS {
                 metrics.omitted_nested_result_count =

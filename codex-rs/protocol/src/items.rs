@@ -178,6 +178,35 @@ impl From<ExecCommandStatus> for CommandExecutionStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecShutdownStatus {
+    CancellationRequested,
+    ShutdownConfirmed,
+    ShutdownUncertain,
+}
+
+impl ExecShutdownStatus {
+    pub const OBSERVATION: &'static str = "command_shutdown";
+
+    pub fn is_pending(self) -> bool {
+        match self {
+            Self::CancellationRequested | Self::ShutdownUncertain => true,
+            Self::ShutdownConfirmed => false,
+        }
+    }
+
+    pub const ALL: &'static [Self] = &[
+        Self::CancellationRequested,
+        Self::ShutdownConfirmed,
+        Self::ShutdownUncertain,
+    ];
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value)).ok()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
 pub struct CommandExecutionOutputMetadata {
     /// Identity of the process owner that observed these facts; absent in legacy records.
@@ -187,6 +216,10 @@ pub struct CommandExecutionOutputMetadata {
     /// Process termination and output drain are independent observations.
     pub process_exited: bool,
     pub output_drained: bool,
+    /// Process owner disposition, independent of exit, drainage and validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub shutdown: Option<ExecShutdownStatus>,
     pub aggregated_output_is_exact: bool,
     pub streams_are_exact: bool,
     pub decoding_lossy: bool,

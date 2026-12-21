@@ -1,4 +1,5 @@
 mod identity;
+use codex_code_mode::command_outcome::{CommandExit, CommandOutcome, ExecutionState};
 
 use codex_protocol::protocol::ToolExecutionId;
 use std::collections::HashMap;
@@ -46,14 +47,23 @@ pub(crate) struct RunningCommand {
 
 #[derive(Debug, Clone)]
 struct CommandTerminalFacts {
-    process_exited: bool,
-    output_drained: bool,
-    success: Option<bool>,
-    search_no_match: bool,
-    outcome: Option<&'static str>,
+    command: CommandOutcome,
+    shutdown: crate::unified_exec::ShutdownReceipt,
     failure_cause: Option<String>,
     sandbox_denied: bool,
     sampling_signal: Option<serde_json::Value>,
+}
+impl CommandTerminalFacts {
+    fn current(&self) -> (CommandOutcome, Option<String>) {
+        let (shutdown, failure) = self.shutdown.snapshot();
+        let mut current = self.command;
+        current.shutdown = shutdown.or(current.shutdown);
+        current.failure |= failure.is_some();
+        if current.shutdown.is_some() || current.failure {
+            current.result = None;
+        }
+        (current, failure)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -214,23 +224,16 @@ impl CommandExecutionLedger {
     pub(crate) async fn record_terminal_facts(
         &self,
         (process_id, parent, incarnation): (u32, &str, uuid::Uuid),
-        (exit_code, failure_cause): (Option<i32>, Option<&str>),
-        sandbox_denied: bool,
-        search_no_match: bool,
-        outcome: Option<&'static str>,
-        (process_exited, output_drained): (bool, bool),
+        command: CommandOutcome,
+        shutdown: crate::unified_exec::ShutdownReceipt,
+        metadata: &codex_protocol::items::CommandExecutionOutputMetadata,
         exact_streams: Option<[String; 2]>,
     ) {
         let mut facts = CommandTerminalFacts {
-            process_exited,
-            output_drained,
-            success: (process_exited && (sandbox_denied || exit_code.is_some() || failure_cause.is_some()))
-                .then_some(!sandbox_denied && failure_cause.is_none()
-                    && (exit_code == Some(0) || search_no_match || outcome == Some("differences_found"))),
-            search_no_match,
-            outcome,
-            sandbox_denied,
-            failure_cause: failure_cause.map(|cause| cause.chars().take(2048).collect()),
+            command,
+            shutdown,
+            sandbox_denied: metadata.sandbox_denied == Some(true),
+            failure_cause: metadata.failure_cause.as_deref().map(|cause| cause.chars().take(2048).collect()),
             sampling_signal: None,
         };
         let mut state = self.state.lock().await;
@@ -239,8 +242,11 @@ impl CommandExecutionLedger {
             process.observation_mut(process_id, incarnation, Some(parent))
         {
             if let Some(previous) = slot.as_ref() {
-                facts.process_exited |= previous.process_exited;
-                facts.output_drained |= previous.output_drained;
+                facts.command.exited |= previous.command.exited;
+                if previous.command.drained == Some(true) {
+                    facts.command.drained = Some(true);
+                }
+                facts.command.shutdown = facts.command.shutdown.or(previous.command.shutdown);
                 facts.sandbox_denied |= previous.sandbox_denied;
                 facts.sampling_signal = previous.sampling_signal.clone();
                 // Exit-only and duplicate observers must not erase a known
@@ -248,21 +254,19 @@ impl CommandExecutionLedger {
                 facts.failure_cause = facts
                     .failure_cause
                     .or_else(|| previous.failure_cause.clone());
-                facts.success = if previous.success == Some(false) {
-                    Some(false)
-                } else {
-                    facts.success.or(previous.success)
-                };
-                facts.search_no_match |= previous.search_no_match;
-                facts.outcome = facts.outcome.or(previous.outcome);
+                if facts.command.exit == CommandExit::Unknown {
+                    facts.command.exit = previous.command.exit;
+                }
+                facts.command.failure |= previous.command.failure
+                    || previous.command.success() == Some(false);
+                facts.command.result = facts.command.result.or(previous.command.result);
             }
             if facts.sandbox_denied || facts.failure_cause.is_some() {
-                facts.success = Some(false);
-                facts.outcome = None;
+                facts.command.failure = true;
+                facts.command.result = None;
             }
-            facts.search_no_match &= facts.success == Some(true);
             *slot = Some(facts);
-            if process_exited && output_drained && let Some(streams) = exact_streams {
+            if command.exited && command.drained == Some(true) && let Some(streams) = exact_streams {
                 process.retain_exact_streams(execution_id, streams);
             }
         }
@@ -352,6 +356,12 @@ impl CommandExecutionLedger {
             .and_then(|receipt| receipt.local_cwd.clone())
     }
 
+    pub(crate) async fn observed_verdict(&self, id: u32, incarnation: uuid::Uuid) -> Option<bool> {
+        let mut state = self.state.lock().await;
+        let observation = state.process.observation_mut(id, incarnation, None)?;
+        observation.terminal_facts.as_ref()?.current().0.success()
+    }
+
     pub(crate) async fn completed_process_result(
         &self,
         process_id: u32,
@@ -404,7 +414,9 @@ impl CommandExecutionLedger {
                 receipt.search_scope.clone(),
             )
         };
-        let process_exited = exit_observed || facts.is_some_and(|facts| facts.process_exited);
+        let (command, late_failure) = facts.map(CommandTerminalFacts::current)
+            .map(|(command, failure)| (Some(command), failure)).unwrap_or_default();
+        let process_exited = exit_observed || facts.is_some_and(|facts| facts.command.exited);
         let (artifact_id, bytes, error) = artifact.model_projection();
         let output_reference = RawOutputArtifact::output_reference(Some(artifact));
         let mut result = serde_json::json!({
@@ -415,17 +427,20 @@ impl CommandExecutionLedger {
                 "execution_id": execution_id.0,
                 "parent_tool_execution_id": parent,
             },
-            "execution_state": if process_exited { "exited" } else { "unknown" },
+            "execution_state": ExecutionState::observed(process_exited, false),
             "process_exited": process_exited,
-            "output_drained": facts.map(|facts| facts.output_drained),
+            "output_drained": facts.and_then(|facts| facts.command.drained),
             "exit_code": exit_code,
             "output": "", "output_complete": false, "output_reduced": true,
             "raw_output_artifact_retention_limit_hit": artifact.retention_limit_hit(),
+            "raw_output_artifact_retention_limit_reason": artifact.retention_limit_reason(),
             "completion_recovered": true,
-            "success": facts.and_then(|facts| facts.success),
-            "search_no_match": facts.is_some_and(|facts| facts.search_no_match),
-            "outcome": facts.and_then(|facts| facts.outcome),
-            "error": facts.and_then(|facts| facts.failure_cause.as_deref()).or_else(|| {
+            "success": command.and_then(CommandOutcome::success),
+            "shutdown": command.and_then(|facts| facts.shutdown),
+            "search_no_match": command.is_some_and(|facts| facts.exit == CommandExit::SearchMiss
+                && facts.success() == Some(true)),
+            "outcome": command.and_then(|facts| facts.result),
+            "error": facts.and_then(|facts| facts.failure_cause.as_deref()).or(late_failure.as_deref()).or_else(|| {
                 facts.is_none().then_some("Terminal outcome details were not retained; do not infer successful execution from the exit code or replay the command.")
             }),
             "terminal_facts_available": facts.is_some(),
@@ -436,7 +451,12 @@ impl CommandExecutionLedger {
             result["tool_failure"] = serde_json::json!(crate::tools::context::executor_sandbox_denial_failure());
         }
         if let Some(signal) = facts.and_then(|facts| facts.sampling_signal.as_ref()) {
-            result["_sampling_request_signal"] = signal.clone();
+            let mut signal = signal.clone();
+            if let Some(facts) = command.filter(|facts| facts.shutdown.is_some() || facts.failure) {
+                signal["collected_command_passed"] = serde_json::json!(facts.validation_passed());
+                signal["outcome"] = if facts.control_succeeded() { "success" } else { "failure" }.into();
+            }
+            result["_sampling_request_signal"] = signal;
         }
         if let Some(id) = artifact_id {
             result["raw_output_artifact_id"] = id.to_string().into();
@@ -455,7 +475,7 @@ impl CommandExecutionLedger {
             result["recovery_selector"] = selector;
         }
         let streams = if recover_streams && process_exited
-            && facts.is_some_and(|facts| facts.output_drained)
+            && facts.is_some_and(|facts| facts.command.drained == Some(true))
         {
             state.process.terminal_streams.get(&execution_id).cloned()
         } else {

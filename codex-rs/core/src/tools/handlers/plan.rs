@@ -68,6 +68,7 @@ pub struct PlanToolOutput {
     effect: PlanUpdateEffect,
     revision: String,
     lineage: Arc<crate::plan_store::PlanLineage>,
+    followups: Option<std::collections::BTreeMap<String, codex_agent_task_store::FollowupStatus>>,
 }
 
 const PLAN_UPDATED_MESSAGE: &str = "Plan updated";
@@ -105,7 +106,7 @@ impl PlanToolOutput {
             && self.current_plan.plan.iter().all(|step| step.status == StepStatus::Completed)
         {
             response["pending"] = serde_json::json!(
-                self.lineage.pending_after_checklist(&obligations.unresolved)
+                self.lineage.pending_with_followups(&obligations.unresolved, self.followups.as_ref())
             );
         }
         response
@@ -357,7 +358,8 @@ impl PlanHandler {
         // just like ordered history commits. Check cancellation again after lock
         // admission; nothing is published until persistence succeeds.
         let publication_tasks = session.terminal_tasks.clone();
-        publication_tasks.spawn(async move {
+        let observer = Arc::clone(&session);
+        let mut output = publication_tasks.spawn(async move {
             // Session-local bookkeeping must not queue a repository-wide writer.
             // Keep this owner gate until durable commit AND client publication
             // finish; the state mutex alone does not order events.
@@ -518,12 +520,13 @@ impl PlanHandler {
                 effect: staged.update.effect,
                 revision: staged.revision().to_owned(),
                 lineage: staged.update.lineage.clone(),
+                followups: None,
             };
             if !staged.needs_publication() {
                 if let Some(measurements) = measurements {
                     turn.turn_timing_state.record_measurement_annotations(measurements);
                 }
-                return Ok(boxed_tool_output(output));
+                return Ok(output);
             }
             let snapshot = staged.snapshot_item();
             // Even a no-op may retry earlier failed publication or replace a
@@ -565,10 +568,27 @@ impl PlanHandler {
                 .send_event(turn.as_ref(), EventMsg::PlanUpdate(output.current_plan.clone()))
                 .await;
 
-            Ok(boxed_tool_output(output))
+            Ok(output)
         }).await.map_err(|error| FunctionCallError::RespondToModel(format!(
             "plan publication task failed: {error}"
-        )))?
+        )))??;
+
+        // Observe once for both output forms, after releasing the plan and
+        // proof guards. A failed observation cannot undo a published update.
+        if output.current_plan.plan.iter().all(|step| step.status == StepStatus::Completed) {
+            let open = output.lineage.obligation_summary(&output.current_plan).unresolved;
+            let ids = crate::plan_store::PlanLineage::delegation_ids(&open);
+            let coordinator = observer.services.agent_control.task_coordinator();
+            if !ids.is_empty()
+                && let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id())
+            {
+                match store.followup_statuses(&root, &observer.thread_id.to_string(), &ids).await {
+                    Ok(statuses) => output.followups = Some(statuses),
+                    Err(error) => tracing::warn!(%error, "follow-up status unavailable for plan receipt"),
+                }
+            }
+        }
+        Ok(boxed_tool_output(output))
     }
 }
 

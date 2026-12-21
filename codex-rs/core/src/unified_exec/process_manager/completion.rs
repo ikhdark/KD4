@@ -116,10 +116,9 @@ impl UnifiedExecProcessManager {
                         process.request_cancellation();
                     }
                     let process = Arc::clone(process);
-                    let failure = message.clone();
                     let owners = Arc::clone(&self.pending_cleanup_owners);
                     Some(tasks.spawn(async move {
-                        let result = process.fail_and_terminate(failure).await;
+                        let result = process.terminate_confirmed().await;
                         if result.is_ok() {
                             note_background_termination(&owners, process_id, &process);
                         }
@@ -127,6 +126,9 @@ impl UnifiedExecProcessManager {
                     }))
                 }
             };
+            // A concurrent termination owns cleanup, not this failure.
+            // Publishing a late correction takes the owner gate again.
+            process.record_failure(message.clone());
             if let Some(cleanup) = cleanup {
                 let _ = tokio::time::timeout_at(bound - OUTPUT_FINALIZATION_RESERVE, cleanup).await;
             }
@@ -165,17 +167,6 @@ impl UnifiedExecProcessManager {
             .flatten()
             .or_else(|| process.try_raw_output_artifact());
         let process_exited = process.has_exited();
-        let capabilities = process.session_capabilities(metadata.tty);
-        match capabilities.shutdown {
-            Some(crate::tools::context::ExecShutdownStatus::ShutdownUncertain) => {
-                let cause = process.shutdown_error().unwrap_or_else(|| "outcome is uncertain".into());
-                message.push_str(&format!("; process termination was not confirmed: {cause}"));
-            }
-            Some(crate::tools::context::ExecShutdownStatus::CancellationRequested) => {
-                message.push_str("; process termination has not been confirmed; poll the retained session");
-            }
-            _ => {}
-        }
         let mut output = ExecCommandToolOutput {
             stream_chunks: None,
             stream_ranges: None,
@@ -183,18 +174,18 @@ impl UnifiedExecProcessManager {
             output_ranges: None,
             collector_complete: None,
             process_output,
-            error: Some(message.clone()),
+            error: None,
             sandbox_denied: false,
             validation: process.validation(),
             event_call_id: metadata.call_id,
             chunk_id: generate_chunk_id(),
             wall_time: started.elapsed(),
-            raw_output: format!("\n{message}").into_bytes(),
+            raw_output: Vec::new(),
             truncation_policy: metadata.truncation_policy,
             max_output_tokens: metadata.max_output_tokens,
             quiet_on_success: false,
             process_id: Some(process_id),
-            session_capabilities: Some(capabilities),
+            session_capabilities: None,
             exit_code: process_exited.then(|| process.exit_code()).flatten(),
             process_exited,
             search_no_match: false,
@@ -227,14 +218,11 @@ impl UnifiedExecProcessManager {
                 .is_some_and(|entry| Arc::ptr_eq(&entry.process, process));
             if !matches {
                 output.process_id = None;
-                return;
+                return None;
             }
             buffer.collect_pending_output();
-            let (mut raw_output, output_ranges) =
+            (output.raw_output, output.output_ranges) =
                 buffer.projected_pending_output(process.output_is_closed());
-            raw_output.extend_from_slice(&output.raw_output);
-            output.raw_output = raw_output;
-            output.output_ranges = output_ranges;
             output.collector_complete = buffer.pending_output().map(|report| report.output_is_exact());
             output.stream_ranges = buffer.pending_stream_ranges();
             buffer.acknowledge_pending_output();
@@ -244,10 +232,39 @@ impl UnifiedExecProcessManager {
             {
                 store.remove(process_id);
                 output.process_id = None;
-                store.remember_finished(process_id, &output);
+                return Some(store);
             }
+            None
         };
-        let _ = tokio::time::timeout_at(bound, commit).await;
+        // Confirmation may arrive while we wait for the commit locks. Take
+        // the disposition after deciding custody and keep the retirement
+        // gate until the caller and the replay have the same terminal facts.
+        let retired = tokio::time::timeout_at(bound, commit).await.ok().flatten();
+        let state = process.observed_state();
+        let capabilities = process.capabilities_for_state(metadata.tty, &state);
+        output.session_capabilities = Some(capabilities);
+        output.process_exited = state.has_exited;
+        output.exit_code = state.exit_code.filter(|_| state.has_exited);
+        output.environment_receipt = process.environment_receipt();
+        match capabilities.shutdown {
+            Some(crate::tools::context::ExecShutdownStatus::ShutdownUncertain) => {
+                let cause = state.shutdown_error.unwrap_or_else(|| "outcome is uncertain".into());
+                message.push_str(&format!("; process termination was not confirmed: {cause}"));
+            }
+            Some(crate::tools::context::ExecShutdownStatus::CancellationRequested) => {
+                message.push_str("; process termination has not been confirmed");
+                if output.process_id.is_some() {
+                    message.push_str("; poll the retained session");
+                }
+            }
+            _ => {}
+        }
+        output.raw_output.push(b'\n');
+        output.raw_output.extend_from_slice(message.as_bytes());
+        output.error = Some(message.clone());
+        if let Some(mut store) = retired {
+            store.remember_finished(process_id, &output);
+        }
         if let Some(error) = terminal_error {
             return UnifiedExecError::ToolHistoryPersistence {
                 message: error,
@@ -289,6 +306,11 @@ impl UnifiedExecProcessManager {
                 .await.is_err()
         {
             response.withhold_unacknowledged_output();
+            // Cursor commitment may be skipped or time out. Lifecycle facts
+            // still belong to the exact process selected by the poll.
+            if response.process_id.is_none() && process.shutdown_status().is_some() {
+                response.session_capabilities = Some(process.session_capabilities(tty));
+            }
         }
         result
     }
@@ -342,14 +364,9 @@ impl UnifiedExecProcessManager {
         let mut buffer = output_buffer.lock().await;
         let mut store = self.process_store.lock().await;
         response.stream_chunks = stream_chunks;
-        let Some(id) = response.process_id else {
-            return;
-        };
-        if !store
-            .processes
-            .get(&id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.process, process))
-        {
+        let Some(id) = response.process_id.filter(|id| {
+            store.processes.get(id).is_some_and(|entry| Arc::ptr_eq(&entry.process, process))
+        }) else {
             // An explicit retirement can race with a poll that already owns
             // this incarnation. Return its snapshot without committing a
             // cursor or returning a handle for an entry that no longer exists.
@@ -358,7 +375,7 @@ impl UnifiedExecProcessManager {
                 process.shutdown_status().map(|_| process.session_capabilities(tty));
             response.process_output = terminal_output;
             return;
-        }
+        };
         buffer.acknowledge_pending_output();
         if response.process_exited
             && terminal_output.is_some()

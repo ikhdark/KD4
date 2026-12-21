@@ -12,7 +12,7 @@ use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolPayload;
 
 use super::CodeModeService;
-use super::command_control::cancellation_confirmed;
+use codex_code_mode::command_outcome::CommandOutcome;
 use super::delivery_recovery::delivery_recovery_refusal;
 
 mod evidence;
@@ -109,6 +109,9 @@ fn schema_validated_delivery(
 }
 
 pub(super) fn attach_delivery_decision(
+    exec: &super::ExecContext,
+    call_id: &str,
+    cell_id: &CellId,
     output: &mut FunctionToolOutput,
     decision: Result<Option<ValidatedDelivery>, serde_json::Value>,
 ) {
@@ -139,6 +142,14 @@ pub(super) fn attach_delivery_decision(
             }
         }
     };
+    // A pending yield is not a failure. Terminal script errors and
+    // termination already have their own failed lifecycle item.
+    if !matches!(refusal["category"].as_str(), Some("cell_running" | "runtime_error" | "terminated")) {
+        let category = refusal["category"].as_str().unwrap_or("delivery refused");
+        let reason = refusal["reason"].as_str().or_else(|| refusal["message"].as_str());
+        let detail = reason.map_or_else(|| category.to_owned(), |reason| format!("{category}: {reason}"));
+        exec.report_failure("answer delivery", call_id, cell_id.as_str(), &detail);
+    }
     output
         .essential_inline
         .insert("delivery_refused".into(), refusal.clone());
@@ -360,17 +371,12 @@ impl CodeModeService {
         let command_refusal = command_states.iter().find(|state| {
             // Absence of a running flag is not terminal proof. The command
             // owner must settle execution and deferred work affirmatively.
-            state.get("execution_state").and_then(JsonValue::as_str) != Some("exited")
-                || state["unobserved_settlement_output"] == true
-                || state.get("session_id").is_some_and(|id| !id.is_null())
-                || state.get("process_exited").and_then(JsonValue::as_bool) != Some(true)
-                || !(state.get("exit_code").and_then(JsonValue::as_i64) == Some(0)
-                    || super::command_control::expected_nonzero_exit(state)
-                    || cancellation_confirmed(state))
-                || state.get("error").is_some_and(|error| !error.is_null())
-                || state
-                    .get("pending_deferred_completions")
-                    .is_some_and(|pending| !pending.as_array().is_some_and(Vec::is_empty))
+            let facts = CommandOutcome::from_receipt(state);
+            state["unobserved_settlement_output"] == true
+                || state["prior_command_observations"].as_array().is_some_and(|observations|
+                    observations.iter().any(|prior| CommandOutcome::from_receipt(prior).failure))
+                || !(facts.settled_success()
+                    || (facts.cancelled() && facts.drained != Some(false) && !facts.failure && !facts.pending))
         }).map(|state| {
             let category = if state["unobserved_settlement_output"] == true {
                 "command_output_unobserved"
@@ -536,11 +542,12 @@ pub(super) fn cancelled_passive_delivery_wait(
         return None;
     }
     let [operation] = failure.live_operations.as_slice() else { return None };
-    if operation.tool != "write_stdin" || operation.arguments["chars"] != "" {
+    let interaction = operation.process_interaction_arguments()?;
+    if interaction["chars"] != "" {
         return None;
     }
     let handle = delivery_process_handle(&args)?;
-    (delivery_process_handle(&operation.arguments) == Some(handle))
+    (delivery_process_handle(interaction) == Some(handle))
         .then_some(DeliveryObservation::CancelledPassiveWait(handle))
 }
 
@@ -550,21 +557,24 @@ pub(super) fn collected_delivery_streams(
     result: &JsonValue,
 ) -> Option<DeliveryObservation> {
     let args = passive_delivery_args(tool, payload)?;
-    // recover_streams asks for the closed owner's cumulative snapshot, not
-    // just a later poll's delta. A status, cap-reduced, or still-draining
-    // result cannot prove that the original observation debt is gone.
+    let handle = delivery_process_handle(&args)?;
+    // A retired owner always omits the combined display. Only the native
+    // ledger can instead supply exact cumulative streams for this incarnation.
+    let ledger_streams = result["completion_recovered"] == true
+        && result["completion_provenance"]["source"] == "command_execution_ledger"
+        && result["polled_session_id"] == handle.0
+        && result["incarnation"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(handle.1)
+        && result["output_drained"] == true
+        && result["stream_chunks_complete"] == true;
     if args["recover_streams"] != true
-        || result["execution_state"] != "exited"
-        || result["process_exited"] != true
-        || !result["session_id"].is_null()
+        || !CommandOutcome::from_receipt(result).settled_success()
         || result["exit_code"] != 0
-        || !result["error"].is_null()
-        || result["output_reduced"] == true
+        || (result["output_reduced"] == true && !ledger_streams)
         || result["streams_complete"] != true
         || !result["stdout"].is_string()
         || !result["stderr"].is_string()
     {
         return None;
     }
-    Some(DeliveryObservation::CollectedTerminalStreams(delivery_process_handle(&args)?))
+    Some(DeliveryObservation::CollectedTerminalStreams(handle))
 }

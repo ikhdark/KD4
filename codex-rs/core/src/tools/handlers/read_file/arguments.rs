@@ -81,25 +81,26 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
         if raw.full_snapshot && selectors.is_some() {
             return Err("full_snapshot cannot be combined with selectors".into());
         }
-        let filesystem_bytes = || {
+        let filesystem_selection = |bytes_only: bool| {
             raw.revision.is_none()
                 && if_source_hash.is_none()
                 && !super::is_host_locator(&raw.path)
                 && selectors.as_ref().is_some_and(|selectors| {
                     !selectors.is_empty() && selectors.iter().all(|selector| {
                         matches!(selector, FileSelector::Exact(ToolOutputSelector::Bytes { .. }))
+                            || (!bytes_only && ranges::supports_live_text(selector))
                     })
                 })
         };
-        if raw.encoding.is_some() && !filesystem_bytes() {
+        if raw.encoding.is_some() && !filesystem_selection(true) {
             return Err("encoding requires filesystem bytes-only selectors and cannot be combined with revision or if_source_hash".into());
         }
         if let Some(revision) = &raw.if_file_revision {
             if revision.is_empty() || revision.len() > 512 || !revision.is_ascii() {
                 return Err("if_file_revision must be an opaque ASCII revision of 1-512 bytes".into());
             }
-            if !filesystem_bytes() {
-                return Err("if_file_revision requires filesystem byte selectors and cannot be combined with revision or if_source_hash".into());
+            if !filesystem_selection(false) {
+                return Err("if_file_revision requires filesystem bytes, lines, tail or non-enclosing literal search and cannot be combined with revision or if_source_hash".into());
             }
         }
         Ok(Self {

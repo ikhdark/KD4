@@ -37,20 +37,14 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         Number.isSafeInteger(outcome?.session_id) &&
         typeof outcome.incarnation === "string" && typeof outcome.status === "string");
     const commandReceiptReady = (receipt) =>
-      receipt.success !== false && receipt.error == null && receipt.tool_failure == null &&
+      receipt.success !== false && !commandNeedsDecision(receipt) && receipt.tool_failure == null &&
       receipt.session_id == null && receipt.status_only !== true && receipt.output_drained !== false &&
-      receipt.session_capabilities?.shutdown !== "shutdown_confirmed" &&
+      !shutdownConfirmed(receipt) &&
       (receipt.execution_state == null || receipt.execution_state === "exited") &&
       (receipt.process_exited == null || receipt.process_exited === true) &&
-      (receipt.completion_recovered !== true || receipt.success === true) &&
-      (receipt.pending_deferred_completions == null ||
-        (Array.isArray(receipt.pending_deferred_completions) &&
-          receipt.pending_deferred_completions.length === 0));
-    const isSettledSearchMiss = (receipt) =>
-      receipt.exit_code === 1 && (receipt.search_no_match === true ||
-        (receipt.outcome === "differences_found" && receipt.success === true)) &&
-      receipt.execution_state === "exited" && receipt.process_exited === true &&
-      receipt.output_drained === true;
+      (receipt.completion_recovered !== true || receipt.success === true);
+    const settledNonzero = (receipt) =>
+      closedCommand(receipt) && receipt.output_drained === true && expectedNonzeroExit(receipt);
     // Read and graph batches settle independently; resolution of the batch
     // does not mean every member succeeded. Match the helpers' row shapes,
     // not arbitrary domain values that happen to have a status field.
@@ -129,9 +123,9 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
           if (terminal.exit_code !== item.exit_code || !commandReceiptReady(terminal)) return false;
           if (item.exit_code === 0) return true;
           // Keep the existing owner-identity check for the typed nonzero exception.
-          return terminal === observations[observations.length - 1] && isSettledSearchMiss(terminal);
+          return terminal === observations[observations.length - 1] && settledNonzero(terminal);
         }
-        return item.exit_code === 0 || isSettledSearchMiss(item);
+        return item.exit_code === 0 || settledNonzero(item);
       });
       return accepted ? undefined : reason;
     };

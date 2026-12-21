@@ -1,4 +1,5 @@
 use super::*;
+use crate::validation_task::ValidationAdmissionError;
 use codex_protocol::protocol::RolloutItem;
 
 const TYPED_ACTOR_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -10,8 +11,7 @@ impl AgentControl {
     pub(crate) async fn persist_root_validation_checkpoint(
         &self,
         turn: &crate::session::turn_context::TurnContext,
-    ) -> Result<(), String> {
-        const INACTIVE_ROOT_TURN: &str = "validation root turn is no longer active";
+    ) -> Result<(), ValidationAdmissionError> {
         if !turn.session_source.is_non_root_agent() {
             return Ok(());
         }
@@ -29,11 +29,11 @@ impl AgentControl {
             let active = session.active_turn.lock().await;
             let root_turn = active.as_ref().and_then(|active| active.task.as_ref())
                 .map(|task| &task.turn_context)
-                .ok_or_else(|| INACTIVE_ROOT_TURN.to_string())?;
+                .ok_or(ValidationAdmissionError::InactiveRoot)?;
             if root_turn.validation_root_turn != turn.validation_root_turn
                 || !Arc::ptr_eq(&root_turn.full_suite_budget, &turn.full_suite_budget)
             {
-                return Err("validation belongs to a different root turn".to_string());
+                return Err(ValidationAdmissionError::DifferentRoot);
             }
             Arc::clone(root_turn)
         };
@@ -43,11 +43,11 @@ impl AgentControl {
             if !active.as_ref().and_then(|active| active.task.as_ref())
                 .is_some_and(|task| Arc::ptr_eq(&task.turn_context, &root_turn))
             {
-                return Err(INACTIVE_ROOT_TURN.to_string());
+                return Err(ValidationAdmissionError::InactiveRoot);
             }
         }
         session.persist_rollout_items_then_sync(&[RolloutItem::TurnContext(item)]).await
-            .map_err(|error| format!("failed to checkpoint root validation admissions: {error}"))
+            .map_err(|error| ValidationAdmissionError::Other(format!("failed to checkpoint root validation admissions: {error}")))
     }
 
     /// The scope, mode and exact shared budget of the turn this tree's root is

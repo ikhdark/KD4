@@ -30,7 +30,18 @@ function installBatchWorkflows(walkStructured) {
     const safe = part => string(part) && !/[\\/:*?"<>|]/.test(part) && !/[. ]$/.test(part);
     check(names.every(safe), "invalid guidance filename");
     const dirs = new Map();
-    const files = distinct(targets, 32);
+    // Bound the actual discovery work, not the number of files sharing
+    // ancestors. Snapshot every target before the first asynchronous probe.
+    check(Array.isArray(targets) && targets.length, "expected nonempty guidance file targets");
+    const files = Array.from(targets);
+    const firstIndex = new Map();
+    for (const [i, target] of files.entries()) {
+      check(string(target), "nested_guidance: expected a nonempty file path at targets[" + i + "]");
+      if (firstIndex.has(target))
+        throw new TypeError("nested_guidance: targets[" + i + "] duplicates targets[" +
+          firstIndex.get(target) + "]; pass each file path once");
+      firstIndex.set(target, i);
+    }
     const absolute = /^[a-zA-Z]:[\\/]/;
     let prefix;
     if (files.some(target => absolute.test(target))) {
@@ -41,7 +52,7 @@ function installBatchWorkflows(walkStructured) {
         "could not establish the guidance root", boundary);
       prefix = entry.absolute_path.replaceAll("\\", "/").replace(/\/$/, "") + "/";
     }
-    const paths = files.map(target => {
+    const paths = files.map((target, index) => {
       let relative = target;
       if (absolute.test(target)) {
         const path = target.replaceAll("\\", "/");
@@ -56,13 +67,17 @@ function installBatchWorkflows(walkStructured) {
       let base = root.replace(/[\\/]$/, "");
       for (const part of parts.slice(0, -1)) {
         base += "/" + part;
-        if (!dirs.has(base)) dirs.set(base, names.map(name => base + "/" + name));
+        if (!dirs.has(base)) {
+          check((dirs.size + 1) * names.length <= 256,
+            "guidance exceeds 256 candidate paths at target[" + index + "]: " + target +
+            "; split by subtree and include every target");
+          dirs.set(base, names.map(name => base + "/" + name));
+        }
         ancestors.push(base);
       }
       return { target, ancestors };
     });
     const candidates = [...dirs.values()].flat();
-    check(candidates.length <= 256, "narrow the guidance scope");
     const probes = [], selected = new Map();
     for (let i = 0; i < candidates.length; i += 32) {
       const paths = candidates.slice(i, i + 32);
@@ -81,7 +96,8 @@ function installBatchWorkflows(walkStructured) {
         break;
       }
     }
-    check(selected.size <= 32, "narrow the selected guidance scope", probes);
+    check(selected.size <= 32, "selected " + selected.size +
+      " guidance files (limit 32); split targets by subtree and include every target", probes);
     const rows = await read_files([...selected.values()], { full: true });
     const chains = paths.map(({ target, ancestors }) =>
       ({ target, paths: ancestors.flatMap(dir => selected.has(dir) ? [selected.get(dir)] : []) }));

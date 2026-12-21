@@ -134,6 +134,8 @@ pub(super) async fn run_remote_compact_v2_attempt(
         // retention and installation still use the original source identities.
         let mut selected_for_pinning = 0;
         let mut deferred_unread = false;
+        let mut superseded_notices = 0;
+        let mut retired_reasoning = false;
         if let Some(limit) = effective_window
             .filter(|limit| final_estimates.calibrated_tokens >= *limit)
         {
@@ -181,9 +183,57 @@ pub(super) async fn run_remote_compact_v2_attempt(
                     return Err(codex_protocol::error::CodexErr::TurnAborted);
                 }
                 candidate.replace(items);
-                prompt = project(candidate);
+                prompt = project(candidate.clone());
                 final_estimates = prompt_token_estimates(sess, turn_context, &prompt).await;
                 deferred_unread = true;
+            }
+            // Only the private summarizer can reset a sent prefix here. Moving
+            // an identical notice may lose calibration without saving anything:
+            // require real formatted shrinkage as well as a fresh fit check.
+            for with_reasoning in [false, true] {
+                if final_estimates.calibrated_tokens < limit {
+                    break;
+                }
+                if cancellation_token.is_cancelled() {
+                    return Err(codex_protocol::error::CodexErr::TurnAborted);
+                }
+                if with_reasoning {
+                    if !matches!(compaction_metadata.reason(), codex_analytics::CompactionReason::ContextLimit) {
+                        break;
+                    }
+                    // A private replace (search receipts or unread deferral)
+                    // clears the generation ledger. Bind proofs at the source;
+                    // sampling validates positions and hashes on the candidate.
+                    let evidence = source_history.reasoning_retirement_evidence(serde_json::Value::Null);
+                    if evidence.is_null() {
+                        break;
+                    }
+                    let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
+                        &[],
+                        crate::tool_history::PressureRetirementTrigger::ContextLimit,
+                        evidence,
+                    );
+                    candidate.record_items(
+                        std::iter::once(&checkpoint),
+                        turn_context.model_info.truncation_policy.into(),
+                    );
+                }
+                let (trial, count) = match candidate.clone().preview_compaction_without_superseded_notices(
+                    &turn_context.model_info.input_modalities,
+                ) {
+                    Some((prepared, count)) => (build_prompt(&prepared), count),
+                    None if with_reasoning => (project(candidate.clone()), 0),
+                    None => continue,
+                };
+                let trial_estimates = prompt_token_estimates(sess, turn_context, &trial).await;
+                if trial_estimates.local_tokens < final_estimates.local_tokens
+                    && trial_estimates.calibrated_tokens < final_estimates.calibrated_tokens
+                {
+                    prompt = trial;
+                    final_estimates = trial_estimates;
+                    superseded_notices = count;
+                    retired_reasoning = with_reasoning;
+                }
             }
         }
         // Trimming is best effort, not a fit receipt. The final projected
@@ -208,6 +258,8 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 rewritten_outputs,
                 selected_for_pinning,
                 deferred_unread,
+                superseded_notices,
+                retired_reasoning,
                 estimated_deleted_tokens,
                 decision = if refused { "refused" } else if effective_window.is_some() { "fit" } else { "unchecked" },
             },
@@ -223,6 +275,8 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 "rewritten_outputs": rewritten_outputs,
                 "selected_for_pinning": selected_for_pinning,
                 "deferred_unread": deferred_unread,
+                "superseded_notices": superseded_notices,
+                "retired_reasoning": retired_reasoning,
             })).await;
             return Err(codex_protocol::error::CodexErr::ContextWindowExceeded);
         }

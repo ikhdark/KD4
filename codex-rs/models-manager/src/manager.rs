@@ -1,5 +1,9 @@
+mod hints;
 mod refresh_failure;
 
+pub use self::hints::CatalogHintTarget;
+use self::hints::HintQueue;
+use self::hints::RefreshReason;
 use self::refresh_failure::ModelsRefreshFailure;
 use super::cache::ModelsCacheManager;
 use crate::ModelsManagerConfig;
@@ -100,6 +104,7 @@ pub struct OpenAiModelsManager {
     cache_manager: ModelsCacheManager,
     endpoint_client: Arc<dyn ModelsEndpointClient>,
     model_catalog_activity: Arc<ModelCatalogActivity>,
+    hints: std::sync::Mutex<HintQueue>,
 }
 
 #[derive(Debug, Default)]
@@ -156,6 +161,7 @@ struct ModelState {
     active_cache_identity: String,
     identity_generation: u64,
     fresh_until: Option<Instant>,
+    checked_hints: std::collections::BTreeMap<Option<String>, String>,
 }
 
 impl ModelState {
@@ -168,6 +174,7 @@ impl ModelState {
             active_cache_identity,
             identity_generation: 0,
             fresh_until: None,
+            checked_hints: Default::default(),
         }
     }
 
@@ -188,6 +195,9 @@ impl ModelState {
         etag: Option<String>,
         fresh_until: Option<Instant>,
     ) {
+        if self.etag != etag {
+            self.checked_hints.clear();
+        }
         self.replace_catalog(catalog);
         self.etag = etag;
         self.fresh_until = fresh_until;
@@ -200,9 +210,22 @@ impl ModelState {
     fn replace_catalog(&mut self, normalized: NormalizedModelCatalog) {
         self.rejected_slugs = normalized.rejected_slugs;
         let remote_models = normalized.models;
-        if self.remote_models == remote_models {
-            return;
+        // Row validators are discovery state, not selectable metadata. Compare
+        // the remaining fields without replacing the selection's Arc on rotation.
+        if self.remote_models.len() == remote_models.len() {
+            let mut changed = false;
+            for (old, new) in self.remote_models.iter_mut().zip(&remote_models) {
+                if old.model_etag != new.model_etag {
+                    changed = true;
+                    old.model_etag.clone_from(&new.model_etag);
+                }
+            }
+            if self.remote_models == remote_models {
+                if changed { self.checked_hints.clear(); }
+                return;
+            }
         }
+        self.checked_hints.clear();
         self.available_models = Arc::new(build_available_models(&remote_models));
         self.remote_models = remote_models;
     }
@@ -214,6 +237,7 @@ impl ModelState {
 
         self.remote_models.clear();
         self.rejected_slugs.clear();
+        self.checked_hints.clear();
         self.available_models = Arc::new(Vec::new());
         self.etag = None;
         self.fresh_until = None;
@@ -241,6 +265,7 @@ impl OpenAiModelsManager {
             cache_manager,
             endpoint_client,
             model_catalog_activity: Arc::new(ModelCatalogActivity::new()),
+            hints: Default::default(),
         }
     }
 
@@ -364,6 +389,7 @@ impl OpenAiModelsManager {
             ));
         }
         model_info.catalog_identity = Some(scope.identity);
+        model_info.catalog_generation = scope.generation;
         Ok(ModelCatalogSelection {
             model_info,
             available_models,
@@ -404,6 +430,7 @@ impl OpenAiModelsManager {
         if self.scope_matches(&state, scope) {
             state.fresh_until = None;
             state.etag = None;
+            state.checked_hints.clear();
         }
     }
 
@@ -442,24 +469,45 @@ impl OpenAiModelsManager {
             .await
     }
 
-    /// `refresh_ahead` only moves the point at which revalidation starts: a
-    /// catalog within that margin of expiry takes the same conditional fetch,
-    /// scope checks and persistence as an expired one.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Serializes model catalog and cache refresh transactions across network and disk awaits"
-    )]
+    /// Moving the deadline earlier does not bypass conditional fetch or scope
+    /// checks. Only a mismatched hint bypasses both memory and disk freshness.
     async fn refresh_available_models_ahead(
         &self,
         http_client_factory: &HttpClientFactory,
         refresh_ahead: Duration,
     ) -> CoreResult<CatalogScope> {
-        if let Some(scope) = self.fresh_scope(refresh_ahead).await {
+        self.refresh_catalog(http_client_factory, RefreshReason::Deadline(refresh_ahead)).await
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Serializes model catalog and cache refresh transactions across network and disk awaits"
+    )]
+    async fn refresh_catalog(
+        &self,
+        http_client_factory: &HttpClientFactory,
+        reason: RefreshReason<'_>,
+    ) -> CoreResult<CatalogScope> {
+        if let RefreshReason::Deadline(margin) = reason
+            && let Some(scope) = self.fresh_scope(margin).await
+        {
             return Ok(scope);
         }
         let mut gate = self.refresh_gate.lock().await;
-        if let Some(scope) = self.fresh_scope(refresh_ahead).await {
-            return Ok(scope);
+        match reason {
+            RefreshReason::Deadline(margin) => {
+                if let Some(scope) = self.fresh_scope(margin).await {
+                    return Ok(scope);
+                }
+            }
+            RefreshReason::Hint(batch) => {
+                let state = self.state.read().await;
+                if !self.scope_matches(&state, &batch.scope)
+                    || !batch.hints.iter().any(|hint| hint.needs_refresh(&state))
+                {
+                    return Ok(state.scope());
+                }
+            }
         }
         // This refresh must observe the previous one's cache write, not
         // conflict with it.
@@ -469,6 +517,11 @@ impl OpenAiModelsManager {
         let (scope, mut current_etag) = self
             .current_snapshot(|state| (state.scope(), state.etag.clone()))
             .await;
+        if let RefreshReason::Hint(hint) = reason
+            && hint.scope != scope
+        {
+            return Err(catalog_scope_changed());
+        }
         let client_version = crate::client_version_to_whole();
         let mut disk_catalog = None;
         let mut write_basis = None;
@@ -485,9 +538,10 @@ impl OpenAiModelsManager {
                         // entry expires a write latency after the in-memory
                         // catalog, so it must outlast twice the margin.
                         Ok(catalog)
-                            if fresh_until.is_some_and(|until| {
-                                Instant::now() + refresh_ahead * 2 < until
-                            }) =>
+                            if let RefreshReason::Deadline(margin) = reason
+                                && fresh_until.is_some_and(|until| {
+                                    Instant::now() + margin * 2 < until
+                                }) =>
                         {
                             if !self.publish_catalog(
                                 &scope,
@@ -567,6 +621,18 @@ impl OpenAiModelsManager {
                     .commit_catalog_persistence(&scope, client_version, write_basis, persistence)
                     .await;
                 gate.last_failure = None;
+                if let RefreshReason::Hint(batch) = reason {
+                    let mut state = self.state.write().await;
+                    if self.scope_matches(&state, &scope) {
+                        // A 304 or untagged replacement can leave hints unresolved.
+                        // Remember the last mismatch for each validator separately.
+                        for hint in &batch.hints {
+                            if hint.needs_refresh(&state) {
+                                state.checked_hints.insert(hint.slug.clone(), hint.etag.clone());
+                            }
+                        }
+                    }
+                }
                 self.with_fresh_snapshot(&scope, |_| ()).await?;
                 Ok(scope)
             }

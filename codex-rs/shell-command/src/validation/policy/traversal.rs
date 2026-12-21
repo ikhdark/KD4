@@ -167,11 +167,25 @@ fn policy_argv_inner(
     }
     if binary == "cmd" {
         let mut index = 0;
+        let mut refusal_only = false;
         while let Some(arg) = args.get(index) {
             if arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k") {
-                return policy_cmd_script(&args[index + 1..].join(" "), runners, depth + 1, leaves);
+                let body = args[index + 1..].join(" ");
+                return if refusal_only {
+                    policy_cmd_script(&body, &[], depth + 1, leaves).refusal_only()
+                } else {
+                    policy_cmd_script(&body, runners, depth + 1, leaves)
+                };
             }
-            if !["/d", "/s", "/q", "/a", "/u", "/e:on", "/e:off", "/v:on", "/v:off",
+            if let Some(script) = crate::cmd_lexer::cmd_switch_inline_script(arg.trim()) {
+                let body = std::iter::once(script).chain(args[index + 1..].iter().map(String::as_str))
+                    .collect::<Vec<_>>().join(" ");
+                return policy_cmd_script(&body, &[], depth + 1, leaves).refusal_only();
+            }
+            // Completion switches expose literal children for refusal,
+            // not a new validation-proof or managed-lane authority.
+            refusal_only |= arg.eq_ignore_ascii_case("/f:on") || arg.eq_ignore_ascii_case("/f:off");
+            if !["/d", "/s", "/q", "/a", "/u", "/e:on", "/e:off", "/f:on", "/f:off", "/v:on", "/v:off",
             ].iter().any(|flag| arg.eq_ignore_ascii_case(flag)) {
                 return Policy::Opaque;
             }
@@ -572,7 +586,7 @@ pub(super) fn policy_cmd_script(
     let mut word = String::new();
     let mut argv = Vec::new();
     let mut commands = Vec::new();
-    let mut chars = script.chars();
+    let mut chars = script.chars().peekable();
     while let Some(character) = chars.next() {
         if character == '"' {
             quoted = !quoted;
@@ -602,7 +616,8 @@ pub(super) fn policy_cmd_script(
                     argv.push(std::mem::take(&mut word));
                 }
                 word.clear();
-                skip_arguments = true;
+                chars.next_if_eq(&character);
+                skip_arguments = crate::cmd_lexer::skip_cmd_redirection_target(&mut chars).is_none();
             } else {
                 word.push(character);
             }
@@ -614,24 +629,15 @@ pub(super) fn policy_cmd_script(
     let policy = combine_policy_classifications(commands.iter().filter_map(|argv| {
         let (program, args) = argv.split_first()?;
         let program = program.trim_start_matches('@');
-        if program.eq_ignore_ascii_case("if") {
-            let mut condition = args;
-            for optional in ["/i", "not"] {
-                if condition.first().is_some_and(|arg| arg.eq_ignore_ascii_case(optional)) {
-                    condition = &condition[1..];
-                }
-            }
-            let [operator, ..] = condition else { return Some(Policy::Opaque); };
-            let skip = if operator.contains("==") { 1 }
-                else if ["exist", "defined", "errorlevel", "cmdextversion"]
-                    .iter().any(|value| operator.eq_ignore_ascii_case(value)) { 2 }
-                else { return Some(Policy::Opaque); };
-            return Some(condition.get(skip..).and_then(|tail| tail.split_first()).map_or(
+        if let Some(body) = crate::cmd_lexer::conditional_body(program, args) {
+            return Some(body.split_first().map_or(
                 Policy::Opaque, |(program, args)| {
                     policy_argv(program, args, &[], depth + 1, leaves).refusal_only()
                 }));
         }
-        if program.eq_ignore_ascii_case("for") { return Some(Policy::Opaque); }
+        if program.eq_ignore_ascii_case("for") || program.eq_ignore_ascii_case("if") {
+            return Some(Policy::Opaque);
+        }
         if program.eq_ignore_ascii_case("call") {
             return Some(args.split_first().map_or(Policy::Opaque, |(program, args)| {
                 policy_argv(program, args, &[], depth + 1, leaves)

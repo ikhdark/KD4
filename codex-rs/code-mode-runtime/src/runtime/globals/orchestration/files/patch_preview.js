@@ -23,11 +23,17 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
         throw new TypeError("expected [path,from,to,count=1]");
       const [path, from, to, count = 1] = item;
       const file = files.get(path);
-      if (!file || typeof from !== "string" || !from || !from.isWellFormed() ||
-          typeof to !== "string" || !to.isWellFormed() || from === to ||
-          !Number.isSafeInteger(count) || count < 1)
-        throw new TypeError("preview_replacements edits[" + index + "] for " + path +
-          ": expected an original path, distinct literals and positive count");
+      const where = "preview_replacements edits[" + index + "] for " + path + ": ";
+      if (!file)
+        throw new TypeError(where + "path does not match any original row.path");
+      if (typeof from !== "string" || !from || !from.isWellFormed())
+        throw new TypeError(where + "from must be a nonempty well-formed string");
+      if (typeof to !== "string" || !to.isWellFormed())
+        throw new TypeError(where + "to must be a well-formed string");
+      if (from === to)
+        throw new TypeError(where + "from and to are identical; omit this no-op or supply changed text");
+      if (!Number.isSafeInteger(count) || count < 1)
+        throw new TypeError(where + "count must be a positive safe integer");
       const { original, sites } = file;
       let found = 0;
       for (let at = original.indexOf(from); at >= 0; at = original.indexOf(from, at + from.length)) {
@@ -73,7 +79,7 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
       const {draft} = await planBuilder.prepare(plan, true);
       if (before === undefined) {
         const sources = new Map(["guard","remove","replace","update"].flatMap(kind =>
-          draft[kind].map(([path, hash]) => [path, hash])));
+          draft[kind].slice().reverse().map(([path, hash]) => [path, hash])));
         const creates = new Set(draft.add.map(([path]) => path));
         before = Array.from(originals.values(), v => v.row).filter(row =>
           creates.has(row.path) || (sources.has(row.path) &&
@@ -98,12 +104,24 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
           throw new Error("conflicting plan rows: " + path);
         return row;
       };
+      const chains = new Map();
+      for (const edit of draft.update) {
+        const edits = chains.get(edit[0]) ?? [];
+        edits.push(edit);
+        chains.set(edit[0], edits);
+      }
       for (const kind of ["guard","remove","replace","update","add"])
-        for (const [path, hash] of draft[kind]) claim(kind, path, hash);
+        for (const [path, hash] of draft[kind])
+          claim(kind, path, kind === "update" ? chains.get(path)[0][1] : hash);
       const selected = kind => Array.from(kinds).filter(([,k]) => k === kind).map(([p]) => rows.get(p));
       const expected = [];
-      if (draft.update.length) expected.push(...source_batch(selected("update")).previewRanges(
-        draft.update.map(([p,,...rest]) => [p,...rest])).expected);
+      const ordinary = [];
+      for (const [path, edits] of chains) {
+        if (edits.every(edit => edit[1] === edits[0][1])) ordinary.push(...edits);
+        else expected.push(planBuilder.rangeChain(path, edits, full_read_text(rows.get(path))));
+      }
+      if (ordinary.length) expected.push(...source_batch(selected("update")).previewRanges(
+        ordinary.map(([p,,...rest]) => [p,...rest])).expected);
       if (draft.replace.length) expected.push(...previewReplacements(selected("replace"),
         draft.replace.map(([p,,...rest]) => [p,...rest])).expected);
       for (const [path, content] of draft.add) {

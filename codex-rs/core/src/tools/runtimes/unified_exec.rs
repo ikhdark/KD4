@@ -321,7 +321,16 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
             native_cwd.as_ref().map(codex_utils_absolute_path::AbsolutePathBuf::as_path),
             Some((shell_startup_command.as_slice(), &env)),
         ).await.map_err(ToolError::Rejected)?;
-        crate::validation_task::begin_policy_attempt(ctx).await.map_err(ToolError::Rejected)?;
+        crate::validation_task::begin_policy_attempt(ctx).await.map_err(|error| {
+            use crate::validation_task::ValidationAdmissionError;
+            match error {
+                ValidationAdmissionError::InactiveRoot | ValidationAdmissionError::DifferentRoot => {
+                    let refusal = crate::unified_exec::UnifiedExecError::StaleValidationRoot(error);
+                    ToolError::Codex(codex_protocol::error::CodexErr::Io(std::io::Error::other(refusal)))
+                }
+                ValidationAdmissionError::Other(message) => ToolError::Rejected(message),
+            }
+        })?;
         let spawned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut environment_receipt = codex_utils_pty::environment_receipt::LaunchEnvironment::new(
             req.turn_environment.environment_id.clone(),

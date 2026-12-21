@@ -25,7 +25,11 @@ pub(super) fn evaluate_main_module(
             .exception()
             .map(|exception| value_to_error_text(&mut tc, exception))
             .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string());
+        let illegal_return = text.lines().next() == Some("SyntaxError: Illegal return statement");
         text.push_str(&location.unwrap_or_default());
+        if illegal_return {
+            text.push_str("\nThis cell is an ES module. Use if/else to guard the remaining work, or return inside an awaited async function.");
+        }
         text
     })?;
     module

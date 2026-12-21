@@ -32,7 +32,7 @@ pub(crate) struct ModelToolProjection {
     pub(in crate::tools::registry) source_dependencies: std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
     pub(super) applied_token_limit: usize,
     pub(super) cell_token_limit: Option<usize>,
-    /// A clipped cell whose hard text budget could not carry its locator.
+    /// A clipped cell whose text budget could not carry exact recovery instructions.
     pub(in crate::tools::registry) deferred_cell_recovery: Option<codex_protocol::models::ResponseItem>,
     pub(super) response_non_text_tokens: usize,
     pub(super) response_non_text_bytes: usize,

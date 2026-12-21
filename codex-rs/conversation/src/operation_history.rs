@@ -230,6 +230,15 @@ impl OperationAttempt {
                 && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::Completed
                 && failure.code == ToolFailureCode::Failed
                 && failure.live_operations.is_empty();
+            // A stale validation root refused before launch. Checkpoint
+            // housekeeping may be uncertain but there is no command owner
+            // to recover. A later submission still needs fresh admission.
+            let validation_refused = self.strategy.namespace.is_none()
+                && self.strategy.name == "exec_command"
+                && failure.code == ToolFailureCode::StaleInput
+                && failure.dispatch_state == Some(codex_protocol::tool_failure::ToolDispatchState::NotAdmitted)
+                && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::NotStarted
+                && failure.live_operations.is_empty();
             // The native process owner already refuses a replacement while
             // a matching managed build is pending. This result did not launch
             // anything. A permanent generic fence would mask that owner's
@@ -243,7 +252,7 @@ impl OperationAttempt {
                 && failure.live_operations.iter().all(|handle| handle.process_interaction_arguments().is_some());
             // These admission refusals do not duplicate a launch. This is not
             // permission to skip current gates.
-            !admission_refused && !managed_build_refused
+            !admission_refused && !validation_refused && !managed_build_refused
                 && (failure.effects == codex_protocol::tool_failure::ToolEffectsState::Unknown
                 || failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::Unknown
                 || !failure.live_operations.is_empty())

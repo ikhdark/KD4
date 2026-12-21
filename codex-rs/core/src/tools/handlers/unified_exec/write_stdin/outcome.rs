@@ -50,6 +50,8 @@ pub(super) fn completed_process_output(
         result["streams_complete"] = false.into();
         result["stream_recovery_status"] = "exact separate streams were not retained or have expired; the mixed log is not a substitute".into();
     }
+    let facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(&result);
+    let cancelled = facts.cancelled() && !facts.failure;
     let mut retained_signal = result.as_object_mut()
         .and_then(|result| result.remove("_sampling_request_signal"))
         .or_else(|| (success == Some(false)).then(|| serde_json::json!({
@@ -61,28 +63,26 @@ pub(super) fn completed_process_output(
     if let Some(fields) = retained_signal.as_mut().and_then(serde_json::Value::as_object_mut) {
         fields.remove("command_validation");
     }
-    if let Some(success) = success
-        && result["process_exited"] == true
+    if let Some(passed) = facts.validation_passed()
+        && (success.is_some() || cancelled)
     {
         let signal = retained_signal.get_or_insert_with(|| serde_json::json!({}));
-        // Do not overwrite the owner's verdict (e.g. confirmed cancellation).
-        if executor_sandbox_denial || !signal["collected_command_passed"].is_boolean() {
-            signal["collected_command_passed"] = serde_json::json!(success && result["exit_code"] == 0);
+        // Even a zero root exit cannot turn a confirmed shutdown into a pass.
+        if executor_sandbox_denial || cancelled || !signal["collected_command_passed"].is_boolean() {
+            signal["collected_command_passed"] = serde_json::json!(passed);
         }
         if result["output_drained"] == false {
             signal["command_log_capture_incomplete"] = serde_json::json!(true);
         }
     }
-    let output = if success.is_none() {
+    let output = if cancelled {
+        codex_tools::JsonToolOutput::with_success(result, Some(true))
+    } else if success.is_none() {
         // Checkpoint-only recovery proves exit, not success or failure.
-        // Preserve the evidence as data without certifying the operation.
-        codex_tools::JsonToolOutput::skipped(result).with_code_mode_failure_as_data()
-    } else if executor_sandbox_denial {
-        codex_tools::JsonToolOutput::with_success(result, Some(false))
-            .with_code_mode_failure_as_data()
+        codex_tools::JsonToolOutput::skipped(result)
     } else {
         codex_tools::JsonToolOutput::with_success(result, success)
-    };
+    }.with_code_mode_failure_as_data();
     match retained_signal {
         Some(signal) => boxed_tool_output(output.with_sampling_request_signal(signal)),
         None => boxed_tool_output(output),

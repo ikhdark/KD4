@@ -15,6 +15,7 @@ use std::io;
 use std::sync::Arc;
 
 mod process_records;
+mod shutdown_corrections;
 
 use process_records::observe_command_record;
 use process_records::reconcile;
@@ -365,6 +366,7 @@ impl Session {
         let mut work = (filter.is_none() && turn.file_system_sandbox_policy().has_full_disk_read_access())
             .then(WorkGraph::default);
         let mut records = BTreeMap::new();
+        let mut corrections = shutdown_corrections::ShutdownCorrections::default();
         let mut pending = PendingToolRecovery::default();
         // Pending call rows have none of these identities; no invocation can
         // match a filter that requests one.
@@ -375,7 +377,7 @@ impl Session {
         let mut operation_turns = BTreeMap::new();
         let mut context_turn = None::<String>;
         let parse_errors = codex_rollout::RolloutRecorder::visit_rollout_history(&path, |index, item| {
-            observe_command_record(index, &item, &mut records, None);
+            observe_command_record(index, &item, &mut records, None, &mut corrections);
             if let Some(graph) = work.as_mut() {
                 graph.observe_patch(index, &item);
             }
@@ -430,6 +432,7 @@ impl Session {
                 json!(owner["status"] == "running" && owner["incarnation"].is_string());
         }
         for record in records.values_mut() {
+            corrections.apply(record);
             reconcile(record, &owners);
         }
         let total_operations = records.len();

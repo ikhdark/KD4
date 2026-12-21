@@ -484,7 +484,7 @@ impl ExecCommandToolOutput {
         let mut fields = serde_json::Map::new();
         fields.insert("output_reference".into(), RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()));
         fields.insert("process_exited".into(), self.process_exited.into());
-        fields.insert("execution_state".into(), self.execution_state().into());
+        fields.insert("execution_state".into(), serde_json::json!(self.execution_state()));
         if let Some(drained) = self.output_drained() {
             fields.insert("output_drained".into(), drained.into());
         }

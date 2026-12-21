@@ -1,4 +1,5 @@
 mod cancellation;
+pub mod command_outcome;
 mod description;
 pub mod host;
 mod output_projection;
