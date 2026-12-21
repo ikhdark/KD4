@@ -8,7 +8,16 @@ pub(super) const READS: &str = r#"- `await read_edit_evidence(pathOrSnapshot, st
 - For one selector mode per batch, map every path to inclusive [start,end] pairs (line_ranges), native selectors or symbol names, 64 total; or use outline:true. Inspect value.initial and value.pages or ordered value.line_windows. Clipped ends preserve requested_end with selection_complete:false; past-EOF starts reject. refresh_hashes maps paths to prior full SHA-256s in the same environment/representation, not with revision or source_hashes. Unchanged confirms freshness only, never new coverage. See /workflows/source_evidence.
 - For example, if admitted, `await tools.inspect_files({operation:"list", arguments:{path:"src", max_entries:20}})`."#;
 
-pub(super) const GUIDANCE: &str = r#"- Once edit targets are known, batch guidance discovery with independent source reads before editing. Below an already covered root use `await nested_guidance(root, relativeFileTargets, fallbackFilenames)` when available. Check complete and probes, read selected rows with full_read_text and follow each target's entry in chains. Otherwise list only relevant ancestors with include_hidden:true, include_ignored:true; check errors, completeness and truncation. At each level prefer AGENTS.override.md, then AGENTS.md, then configured fallbacks. Optional recipes for grouped source edits, review, creation, command and plan workflows are in `context:exec-reference` under /workflows."#;
+pub(super) const GUIDANCE: &str = concat!(
+    "- Once edit targets are known, batch guidance discovery with independent source reads before editing. ",
+    "Below an already covered root use `await nested_guidance(root, relativeFileTargets, fallbackFilenames)` when available. ",
+    "Check complete and probes, read selected rows with full_read_text and follow each target's entry in chains. ",
+    "Otherwise list only relevant ancestors with include_hidden:true, include_ignored:true; check errors, completeness and truncation. ",
+    "At each level prefer AGENTS.override.md, then AGENTS.md, then configured fallbacks. ",
+    "Optional recipes for grouped source edits, review, creation, command and plan workflows are in `",
+    exec_reference_locator!(),
+    "` under /workflows.",
+);
 
 pub(super) fn source_evidence() -> serde_json::Value {
     serde_json::json!({

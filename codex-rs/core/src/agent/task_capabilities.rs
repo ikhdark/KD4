@@ -454,6 +454,26 @@ impl From<CapabilityDenied> for crate::FunctionCallError {
     }
 }
 
+/// Both dispatch and publication must check the current authorization. The
+/// latter also verifies attempt liveness and every affected endpoint.
+pub(crate) fn require_patch_authority(
+    authorization: Option<&codex_agent_task_store::AgentTaskAuthorization>,
+) -> Result<(), String> {
+    let authorization = authorization.ok_or_else(||
+        "unbound subagents are read-only; admit an explicit typed writable assignment".to_string())?;
+    let assignment = &authorization.assignment;
+    let amendment = authorization.current_attempt.amendment.as_ref();
+    codex_agent_task_store::require_write_contract(assignment, amendment)
+        .map_err(|error| error.to_string())?;
+    // Read-only attempts intentionally carry no source baseline.
+    if assignment.write_scope.is_empty() {
+        return Err("read-only assignments cannot write source".into());
+    }
+    codex_agent_task_store::dispatch_manifest(assignment, amendment)
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Classes come from host registration, not task prose. Worker commands inherit
 /// turn permissions; native source edits use the scope-checked patch owner.
 /// A refusal denies this call only: the worker keeps its turn, so it can use a
@@ -464,11 +484,7 @@ pub(crate) fn authorize_assignment_tool(
     semantic_name: &str,
     payload: &crate::tools::context::ToolPayload,
 ) -> Result<(), CapabilityDenied> {
-
-    let refused = |reason: &str| CapabilityDenied {
-        semantic_name: semantic_name.to_string(),
-        reason: reason.to_string(),
-    };
+    let refused = |reason: &str| CapabilityDenied::new(semantic_name, reason);
     if matches!(semantic_name, "spawn_agent" | "followup_task") {
         return Err(refused("workers cannot delegate execution authority; ask the root to admit the assignment"));
     }
@@ -488,20 +504,8 @@ pub(crate) fn authorize_assignment_tool(
             } else { Ok(()) }
         }
         TypedToolClass::StructuredEdit if semantic_name == "apply_patch" => {
-            let authorization = authorization.ok_or_else(||
-                refused("unbound subagents are read-only; admit an explicit typed writable assignment"))?;
-            codex_agent_task_store::require_write_contract(&authorization.assignment,
-                authorization.current_attempt.amendment.as_ref())
-                .map_err(|error| refused(&error.to_string()))?;
-            // Read-only attempts intentionally carry no source baseline; name the
-            // actual authority gap before checking a baseline they never need.
-            if authorization.assignment.write_scope.is_empty() {
-                return Err(refused("read-only assignments cannot write source"));
-            }
-            codex_agent_task_store::dispatch_manifest(&authorization.assignment,
-                authorization.current_attempt.amendment.as_ref())
-                .map_err(|error| refused(&error.to_string()))?;
-            Ok(())
+            require_patch_authority(authorization)
+                .map_err(|reason| CapabilityDenied::new(semantic_name, reason))
         }
         TypedToolClass::RootTaskControl => Err(refused(
             "subagents cannot create or broaden execution contracts; ask the root to admit work explicitly")),

@@ -11,6 +11,8 @@ use super::value::json_to_v8;
 
 use retained_stdout::compact_retained_stdout;
 
+pub(super) const PROJECTOR_UNAVAILABLE: &str = "output projector unavailable";
+
 // One closure per isolate: the fragments share captured intrinsics and weak
 // identity maps. Keep the order and whitespace stable for V8's code cache.
 const PROJECTOR: &str = concat!(
@@ -268,7 +270,7 @@ pub(super) fn tool_result_to_v8<'s>(
         && matches!(tool.name.as_str(), "read_file" | "read_tool_output"));
     let function = scope.get_slot::<RuntimeState>()
         .map(|state| v8::Local::new(scope, &state.output_projector))
-        .ok_or_else(|| "output projector unavailable".to_string())?;
+        .ok_or_else(|| PROJECTOR_UNAVAILABLE.to_string())?;
     let receiver = v8::undefined(scope).into();
     function.call(scope, receiver, &[value, json.into(), namespace, name.into(), fragments.into(), native])
         .ok_or_else(|| "failed to register lazy output projection".to_string())?;
@@ -314,7 +316,7 @@ pub(super) fn register(
     let function = scope
         .get_slot::<RuntimeState>()
         .map(|state| v8::Local::new(scope, &state.output_projector))
-        .ok_or_else(|| "output projector unavailable".to_string())?;
+        .ok_or_else(|| PROJECTOR_UNAVAILABLE.to_string())?;
     let receiver = v8::undefined(scope).into();
     let source_fragments = v8::Boolean::new(scope, source_fragments).into();
     function
@@ -347,7 +349,7 @@ pub(super) fn stringify_with_limit<'s>(
 ) -> Result<Option<v8::Local<'s, v8::String>>, String> {
     let value = bounded_json_codec_mode(scope, value, max_bytes, "display");
     if value.is_some_and(|value| value.is_null()) {
-        return Err(format!("payload exceeds its limit of {max_bytes} bytes"));
+        return Err(super::value::payload_limit_error(max_bytes));
     }
     Ok(value.and_then(|value| v8::Local::<v8::String>::try_from(value).ok()))
 }
@@ -361,7 +363,7 @@ pub(super) fn stringify_attributed_with_limit<'s>(
         return Ok(None);
     };
     if rendered.is_null() {
-        return Err(format!("payload exceeds its limit of {max_bytes} bytes"));
+        return Err(super::value::payload_limit_error(max_bytes));
     }
     if let Ok(text) = v8::Local::<v8::String>::try_from(rendered) {
         return Ok(Some((text, OutputAttribution::default())));

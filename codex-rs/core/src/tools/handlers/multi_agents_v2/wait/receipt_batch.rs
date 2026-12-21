@@ -2,6 +2,7 @@
 //! Individual durable recovery remains available if batching cannot complete.
 
 use super::super::ReportBudget;
+use super::super::ReportSnapshot;
 use super::super::retain_snapshot;
 use crate::session::Session;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
@@ -45,15 +46,10 @@ impl ReceiptBatch {
             "receipts": self.receipts,
         })));
         let artifact_id = retain_snapshot(session, call_id.to_string(), &canonical).await.ok()?;
-        Some(json!({
-            "tool": "read_tool_output",
-            "arguments": {
-                "artifact_id": artifact_id,
-                "selectors": [{"kind": "json_pointer", "pointer": "/receipts"}],
-            },
-            "receipt_count": self.receipts.len(),
-            "canonical_sha256": canonical.sha256,
-            "canonical_bytes": canonical.exact_bytes,
-        }))
+        Some(ReportSnapshot::Receipts(self.receipts.len()).recovery(
+            &artifact_id,
+            canonical.exact_bytes,
+            &canonical.sha256,
+        ))
     }
 }

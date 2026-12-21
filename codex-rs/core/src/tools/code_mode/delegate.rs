@@ -241,6 +241,17 @@ fn nested_tool_failure(
     failure.model_message()
 }
 
+fn nested_tool_cancelled(cell_id: &CellId, admitted: bool) -> String {
+    nested_tool_failure(
+        cell_id,
+        ToolFailureCode::Cancelled,
+        "code mode nested tool call cancelled",
+        admitted,
+    )
+}
+
+const NOTIFICATION_CANCELLED: &str = "code mode notification cancelled";
+
 impl CodeModeSessionDelegate for CodeModeDispatchBroker {
     fn invoke_tool<'a>(
         &'a self,
@@ -254,13 +265,13 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
                 nested_tool_failure(&cell_id, code, message, admitted)
             };
             if cancellation.is_cancelled() {
-                return Err(failure(ToolFailureCode::Cancelled, "code mode nested tool call cancelled", false));
+                return Err(nested_tool_cancelled(&cell_id, /*admitted*/ false));
             }
             let cancellation_token = cancellation.token().clone();
             let (response_tx, response_rx) = oneshot::channel();
             tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => return Err(failure(ToolFailureCode::Cancelled, "code mode nested tool call cancelled", false)),
+                _ = cancellation_token.cancelled() => return Err(nested_tool_cancelled(&cell_id, /*admitted*/ false)),
                 sent = self.dispatch_tx
                 .send(DispatchMessage::InvokeTool {
                     invocation: Box::new(invocation),
@@ -274,7 +285,7 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
                 // can be ready together with the cancellation branch.
                 response = response_rx => {
                     let (response, release_on_handoff) = response.map_err(|_| if cancellation_token.is_cancelled() {
-                        failure(ToolFailureCode::Cancelled, "code mode nested tool call cancelled", true)
+                        nested_tool_cancelled(&cell_id, /*admitted*/ true)
                     } else {
                         failure(ToolFailureCode::UncertainEffects, "code mode nested tool dispatcher stopped", true)
                     })?;
@@ -284,7 +295,7 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
                     response
                 },
                 _ = cancellation_token.cancelled() => {
-                    Err(failure(ToolFailureCode::Cancelled, "code mode nested tool call cancelled", true))
+                    Err(nested_tool_cancelled(&cell_id, /*admitted*/ true))
                 }
             }
         })
@@ -299,12 +310,12 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
     ) -> NotificationFuture<'a> {
         Box::pin(async move {
             if cancellation_token.is_cancelled() {
-                return Err("code mode notification cancelled".to_string());
+                return Err(NOTIFICATION_CANCELLED.to_string());
             }
             let (response_tx, response_rx) = oneshot::channel();
             tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => return Err("code mode notification cancelled".to_string()),
+                _ = cancellation_token.cancelled() => return Err(NOTIFICATION_CANCELLED.to_string()),
                 sent = self.dispatch_tx
                 .send(DispatchMessage::Notify {
                     call_id,
@@ -318,7 +329,7 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
                 response = response_rx => response
                     .map_err(|_| "code mode notification dispatcher stopped".to_string())?,
                 _ = cancellation_token.cancelled() => {
-                    Err("code mode notification cancelled".to_string())
+                    Err(NOTIFICATION_CANCELLED.to_string())
                 }
             }
         })

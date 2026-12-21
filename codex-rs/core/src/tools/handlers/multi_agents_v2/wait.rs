@@ -47,7 +47,6 @@ use authority::wait_owner_is_settled;
 pub(crate) use authority::inspect_authoritative_wait_snapshot;
 use receivers::WaitReceivers;
 use receivers::annotate_wait_receivers;
-use result::SELECTED_WAIT_MESSAGE;
 use result::SETTLED_OWNER_MESSAGE;
 pub(crate) use result::WaitAgentResult;
 use result::decode_previous_delivery;
@@ -121,35 +120,36 @@ impl Handler {
         let turn = Arc::clone(&step_context.turn);
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
+        let invalid_arguments = |message: &'static str| {
+            FunctionCallError::structured(ToolFailure::handler_refusal(
+                ToolFailureCode::InvalidInput,
+                message,
+                "wait_agent_arguments",
+            ))
+        };
         if (args.acceptance.is_some() && (args.dependencies_only || args.mailbox_only
             || args.targets.is_some() || args.cursor.is_some() || args.completion_mode.is_some()
             || args.dependency_cursor.is_some()))
             || (args.acceptance_cursor.is_some() && args.acceptance.is_none())
         {
-            return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
-                ToolFailureCode::InvalidInput,
+            return Err(invalid_arguments(
                 "acceptance selects a separate wait mode; only acceptance_cursor and timeout_ms may accompany it",
-                "wait_agent_arguments",
-            )));
+            ));
         }
         if (args.dependencies_only && (args.mailbox_only || args.targets.is_some() || args.cursor.is_some() || args.completion_mode.is_some()))
             || (args.dependency_cursor.is_some() && !args.dependencies_only)
         {
-            return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
-                ToolFailureCode::InvalidInput,
+            return Err(invalid_arguments(
                 "dependencies_only cannot combine with mailbox_only, targets, completion_mode or cursor; dependency_cursor requires dependencies_only",
-                "wait_agent_arguments",
-            )));
+            ));
         }
         if (args.targets.is_some() && (args.mailbox_only || args.cursor.is_some()))
             || (args.completion_mode.is_some() && args.targets.is_none())
             || args.targets.as_ref().is_some_and(Vec::is_empty)
         {
-            return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
-                ToolFailureCode::InvalidInput,
+            return Err(invalid_arguments(
                 "agent_team/wait: nonempty targets selects completion waiting; do not combine it with mailbox_only or cursor. completion_mode requires targets",
-                "wait_agent_arguments",
-            )));
+            ));
         }
         if args.acceptance.as_ref().is_some_and(|targets| {
             targets.is_empty()
@@ -158,11 +158,9 @@ impl Handler {
                         || target.criterion_ids.iter().any(|id| id.trim().is_empty())
                 })
         }) {
-            return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
-                ToolFailureCode::InvalidInput,
+            return Err(invalid_arguments(
                 "agent_team/wait: acceptance requires nonempty targets with nonempty criterion selections",
-                "wait_agent_arguments",
-            )));
+            ));
         }
         let min_timeout_ms = turn.config.multi_agent_v2.min_wait_timeout_ms;
         let max_timeout_ms = turn.config.multi_agent_v2.max_wait_timeout_ms;
@@ -182,6 +180,16 @@ impl Handler {
             crate::unified_exec::nested_poll_bound(source.nested_deadline()),
         );
         let parsed_cursor = args.cursor.as_deref().map(WakeEventId::parse).transpose();
+        let initial_cursor = parsed_cursor.as_ref().ok().copied().flatten();
+        let unopened = |reason| unopened_wait_result(&turn, &args, initial_cursor, wait_started, reason);
+        let interrupted = || {
+            if deadline.is_some() && (cancellation_token.is_cancelled() || deadline_elapsed(deadline)) {
+                let reason = if cancellation_token.is_cancelled() { "cancelled" } else { "timed_out" };
+                Some(unopened(reason))
+            } else {
+                None
+            }
+        };
         let setup = async {
             let turn_state = session
                 .input_queue
@@ -194,15 +202,10 @@ impl Handler {
             (turn_state, activity_rx)
         };
         let (turn_state, activity_rx) = if deadline.is_some() {
-            let interrupted = |reason| {
-                unopened_wait_result(
-                    &turn, &args, parsed_cursor.as_ref().ok().copied().flatten(), wait_started, reason,
-                ).map(boxed_tool_output)
-            };
             tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => return interrupted("cancelled"),
-                _ = wait_until_deadline(deadline) => return interrupted("timed_out"),
+                _ = cancellation_token.cancelled() => return unopened("cancelled").map(boxed_tool_output),
+                _ = wait_until_deadline(deadline) => return unopened("timed_out").map(boxed_tool_output),
                 input = setup => input,
             }
         } else {
@@ -220,11 +223,8 @@ impl Handler {
         } else {
             wait_started
         };
-        if deadline.is_some() && (cancellation_token.is_cancelled() || deadline_elapsed(deadline)) {
-            let reason = if cancellation_token.is_cancelled() { "cancelled" } else { "timed_out" };
-            return unopened_wait_result(
-                &turn, &args, parsed_cursor.as_ref().ok().copied().flatten(), wait_started, reason,
-            ).map(boxed_tool_output);
+        if let Some(result) = interrupted() {
+            return result.map(boxed_tool_output);
         }
         let observation = codex_protocol::timing::observations::Span::start_queued(
             "agent_wait", &session.thread_id.to_string(), &turn.sub_id, &call_id,
@@ -256,11 +256,8 @@ impl Handler {
         let mut nudged_assignment_ids: Vec<String> = Vec::new();
         // Close the published item on ordinary validation, store and cancellation errors.
         let mut result: Result<WaitAgentResult, FunctionCallError> = async {
-            if deadline.is_some() && (cancellation_token.is_cancelled() || deadline_elapsed(deadline)) {
-                let reason = if cancellation_token.is_cancelled() { "cancelled" } else { "timed_out" };
-                return unopened_wait_result(
-                    &turn, &args, parsed_cursor.as_ref().ok().copied().flatten(), wait_started, reason,
-                );
+            if let Some(result) = interrupted() {
+                return result;
             }
             let explicit_cursor = args.cursor.is_some();
             let parsed_cursor = parsed_cursor.map_err(|error| {
@@ -297,7 +294,7 @@ impl Handler {
 
                 };
                 let mut batch = receipt_batch::ReceiptBatch::new();
-                let mut completion = match resolved {
+                let completion = match resolved {
                     Ok(children) => serde_json::to_value(session.services.agent_control.wait_for_child_completions(
                         &turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root),
                         &children, args.completion_mode.unwrap_or_default(), &cancellation_token, deadline,
@@ -306,26 +303,14 @@ impl Handler {
                         .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
                     Err(reason) => return unopened_wait_result(&turn, &args, parsed_cursor, wait_started, reason),
                 };
-                let mut message = SELECTED_WAIT_MESSAGE.to_string();
-                if completion["reason"] == "completed"
-                    && let Some(Some(recovery)) = receivers::observe_wait_enrichment(
+                let recovery = if completion["reason"] == "completed" {
+                    receivers::observe_wait_enrichment(
                         deadline, &cancellation_token, batch.retain(&session, &call_id),
-                    ).await
-                    && let Some(first) = completion["outcomes"].as_array_mut().and_then(|outcomes| {
-                        outcomes.iter_mut().find(|outcome| {
-                            outcome["receipt_available"] == true && outcome.get("receipt").is_none()
-                        })
-                    })
-                {
-                    first["receipt_batch_recovery"] = recovery;
-                    message.push_str(" The first outcome with receipt_available but no inline receipt has receipt_batch_recovery for all omitted sealed receipts. Match by assignment_id and attempt_id; result_recovery remains the individual fallback.");
-                }
-                return Ok(WaitAgentResult {
-                    message,
-                    timed_out: completion["reason"] == "timed_out",
-                    completion: Some(completion),
-                    ..Default::default()
-                });
+                    ).await.flatten()
+                } else {
+                    None
+                };
+                return Ok(WaitAgentResult::selected(completion, recovery));
             }
             let mut previous_delivery_at_start = None;
             let mut folded_admission_events = 0_usize;
@@ -809,9 +794,7 @@ impl Handler {
                 }
 
                 drain.cursor().ok_or_else(|| {
-                    FunctionCallError::RespondToModel(
-                        "wait_agent durable wake omitted its cursor revision".to_string(),
-                    )
+                    FunctionCallError::RespondToModel(wake_pages::MISSING_CURSOR.to_string())
                 })?;
                 drained_event_pages = drained_event_pages.saturating_add(
                     u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),

@@ -3,6 +3,7 @@
 use super::WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT;
 use super::errors::map_wrapped_websocket_error_event;
 use super::errors::websocket_closed_before_dispatch;
+use super::errors::websocket_dispatch_outcome_unknown;
 use super::errors::websocket_response_close_error;
 use super::silence::LinkProbe;
 use crate::error::ApiError;
@@ -691,12 +692,9 @@ impl WsStream {
         if let Some(rejection) = self.early_rejection(prior_write_id, recover_until).await {
             return Err(rejection);
         }
-        Err(ApiError::ProviderFailure {
-            code: Some("dispatch_outcome_unknown".into()),
-            message: format!(
-                "Model request outcome is unknown after dispatch ({reason}); automatic replay was stopped to avoid duplicate generation."
-            ),
-        })
+        Err(websocket_dispatch_outcome_unknown(format_args!(
+            "Model request outcome is unknown after dispatch ({reason})"
+        )))
     }
 
     async fn early_rejection(

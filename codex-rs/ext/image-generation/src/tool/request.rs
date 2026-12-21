@@ -242,7 +242,7 @@ fn recent_images(history: &[ResponseItem], count: usize) -> Vec<ImageUrl> {
                 ..
             } if !result.is_empty() => {
                 images.push(ImageUrl {
-                    image_url: format!("data:image/png;base64,{result}"),
+                    image_url: super::generated_image_url(result),
                 });
             }
             _ => {}

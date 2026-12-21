@@ -100,6 +100,7 @@ pub(in crate::tools::handlers) async fn refuse_test_creation(
     fs: &dyn ExecutorFileSystem,
     sandbox: &codex_file_system::FileSystemSandboxContext,
 ) -> Result<(), FunctionCallError> {
+    use codex_shell_command::validation::ValidationPolicyClassification;
     use codex_shell_command::validation::source_declares_test;
 
     let creates_test = action.changes().iter().any(|(path, change)| match change {
@@ -141,7 +142,7 @@ pub(in crate::tools::handlers) async fn refuse_test_creation(
     });
     if creates_test && !preserves_pinned_upstream(action, fs, sandbox).await {
         return Err(FunctionCallError::RespondToModel(
-            "Full .5 prohibits creating test-framework code.".into(),
+            ValidationPolicyClassification::TEST_CREATION_REFUSAL.into(),
         ));
     }
     Ok(())

@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::Component;
-use std::path::Path;
-
 use codex_exec_server::LookupExecutableParams;
+use codex_exec_server::MAX_LOOKUP_NAME_BYTES;
+use codex_exec_server::MAX_LOOKUP_NAMES;
+use codex_exec_server::MAX_LOOKUP_PROBES;
+use codex_exec_server::executable_lookup_name_error;
+use codex_exec_server::is_ambiguous_executable_path;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_protocol::tool_failure::ToolFieldError;
@@ -88,12 +90,12 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "lookup_executable".into(),
-            description: "Resolve a literal executable name/path (`name`) or 1-32 independent names/paths (`names`, mutually exclusive) using the selected Windows execution environment's PATH and PATHEXT, without starting a shell or launching the result. Bare names search PATH directories in order, then PATHEXT suffixes in order. A PATHEXT extension is checked as-is; another dotted name (python3.12) is checked as-is first, then with each PATHEXT suffix. The current directory is searched only when a PATH entry names it (for example `.`) or the name is a path; empty PATH entries are ignored. Relative paths and PATH entries use the selected environment cwd. Missing PATHEXT defaults to .COM;.EXE;.BAT;.CMD; empty PATHEXT stays empty. Uses the executor process environment, not shell profiles, aliases, functions or command-specific env overrides. Reads go through the selected environment's filesystem; inaccessible candidates, unresolvable (for example drive-relative) PATH entries and probe-limit failures are errors, not proof of absence. Returns the first matching regular file or found:false. Set all_matches:true with a single name for the full ordered path census and a shadowed flag. Availability at lookup time does not establish trust, launch permission, successful execution, or future availability. An oversized direct result returns an exact retained-result receipt with read_tool_output arguments instead of repeating the probes. No permission or validation policy is changed.".into(),
+            description: format!("Resolve a literal executable name/path (`name`) or 1-{MAX_LOOKUP_NAMES} independent names/paths (`names`, mutually exclusive) using the selected Windows execution environment's PATH and PATHEXT, without starting a shell or launching the result. Bare names search PATH directories in order, then PATHEXT suffixes in order. A PATHEXT extension is checked as-is; another dotted name (python3.12) is checked as-is first, then with each PATHEXT suffix. The current directory is searched only when a PATH entry names it (for example `.`) or the name is a path; empty PATH entries are ignored. Relative paths and PATH entries use the selected environment cwd. Missing PATHEXT defaults to .COM;.EXE;.BAT;.CMD; empty PATHEXT stays empty. Uses the executor process environment, not shell profiles, aliases, functions or command-specific env overrides. Reads go through the selected environment's filesystem; inaccessible candidates, unresolvable (for example drive-relative) PATH entries and probe-limit failures are errors, not proof of absence. Returns the first matching regular file or found:false. Set all_matches:true with a single name for the full ordered path census and a shadowed flag. Availability at lookup time does not establish trust, launch permission, successful execution, or future availability. An oversized direct result returns an exact retained-result receipt with read_tool_output arguments instead of repeating the probes. No permission or validation policy is changed."),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("name".into(), JsonSchema::string(Some("Single literal filename or absolute/cwd-relative path, 1-4096 UTF-8 bytes; mutually exclusive with names.".into()))),
-                ("names".into(), JsonSchema { min_items: Some(1), max_items: Some(32), ..JsonSchema::array(JsonSchema::string(None), Some("1-32 literal executable names/paths. Ordered independent results, including invalid or duplicate names; mutually exclusive with name. Missing is distinct from inaccessible/unknown. At most 16384 candidate probes and 4 MiB of candidate paths per batch; exhausted lookups are unknown, not missing.".into())) }),
+                ("name".into(), JsonSchema::string(Some(format!("Single literal filename or absolute/cwd-relative path, 1-{MAX_LOOKUP_NAME_BYTES} UTF-8 bytes; mutually exclusive with names.")))),
+                ("names".into(), JsonSchema { min_items: Some(1), max_items: Some(MAX_LOOKUP_NAMES as u64), ..JsonSchema::array(JsonSchema::string(None), Some(format!("1-{MAX_LOOKUP_NAMES} literal executable names/paths. Ordered independent results, including invalid or duplicate names; mutually exclusive with name. Missing is distinct from inaccessible/unknown. At most {MAX_LOOKUP_PROBES} candidate probes and 4 MiB of candidate paths per batch; exhausted lookups are unknown, not missing."))) }),
                 ("all_matches".into(), JsonSchema::boolean(Some("With name only, return all distinct matching path strings in first-match order. Incomplete/unsupported census is an error, never an empty result. Different paths may reference the same underlying image.".into()))),
             ]), None, Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({
@@ -111,7 +113,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                     "properties":{
                         "environment_id":{"type":"string"}, "cwd":{"type":"string"},
                         "availability_only":{"const":true},
-                        "results":{"type":"array","minItems":1,"maxItems":32,"items":{
+                        "results":{"type":"array","minItems":1,"maxItems":MAX_LOOKUP_NAMES,"items":{
                             "type":"object","additionalProperties":false,
                             "properties":{
                                 "name":{"type":"string"}, "found":{"type":["boolean","null"]},
@@ -152,31 +154,27 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                     "all_matches requires the single name form",
                 ));
             }
-            if args.names.as_ref().is_some_and(|names| names.is_empty() || names.len() > 32) {
+            if args.names.as_ref().is_some_and(|names| names.is_empty() || names.len() > MAX_LOOKUP_NAMES) {
                 return Err(lookup_input_failure(
                     "/names",
-                    "an array of 1-32 literal names or paths",
-                    "Use a batch with 1-32 entries.",
-                    "names must contain 1-32 entries",
+                    &format!("an array of 1-{MAX_LOOKUP_NAMES} literal names or paths"),
+                    &format!("Use a batch with 1-{MAX_LOOKUP_NAMES} entries."),
+                    &format!("names must contain 1-{MAX_LOOKUP_NAMES} entries"),
                 ));
             }
             if let Some(name) = &args.name {
                 // The single-lookup transport erases executor error kinds. Refuse
                 // caller-owned name errors here, but let the executor own PATH,
                 // PATHEXT and filesystem failures. Batch items stay independent.
-                if name.is_empty() || name.len() > 4096 || name.contains(['\0', '*', '?', '"']) {
+                if let Some(message) = executable_lookup_name_error(name) {
                     return Err(lookup_input_failure(
                         "/name",
-                        "a literal executable name or path, 1-4096 UTF-8 bytes",
+                        &format!("a literal executable name or path, 1-{MAX_LOOKUP_NAME_BYTES} UTF-8 bytes"),
                         "Supply a literal name or path without NUL, wildcards or quotes.",
-                        "name must be a literal executable name or path, 1-4096 UTF-8 bytes",
+                        &message,
                     ));
                 }
-                let program = Path::new(name);
-                if !program.is_absolute()
-                    && (program.has_root()
-                        || matches!(program.components().next(), Some(Component::Prefix(_))))
-                {
+                if is_ambiguous_executable_path(name) {
                     return Err(lookup_input_failure(
                         "/name",
                         "a bare name, an absolute path or a cwd-relative path",

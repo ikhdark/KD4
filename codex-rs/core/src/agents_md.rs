@@ -10,9 +10,9 @@
 //!     When `project_root_markers` is unset, the default marker list is used
 //!     (`.git`). If no marker is found, only the current working directory is
 //!     considered. An empty marker list disables parent traversal.
-//! 2.  Collect every `AGENTS.md` found from the project root down to the
-//!     current working directory (inclusive) and concatenate their contents in
-//!     that order.
+//! 2.  Select the first file in each directory: AGENTS.override.md, AGENTS.md,
+//!     then configured fallbacks. Allocate space nearest-first and render the
+//!     retained entries in project-root-to-cwd order.
 //! 3.  We do **not** walk past the project root.
 
 mod budget;
@@ -55,6 +55,7 @@ pub const LOCAL_AGENTS_MD_FILENAME: &str = "AGENTS.override.md";
 /// When both user and project AGENTS.md docs are present, they will be
 /// concatenated with the following separator.
 const AGENTS_MD_SEPARATOR: &str = "\n\n--- project-doc ---\n\n";
+const INSTRUCTION_ENTRY_SEPARATOR: &str = "\n\n";
 const MAX_CONCURRENT_DIRECTORY_SEARCHES: usize = 8;
 const PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES: usize = 1024;
 const PROJECT_DOC_OMISSION_PREFIX: &str = "Project docs omitted:";
@@ -450,6 +451,12 @@ struct AcceptedProjectSources {
     aggregate_omission_notice: Option<String>,
 }
 
+pub(crate) fn nonempty_user_instructions(
+    instructions: Option<UserInstructions>,
+) -> Option<UserInstructions> {
+    instructions.filter(|instructions| !instructions.text.trim().is_empty())
+}
+
 impl LoadedAgentsMd {
 
     pub(crate) fn accepted_project_sources(
@@ -516,25 +523,16 @@ impl LoadedAgentsMd {
 
     /// Creates loaded instructions containing one user-level AGENTS.md entry.
     pub fn new_user(contents: String, path: AbsolutePathBuf) -> Self {
-        if contents.trim().is_empty() {
-            return Self::default();
-        }
-        Self {
-            environment_labels_required: false,
-            user_instructions: Some(UserInstructions {
-                text: contents,
-                source: path,
-            }),
-            entries: Vec::new(),
-        }
+        Self::from_user_instructions(Some(UserInstructions {
+            text: contents,
+            source: path,
+        }))
     }
 
     fn from_user_instructions(user_instructions: Option<UserInstructions>) -> Self {
         Self {
-            environment_labels_required: false,
-            user_instructions: user_instructions
-                .filter(|instructions| !instructions.text.trim().is_empty()),
-            entries: Vec::new(),
+            user_instructions: nonempty_user_instructions(user_instructions),
+            ..Self::default()
         }
     }
 

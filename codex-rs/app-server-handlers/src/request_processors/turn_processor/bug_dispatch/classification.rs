@@ -31,7 +31,25 @@ use super::TurnRequestProcessor;
 
 const BUG_CLASSIFIER_SCHEMA_VERSION: &str = "bug-classification-v2";
 const BUG_CLASSIFIER_PROMPT_VERSION: &str = "bug-classifier-prompt-v3";
-const BUG_CLASSIFIER_INSTRUCTIONS: &str = "Classify the supplied bug report. Return only the requested JSON object. The summary may be abstractive. For every other populated field, copy the fact exactly as a quote from the report. For a unique quote prefer null for occurrence (1 also identifies the first match). If it occurs more than once, specify the 1-based occurrence from left to right, including overlapping occurrences. For severity quote only a whole critical, high, medium or low label in original case, alone on a line, after severity:, severity=, severity is or severity level:, or immediately before the word severity. Otherwise use null. Do not infer facts that are not stated in the report.";
+const BUG_CLASSIFIER_INSTRUCTIONS: &str = concat!(
+    "Classify the supplied bug report. ",
+    "Return only the requested JSON object. ",
+    "The summary may be abstractive. ",
+    "For every other populated field, copy the fact exactly as a quote from the report. ",
+    "For a unique quote prefer null for occurrence (1 also identifies the first match). ",
+    "If it occurs more than once, specify the 1-based occurrence from left to right, including overlapping occurrences. ",
+    "For severity quote only a whole critical, high, medium or low label in original case, alone on a line, after severity:, severity=, severity is or severity level:, or immediately before the word severity. ",
+    "Otherwise use null. ",
+    "Do not infer facts that are not stated in the report.",
+);
+const REQUIRED_FIELDS: &[&str] = &[
+    "summary",
+    "severity",
+    "failureMechanism",
+    "affectedComponents",
+    "statedCause",
+    "requiredRepair",
+];
 
 impl TurnRequestProcessor {
     pub(super) async fn bug_classifier_context(
@@ -449,15 +467,9 @@ fn parse_bug_classification(
     let value: Value =
         serde_json::from_str(output).map_err(|_| BugClassificationFailure::MalformedOutput)?;
     let object = value.as_object().ok_or(BugClassificationFailure::Schema)?;
-    let expected = [
-        "summary",
-        "severity",
-        "failureMechanism",
-        "affectedComponents",
-        "statedCause",
-        "requiredRepair",
-    ];
-    if object.len() != expected.len() || expected.iter().any(|key| !object.contains_key(*key)) {
+    if object.len() != REQUIRED_FIELDS.len()
+        || REQUIRED_FIELDS.iter().any(|key| !object.contains_key(*key))
+    {
         return Err(BugClassificationFailure::Schema);
     }
     let result: BugClassifierResult =
@@ -611,7 +623,7 @@ fn bug_classifier_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["summary", "severity", "failureMechanism", "affectedComponents", "statedCause", "requiredRepair"],
+        "required": REQUIRED_FIELDS,
         "properties": {
             "summary": { "type": "string" },
             "severity": { "anyOf": [{ "type": "null" }, cited_fact_schema()] },

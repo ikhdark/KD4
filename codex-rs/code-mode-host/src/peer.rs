@@ -29,6 +29,10 @@ use tokio_util::sync::CancellationToken;
 
 mod outgoing;
 
+const CLIENT_CONNECTION_CLOSED: &str = "code-mode client connection closed";
+const DELEGATE_CANCELLED: &str = "code mode delegate request cancelled";
+const DELEGATE_CANCELLED_BEFORE_DISPATCH: &str = "code-mode delegate request was cancelled before dispatch";
+
 const CELL_MESSAGE_CAPACITY: usize = 128;
 const OUTGOING_DATA_BYTES: usize = 128 * 1024 * 1024 + 1024;
 const OUTGOING_FAILURE_BYTES: usize = 1024 * 1024;
@@ -181,10 +185,10 @@ impl HostPeer {
     ) -> Result<DelegateResponse, String> {
         let cancellation_token = cancellation.token().clone();
         if self.disconnected.is_cancelled() {
-            return Err("code-mode client connection closed".to_string());
+            return Err(CLIENT_CONNECTION_CLOSED.to_string());
         }
         if cancellation_token.is_cancelled() {
-            return Err("code mode delegate request cancelled".to_string());
+            return Err(DELEGATE_CANCELLED.to_string());
         }
         let Ok(permit) = Arc::clone(&self.delegate_permits).try_acquire_owned() else {
             return Err("code-mode host has too many pending delegate calls".to_string());
@@ -229,13 +233,13 @@ impl HostPeer {
 
         tokio::select! {
             _ = cancellation_token.cancelled() => {
-                return Err("code mode delegate request cancelled".to_string());
+                return Err(DELEGATE_CANCELLED.to_string());
             }
             dispatched = dispatched_rx => dispatched.map_err(|_| {
                 "code-mode cell route closed before dispatching delegate request".to_string()
             })?,
             _ = self.disconnected.cancelled() => {
-                return Err("code-mode client connection closed".to_string());
+                return Err(CLIENT_CONNECTION_CLOSED.to_string());
             }
         }?;
 
@@ -247,10 +251,10 @@ impl HostPeer {
                 })?
             }
             _ = cancellation_token.cancelled() => {
-                Err("code mode delegate request cancelled".to_string())
+                Err(DELEGATE_CANCELLED.to_string())
             }
             _ = self.disconnected.cancelled() => {
-                Err("code-mode client connection closed".to_string())
+                Err(CLIENT_CONNECTION_CLOSED.to_string())
             }
         }
     }
@@ -415,7 +419,7 @@ impl HostPeer {
             .map(|pending| pending.cancellation.token().clone());
         let Some(cancellation) = cancellation else {
             let _ = dispatched_tx.send(Err(
-                "code-mode delegate request was cancelled before dispatch".to_string(),
+                DELEGATE_CANCELLED_BEFORE_DISPATCH.to_string(),
             ));
             return;
         };
@@ -424,7 +428,7 @@ impl HostPeer {
         let frame = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
-                let _ = dispatched_tx.send(Err("code mode delegate request cancelled".to_string()));
+                let _ = dispatched_tx.send(Err(DELEGATE_CANCELLED.to_string()));
                 return;
             },
             frame = self.prepare_data_frame(HostToClient::DelegateRequest {
@@ -437,7 +441,7 @@ impl HostPeer {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(pending) = pending.get_mut(&id) else {
                 let _ = dispatched_tx.send(Err(
-                    "code-mode delegate request was cancelled before dispatch".to_string(),
+                    DELEGATE_CANCELLED_BEFORE_DISPATCH.to_string(),
                 ));
                 return;
             };
@@ -467,10 +471,10 @@ impl HostPeer {
         // Closure revokes callback tokens before removing the route. Recheck
         // under this lock to prevent late callbacks from recreating it.
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return Err("code mode delegate request cancelled".to_string());
+            return Err(DELEGATE_CANCELLED.to_string());
         }
         if self.is_disconnected() {
-            return Err("code-mode client connection closed".to_string());
+            return Err(CLIENT_CONNECTION_CLOSED.to_string());
         }
         let result = match routes.entry(key) {
             Entry::Occupied(mut entry) => match entry.get_mut() {

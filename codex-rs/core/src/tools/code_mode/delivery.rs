@@ -365,7 +365,7 @@ impl CodeModeService {
                 || state.get("session_id").is_some_and(|id| !id.is_null())
                 || state.get("process_exited").and_then(JsonValue::as_bool) != Some(true)
                 || !(state.get("exit_code").and_then(JsonValue::as_i64) == Some(0)
-                    || ((state["search_no_match"] == true || (state["outcome"] == "differences_found" && state["success"] == true)) && state["exit_code"] == 1)
+                    || super::command_control::expected_nonzero_exit(state)
                     || cancellation_confirmed(state))
                 || state.get("error").is_some_and(|error| !error.is_null())
                 || state

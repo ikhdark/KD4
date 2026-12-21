@@ -486,6 +486,11 @@ pub enum SkillProviderErrorKind {
 }
 
 impl SkillProviderError {
+    pub(crate) fn discovery_timeout() -> Self {
+        Self::new("Skill discovery timed out; retry discovery to try again.")
+            .with_kind(SkillProviderErrorKind::Timeout)
+    }
+
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),

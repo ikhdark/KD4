@@ -39,11 +39,7 @@ impl LocalAgentTaskStore {
         status: GateStatus,
         reason: String,
     ) -> StoreResult<AgentGate> {
-        if reason.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "gate reason cannot be empty".to_string(),
-            ));
-        }
+        crate::model::validate_nonempty("gate reason", &reason)?;
         if status == GateStatus::Waived {
             return Err(StoreError::GateWaiverRequired {
                 gate: kind.to_string(),
@@ -146,11 +142,7 @@ impl LocalAgentTaskStore {
                 gate: kind.to_string(),
             });
         }
-        if reason.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "waiver reason cannot be empty".to_string(),
-            ));
-        }
+        crate::model::validate_nonempty("waiver reason", &reason)?;
         let mut transaction = self.pool.begin().await?;
         lock_assignment_tx(&mut transaction, assignment_id).await?;
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;

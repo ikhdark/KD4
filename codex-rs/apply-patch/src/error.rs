@@ -2,12 +2,14 @@
 
 use std::fmt;
 
+use codex_utils_path_uri::PathUri;
 use codex_utils_path_uri::PathUriParseError;
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::ParseError;
 use crate::PatchByteIdentity;
+use crate::SourceHashRef;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum ApplyPatchError {
@@ -58,6 +60,19 @@ pub struct PreflightEndpointFailure {
 }
 
 impl ApplyPatchError {
+    pub(crate) fn stale_chunk_revision(
+        form: &str,
+        path: &PathUri,
+        expected: &SourceHashRef,
+        current: &str,
+    ) -> Self {
+        Self::RevisionGuardMismatch(format!(
+            "{form} revision guard failed for {}: expected {expected}, current {current}. \
+             Re-read and reconcile before submitting a fresh patch.",
+            path.inferred_native_path_string()
+        ))
+    }
+
     pub fn primary_error(&self) -> &Self {
         match self {
             Self::PreflightRejected { error, .. } => error.primary_error(),
@@ -144,24 +159,21 @@ impl fmt::Display for PatchContextMismatch {
                     format!("{}-{}", candidate.line_start, candidate.line_end))
                     .collect::<Vec<_>>().join(", "))?;
         }
+        write!(
+            formatter,
+            "PatchContextMismatch: {}\nFile: {}\nHunk {}, chunk {}",
+            self.message, self.canonical_path, self.hunk_ordinal, self.chunk_ordinal,
+        )?;
         if self.current_line_start == 0 {
             return write!(
                 formatter,
-                "PatchContextMismatch: {}\nFile: {}\nHunk {}, chunk {} (sha256: {}). Current excerpt unavailable; read the target region before retrying.",
-                self.message,
-                self.canonical_path,
-                self.hunk_ordinal,
-                self.chunk_ordinal,
+                " (sha256: {}). Current excerpt unavailable; read the target region before retrying.",
                 self.current_content_sha256
             );
         }
         write!(
             formatter,
-            "PatchContextMismatch: {}\nFile: {}\nHunk {}, chunk {}. Current lines {}-{} (sha256: {}):\n{}",
-            self.message,
-            self.canonical_path,
-            self.hunk_ordinal,
-            self.chunk_ordinal,
+            ". Current lines {}-{} (sha256: {}):\n{}",
             self.current_line_start,
             self.current_line_end,
             self.current_content_sha256,
@@ -183,10 +195,7 @@ impl From<std::io::Error> for ApplyPatchError {
 
 impl From<&std::io::Error> for ApplyPatchError {
     fn from(err: &std::io::Error) -> Self {
-        ApplyPatchError::IoError(IoError {
-            context: "I/O error".to_string(),
-            source: std::io::Error::new(err.kind(), err.to_string()),
-        })
+        std::io::Error::new(err.kind(), err.to_string()).into()
     }
 }
 

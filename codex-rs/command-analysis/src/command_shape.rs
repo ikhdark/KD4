@@ -82,6 +82,11 @@ impl CommandInvocation {
             None => None,
         };
 
+        let missing_field = |branch: &str, field: &str, advice: &str| {
+            FunctionCallError::RespondToModel(format!(
+                "{tool_name} schema error in `{branch}` branch at `$.{field}`: the field is required and must be a non-blank string.{advice}"
+            ))
+        };
         match kind.unwrap_or(CommandKind::Script) {
             CommandKind::Script => {
                 if has_argv_fields {
@@ -95,27 +100,28 @@ impl CommandInvocation {
                     )));
                 }
                 let Some(script) = script else {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `script` branch at `$.{script_field}`: the field is required and must be a non-blank string. Alternatively use `program` with optional `args`, or `script_body`, without `kind`."
-                    )));
+                    return Err(missing_field(
+                        "script",
+                        script_field,
+                        " Alternatively use `program` with optional `args`, or `script_body`, without `kind`.",
+                    ));
                 };
                 Ok(Self::Script(script.to_string()))
             }
             CommandKind::Argv => {
+                let script_conflict = |field: &str, prefix: &str| {
+                    FunctionCallError::RespondToModel(format!(
+                        "{tool_name} schema error in `argv` branch at `$.{field}`: {prefix}script text cannot be mixed with `kind: \"argv\"`; omit `$.{field}`."
+                    ))
+                };
                 if script.is_some() {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `argv` branch at `$.{script_field}`: script text cannot be mixed with `kind: \"argv\"`; omit `$.{script_field}`."
-                    )));
+                    return Err(script_conflict(script_field, ""));
                 }
                 if has_powershell_script_fields {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `argv` branch at `$.script_body`: PowerShell script text cannot be mixed with `kind: \"argv\"`; omit `$.script_body`."
-                    )));
+                    return Err(script_conflict("script_body", "PowerShell "));
                 }
                 let Some(program) = program else {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `argv` branch at `$.program`: the field is required and must be a non-blank string."
-                    )));
+                    return Err(missing_field("argv", "program", ""));
                 };
                 Ok(Self::Argv {
                     program: program.to_string(),
@@ -129,9 +135,7 @@ impl CommandInvocation {
                     )));
                 }
                 let Some(script_body) = script_body else {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "{tool_name} schema error in `powershell_script` branch at `$.script_body`: the field is required and must be a non-blank string."
-                    )));
+                    return Err(missing_field("powershell_script", "script_body", ""));
                 };
                 Ok(Self::PowerShellScript(script_body.to_string()))
             }
@@ -395,7 +399,7 @@ fn optional_string_array(
     }
 }
 
-fn missing_updated_command() -> FunctionCallError {
+pub fn missing_updated_command() -> FunctionCallError {
     FunctionCallError::RespondToModel(
         "hook returned updatedInput without string field `command`".to_string(),
     )

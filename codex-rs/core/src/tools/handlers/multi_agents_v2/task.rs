@@ -34,12 +34,12 @@ use projection::receipt_projection_json_pointers;
 use projection::task_projection;
 use projection::task_projection_json_pointers;
 use receipt::handle_submit_agent_receipt;
+use super::schema::function_spec;
+use super::schema::object_schema;
 use spec::abandon_agent_task_spec;
 use spec::amend_agent_task_spec;
 use spec::assignment_id_schema;
-use spec::function_spec;
 use spec::get_agent_task_spec;
-use spec::object_schema;
 use spec::set_agent_gate_spec;
 use spec::string_array_schema;
 use spec::submit_agent_receipt_spec;
@@ -133,6 +133,15 @@ define_handler!(
     false
 );
 
+fn require_typed_store(
+    coordinator: &crate::agent::task_coordinator::AgentTaskCoordinator,
+    tool_name: &'static str,
+) -> Result<Arc<codex_agent_task_store::LocalAgentTaskStore>, FunctionCallError> {
+    coordinator.store().ok_or_else(|| {
+        FunctionCallError::RespondToModel(format!("{tool_name}: the typed task store is unavailable"))
+    })
+}
+
 async fn load_authorized_task(
     coordinator: &crate::agent::task_coordinator::AgentTaskCoordinator,
     _turn: &crate::session::turn_context::TurnContext,
@@ -175,16 +184,7 @@ async fn handle_get_agent_task(
         let store = coordinator.store().ok_or_else(|| FunctionCallError::RespondToModel(
             "get_agent_task: task store is unavailable".into()))?;
         let (attempt, receipt) = store.get_agent_attempt(assignment_id, attempt_id).await
-            .map_err(|error| match error {
-                StoreError::InvalidAssignment(_) => FunctionCallError::structured(
-                    codex_protocol::tool_failure::ToolFailure::handler_refusal(
-                        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-                        format!("{GET_AGENT_TASK_TOOL}: {error}"),
-                        "get_agent_task_lookup",
-                    ),
-                ),
-                error => task_store_error(GET_AGENT_TASK_TOOL, error),
-            })?;
+            .map_err(|error| assignment_refusal(GET_AGENT_TASK_TOOL, "get_agent_task_lookup", error))?;
         return Ok(boxed_tool_output(AgentAttemptResult::new(attempt, receipt)));
     }
     let task = load_authorized_task(
@@ -203,11 +203,7 @@ async fn handle_get_agent_task(
     {
         // Handoff acquisition can span several reads. Do not publish it for a
         // turn whose assignment was rebound to a correction in the meantime.
-        let store = coordinator.store().ok_or_else(|| {
-            FunctionCallError::RespondToModel(format!(
-                "{GET_AGENT_TASK_TOOL}: the typed task store is unavailable"
-            ))
-        })?;
+        let store = require_typed_store(coordinator, GET_AGENT_TASK_TOOL)?;
         let authorization = store
             .get_agent_task_authorization(binding.assignment_id)
             .await
@@ -303,11 +299,7 @@ async fn handle_set_agent_gate(
     let actor = coordinator
         .root_actor()
         .map_err(|error| task_store_error(SET_AGENT_GATE_TOOL, error))?;
-    let store = coordinator.store().ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!(
-            "{SET_AGENT_GATE_TOOL}: the typed task store is unavailable"
-        ))
-    })?;
+    let store = require_typed_store(coordinator, SET_AGENT_GATE_TOOL)?;
     let gate = store
         .set_agent_gate(
             actor,
@@ -359,11 +351,7 @@ async fn handle_waive_agent_gate(
     let args: WaiveAgentGateArgs = parse_arguments(&arguments)?;
     let assignment_id = parse_assignment_id(WAIVE_AGENT_GATE_TOOL, &args.assignment_id)?;
     let coordinator = session.services.agent_control.task_coordinator();
-    let store = coordinator.store().ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!(
-            "{WAIVE_AGENT_GATE_TOOL}: the typed task store is unavailable"
-        ))
-    })?;
+    let store = require_typed_store(coordinator, WAIVE_AGENT_GATE_TOOL)?;
     let gate = store
         .waive_agent_gate(
             coordinator
@@ -397,11 +385,7 @@ async fn handle_abandon_agent_task(
     let expected_attempt_id = args.expected_attempt_id.as_deref().map(AttemptId::parse)
         .transpose().map_err(|error| task_store_error(ABANDON_AGENT_TASK_TOOL, error))?;
     let coordinator = session.services.agent_control.task_coordinator();
-    let store = coordinator.store().ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!(
-            "{ABANDON_AGENT_TASK_TOOL}: the typed task store is unavailable"
-        ))
-    })?;
+    let store = require_typed_store(coordinator, ABANDON_AGENT_TASK_TOOL)?;
     let receipt = store
         .abandon_agent_task_checked(
             coordinator
@@ -474,6 +458,22 @@ fn parse_assignment_id(
     AssignmentId::parse(value).map_err(|error| task_store_error(tool_name, error))
 }
 
+fn invalid_task_input(kind: &str, message: String) -> FunctionCallError {
+    FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::handler_refusal(
+        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
+        message,
+        kind,
+    ))
+}
+
+// Only these operations know InvalidAssignment is a pre-effect refusal.
+fn assignment_refusal(tool_name: &'static str, kind: &str, error: StoreError) -> FunctionCallError {
+    match error {
+        StoreError::InvalidAssignment(_) => invalid_task_input(kind, format!("{tool_name}: {error}")),
+        error => task_store_error(tool_name, error),
+    }
+}
+
 fn task_store_error(tool_name: &'static str, error: StoreError) -> FunctionCallError {
     let lookup_rejected = tool_name == GET_AGENT_TASK_TOOL
         && matches!(
@@ -485,13 +485,7 @@ fn task_store_error(tool_name: &'static str, error: StoreError) -> FunctionCallE
     let detail = task_store_error_detail(tool_name, error);
     let message = format!("{tool_name}: {detail}");
     if lookup_rejected {
-        return FunctionCallError::structured(
-            codex_protocol::tool_failure::ToolFailure::handler_refusal(
-                codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-                message,
-                "get_agent_task_lookup",
-            ),
-        );
+        return invalid_task_input("get_agent_task_lookup", message);
     }
     FunctionCallError::RespondToModel(message)
 }
@@ -705,6 +699,14 @@ fn canonical_task_json(value: &impl Serialize) -> Option<codex_tools::CanonicalT
         .map(codex_tools::CanonicalToolResult::json)
 }
 
+impl GetAgentTaskResult {
+    // Every delivery path must leave full review evidence in the protected
+    // snapshot. Logging and the snapshot itself still serialize the full task.
+    fn handoff_projection(&self) -> Option<JsonValue> {
+        (!self.receipt_handoffs.is_empty()).then(|| task_projection(self))
+    }
+}
+
 impl ToolOutput for GetAgentTaskResult {
     fn log_preview(&self) -> String {
         tool_output_json_text(self, GET_AGENT_TASK_TOOL)
@@ -722,10 +724,7 @@ impl ToolOutput for GetAgentTaskResult {
     }
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        let projection = task_projection(self);
-        if !self.receipt_handoffs.is_empty() {
-            // Full evaluation evidence lives in handoff_recovery's artifact;
-            // do not automatically drain it back into the summary response.
+        if let Some(projection) = self.handoff_projection() {
             return bounded_task_projection_metadata(
                 &projection,
                 projection.clone(),
@@ -734,33 +733,27 @@ impl ToolOutput for GetAgentTaskResult {
         }
         bounded_task_projection_metadata(
             self,
-            projection,
+            task_projection(self),
             task_projection_json_pointers(self),
         )
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
-        if !self.receipt_handoffs.is_empty() {
-            return Some(codex_tools::CanonicalToolResult::json(task_projection(self)));
-        }
-        canonical_task_json(self)
+        self.handoff_projection()
+            .map(codex_tools::CanonicalToolResult::json)
+            .or_else(|| canonical_task_json(self))
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        if !self.receipt_handoffs.is_empty() {
-            return tool_output_response_item(
-                call_id, payload, &task_projection(self), Some(true), GET_AGENT_TASK_TOOL,
-            );
-        }
-        let view = display::task(self.code_mode_result(payload));
+        let view = self.handoff_projection().unwrap_or_else(|| {
+            display::task(tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL))
+        });
         tool_output_response_item(call_id, payload, &view, Some(true), GET_AGENT_TASK_TOOL)
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        if !self.receipt_handoffs.is_empty() {
-            return task_projection(self);
-        }
-        tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL)
+        self.handoff_projection()
+            .unwrap_or_else(|| tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL))
     }
 }
 

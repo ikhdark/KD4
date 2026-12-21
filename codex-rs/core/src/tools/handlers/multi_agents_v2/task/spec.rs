@@ -1,7 +1,10 @@
 use codex_tools::JsonSchema;
-use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 
+use super::super::schema::CRITERION_STATUSES;
+use super::super::schema::RECEIPT_TEMPLATE_STATUSES;
+use super::super::schema::function_spec;
+use super::super::schema::object_schema;
 use super::ABANDON_AGENT_TASK_TOOL;
 use super::AMEND_AGENT_TASK_TOOL;
 use super::GET_AGENT_TASK_TOOL;
@@ -64,7 +67,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
             (
                 "status",
                 enum_schema(
-                    ["passed", "failed", "not_run"],
+                    CRITERION_STATUSES,
                     "Result for this acceptance criterion.",
                 ),
             ),
@@ -114,14 +117,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
                 (
                     "status",
                     enum_schema(
-                        [
-                            "completed",
-                            "needs_main",
-                            "blocked",
-                            "failed",
-                            "violated",
-                            "abandoned",
-                        ],
+                        RECEIPT_TEMPLATE_STATUSES.into_iter().chain(["violated", "abandoned"]),
                         "Agent's terminal status claim.",
                     ),
                 ),
@@ -315,17 +311,6 @@ pub(super) fn abandon_agent_task_spec() -> ToolSpec {
     )
 }
 
-pub(super) fn function_spec(name: &str, description: &str, parameters: JsonSchema) -> ToolSpec {
-    ToolSpec::Function(ResponsesApiTool {
-        name: name.to_string(),
-        description: description.to_string(),
-        strict: false,
-        defer_loading: None,
-        parameters,
-        output_schema: None,
-    })
-}
-
 pub(super) fn assignment_id_schema() -> JsonSchema {
     JsonSchema::string(Some(
         "UUIDv7 assignment identifier returned by agent_control/spawn.".to_string(),
@@ -336,26 +321,12 @@ pub(super) fn string_array_schema(description: &str) -> JsonSchema {
     JsonSchema::array(JsonSchema::string(None), Some(description.to_string()))
 }
 
-fn enum_schema<const N: usize>(values: [&str; N], description: &str) -> JsonSchema {
+fn enum_schema<'a>(values: impl IntoIterator<Item = &'a str>, description: &str) -> JsonSchema {
     JsonSchema::string_enum(
         values
             .into_iter()
             .map(|value| JsonValue::String(value.to_string()))
             .collect(),
         Some(description.to_string()),
-    )
-}
-
-pub(super) fn object_schema<const N: usize>(
-    properties: [(&str, JsonSchema); N],
-    required: &[&str],
-) -> JsonSchema {
-    JsonSchema::object(
-        properties
-            .into_iter()
-            .map(|(name, schema)| (name.to_string(), schema))
-            .collect(),
-        Some(required.iter().map(|name| (*name).to_string()).collect()),
-        Some(false.into()),
     )
 }

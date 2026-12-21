@@ -17,6 +17,8 @@ pub use reexports::resolve_rust_module;
 pub use suggestions::missing_rg_path_advisory_with_cancellation;
 pub use suggestions::nearest_existing_paths;
 
+pub(crate) const RG_PATH_ERROR_NOTE: &str = "a path error is not evidence of no matches.";
+
 /// Classify an attributable search exit without filesystem probes or result reuse.
 pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: bool) -> bool {
     // Explicit shell argv keeps the shell's exit status. Only an actual rg

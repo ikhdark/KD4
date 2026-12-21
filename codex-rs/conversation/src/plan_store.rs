@@ -5,6 +5,7 @@ mod host_pins;
 mod inventory;
 mod lineage;
 mod scope;
+pub use scope::APPROVE_REDUCTION_INDEX;
 mod staging;
 
 pub use checklist::quoted_step;

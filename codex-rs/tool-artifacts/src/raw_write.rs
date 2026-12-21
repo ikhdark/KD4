@@ -28,6 +28,14 @@ use crate::retention::index::{
 
 const RAW_OUTPUT_WRITE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
+fn flush_error(path: &Path, err: std::io::Error) -> String {
+    format!("failed to flush `{}`: {err}", path.display())
+}
+
+fn capture_status_error(error: std::io::Error) -> String {
+    format!("failed to persist raw capture status: {error}")
+}
+
 // A duplicated handle can share its lock with the retained artifact handle.
 // Keep explicit unlock ownership until the async caller accepts the worker result.
 struct LockedOutputFile(Option<File>);
@@ -231,10 +239,7 @@ async fn create_raw_output_artifact_inner(
         }
     };
     if let Err(err) = tokio::fs::create_dir_all(&directory).await {
-        return RawOutputArtifact::unavailable(format!(
-            "failed to create `{}`: {err}",
-            directory.display()
-        ));
+        return RawOutputArtifact::unavailable(crate::artifact_creation_error(&directory, err));
     }
     let retention_token = match capture_retention_token_async(&directory).await {
         Ok(token) => token,
@@ -289,7 +294,7 @@ async fn create_raw_output_artifact_inner(
                 return failed_with_owned_path(
                     path.clone(),
                     retained.len() as u64,
-                    format!("failed to flush `{}`: {err}", path.display()),
+                    flush_error(&path, err),
                     Some(&retention_token),
                 )
                 .await;
@@ -308,7 +313,7 @@ async fn create_raw_output_artifact_inner(
                 return failed_with_owned_path(
                     path.clone(),
                     retained.len() as u64,
-                    format!("failed to persist raw capture status: {error}"),
+                    capture_status_error(error),
                     Some(&retention_token),
                 )
                 .await;
@@ -350,7 +355,7 @@ async fn create_raw_output_artifact_inner(
         }
         Err(err) => {
             enforce_retention_after_observation(&directory, &path, &retention_token).await;
-            RawOutputArtifact::unavailable(format!("failed to create `{}`: {err}", path.display()))
+            RawOutputArtifact::unavailable(crate::artifact_creation_error(&path, err))
         }
     }
 }
@@ -493,7 +498,7 @@ pub async fn replace_raw_output_artifact(
                 return failed_with_owned_path(
                     path.clone(),
                     retained.len() as u64,
-                    format!("failed to flush `{}`: {err}", path.display()),
+                    flush_error(path, err),
                     Some(&retention_token),
                 )
                 .await;
@@ -511,7 +516,7 @@ pub async fn replace_raw_output_artifact(
                 return failed_with_owned_path(
                     path.clone(),
                     retained.len() as u64,
-                    format!("failed to persist raw capture status: {error}"),
+                    capture_status_error(error),
                     Some(&retention_token),
                 )
                 .await;

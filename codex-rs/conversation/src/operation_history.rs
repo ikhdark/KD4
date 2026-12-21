@@ -306,22 +306,27 @@ impl std::io::Write for Remaining {
     }
 }
 
+fn owner_failure_summary(message: &str, live_operation_count: usize) -> Value {
+    // Even if every byte needs JSON escaping, this prefix fits the envelope.
+    let end = message.floor_char_boundary(message.len().min(192));
+    serde_json::json!({
+        "message": &message[..end],
+        "message_truncated": end != message.len(),
+        "diagnostics_omitted": true,
+        "original_record": "use the previous thread, turn and call identifiers",
+        "live_operation_count": live_operation_count,
+    })
+}
+
 fn bounded_owner_failure(owner: &ToolFailure) -> Value {
     if serde_json::to_writer(Remaining(MAX_OWNER_FAILURE_BYTES), owner).is_ok() {
         return serde_json::json!(owner);
     }
-    let end = owner.message.floor_char_boundary(owner.message.len().min(192));
-    let mut summary = serde_json::json!({
-        "message": &owner.message[..end],
-        "message_truncated": end != owner.message.len(),
-        "diagnostics_omitted": true,
-        "original_record": "use the previous thread, turn and call identifiers",
-        "live_operation_count": owner.live_operations.len(),
-        "code": owner.code,
-        "execution_state": owner.execution_state,
-        "effects": owner.effects,
-        "retry_safe": owner.retry_safe,
-    });
+    let mut summary = owner_failure_summary(&owner.message, owner.live_operations.len());
+    summary["code"] = serde_json::json!(owner.code);
+    summary["execution_state"] = serde_json::json!(owner.execution_state);
+    summary["effects"] = serde_json::json!(owner.effects);
+    summary["retry_safe"] = serde_json::json!(owner.retry_safe);
     if let Some(dispatch_state) = owner.dispatch_state {
         summary["dispatch_state"] = serde_json::json!(dispatch_state);
     }
@@ -357,16 +362,9 @@ pub fn retry_advice_for_delivery(advisory: &Value) -> Cow<'_, Value> {
     }
 
     let message = owner.get("message").and_then(Value::as_str).unwrap_or_default();
-    // Even if every byte needs JSON escaping, this prefix fits the envelope.
-    let end = message.floor_char_boundary(message.len().min(192));
-    let mut summary = serde_json::json!({
-        "message": &message[..end],
-        "message_truncated": end != message.len(),
-        "diagnostics_omitted": true,
-        "original_record": "use the previous thread, turn and call identifiers",
-        "live_operation_count": owner.get("live_operations")
-            .and_then(Value::as_array).map_or(0, Vec::len),
-    });
+    let live_operation_count = owner.get("live_operations")
+        .and_then(Value::as_array).map_or(0, Vec::len);
+    let mut summary = owner_failure_summary(message, live_operation_count);
     for key in ["code", "execution_state", "dispatch_state", "effects", "retry_safe"] {
         if let Some(value) = owner.get(key) {
             summary[key] = value.clone();

@@ -16,6 +16,7 @@ mod dispatch;
 mod peer;
 
 const TRACE_TARGET: &str = module_path!();
+use codex_code_mode_protocol::REQUEST_CANCELLED;
 const MAX_ACTIVE_CELLS: usize = 128;
 // Reserve a cancellation per pending delegate and a start receipt and closure
 // per admitted cell, independently of the ordinary response/data slots. A full

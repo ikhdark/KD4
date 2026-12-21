@@ -36,7 +36,7 @@ pub(crate) struct WaitAgentResult {
     pub(crate) mailbox_wake: bool,
 }
 
-pub(super) const SELECTED_WAIT_MESSAGE: &str =
+const SELECTED_WAIT_MESSAGE: &str =
     "Selected-child wait ended; terminal outcomes are not deliverable acceptance.";
 
 pub(super) fn wait_cancelled() -> FunctionCallError {
@@ -62,18 +62,16 @@ pub(super) fn unopened_wait_result(
     reason: &'static str,
 ) -> Result<WaitAgentResult, FunctionCallError> {
     if let Some(targets) = &args.targets {
-        return Ok(WaitAgentResult {
-            message: SELECTED_WAIT_MESSAGE.into(),
-            timed_out: reason == "timed_out",
-            completion: Some(json!({
+        return Ok(WaitAgentResult::selected(
+            json!({
                 "reason": reason,
                 "mode": args.completion_mode.unwrap_or_default(),
                 "outcomes": [],
                 "unresolved_targets": targets,
                 "acceptance": "not_evaluated",
-            })),
-            ..Default::default()
-        });
+            }),
+            None,
+        ));
     }
     if reason == "cancelled" {
         return Err(wait_cancelled());
@@ -163,6 +161,28 @@ fn completion_fold_note(count: usize) -> String {
 }
 
 impl WaitAgentResult {
+    pub(super) fn selected(mut completion: JsonValue, recovery: Option<JsonValue>) -> Self {
+        let mut message = SELECTED_WAIT_MESSAGE.to_string();
+        if let Some(recovery) = recovery
+            && let Some(first) = completion["outcomes"].as_array_mut().and_then(|outcomes| {
+                outcomes.iter_mut().find(|outcome| {
+                    outcome["receipt_available"] == true && outcome.get("receipt").is_none()
+                })
+            })
+        {
+            first["receipt_batch_recovery"] = recovery;
+            message.push_str(" The first outcome with receipt_available but no inline receipt has receipt_batch_recovery for all omitted sealed receipts. \
+                              Match by assignment_id and attempt_id; \
+                              result_recovery remains the individual fallback.");
+        }
+        Self {
+            message,
+            timed_out: completion["reason"] == "timed_out",
+            completion: Some(completion),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn append_fold_notes(&mut self, admissions: usize, completions: usize) {
         if admissions > 0 {
             self.message.push_str(&admission_fold_note(admissions));

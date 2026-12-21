@@ -91,7 +91,7 @@ impl Session {
             if let UserInput::LocalImage { path, detail } = item {
                 let source_budget = &source_budget;
                 acquisitions.push(async move {
-                    let acquired = async {
+                    let acquired: std::io::Result<_> = async {
                         let absolute = codex_utils_absolute_path::AbsolutePathBuf::try_from(
                             std::path::absolute(path)?,
                         )
@@ -99,12 +99,7 @@ impl Session {
                         let uri = codex_utils_path_uri::PathUri::from(absolute);
                         let fs = codex_exec_server::LOCAL_FS.as_ref();
                         let metadata = fs.get_metadata(&uri, None).await?;
-                        if !metadata.is_file || metadata.size > MAX_PROMPT_IMAGE_SOURCE_BYTES as u64 {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "image source must be a regular file no larger than 64 MiB",
-                            ));
-                        }
+                        codex_utils_image::validate_image_source(metadata.is_file, metadata.size)?;
                         let units = u32::try_from(metadata.size.div_ceil(SOURCE_BUDGET_UNIT_BYTES))
                             .unwrap_or(source_budget_units)
                             .clamp(1, source_budget_units);

@@ -39,6 +39,9 @@ mod driver;
 mod requests;
 mod transport;
 
+const CONNECTION_DRIVER_CLOSED: &str = "code-mode connection driver closed";
+const HOST_CONNECTION_CLOSED: &str = "code-mode host connection closed";
+
 const IPC_CHANNEL_CAPACITY: usize = 128;
 // Frames the client can owe the host for work the host admits: a request and
 // its cancellation per operation the host runs at once, and a response per
@@ -290,7 +293,7 @@ impl Connection {
     pub(super) fn is_alive(&self) -> bool {
         if self.command_tx.is_closed() {
             self.lifecycle
-                .mark_dead("code-mode connection driver closed".to_string());
+                .mark_dead(CONNECTION_DRIVER_CLOSED.to_string());
         }
         self.lifecycle.is_alive()
     }
@@ -299,7 +302,7 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.lifecycle
-            .retire("code-mode host connection closed".to_string());
+            .retire(HOST_CONNECTION_CLOSED.to_string());
     }
 }
 
@@ -456,7 +459,7 @@ impl ConnectionLifecycle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .unwrap_or_else(|| "code-mode host connection closed".to_string())
+            .unwrap_or_else(|| HOST_CONNECTION_CLOSED.to_string())
     }
 }
 

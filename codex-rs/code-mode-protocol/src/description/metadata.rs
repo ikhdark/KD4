@@ -2,22 +2,38 @@ use codex_protocol::ToolName;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use std::fmt::Write as _;
 
 use super::contract_sections::ContractParts;
 use super::contract_sections::exceeds_whole_contract;
+use super::contract_sections::namespace_guidance;
 use super::contract_sections::render_sectioned_contract;
 use super::contract_sections::sanitize_contract_text;
+use super::contract_sections::strip_namespace_guidance;
+use super::contract_sections::trimmed_guidance;
 use super::schema_ts::SharedFragments;
 use super::schema_ts::hoist_shared_fragments;
 use super::schema_ts::render_json_schema_to_typescript_recording;
 
 const MCP_RESULT_ENVELOPE: &str = "type CallToolResult<T = unknown> = { content: Array<Record<string, unknown>>; structuredContent?: T; isError?: boolean; _meta?: Record<string, unknown>; };\n";
+pub(super) const DECLARATION_HEADER: &str = "\n\nexec tool declaration:\n```ts\n";
+pub(super) const TOOL_SEARCH_RESULT: &str = "CodeModeToolSearchResult";
+const CALL_OPTIONS: &str = "{ timeout_ms?: number }";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeModeToolKind {
     Function,
     Freeform,
+}
+
+impl CodeModeToolKind {
+    fn input_name(self) -> &'static str {
+        match self {
+            Self::Function => "args",
+            Self::Freeform => "input",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -115,11 +131,15 @@ pub fn render_code_mode_sample(
     input_type: String,
     output_type: String,
 ) -> String {
-    let declaration = format!(
-        "declare const tools: {{ {} }};",
-        render_code_mode_tool_declaration(tool_name, input_name, input_type, output_type, false)
-    );
-    format!("{description}\n\nexec tool declaration:\n```ts\n{declaration}\n```")
+    let declaration =
+        render_code_mode_tool_declaration(tool_name, input_name, &input_type, &output_type, false);
+    let mut sample = format!("{description}{DECLARATION_HEADER}");
+    append_single_declaration(&mut sample, &declaration);
+    sample
+}
+
+pub(super) fn append_single_declaration(target: &mut String, declaration: &str) {
+    let _ = write!(target, "declare const tools: {{ {declaration} }};\n```");
 }
 
 struct RenderedToolTypes {
@@ -127,72 +147,63 @@ struct RenderedToolTypes {
     output_type: String,
     input_fragments: SharedFragments,
     output_fragments: SharedFragments,
+    result_envelope: Option<&'static str>,
+}
+
+fn render_schema_type(schema: Option<&JsonValue>) -> (String, SharedFragments) {
+    schema
+        .map(render_json_schema_to_typescript_recording)
+        .unwrap_or_else(|| ("unknown".to_owned(), SharedFragments::default()))
 }
 
 fn render_tool_types(definition: &ToolDefinition) -> RenderedToolTypes {
-    let mut input_fragments = SharedFragments::default();
-    let input_type = match definition.kind {
-        CodeModeToolKind::Function => definition
-            .input_schema
-            .as_ref()
-            .map(|schema| {
-                let (rendered, fragments) = render_json_schema_to_typescript_recording(schema);
-                input_fragments = fragments;
-                rendered
-            })
-            .unwrap_or_else(|| "unknown".to_string()),
-        CodeModeToolKind::Freeform => "string".to_string(),
+    let (input_type, input_fragments) = match definition.kind {
+        CodeModeToolKind::Function => render_schema_type(definition.input_schema.as_ref()),
+        CodeModeToolKind::Freeform => ("string".to_owned(), SharedFragments::default()),
     };
-    let mut output_fragments = SharedFragments::default();
-    let output_type = if let Some(structured_content_schema) =
-        mcp_structured_content_schema(definition.output_schema.as_ref())
-    {
-        let (structured_content_type, fragments) =
-            render_json_schema_to_typescript_recording(structured_content_schema);
-        output_fragments = fragments;
-        if structured_content_type == "unknown" {
-            "CallToolResult".to_string()
+    let schema = definition.output_schema.as_ref();
+    let payload = mcp_structured_content_schema(schema);
+    let (mut output_type, output_fragments) = render_schema_type(payload.or(schema));
+    if payload.is_some() {
+        output_type = if output_type == "unknown" {
+            "CallToolResult".to_owned()
         } else {
-            format!("CallToolResult<{structured_content_type}>")
-        }
-    } else {
-        definition
-            .output_schema
-            .as_ref()
-            .map(|schema| {
-                let (rendered, fragments) = render_json_schema_to_typescript_recording(schema);
-                output_fragments = fragments;
-                rendered
-            })
-            .unwrap_or_else(|| "unknown".to_string())
-    };
+            format!("CallToolResult<{output_type}>")
+        };
+    }
     RenderedToolTypes {
         input_type,
         output_type,
         input_fragments,
         output_fragments,
+        result_envelope: payload.map(|_| MCP_RESULT_ENVELOPE),
+    }
+}
+
+fn append_type_preamble(target: &mut String, envelope: Option<&str>, aliases: &[String]) {
+    if let Some(envelope) = envelope {
+        target.push_str(envelope);
+    }
+    for alias in aliases {
+        target.push_str(alias);
+        target.push('\n');
     }
 }
 
 fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String {
     let mut prose = sanitize_contract_text(definition.description.trim());
-    let guidance = definition.namespace_description.as_deref().map(str::trim)
-        .filter(|text| !text.is_empty()).map(sanitize_contract_text);
+    let guidance = namespace_guidance(definition.namespace_description.as_deref());
     let guidance = guidance.as_deref();
-    if let Some(local) = guidance.and_then(|text| prose.strip_prefix(text))
-        .and_then(|rest| rest.strip_prefix("\n\n"))
-    {
+    if let Some(local) = guidance.and_then(|text| strip_namespace_guidance(&prose, text)) {
         prose = local.to_owned().into();
     }
-    let input_name = match definition.kind {
-        CodeModeToolKind::Function => "args",
-        CodeModeToolKind::Freeform => "input",
-    };
+    let input_name = definition.kind.input_name();
     let RenderedToolTypes {
         mut input_type,
         mut output_type,
         input_fragments,
         output_fragments,
+        result_envelope,
     } = render_tool_types(definition);
     // Lazy resolution already returns this authoritative description. Retain
     // JSON only for projections that lost structure; ordinary tools do not pay
@@ -223,22 +234,14 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
         &mut [&mut input_type, &mut output_type],
     );
     let mut preamble = String::new();
-    if mcp_structured_content_schema(definition.output_schema.as_ref()).is_some() {
-        preamble.push_str(MCP_RESULT_ENVELOPE);
-    }
-    for alias in &aliases {
-        preamble.push_str(alias);
-        preamble.push('\n');
-    }
-    let result_name = if definition.name == "tool_search" {
-        use std::fmt::Write as _;
-        let _ = writeln!(preamble, "type CodeModeToolSearchResult = {output_type};");
-        "CodeModeToolSearchResult"
-    } else {
-        &output_type
-    };
-    let declaration = render_code_mode_tool_declaration(
-        &definition.name, input_name, input_type.clone(), result_name.to_owned(), false
+    append_type_preamble(&mut preamble, result_envelope, &aliases);
+    let declaration = render_definition_declaration(
+        &definition.name,
+        input_name,
+        &input_type,
+        &output_type,
+        &mut preamble,
+        false,
     );
     let core_bytes = guidance.map_or(0, |text| text.len() + 2)
         .saturating_add(prose.len())
@@ -251,7 +254,6 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
     let focused_group = definition.tool_name.namespace.is_none()
         && matches!(definition.tool_name.name.as_str(), "inspect_files" | "manage_process");
     if !focused_group && !exceeds_whole_contract(core_bytes) {
-        use std::fmt::Write as _;
         let mut whole = String::with_capacity(core_bytes);
         if let Some(guidance) = guidance {
             let _ = write!(whole, "{guidance}\n\n");
@@ -260,7 +262,9 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
         for (label, schema) in schemas {
             let _ = write!(whole, "\n\nAuthoritative {label} (TypeScript projection incomplete):\n```json\n{schema}\n```");
         }
-        let _ = write!(whole, "\n\nexec tool declaration:\n```ts\n{preamble}declare const tools: {{ {declaration} }};\n```");
+        whole.push_str(DECLARATION_HEADER);
+        whole.push_str(&preamble);
+        append_single_declaration(&mut whole, &declaration);
         return sanitize_contract_text(&whole).into_owned();
     }
     drop(preamble);
@@ -364,9 +368,7 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
         input_name,
         guidance,
         prose: &prose,
-        result_envelope: mcp_structured_content_schema(definition.output_schema.as_ref())
-            .is_some()
-            .then_some(MCP_RESULT_ENVELOPE),
+        result_envelope,
         aliases: &aliases,
         input_type: &input_type,
         output_type: &output_type,
@@ -602,8 +604,10 @@ fn selected_properties(properties: &JsonValue, names: &[&str]) -> Option<JsonVal
 pub fn render_code_mode_tool_bundle(definitions: &[ToolDefinition]) -> String {
     let mut types = Vec::with_capacity(definitions.len());
     let mut fragments = Vec::with_capacity(definitions.len() * 2);
+    let mut result_envelope = None;
     for definition in definitions {
         let rendered = render_tool_types(definition);
+        result_envelope = result_envelope.or(rendered.result_envelope);
         types.push((rendered.input_type, rendered.output_type));
         fragments.extend([rendered.input_fragments, rendered.output_fragments]);
     }
@@ -616,14 +620,15 @@ pub fn render_code_mode_tool_bundle(definitions: &[ToolDefinition]) -> String {
     let mut output = String::new();
     let mut shared = std::collections::BTreeSet::new();
     for definition in definitions {
-        let guidance = definition.namespace_description.as_deref().map(str::trim).filter(|text| !text.is_empty());
+        let guidance = trimmed_guidance(definition.namespace_description.as_deref());
         if let Some(guidance) = guidance
             && shared.insert((definition.tool_name.namespace.as_deref(), guidance))
         {
             output.push_str(&format!("### Namespace {} instructions\n{guidance}\n\n", definition.tool_name.namespace.as_deref().unwrap_or("shared")));
         }
-        let local = guidance.and_then(|guidance| definition.description.strip_prefix(guidance))
-            .and_then(|rest| rest.strip_prefix("\n\n")).unwrap_or(&definition.description);
+        let local = guidance
+            .and_then(|text| strip_namespace_guidance(&definition.description, text))
+            .unwrap_or(&definition.description);
         if !local.trim().is_empty() {
             output.push_str(&format!(
                 "### {}\n{}\n\n",
@@ -633,43 +638,26 @@ pub fn render_code_mode_tool_bundle(definitions: &[ToolDefinition]) -> String {
         }
     }
     output.push_str("exec tool declarations:\n```ts\n");
-    if definitions.iter().any(|definition| {
-        mcp_structured_content_schema(definition.output_schema.as_ref()).is_some()
-    }) {
-        output.push_str(MCP_RESULT_ENVELOPE);
-    }
-    for alias in aliases {
-        output.push_str(&alias);
-        output.push('\n');
-    }
+    append_type_preamble(&mut output, result_envelope, &aliases);
     let mut declarations = Vec::with_capacity(definitions.len());
-    for (index, (definition, (input_type, mut output_type))) in
-        definitions.iter().zip(types).enumerate()
-    {
+    for (index, (definition, (input_type, output_type))) in definitions.iter().zip(types).enumerate() {
         if fragments[index * 2].incomplete || fragments[index * 2 + 1].incomplete {
             output.push_str(&format!(
                 "// Use resolve_tool({}) for its authoritative JSON schema; do not infer arguments from unknown.\n",
                 JsonValue::String(definition.name.clone())
             ));
         }
-        if definition.name == "tool_search" {
-            output.push_str(&format!("type CodeModeToolSearchResult = {output_type};\n"));
-            output_type = "CodeModeToolSearchResult".to_string();
-        }
-        let input_name = match definition.kind {
-            CodeModeToolKind::Function => "args",
-            CodeModeToolKind::Freeform => "input",
-        };
-        declarations.push(render_code_mode_tool_declaration(
+        declarations.push(render_definition_declaration(
             &definition.name,
-            input_name,
-            input_type,
-            output_type,
+            definition.kind.input_name(),
+            &input_type,
+            &output_type,
+            &mut output,
             definitions.len() > 1,
         ));
     }
     if declarations.len() > 1 {
-        output.push_str("type ToolCallOptions = { timeout_ms?: number };\n");
+        let _ = writeln!(output, "type ToolCallOptions = {CALL_OPTIONS};");
     }
     output.push_str("declare const tools: {\n");
     for declaration in declarations {
@@ -680,11 +668,28 @@ pub fn render_code_mode_tool_bundle(definitions: &[ToolDefinition]) -> String {
     output
 }
 
-pub(super) fn render_code_mode_tool_declaration(
+pub(super) fn render_definition_declaration(
     tool_name: &str,
     input_name: &str,
-    input_type: String,
-    output_type: String,
+    input_type: &str,
+    output_type: &str,
+    preamble: &mut String,
+    shared_options: bool,
+) -> String {
+    let result = if tool_name == "tool_search" {
+        let _ = writeln!(preamble, "type {TOOL_SEARCH_RESULT} = {output_type};");
+        TOOL_SEARCH_RESULT
+    } else {
+        output_type
+    };
+    render_code_mode_tool_declaration(tool_name, input_name, input_type, result, shared_options)
+}
+
+fn render_code_mode_tool_declaration(
+    tool_name: &str,
+    input_name: &str,
+    input_type: &str,
+    output_type: &str,
     shared_options: bool,
 ) -> String {
     let qualified = tool_name.split_once('.').filter(|(namespace, member)| {
@@ -698,7 +703,7 @@ pub(super) fn render_code_mode_tool_declaration(
     let options_type = if shared_options {
         "ToolCallOptions"
     } else {
-        "{ timeout_ms?: number }"
+        CALL_OPTIONS
     };
     let method = format!(
         "{tool_name}({input_name}: {input_type}, options?: {options_type}): Promise<{output_type}>;"

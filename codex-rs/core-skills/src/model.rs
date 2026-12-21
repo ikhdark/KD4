@@ -100,6 +100,10 @@ pub(crate) fn is_skill_enabled(
 }
 
 impl SkillMetadata {
+    pub fn catalog_locator(&self) -> String {
+        format!("{SKILL_CATALOG_LOCATOR_PREFIX}{}", skill_catalog_id(self))
+    }
+
     pub fn allows_implicit_invocation(&self) -> bool {
         SkillPolicy::implicit_invocation_allowed(self.policy.as_ref())
     }
@@ -312,17 +316,8 @@ impl HostSkillsSnapshot {
         let path = PathUri::from_abs_path(&skill.path_to_skills_md);
         let bytes = fs
             .read_file_bounded(&path, max_bytes, self.outcome.sandbox_for_skill(skill))
-            .await?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "skill exceeds the {max_bytes} byte read limit or changed while being read"
-                    ),
-                )
-            })?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "skill is not UTF-8 text"))?;
+            .await?;
+        let text = decode_bounded_skill_text(bytes, max_bytes)?;
         Ok((text, skill.path_to_skills_md.clone()))
     }
 
@@ -345,6 +340,20 @@ impl HostSkillsSnapshot {
             .filter(|skill| skill.name == name && self.outcome.is_skill_enabled(skill))
             .collect()
     }
+}
+
+pub(crate) fn decode_bounded_skill_text(
+    bytes: Option<Vec<u8>>,
+    max_bytes: usize,
+) -> io::Result<String> {
+    let bytes = bytes.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("skill exceeds the {max_bytes} byte read limit or changed while being read"),
+        )
+    })?;
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "skill is not UTF-8 text"))
 }
 
 pub fn skill_catalog_id(skill: &SkillMetadata) -> String {

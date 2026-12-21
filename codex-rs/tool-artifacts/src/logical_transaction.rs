@@ -11,7 +11,7 @@ use crate::{
     metadata_is_reparse_point, sync_parent_directory,
 };
 use crate::artifact_family::remove_logical_artifact_files;
-use crate::canonical::metadata::MAX_CANONICAL_METADATA_BYTES;
+use crate::canonical::metadata::{MAX_CANONICAL_METADATA_BYTES, METADATA_TOO_LARGE};
 #[cfg(windows)]
 use crate::immutable_snapshot_cache;
 
@@ -93,13 +93,7 @@ pub(super) fn reconcile_logical_artifact_transaction(path: &Path) -> std::io::Re
         .read_to_end(&mut transaction_bytes)?;
     let preserve_base_segment = transaction_bytes == LOGICAL_ARTIFACT_ATTACH_TRANSACTION_BYTES;
     if !preserve_base_segment && transaction_bytes != LOGICAL_ARTIFACT_CREATE_TRANSACTION_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "invalid logical artifact transaction marker `{}`",
-                transaction_path.display()
-            ),
-        ));
+        return Err(invalid_marker());
     }
 
     let metadata_bytes = match read_artifact_metadata_bounded(&logical_metadata_path(path)) {
@@ -113,12 +107,13 @@ pub(super) fn reconcile_logical_artifact_transaction(path: &Path) -> std::io::Re
         metadata_bytes.filter(|bytes| serde_json::from_slice::<RawCaptureMetadata>(bytes).is_err());
     let metadata = metadata_bytes
         .map(|bytes| -> std::io::Result<LogicalArtifactMetadata> {
-            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+            let corrupt = |error: serde_json::Error| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("corrupt artifact metadata; preserving family: {error}"),
                 )
-            })?;
+            };
+            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(corrupt)?;
             if value.get("version").and_then(serde_json::Value::as_u64)
                 != Some(u64::from(LOGICAL_ARTIFACT_METADATA_VERSION))
             {
@@ -127,12 +122,7 @@ pub(super) fn reconcile_logical_artifact_transaction(path: &Path) -> std::io::Re
                     "unsupported artifact metadata version; preserving family",
                 ));
             }
-            serde_json::from_value(value).map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("corrupt artifact metadata; preserving family: {error}"),
-                )
-            })
+            serde_json::from_value(value).map_err(corrupt)
         })
         .transpose()?;
     if let Some(metadata) = metadata {
@@ -197,9 +187,7 @@ pub(super) fn read_artifact_metadata_bounded(path: &Path) -> std::io::Result<Vec
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     if len > MAX_CANONICAL_METADATA_BYTES {
-        return Err(std::io::Error::other(
-            "artifact metadata exceeds its bounded representation",
-        ));
+        return Err(std::io::Error::other(METADATA_TOO_LARGE));
     }
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(MAX_CANONICAL_METADATA_BYTES + 1)

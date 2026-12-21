@@ -199,12 +199,17 @@ pub(super) async fn handle_runtime_response(
         {
             "These invocations had no external effects. Reuse retained results and address only work still needed."
         } else {
+            macro_rules! dispatch_notice {
+                ($action:literal) => {
+                    concat!("Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. ", $action)
+                };
+            }
             match &response {
                 RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. } => {
-                    "Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. Resume this cell through its existing handle; do not relaunch its work."
+                    dispatch_notice!("Resume this cell through its existing handle; do not relaunch its work.")
                 }
                 RuntimeResponse::Result { .. } | RuntimeResponse::Terminated { .. } => {
-                    "Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. The cell has ended. Inspect retained results and independently issued live handles; do not resume or replay the cell."
+                    dispatch_notice!("The cell has ended. Inspect retained results and independently issued live handles; do not resume or replay the cell.")
                 }
             }
         };
@@ -265,8 +270,7 @@ pub(super) async fn handle_runtime_response(
         // The projection moves this attachment to the end of the canonical
         // artifact. It cannot back an earlier-cell-output byte reference.
         if let Some(error) = script_error
-            && let Ok(helper) = serde_json::from_str::<JsonValue>(error)
-            && helper["kind"] == "code_mode_helper_failure" && helper["version"] == 1
+            && let Some(helper) = super::response_projection::helper_failure_receipt(error)
             && let Some(prefix) = helper["evidence_prefix"].as_str()
             && let Some(bytes) = helper["evidence_bytes"].as_u64()
             && let Some(index) = emitted_text.iter().rposition(|text| {
@@ -329,8 +333,7 @@ pub(super) async fn handle_runtime_response(
             let emitted = emitted_text.join("\n");
             let script_failed = script_error.is_some();
             // An intact, call-bound failure also identifies itself directly.
-            let reported = script_error.and_then(|error| error.strip_prefix("Error: ")
-                .or_else(|| error.strip_prefix("Unhandled promise rejection: Error: ")))
+            let reported = script_error.and_then(super::nested_results::script_error_body)
                 .and_then(|body| body.lines().next())
                 .and_then(|line| serde_json::from_str::<JsonValue>(line).ok());
             let projected_call = reported_failure
@@ -565,7 +568,7 @@ pub(super) async fn handle_runtime_response(
             && state["session_id"].is_null() && state["exit_code"].is_null();
         if state["success"] == false
             || ((missing_exit || state["exit_code"].as_i64().is_some_and(|code| code != 0))
-                && !((state["search_no_match"] == true || (state["outcome"] == "differences_found" && state["success"] == true)) && state["exit_code"] == 1)
+                && !super::command_control::expected_nonzero_exit(state)
                 && !cancellation_confirmed(state))
             || state["execution_state"] == "unknown"
             || state["execution_state"] == "not_started"

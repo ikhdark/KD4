@@ -5,12 +5,9 @@ use super::escape_fragment_delimiters;
 use std::error::Error;
 use std::fmt;
 
-const CONTEXT_START_MARKER: &str = "<codex_internal_context";
-const CONTEXT_END_MARKER: &str = "</codex_internal_context>";
-const LEGACY_GOAL_CONTEXT_START_MARKER: &str = "<goal_context>";
-const LEGACY_GOAL_CONTEXT_END_MARKER: &str = "</goal_context>";
-const SOURCE_ATTR_START: &str = " source=\"";
-const SOURCE_ATTR_END: &str = "\">";
+use codex_context_fragments::user_context::INTERNAL_CONTEXT;
+use codex_context_fragments::user_context::is_internal_context;
+use codex_context_fragments::user_context::is_valid_internal_context_source;
 
 /// Source label for hidden internal model context.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +20,7 @@ impl InternalContextSource {
     /// wrapper without escaping and still remain easy to audit in stored history.
     pub fn new(source: impl Into<String>) -> Result<Self, InvalidInternalContextSource> {
         let source = source.into();
-        if is_valid_source(&source) {
+        if is_valid_internal_context_source(&source) {
             Ok(Self(source))
         } else {
             Err(InvalidInternalContextSource { source })
@@ -86,57 +83,19 @@ impl ContextualUserFragment for InternalModelContextFragment {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        (CONTEXT_START_MARKER, CONTEXT_END_MARKER)
+        INTERNAL_CONTEXT
     }
 
     fn matches_text(text: &str) -> bool {
-        let trimmed = text.trim();
-        if matches_legacy_goal_context(trimmed) {
-            return true;
-        }
-
-        let Some(rest) = trimmed.strip_prefix(CONTEXT_START_MARKER) else {
-            return false;
-        };
-        let Some(rest) = rest.strip_prefix(SOURCE_ATTR_START) else {
-            return false;
-        };
-        let Some((source, body_and_close)) = rest.split_once(SOURCE_ATTR_END) else {
-            return false;
-        };
-
-        is_valid_source(source)
-            && body_and_close
-                .strip_suffix(CONTEXT_END_MARKER)
-                .is_some_and(|body| {
-                    !body.contains(CONTEXT_START_MARKER) && !body.contains(CONTEXT_END_MARKER)
-                })
+        is_internal_context(text)
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned({
             let source = self.source.as_str();
-            let body =
-                escape_fragment_delimiters(&self.body, &[CONTEXT_START_MARKER, CONTEXT_END_MARKER]);
+            let (open, close) = INTERNAL_CONTEXT;
+            let body = escape_fragment_delimiters(&self.body, &[open, close]);
             format!(" source=\"{source}\">\n{body}\n")
         })
     }
-}
-
-fn matches_legacy_goal_context(text: &str) -> bool {
-    text.strip_prefix(LEGACY_GOAL_CONTEXT_START_MARKER)
-        .and_then(|body| body.strip_suffix(LEGACY_GOAL_CONTEXT_END_MARKER))
-        .is_some_and(|body| {
-            !body.contains(LEGACY_GOAL_CONTEXT_START_MARKER)
-                && !body.contains(LEGACY_GOAL_CONTEXT_END_MARKER)
-        })
-}
-
-fn is_valid_source(source: &str) -> bool {
-    let mut chars = source.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_lowercase()
-        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }

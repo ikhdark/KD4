@@ -65,35 +65,23 @@ impl ApplyPatchRuntime {
         -> Result<Option<AgentTaskAuthorization>, ToolError>
     {
         let coordinator = ctx.session.services.agent_control.task_coordinator();
-        let Some(binding) = coordinator.binding_for_turn(&ctx.turn) else {
-            if ctx.turn.session_source.is_non_root_agent() {
-                return Err(self.capability_denied(ctx,
-                    "unbound subagents are read-only; admit an explicit typed writable assignment".into()));
+        let authorization = if let Some(binding) = coordinator.binding_for_turn(&ctx.turn) {
+            let authorization = coordinator.get_agent_task_authorization(binding.assignment_id).await
+                .map_err(|error| ToolError::Rejected(format!("apply_patch: typed assignment unavailable: {error}")))?;
+            if authorization.current_attempt.attempt_id != binding.attempt_id
+                || authorization.current_attempt.state != AttemptState::Active
+            {
+                return Err(ToolError::Rejected("apply_patch: bound assignment attempt is no longer active".into()));
             }
+            Some(authorization)
+        } else if ctx.turn.session_source.is_non_root_agent() {
+            None
+        } else {
             return Ok(None);
         };
-        let authorization = coordinator.get_agent_task_authorization(binding.assignment_id).await
-            .map_err(|error| ToolError::Rejected(format!("apply_patch: typed assignment unavailable: {error}")))?;
-        if authorization.current_attempt.attempt_id != binding.attempt_id
-            || authorization.current_attempt.state != AttemptState::Active
-        {
-            return Err(ToolError::Rejected("apply_patch: bound assignment attempt is no longer active".into()));
-        }
-        let assignment = &authorization.assignment;
-        let amendment = authorization.current_attempt.amendment.as_ref();
-        if let Err(error) = codex_agent_task_store::require_write_contract(assignment, amendment) {
-            return Err(self.capability_denied(ctx, error.to_string()));
-        }
-        // Read-only attempts intentionally carry no source baseline; report the
-        // authority gap rather than a missing baseline.
-        if assignment.write_scope.is_empty() {
-            return Err(self.capability_denied(ctx,
-                "read-only assignments cannot write source".into()));
-        }
-        if let Err(error) = codex_agent_task_store::dispatch_manifest(assignment, amendment) {
-            return Err(self.capability_denied(ctx, error.to_string()));
-        }
-        Ok(Some(authorization))
+        crate::agent::task_capabilities::require_patch_authority(authorization.as_ref())
+            .map_err(|reason| self.capability_denied(ctx, reason))?;
+        Ok(authorization)
     }
 
     /// Optional generated edits must not cause a valid explicit patch to be

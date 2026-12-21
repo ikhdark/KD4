@@ -3,6 +3,14 @@ use serde_json::Value;
 
 use super::exact_byte_selector_key;
 
+fn complete_capture(reference: &Value) -> bool {
+    reference["capture_complete"] == true && reference["missing_bytes"] == 0
+}
+
+fn available_capture(reference: &Value) -> bool {
+    complete_capture(reference) && reference["retrieval_availability"] == "available"
+}
+
 pub(super) fn project_command(
     tool: &ToolName,
     object: &serde_json::Map<String, Value>,
@@ -43,9 +51,7 @@ pub(super) fn project_command(
         if object.get("execution_state").and_then(Value::as_str) == Some("exited")
             && object.get("session_id").is_none_or(Value::is_null)
             && object.get("streams_complete") == Some(&Value::Bool(true))
-            && object.get("output_reference").is_some_and(|reference| {
-                reference["capture_complete"] == true && reference["missing_bytes"] == 0
-            })
+            && object.get("output_reference").is_some_and(complete_capture)
         {
             projected.shift_remove("output_reference");
         }
@@ -99,8 +105,7 @@ pub(super) fn project_command(
     // a lossy preview, so leave those results untouched.
     if tool.name == "exec_command"
         && object.get("retained_artifact_complete") == Some(&Value::Bool(true))
-        && object["output_reference"]["capture_complete"] == true
-        && object["output_reference"]["missing_bytes"] == 0
+        && object.get("output_reference").is_some_and(complete_capture)
         && let Some(id) = object.get("raw_output_artifact_id").filter(|value| value.is_string())
         && let Some(output) = object.get("output").and_then(Value::as_str)
         && let Some(normalized) = strip_command_sgr(output)
@@ -210,10 +215,7 @@ fn compact_command_log_aliases(raw: &Value, printed: &mut serde_json::Map<String
     let repeated_recovery = printed.get("recovery").is_some_and(|recovery| {
         command_recovery_selectors(recovery).is_some()
             && printed.get("output_reference").is_some_and(|reference| {
-                reference["capture_complete"] == true
-                    && reference["retrieval_availability"] == "available"
-                    && reference["missing_bytes"] == 0
-                    && reference.get("recovery") == Some(recovery)
+                available_capture(reference) && reference.get("recovery") == Some(recovery)
             })
     });
     if repeated_recovery
@@ -228,10 +230,7 @@ pub(super) fn compact_command_artifact_aliases(printed: &mut serde_json::Map<Str
         return;
     };
     // Keep exact-range and bounded-tail recovery recipes independently.
-    if reference["capture_complete"] != true
-        || reference["retrieval_availability"] != "available"
-        || reference["missing_bytes"] != 0
-    {
+    if !available_capture(reference) {
         return;
     }
     let repeated_id = reference["artifact_id"].as_str().is_some_and(|id| {

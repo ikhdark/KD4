@@ -10,6 +10,7 @@ use catalog::unsupported_tool_call_message;
 mod feedback;
 mod output_projection;
 mod preflight;
+pub(crate) use preflight::{rejection_message, schema_compile_error};
 mod result;
 mod runtime;
 mod schema_diagnostics;
@@ -120,6 +121,8 @@ pub(crate) struct AnyToolResult {
     pub(crate) workspace_source_invalidated: bool,
     pub(crate) provider_read_offer_eligible: bool,
 }
+pub(crate) const UNAVAILABLE_MODEL_PROJECTION: &str =
+    "Tool execution completed, but its full result could not be preserved for model delivery.";
 
 pub struct ToolRegistry {
     tools: HashMap<ToolName, RegisteredTool>,
@@ -454,10 +457,7 @@ impl ToolRegistry {
 
         // Prepared calls may have waited for workspace admission while another
         // tool's post hook stopped the turn. Do not enter their handler now.
-        if let Some(reason) = invocation.step_context.turn.post_tool_stop_reason.get() {
-            let error = FunctionCallError::RespondToModel(format!(
-                "Tool call not run: a PostToolUse hook stopped this turn: {reason}"
-            ));
+        if let Err(error) = hooks::check_post_tool_stop(&invocation) {
             notify_tool_finish_if_unclaimed(
                 &invocation,
                 dispatch_state.as_ref(),
@@ -793,8 +793,7 @@ impl ToolRegistry {
                         "tool execution completed but its canonical result could not be preserved"
                     );
                     let model_visible = FunctionToolOutput::from_text(
-                        "Tool execution completed, but its full result could not be preserved for model delivery."
-                            .to_string(),
+                        UNAVAILABLE_MODEL_PROJECTION.to_string(),
                         Some(result.success_for_logging()),
                     );
                     result.result = Box::new(UnavailableModelProjectionOutput {

@@ -110,11 +110,7 @@ impl ModelContextBudget {
         } else {
             fragment.body_if_fits(body_allowance)?
         };
-        let rendered = if markers_len == 0 {
-            body.into_owned()
-        } else {
-            format!("{start_marker}{body}{end_marker}")
-        };
+        let rendered = crate::fragment::render_body((start_marker, end_marker), body);
         self.try_take_bytes(rendered.len()).then_some(rendered)
     }
 }

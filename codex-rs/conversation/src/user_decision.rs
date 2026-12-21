@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 const OPEN: &str = "<codex_accepted_user_decision>";
 const CLOSE: &str = "</codex_accepted_user_decision>";
 const ID_PREFIX: &str = "msg_user_decision_";
+// Keep the v1 replay bound stable if live question limits change.
+const V1_MAX_QUESTIONS: usize = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +42,7 @@ impl AcceptedUserDecision {
     ) -> Result<Option<ResponseItem>, String> {
         if response.interrupted
             || turn_id.is_empty() || call_id.is_empty()
-            || args.questions.is_empty() || args.questions.len() > 3
+            || args.questions.is_empty() || args.questions.len() > V1_MAX_QUESTIONS
             || response.disposition.as_ref().is_some_and(|value|
                 *value != RequestUserInputDisposition::Answered)
             || response.answers.is_empty()
@@ -92,7 +94,7 @@ impl AcceptedUserDecision {
             && item.turn_id() == Some(decision.turn_id.as_str())
             && !decision.call_id.is_empty()
             && !decision.questions.is_empty()
-            && decision.questions.len() <= 3
+            && decision.questions.len() <= V1_MAX_QUESTIONS
             && decision.questions.iter().all(|question| !question.is_secret)
             && decision.answers.keys().all(|id|
                 decision.questions.iter().any(|question| &question.id == id))

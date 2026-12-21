@@ -16,6 +16,11 @@ const SHELL_SCRIPT_DESCRIPTION: &str = "Explicit source for the environment's Po
 const EXECUTABLE_DESCRIPTION: &str = "Executable to launch directly through the existing process owner with `args`; PowerShell cmdlets and Windows batch files require explicit PowerShell source instead. Prefer this for executables. Normal approval and policy checks still apply.";
 const ARGUMENTS_DESCRIPTION: &str = "Literal arguments for `program`, excluding the program name. Pass each argument separately without shell quoting; the process owner handles Windows argument serialization. Shell operators and expansions remain literal data unless a shell is explicitly invoked.";
 
+const COMMAND_LAUNCH: &str = "Runs an executable through `program`/`args`, or explicit PowerShell 7 source through `cmd` or `script_body`";
+const DO_NOT_RESTART: &str = "do not restart the command while it is live or its effects are uncertain.";
+const FILESYSTEM_SAFETY: &str = "Filesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.";
+const WINDOWS_EXIT_STATUS: &str = "For a direct program launch, exit_code reports that executable's status; PowerShell reports the script's status.";
+
 const DEPENDENT_LAUNCH_GUIDANCE: &str = "For dependent launches, require successful prerequisite receipts (Code Mode: declare run_graph deps or check receipts before calling). A failed required patch, build or configuration change blocks its workload. Verify the selected entrypoint or executable contains the safeguard. Resolve explicit config path/home overrides and the selected process's effective environment before probing default homes. Model access, offline operation and disposable homes do not authorize provisioning or account, firewall, ACL, proxy or trust changes. If setup is prohibited, stop the dependent launch; do not change routes.";
 
 fn login_parameter(allow_login_shell: bool) -> JsonSchema {
@@ -144,7 +149,24 @@ pub(crate) fn create_exec_command_tool_for_policy(
         (
             "yield_time_ms".to_string(),
             bounded_integer(
-                format!("Wait before yielding output; inside `exec`, noninteractive commands default to {} ms so the host finishes them without model polling (a plain rg search returns its live handle and partial output after {} ms), so omit it unless the command must outlive the cell. For independent non-writing commands, use Promise.allSettled in the same cell to overlap work and preserve each outcome. Shorten the wait only when the command must outlive the cell. Otherwise defaults to 30000 ms for recognized validation, build, install, and discovery commands (including command chains), and 2000 ms for other commands ({} ms for interactive commands inside `exec`). Explicit values are clamped to 250-{} ms. On Windows, the session's first command may wait up to {} ms despite a shorter request, only while it has shown no output or is still printing; a command that finished, or went quiet after output, returns at the requested time. Nested calls may yield up to 2000 ms before their wrapper deadline to return a live session handle.", super::unified_exec::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS, super::unified_exec::NESTED_SEARCH_EXEC_YIELD_TIME_MS, super::unified_exec::NESTED_EXEC_YIELD_TIME_MS, crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS, crate::unified_exec::WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS),
+                format!(
+                    "Wait before yielding output; inside `exec`, noninteractive commands default to {nested} ms so the host finishes them without model polling (a plain rg search returns its live handle and partial output after {search} ms), so omit it unless the command must outlive the cell. \
+                     For independent non-writing commands, use Promise.allSettled in the same cell to overlap work and preserve each outcome. \
+                     Shorten the wait only when the command must outlive the cell. \
+                     Otherwise defaults to {validation} ms for recognized validation, build, install, and discovery commands (including command chains), and {ordinary} ms for other commands ({interactive} ms for interactive commands inside `exec`). \
+                     Explicit values are clamped to {minimum}-{maximum} ms. \
+                     On Windows, the session's first command may wait up to {windows_floor} ms despite a shorter request, only while it has shown no output or is still printing; a command that finished, or went quiet after output, returns at the requested time. \
+                     Nested calls may yield up to {margin} ms before their wrapper deadline to return a live session handle.",
+                    nested = super::unified_exec::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS,
+                    search = super::unified_exec::NESTED_SEARCH_EXEC_YIELD_TIME_MS,
+                    validation = crate::unified_exec::MAX_YIELD_TIME_MS,
+                    ordinary = super::unified_exec::default_exec_yield_time_ms(),
+                    interactive = super::unified_exec::NESTED_EXEC_YIELD_TIME_MS,
+                    minimum = crate::unified_exec::MIN_YIELD_TIME_MS,
+                    maximum = crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
+                    windows_floor = crate::unified_exec::WINDOWS_INITIAL_EXEC_YIELD_TIME_FLOOR_MS,
+                    margin = crate::unified_exec::NESTED_POLL_MARGIN.as_millis(),
+                ),
                 crate::unified_exec::MIN_YIELD_TIME_MS,
                 crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
             ),
@@ -166,10 +188,14 @@ pub(crate) fn create_exec_command_tool_for_policy(
     ToolSpec::Function(ResponsesApiTool {
         name: "exec_command".to_string(),
         description: format!(
-            "Runs an executable through `program`/`args`, or explicit PowerShell 7 source through `cmd` or `script_body`, returning output or a session ID for ongoing interaction. Pass Cargo as a standalone program with literal args and environment overrides in env, not a compound shell command. Resume a returned session_id with manage_process/interact; do not restart the command while it is live or its effects are uncertain.\n\n{}\n\n{}\n\n{}",
-            rg_search_admission_guidance(),
-            filesystem_safety_guidance(),
-            DEPENDENT_LAUNCH_GUIDANCE,
+            "{COMMAND_LAUNCH}, returning output or a session ID for ongoing interaction. \
+             Pass Cargo as a standalone program with literal args and environment overrides in env, not a compound shell command. \
+             Resume a returned session_id with manage_process/interact; {DO_NOT_RESTART}\n\n\
+             {search}\n\n\
+             {FILESYSTEM_SAFETY}{windows}\n\n\
+             {DEPENDENT_LAUNCH_GUIDANCE}",
+            search = rg_search_admission_guidance(),
+            windows = windows_shell_guidance(),
         ),
         strict: false,
         defer_loading: None,
@@ -209,32 +235,28 @@ fn create_approval_parameters(
 }
 
 fn windows_shell_guidance() -> &'static str {
-    r#"Filesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.
+    static RULES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"
 
 Windows safety rules (apply when executing in a Windows environment, regardless of the host OS):
 - PowerShell does not expand wildcard paths for native `rg`. Search a literal parent directory with `--glob` instead, for example `rg -n "default_prompt:" skills --glob "**/agents/openai.yaml"`.
-- PowerShell `foreach` statements cannot feed a pipeline directly. Collect first: `$rows = foreach ($item in $items) { $item }; $rows | Out-String`.
-- In a multi-step PowerShell script, a failed native command or non-terminating cmdlet error does not stop later steps, and a final zero exit does not prove earlier ones succeeded: use `-ErrorAction Stop` on required cmdlets and check `$LASTEXITCODE` before dependent steps. Guard genuinely optional paths explicitly rather than ignoring required failures. For a direct program launch, exit_code reports that executable's status; PowerShell reports the script's status.
+- PowerShell `foreach` statements cannot feed a pipeline directly. Collect first: `$rows = foreach ($item in $items) {{ $item }}; $rows | Out-String`.
+- In a multi-step PowerShell script, a failed native command or non-terminating cmdlet error does not stop later steps, and a final zero exit does not prove earlier ones succeeded: use `-ErrorAction Stop` on required cmdlets and check `$LASTEXITCODE` before dependent steps. Guard genuinely optional paths explicitly rather than ignoring required failures. {WINDOWS_EXIT_STATUS}
 - For multiline Python or other interpreter code, pass it as one literal argument (`program` with `args:["-c", code]`), which needs no shell quoting. In shell source, prefer a literal PowerShell here-string piped to the selected interpreter's stdin over nested `-c` quoting. Keep diagnostic projections in named steps rather than deeply nested expressions.
 - For deletes and moves prefer `Remove-Item` / `Move-Item` with `-LiteralPath`; do not hand PowerShell-enumerated paths to `cmd /c` or another shell.
 - When using `Start-Process` to launch a background helper or service, pass `-WindowStyle Hidden` unless the user explicitly asked for a visible interactive window."#
+        )
+    });
+    RULES.as_str()
 }
 
 /// Keep the platform-independent rule while omitting Windows-only instructions
 /// when every selectable execution environment has a known POSIX cwd.
 pub(crate) fn omit_windows_shell_guidance(spec: &mut ToolSpec) {
-    if let ToolSpec::Function(tool) = spec
-        && let Some((_, windows_rules)) = windows_shell_guidance().split_once("\n\nWindows safety rules")
-    {
-        tool.description = tool.description.replace(
-            &format!("\n\nWindows safety rules{windows_rules}"),
-            "",
-        );
+    if let ToolSpec::Function(tool) = spec {
+        tool.description = tool.description.replace(windows_shell_guidance(), "");
     }
-}
-
-fn filesystem_safety_guidance() -> &'static str {
-    windows_shell_guidance()
 }
 
 /// Eager prompt projection of the exec_command contract. Every request repeats this text; the
@@ -242,12 +264,40 @@ fn filesystem_safety_guidance() -> &'static str {
 /// resolve_tool serves as sections.
 pub(crate) fn eager_exec_command_description(windows_environment: bool) -> String {
     let windows = if windows_environment {
-        "\nWindows: Launch Cargo directly with `program:\"cargo\", args:[...], env:{...}` (including TEMP or CARGO_TARGET_DIR overrides), not shell setup followed by Cargo. PowerShell does not expand wildcards for native `rg`, so use --glob. Use `-LiteralPath` for deletes and moves, and `Start-Process -WindowStyle Hidden` for background helpers. Pass multiline interpreter code as one literal argument: `program` with `args:[\"-c\", code]`. In a multi-step PowerShell script a failed native command does not stop later steps: check `$LASTEXITCODE` before dependent steps. For a direct program launch, exit_code reports that executable's status; PowerShell reports the script's status."
+        format!(
+            "\n\
+             Windows: Launch Cargo directly with `program:\"cargo\", args:[...], env:{{...}}` (including TEMP or CARGO_TARGET_DIR overrides), not shell setup followed by Cargo. \
+             PowerShell does not expand wildcards for native `rg`, so use --glob. \
+             Use `-LiteralPath` for deletes and moves, and `Start-Process -WindowStyle Hidden` for background helpers. \
+             Pass multiline interpreter code as one literal argument: `program` with `args:[\"-c\", code]`. \
+             In a multi-step PowerShell script a failed native command does not stop later steps: check `$LASTEXITCODE` before dependent steps. \
+             {WINDOWS_EXIT_STATUS}"
+        )
     } else {
-        ""
+        String::new()
     };
     format!(
-        "Runs an executable through `program`/`args`, or explicit PowerShell 7 source through `cmd` or `script_body`, and returns when it finishes; one that outlives its wait returns a live session_id, which can remain after process exit while output is unread. A silence observation can return earlier: ordinary commands default to 60000 ms without stdout/stderr; recognized validation commands disable that default. This observation does not terminate the process. Do not restart a command while it is live or its effects are uncertain.\nWith a live session_id: `await await_command(r)` collects it to completion. To interact with the same live handle, use `await tools.manage_process({{operation:\"interact\", arguments:{{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}}}})`: chars sends input, empty chars with yield_time_ms polls, terminate:true requests owned cancellation (shutdown_confirmed is the owner disposition, not proof of descendant cleanup; see the `interact` shutdown contract), and event_filter:{{contains:[\"READY\"],timeout_ms:5000}} waits for a literal. In event_filter mode omit input, yield and output-budget options; inspect subscription_end, exit_status, events, history_complete and output_cursor, not output/exit_code. A subscription timeout does not settle the command. Collect final output with ordinary process interaction. Stop ordinary polling when a result has no session_id.\nSearch: read a known path directly. Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`, then use the returned paths; `rg -l` lists matching files and scoped `rg -n` shows matches. rg skips hidden and ignored files unless told otherwise; raw rg exits 1 for no matches and 2 for errors. For wrapped searches use the owner's terminal search_no_match classification, not a shell exit code alone. Prefer read_file selectors over shell paging.\nFilesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.{windows}\n{DEPENDENT_LAUNCH_GUIDANCE}\nThis covers launches, polling, readiness, cancellation and resume with no contract lookup; for piped input launch with pipe_stdin:true and a short yield, send chars with stdin capability (use acknowledge_only:true if output requires EOF), then close separately with close_stdin:true and empty chars on the same close-capable handle (details: exec_command `piped_input`; `manage_process` operation `interact`). For exact stdout/stderr and completeness fields, ask either tool for `separate_streams`. For observation-only waits or status, see the `manage_process` `interact` contract; retained-output identity, capture and delivery: `resolve_tool(\"exec_command\").section(\"output_custody\")`. For tty, login and stall_timeout_ms use `section(\"arguments\")`."
+        "{COMMAND_LAUNCH}, and returns when it finishes; one that outlives its wait returns a live session_id, which can remain after process exit while output is unread. \
+         A silence observation can return earlier: ordinary commands default to {stall} ms without stdout/stderr; recognized validation commands disable that default. \
+         This observation does not terminate the process. \
+         Do not restart a command while it is live or its effects are uncertain.\n\
+         With a live session_id: `await await_command(r)` collects it to completion. \
+         To interact with the same live handle, use `await tools.manage_process({{operation:\"interact\", arguments:{{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}}}})`: chars sends input, empty chars with yield_time_ms polls, terminate:true requests owned cancellation (shutdown_confirmed is the owner disposition, not proof of descendant cleanup; see the `interact` shutdown contract), and event_filter:{{contains:[\"READY\"],timeout_ms:5000}} waits for a literal. \
+         In event_filter mode omit input, yield and output-budget options; inspect subscription_end, exit_status, events, history_complete and output_cursor, not output/exit_code. \
+         A subscription timeout does not settle the command. \
+         Collect final output with ordinary process interaction. \
+         Stop ordinary polling when a result has no session_id.\n\
+         Search: read a known path directly. \
+         Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`, then use the returned paths; `rg -l` lists matching files and scoped `rg -n` shows matches. rg skips hidden and ignored files unless told otherwise; raw rg exits 1 for no matches and 2 for errors. \
+         For wrapped searches use the owner's terminal search_no_match classification, not a shell exit code alone. \
+         Prefer read_file selectors over shell paging.\n\
+         {FILESYSTEM_SAFETY}{windows}\n\
+         {DEPENDENT_LAUNCH_GUIDANCE}\n\
+         This covers launches, polling, readiness, cancellation and resume with no contract lookup; for piped input launch with pipe_stdin:true and a short yield, send chars with stdin capability (use acknowledge_only:true if output requires EOF), then close separately with close_stdin:true and empty chars on the same close-capable handle (details: exec_command `piped_input`; `manage_process` operation `interact`). \
+         For exact stdout/stderr and completeness fields, ask either tool for `separate_streams`. \
+         For observation-only waits or status, see the `manage_process` `interact` contract; retained-output identity, capture and delivery: `resolve_tool(\"exec_command\").section(\"output_custody\")`. \
+         For tty, login and stall_timeout_ms use `section(\"arguments\")`.",
+        stall = crate::exec::DEFAULT_COMMAND_STALL_TIMEOUT_MS,
     )
 }
 

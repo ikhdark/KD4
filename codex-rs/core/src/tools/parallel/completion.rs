@@ -258,13 +258,8 @@ impl ToolCallRuntime {
         match &call.payload {
             ToolPayload::ToolSearch { .. } => {
                 warn!(target: "codex_core::tools::parallel", call_id = call.call_id, %message, "tool search failed");
-                ResponseInputItem::ToolSearchOutput {
-                    call_id: call.call_id.clone(),
-                    status: "incomplete".to_string(),
-                    execution: "client".to_string(),
-                    tools: Vec::new(),
-                    omitted_result_count: None,
-                }
+                codex_tools::CodeModeToolSearchStatus::Incomplete
+                    .response_item(call.call_id.clone(), Vec::new(), None)
             }
             ToolPayload::Custom { .. } => ResponseInputItem::CustomToolCallOutput {
                 call_id: call.call_id.clone(),

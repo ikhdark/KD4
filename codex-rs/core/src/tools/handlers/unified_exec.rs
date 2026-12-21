@@ -23,7 +23,8 @@ pub use exec_command::ExecCommandHandler;
 pub(crate) use exec_command::ExecCommandHandlerOptions;
 pub use write_stdin::WriteStdinHandler;
 
-use failure_output::append_failure_notice;
+pub(super) const DEFAULT_WRITE_STDIN_YIELD_TIME_MS: u64 = 250;
+
 use failure_output::bounded_failure_read;
 use failure_output::nested_failure_return_bound;
 use failure_output::preserve_durability_failure_output;
@@ -311,7 +312,20 @@ impl ExecCommandEnvironmentArgs {
     }
 }
 
-fn default_exec_yield_time_ms() -> u64 {
+fn append_notice(
+    target: &mut Option<String>,
+    separator: &str,
+    notice: impl AsRef<str> + Into<String>,
+) {
+    if let Some(previous) = target {
+        previous.push_str(separator);
+        previous.push_str(notice.as_ref());
+    } else {
+        *target = Some(notice.into());
+    }
+}
+
+pub(super) fn default_exec_yield_time_ms() -> u64 {
     2_000
 }
 

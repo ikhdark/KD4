@@ -234,7 +234,10 @@ fn parse_completed(
                 });
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: "PermissionRequest hook exited with code 2 but did not write a denial reason to stderr".to_string(),
+                    text: common::missing_block_feedback(
+                        HookEventName::PermissionRequest,
+                        "a denial reason",
+                    ),
                 });
             }
         }

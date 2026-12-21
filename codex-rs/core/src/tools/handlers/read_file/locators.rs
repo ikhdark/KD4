@@ -173,7 +173,7 @@ async fn read_skill_locator(
         // Sort references, not copies of every enabled description.
         let mut entries = snapshot.outcome().skills_with_enabled()
             .filter(|(_, enabled)| *enabled)
-            .map(|(skill, _)| (skill, format!("skill:{}", codex_core_skills::skill_catalog_id(skill))))
+            .map(|(skill, _)| (skill, skill.catalog_locator()))
             .collect::<Vec<_>>();
         entries.sort_by(|a, b| (&a.0.name, &a.1).cmp(&(&b.0.name, &b.1)));
         let mut contents = String::new();
@@ -242,11 +242,12 @@ async fn read_skill_locator(
             let candidates = snapshot.enabled_skills_named(&args.path);
             let mut guidance = String::from("Host skill discovery is incomplete; use an exact locator from skill:catalog.");
             for (index, skill) in candidates.iter().enumerate() {
-                let locator = format!(" skill:{}", codex_core_skills::skill_catalog_id(skill));
-                if guidance.len() + locator.len() > 4096 {
+                let locator = skill.catalog_locator();
+                if guidance.len() + 1 + locator.len() > 4096 {
                     guidance.push_str(&format!(" ({} additional known matches omitted)", candidates.len() - index));
                     break;
                 }
+                guidance.push(' ');
                 guidance.push_str(&locator);
             }
             return Err(FunctionCallError::RespondToModel(guidance));
@@ -263,7 +264,7 @@ async fn read_skill_locator(
             candidates => {
                 let locators = candidates
                     .iter()
-                    .map(|skill| format!("skill:{}", codex_core_skills::skill_catalog_id(skill)))
+                    .map(|skill| skill.catalog_locator())
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(FunctionCallError::RespondToModel(format!(

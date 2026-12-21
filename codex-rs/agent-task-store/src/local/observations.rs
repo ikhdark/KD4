@@ -69,11 +69,7 @@ impl LocalAgentTaskStore {
                 "host completion observations require the host terminal boundary".into(),
             ));
         }
-        if summary.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "observation summary cannot be empty".to_string(),
-            ));
-        }
+        crate::model::validate_nonempty("observation summary", &summary)?;
         let acquire_started = Instant::now();
         let mut connection = self.pool.acquire().await.inspect_err(|error| {
             record_coordination_timing(

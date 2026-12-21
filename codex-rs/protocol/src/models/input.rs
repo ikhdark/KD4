@@ -126,6 +126,16 @@ pub fn classify_image_url(url: &str) -> ImageUrlKind {
     }
 }
 
+pub fn image_url_error(image_url: &str) -> Option<&'static str> {
+    match classify_image_url(image_url) {
+        ImageUrlKind::InlineData => None,
+        ImageUrlKind::Remote => Some("remote image URLs are not supported; use an inline data URL instead"),
+        ImageUrlKind::Unsupported => {
+            Some("unsupported image representation; use an inline base64 data URL instead")
+        }
+    }
+}
+
 pub const DEFAULT_IMAGE_DETAIL: ImageDetail = ImageDetail::High;
 
 fn local_image_error_placeholder(

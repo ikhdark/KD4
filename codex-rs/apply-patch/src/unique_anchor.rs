@@ -56,10 +56,7 @@ pub(crate) fn edit<'a>(
         let hash = SourceHashRef::parse(hash).map_err(|error| invalid(&error.to_string()))?;
         let current = current_sha256();
         if !hash.matches(current) {
-            return Err(ApplyPatchError::RevisionGuardMismatch(format!(
-                "codex-anchor revision guard failed for {}: expected {hash}, current {current}. Re-read and reconcile before submitting a fresh patch.",
-                path.inferred_native_path_string()
-            )));
+            return Err(ApplyPatchError::stale_chunk_revision(form, path, &hash, current));
         }
     }
     let fields = if exact {

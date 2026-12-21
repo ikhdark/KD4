@@ -3,6 +3,7 @@
 use super::ResponsesWebsocketConnection;
 use super::WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT;
 use super::errors::websocket_closed_before_dispatch;
+use super::errors::websocket_dispatch_outcome_unknown;
 use super::pump::WsStream;
 use super::response::run_websocket_response_stream;
 use crate::endpoint::session::SMALL_JSON_REQUEST_BYTES;
@@ -269,10 +270,7 @@ impl ResponsesWebsocketConnection {
 
 fn websocket_response_task_failed(send_may_have_started: bool) -> ApiError {
     if send_may_have_started {
-        ApiError::ProviderFailure {
-            code: Some("dispatch_outcome_unknown".into()),
-            message: "The websocket response task failed after send began; automatic replay was stopped to avoid duplicate generation.".into(),
-        }
+        websocket_dispatch_outcome_unknown("The websocket response task failed after send began")
     } else {
         ApiError::Transport(TransportError::PreDispatch(
             "the websocket response task failed before send".into(),

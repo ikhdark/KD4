@@ -123,6 +123,7 @@ pub(super) struct ConfigReadBudget {
 
 pub(super) const CONFIG_MAX_FILES: usize = 64;
 pub(super) const CONFIG_MAX_BYTES: usize = 1024 * 1024;
+const CONFIG_READ_LIMIT: &str = "Cargo configuration exceeds the bounded admission read.";
 
 // A document can be applied repeatedly (e.g. includes or Cargo home layering).
 // Preserve the old per-resolution work bounds even on cache hits, independently
@@ -136,7 +137,7 @@ pub(super) struct ConfigWalk {
 impl ConfigWalk {
     fn check_limit(self) -> Result<(), String> {
         if self.files >= CONFIG_MAX_FILES || self.bytes >= CONFIG_MAX_BYTES {
-            return Err(rejected("Cargo configuration exceeds the bounded admission read."));
+            return Err(rejected(CONFIG_READ_LIMIT));
         }
         Ok(())
     }
@@ -146,7 +147,7 @@ impl ConfigWalk {
         self.files += 1;
         self.bytes += bytes;
         if self.bytes > CONFIG_MAX_BYTES {
-            return Err(rejected("Cargo configuration exceeds the bounded admission read."));
+            return Err(rejected(CONFIG_READ_LIMIT));
         }
         Ok(())
     }
@@ -248,24 +249,20 @@ pub(super) fn read_toml_with_limits(
     path: &Path, budget: &mut ConfigReadBudget, max_files: usize, max_bytes: usize,
 ) -> Result<toml::Value, String> {
     const MAX_FILE_BYTES: usize = 1024 * 1024;
+    const READ_ERROR: &str = "Cannot read Cargo configuration.";
     if budget.files >= max_files || budget.bytes >= max_bytes {
-        return Err(rejected(
-            "Cargo configuration exceeds the bounded admission read.",
-        ));
+        return Err(rejected(CONFIG_READ_LIMIT));
     }
     budget.files += 1;
-    let file =
-        std::fs::File::open(path).map_err(|_| rejected("Cannot read Cargo configuration."))?;
+    let file = std::fs::File::open(path).map_err(|_| rejected(READ_ERROR))?;
     let mut text = String::new();
     let allowance = (max_bytes - budget.bytes).min(MAX_FILE_BYTES) + 1;
     let mut limited = file.take(allowance as u64);
     let read = limited.read_to_string(&mut text);
     budget.bytes += allowance - limited.limit() as usize;
-    read.map_err(|_| rejected("Cannot read Cargo configuration."))?;
+    read.map_err(|_| rejected(READ_ERROR))?;
     if budget.bytes > max_bytes || text.len() > MAX_FILE_BYTES {
-        return Err(rejected(
-            "Cargo configuration exceeds the bounded admission read.",
-        ));
+        return Err(rejected(CONFIG_READ_LIMIT));
     }
     // Value::from_str parses a single TOML value, not a Cargo document. Even
     // ordinary [env], [package], and [workspace] tables require from_str.
@@ -496,6 +493,7 @@ pub(super) fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
 }
 
 pub(super) fn resolved(path: &Path) -> Result<PathBuf, String> {
+    const OWNERSHIP_ERROR: &str = "Cannot establish Cargo directory ownership.";
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -529,13 +527,13 @@ pub(super) fn resolved(path: &Path) -> Result<PathBuf, String> {
         if let Err(error) = std::fs::symlink_metadata(ancestor)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(rejected("Cannot establish Cargo directory ownership."));
+            return Err(rejected(OWNERSHIP_ERROR));
         }
         if std::fs::symlink_metadata(ancestor).is_ok() {
             return Err(rejected("Cannot canonicalize an existing Cargo directory."));
         }
     }
-    Err(rejected("Cannot establish Cargo directory ownership."))
+    Err(rejected(OWNERSHIP_ERROR))
 }
 
 pub(super) fn managed_target(path: &Path) -> Result<Option<PathBuf>, String> {

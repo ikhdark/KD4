@@ -25,7 +25,6 @@ use codex_mcp::ToolInfo;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::SessionSource;
-use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolCall as ExtensionToolCall;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
@@ -139,7 +138,7 @@ struct CoreToolPlanContext<'a> {
     step_context: &'a StepContext,
     mcp_tools: Option<&'a [ToolInfo]>,
     deferred_mcp_tools: Option<&'a [ToolInfo]>,
-    tool_suggest_candidates: Option<&'a crate::tools::router::ToolSuggestCandidates>,
+    tool_suggest_candidates: Option<&'a [codex_tools::DiscoverablePluginInfo]>,
     extension_tool_executors: &'a [Arc<dyn ToolExecutor<ExtensionToolCall>>],
     dynamic_tools: &'a [DynamicToolSpec],
     tool_search_handler_cache: &'a ToolSearchHandlerCache,
@@ -199,7 +198,7 @@ fn build_tool_specs_and_registry(
         step_context,
         mcp_tools: mcp_tools.as_deref(),
         deferred_mcp_tools: deferred_mcp_tools.as_deref(),
-        tool_suggest_candidates: tool_suggest_candidates.as_ref(),
+        tool_suggest_candidates: tool_suggest_candidates.as_deref(),
         extension_tool_executors: &extension_tool_executors,
         dynamic_tools,
         tool_search_handler_cache,
@@ -232,32 +231,32 @@ fn build_tool_specs_and_registry(
     let (specs, registry, warnings) = build_model_visible_specs_and_registry(planned_tools);
     phases.mark("registry");
     let search_sources = tool_search.map(|(handler, indexes)| {
-        // Reuse the handler's immutable inventory, including on a warm cache
-        // hit. Generated-control collisions were removed before this inventory
-        // was captured; final registration decides membership and lexical order.
-        let entries = registry.manifest_entries();
-        let infos = entries
-            .into_iter()
-            .filter(|tool| tool.exposure() == ToolExposure::Deferred)
-            .filter_map(|tool| {
-                indexes
-                    .get(tool.tool_name())
-                    .map(|index| &handler.search_infos()[*index])
-                    .or_else(|| tool.search_info_ref())
-                    .map(|info| (info, tool.authorization_class().native_capability_group()))
-            })
-            .collect::<Vec<_>>();
-        let sources = if infos.is_empty() {
-            String::new()
-        } else {
-            crate::tools::handlers::tool_search_spec::render_tool_search_sources(
-                infos.iter().copied(),
-            )
-        };
+        let sources = registered_search_sources(&registry, Some((&handler, &indexes)));
         (sources, handler)
     });
     phases.mark("search_sources");
     Ok((specs, registry, warnings, search_sources))
+}
+
+/// Final registration determines membership and lexical order. Prefer the
+/// prepared handler's immutable metadata on both fresh and warm cache hits.
+pub(super) fn registered_search_sources(
+    registry: &ToolRegistry,
+    prepared: Option<(&ToolSearchHandler, &HashMap<ToolName, usize>)>,
+) -> String {
+    let infos = registry
+        .manifest_entries()
+        .into_iter()
+        .filter(|tool| tool.exposure() == ToolExposure::Deferred)
+        .filter_map(|tool| {
+            let info = prepared
+                .and_then(|(handler, indexes)| {
+                    indexes.get(tool.tool_name()).map(|index| &handler.search_infos()[*index])
+                })
+                .or_else(|| tool.search_info_ref())?;
+            Some((info, tool.authorization_class().native_capability_group()))
+        });
+    crate::tools::handlers::tool_search_spec::render_tool_search_sources(infos)
 }
 
 fn promote_deferred_tools(turn_context: &TurnContext, planned_tools: &mut PlannedTools) {
@@ -282,23 +281,10 @@ fn promote_deferred_tools(turn_context: &TurnContext, planned_tools: &mut Planne
 
 #[instrument(level = "trace", skip_all)]
 fn build_model_visible_specs_and_registry(
-    planned_tools: PlannedTools,
+    mut planned_tools: PlannedTools,
 ) -> (Vec<ToolSpec>, ToolRegistry, Vec<String>) {
-    let PlannedTools {
-        runtimes,
-        mut warnings,
-    } = planned_tools;
-    let mut seen_tool_names = HashSet::new();
-    let runtimes = runtimes
-        .into_iter()
-        .filter(|runtime| {
-            retain_unique_tool_name(
-                &mut seen_tool_names,
-                runtime.tool_name().clone(),
-                &mut warnings,
-            )
-        })
-        .collect::<Vec<_>>();
+    retain_unique_planned_tool_names(&mut planned_tools);
+    let PlannedTools { runtimes, warnings } = planned_tools;
     // Code Mode is the only execution route: the model sees only core-owned
     // top-level controls (`exec`, `wait`, user interaction and agent
     // coordination). Every other tool is nested.
@@ -515,12 +501,7 @@ fn merge_into_namespaces(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
             continue;
         };
 
-        namespace.tools.sort_by(|left, right| match (left, right) {
-            (
-                ResponsesApiNamespaceTool::Function(left),
-                ResponsesApiNamespaceTool::Function(right),
-            ) => left.name.cmp(&right.name),
-        });
+        namespace.sort_tools_by_name();
 
         if namespace.description.trim().is_empty() {
             namespace.description = default_namespace_description(&namespace.name);

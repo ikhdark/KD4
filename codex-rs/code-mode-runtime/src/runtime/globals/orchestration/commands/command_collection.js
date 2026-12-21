@@ -28,7 +28,7 @@ function installCommandCollection({
     const manage = capability("manage_process");
     return (arguments_, options) => manage({ operation: "interact", arguments: arguments_ }, options);
   };
-
+  const decisionRequired = "command needs a decision";
   // Send once, then EOF on that same pipe. On uncertainty stop with every
   // observed effect; never replay input, substitute a handle or relaunch.
   Object.defineProperty(globalThis, "finish_stdin", {
@@ -65,7 +65,7 @@ function installCommandCollection({
       }
     },
   });
-
+  const closedRecovery = "; retain these observations, do not restart the command";
   // Keep native observations short enough to renew before the cell idle
   // handoff. Only an unattended collector owns the longer wall-clock budget.
   const commandWindowMs = 300_000;
@@ -248,7 +248,7 @@ function installCommandCollection({
           reject("could not account for command evidence; retain and resume only the owner handle",
             evidence, "failed", cause);
         }
-        if (commandNeedsDecision(current)) reject("command needs a decision", evidence);
+        if (commandNeedsDecision(current)) reject(decisionRequired, evidence);
         // Reuse is settled evidence, not a process observation. Preserve the
         // native receipt and do not register it as a completed command.
         if (prior.length === 0 && observations.length === 1 &&
@@ -296,9 +296,9 @@ function installCommandCollection({
             if (accepted) {
               if (recover_streams && (current.status_only === true ||
                   shutdownConfirmed || current.output_drained !== true || evidence.streams_complete !== true))
-                reject("exact separate command streams are unavailable from the closed owner; retain these observations, do not restart the command", evidence);
+                reject("exact separate command streams are unavailable from the closed owner" + closedRecovery, evidence);
               if (retainedBytes > max_bytes)
-                reject("command settled but its completed evidence exceeded the byte limit; retain these observations, do not restart the command", evidence);
+                reject("command settled but its completed evidence exceeded the byte limit" + closedRecovery, evidence);
               evidence.ok = cleanCommandExit(current);
               evidence.success = current.success ?? evidence.ok;
               if (current.outcome) evidence.outcome = current.outcome;
@@ -334,7 +334,7 @@ function installCommandCollection({
         // even if a subsequent receipt reports closed input.
         const caps = current.session_capabilities;
         if (!exited && (current.tool_failure != null || caps.shutdown === "shutdown_uncertain"))
-          reject("command needs a decision", evidence);
+          reject(decisionRequired, evidence);
         // Preserve the original bounded shutdown path. An exited owner may
         // still have unread bytes, including a nonzero exit's final output.
         if (!exited)

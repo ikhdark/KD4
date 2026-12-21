@@ -518,10 +518,7 @@ fn visit_artifact_reference_objects(
 ) {
     match value {
         serde_json::Value::String(text) => {
-            let text = text
-                .strip_prefix("<completed_phase_checkpoint>\n")
-                .and_then(|text| text.strip_suffix("\n</completed_phase_checkpoint>"))
-                .unwrap_or(text);
+            let text = super::phase_checkpoint::phase_checkpoint_body(text).unwrap_or(text);
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
                 visit_artifact_reference_objects(&value, visit);
             }

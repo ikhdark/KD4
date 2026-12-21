@@ -240,6 +240,11 @@ impl ViewImageHandler {
                     "unable to read image at `{model_visible_path}`: the file changed while being read or exceeds the view_image limit of {MAX_PROMPT_IMAGE_SOURCE_BYTES} bytes"
                 ))
             })?;
+        let decode_error = |error: ImageProcessingError| {
+            FunctionCallError::RespondToModel(format!(
+                "unable to decode image at `{model_visible_path}`: {error}"
+            ))
+        };
 
         let mut selection = None;
         let mut selected_bytes: Option<Arc<[u8]>> = None;
@@ -274,9 +279,7 @@ impl ViewImageHandler {
                             ),
                         )
                     }
-                    _ => FunctionCallError::RespondToModel(format!(
-                        "unable to decode image at `{model_visible_path}`: {error}"
-                    )),
+                    _ => decode_error(error),
                 })?;
             if image.bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
                 return Err(region_refusal(
@@ -326,11 +329,7 @@ impl ViewImageHandler {
                     "unable to validate image at `{model_visible_path}`: {error}"
                 ))
             })?
-            .map_err(|error| {
-                FunctionCallError::RespondToModel(format!(
-                    "unable to decode image at `{model_visible_path}`: {error}"
-                ))
-            })?;
+            .map_err(decode_error)?;
         }
 
         // The history insertion path owns image decoding and resizing.

@@ -22,6 +22,8 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use sha2::Digest;
 use sha2::Sha256;
 
+const CONTENTS_CHANGED: &str = "plugin contents changed; hook approval required";
+
 #[cfg(windows)]
 #[derive(Debug, Default)]
 pub(super) struct PluginVersionCache {
@@ -85,7 +87,7 @@ impl PluginHookTrust {
             let (snapshot, hash) = snapshot::PluginSnapshot::stage(&trust.root, &cancelled)?;
             ensure_active(&cancelled)?;
             if !trust.matches_for_execution(&hash, &cancelled)? {
-                return Err(io::Error::other("plugin contents changed; hook approval required"));
+                return Err(io::Error::other(CONTENTS_CHANGED));
             }
             ensure_active(&cancelled)?;
             let snapshot = Arc::new(snapshot);
@@ -111,9 +113,7 @@ impl PluginHookTrust {
             let cancelled = || cancelled.is_closed();
             ensure_active(&cancelled)?;
             if !trust.matches_for_execution(&content_hash, &cancelled)? {
-                return Err(io::Error::other(
-                    "plugin contents changed; hook approval required",
-                ));
+                return Err(io::Error::other(CONTENTS_CHANGED));
             }
             ensure_active(&cancelled)
         })

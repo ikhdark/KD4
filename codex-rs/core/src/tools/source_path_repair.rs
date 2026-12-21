@@ -40,6 +40,26 @@ use crate::tools::sandboxing::ToolCtx;
 const FILE_LIMIT: usize = 64;
 const REPLACEMENT_LIMIT: usize = 256;
 const END_PATCH: &str = "*** End Patch";
+const INVALID_ENDPOINT: &str = "invalid patch endpoint";
+const OUTSIDE_CHECKOUT: &str = "an operation endpoint is outside the selected checkout";
+const CHECKOUT_LOOKUP_FAILED: &str = "checkout lookup could not complete";
+const RECONCILIATION_CANCELLED: &str = "turn cancelled before reconciliation";
+
+fn check_endpoint_count(count: usize) -> Result<(), &'static str> {
+    if count > FILE_LIMIT {
+        return Err("submitted endpoint count exceeds the reconciliation budget");
+    }
+    Ok(())
+}
+
+fn move_destination(hunk: &Hunk, cwd: &PathUri) -> Result<Option<PathUri>, &'static str> {
+    let Hunk::UpdateFile { move_path: Some(destination), .. } = hunk else {
+        return Ok(None);
+    };
+    cwd.join(destination.to_str().ok_or("non-Unicode move path")?)
+        .map(Some)
+        .map_err(|_| "invalid move destination")
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,7 +207,7 @@ pub(super) async fn prepare(
     let root = checkout.root.as_path();
     let analyzed = tokio::select! {
         biased;
-        _ = cancellation.cancelled() => Err("turn cancelled before reconciliation"),
+        _ = cancellation.cancelled() => Err(RECONCILIATION_CANCELLED),
         analysis = tokio::time::timeout(NATIVE_DEADLINE, async {
             // Check again under the admitted lease in case an endpoint's
             // ownership changed while we waited for the workspace.
@@ -340,16 +360,16 @@ impl Checkout {
         tokio::task::spawn_blocking(move || {
             let root = checkout.root.as_path();
             for endpoint in endpoints {
-                let absolute = endpoint.to_abs_path().map_err(|_| "invalid patch endpoint")?;
-                let parent = absolute.as_path().parent().ok_or("invalid patch endpoint")?;
+                let absolute = endpoint.to_abs_path().map_err(|_| INVALID_ENDPOINT)?;
+                let parent = absolute.as_path().parent().ok_or(INVALID_ENDPOINT)?;
                 if relative_path(root, &endpoint).is_none()
                     || git_checkout(parent)?.as_deref() != checkout.git.then_some(root)
                 {
-                    return Err("an operation endpoint is outside the selected checkout");
+                    return Err(OUTSIDE_CHECKOUT);
                 }
             }
             Ok(())
-        }).await.map_err(|_| "checkout lookup could not complete")?
+        }).await.map_err(|_| CHECKOUT_LOOKUP_FAILED)?
     }
 }
 
@@ -372,39 +392,34 @@ pub(super) async fn checkout_for_admission(
     {
         return Ok(None);
     }
-    if hunks.len() > FILE_LIMIT {
-        return Err("submitted endpoint count exceeds the reconciliation budget");
-    }
+    check_endpoint_count(hunks.len())?;
     let mut endpoints = Vec::with_capacity(hunks.len());
     for hunk in hunks {
-        endpoints.push(hunk.resolve_path(cwd).map_err(|_| "invalid patch endpoint")?);
-        if let Hunk::UpdateFile { move_path: Some(destination), .. } = hunk {
-            endpoints.push(cwd.join(destination.to_str().ok_or("non-Unicode move path")?)
-                .map_err(|_| "invalid move destination")?);
-        }
+        endpoints.push(hunk.resolve_path(cwd).map_err(|_| INVALID_ENDPOINT)?);
+        endpoints.extend(move_destination(hunk, cwd)?);
     }
     let cwd = cwd.to_abs_path().map_err(|_| "local patch directory unavailable")?;
     tokio::select! {
         biased;
-        _ = cancellation.cancelled() => Err("turn cancelled before reconciliation"),
+        _ = cancellation.cancelled() => Err(RECONCILIATION_CANCELLED),
         result = tokio::time::timeout(NATIVE_DEADLINE, tokio::task::spawn_blocking(move || {
             let cwd = cwd.as_path();
             let cwd_checkout = git_checkout(cwd)?;
             let cwd_root = cwd_checkout.as_deref().unwrap_or(cwd);
             let mut owner = None;
             for endpoint in endpoints {
-                let absolute = endpoint.to_abs_path().map_err(|_| "invalid patch endpoint")?;
-                let parent = absolute.as_path().parent().ok_or("invalid patch endpoint")?;
+                let absolute = endpoint.to_abs_path().map_err(|_| INVALID_ENDPOINT)?;
+                let parent = absolute.as_path().parent().ok_or(INVALID_ENDPOINT)?;
                 let root = match git_checkout(parent)? {
                     Some(root) => root,
                     None if cwd_checkout.is_none() && absolute.as_path().starts_with(cwd) => {
                         // Keep the existing bounded fallback for non-Git cwd.
                         cwd.to_path_buf()
                     }
-                    None => return Err("an operation endpoint is outside the selected checkout"),
+                    None => return Err(OUTSIDE_CHECKOUT),
                 };
                 if relative_path(&root, &endpoint).is_none() {
-                    return Err("an operation endpoint is outside the selected checkout");
+                    return Err(OUTSIDE_CHECKOUT);
                 }
                 if owner.as_ref().is_some_and(|selected| selected != &root) {
                     return Err("operation endpoints span multiple checkouts");
@@ -424,7 +439,7 @@ pub(super) async fn checkout_for_admission(
             Ok(Some(Checkout { root, git, override_workspace }))
         })) => result
             .map_err(|_| "checkout lookup timed out")?
-            .map_err(|_| "checkout lookup could not complete")?,
+            .map_err(|_| CHECKOUT_LOOKUP_FAILED)?,
     }
 }
 
@@ -440,6 +455,9 @@ fn git_checkout(directory: &Path) -> Result<Option<PathBuf>, &'static str> {
     }
     Ok(None)
 }
+
+const INVALID_REPAIR_ENDPOINT: &str = "invalid repair endpoint";
+const REPAIR_ENCODING_FAILED: &str = "cannot encode repair patch";
 
 async fn append_edits(
     action: &ApplyPatchAction,
@@ -504,7 +522,7 @@ async fn append_edits(
         }
         let target =
             codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(root.join(&edit.path))
-                .map_err(|_| "invalid repair endpoint")?;
+                .map_err(|_| INVALID_REPAIR_ENDPOINT)?;
         let target_uri = PathUri::from_abs_path(&target);
         if !write_access.can_write_path(target.as_path())
             || target
@@ -522,33 +540,29 @@ async fn append_edits(
         endpoints.push(target_uri);
         // Native patch textual paths are absolute and use forward slashes on
         // Windows; JSON serialization keeps literal data out of patch syntax.
-        let label = target
-            .as_path()
-            .to_str()
-            .ok_or("invalid repair endpoint")?;
-        if label.contains(['\r', '\n']) {
-            return Err("invalid repair endpoint");
-        }
+        let label = target.as_path().to_str()
+            .filter(|label| !label.contains(['\r', '\n']))
+            .ok_or(INVALID_REPAIR_ENDPOINT)?;
         let label = if cfg!(windows) {
             label.replace('\\', "/")
         } else {
             label.into()
         };
-        writeln!(suffix, "*** Update File: {label}").map_err(|_| "cannot encode repair patch")?;
+        writeln!(suffix, "*** Update File: {label}").map_err(|_| REPAIR_ENCODING_FAILED)?;
         for change in edit.changes {
             if change.from.is_empty() || change.from == change.to || change.count != 1 {
                 return Err("invalid literal replacement");
             }
             let old =
-                serde_json::to_string(&change.from).map_err(|_| "cannot encode repair patch")?;
+                serde_json::to_string(&change.from).map_err(|_| REPAIR_ENCODING_FAILED)?;
             let new =
-                serde_json::to_string(&change.to).map_err(|_| "cannot encode repair patch")?;
+                serde_json::to_string(&change.to).map_err(|_| REPAIR_ENCODING_FAILED)?;
             writeln!(
                 suffix,
                 "@@ codex-replace 1 sha256:{}\n-{old}\n+{new}",
                 edit.source_sha256
             )
-            .map_err(|_| "cannot encode repair patch")?;
+            .map_err(|_| REPAIR_ENCODING_FAILED)?;
         }
     }
     checkout.validate_endpoints(endpoints.clone()).await?;
@@ -579,7 +593,7 @@ async fn append_edits(
     let (header, hunks) = body.split_at(hunk_start);
     let combined = format!("{header}{guards}{hunks}\n{suffix}{END_PATCH}");
     let args =
-        codex_apply_patch::parse_patch(&combined).map_err(|_| "cannot encode repair patch")?;
+        codex_apply_patch::parse_patch(&combined).map_err(|_| REPAIR_ENCODING_FAILED)?;
     let verified =
         codex_apply_patch::verify_apply_patch_args(args, &action.cwd, fs.as_ref(), Some(&sandbox))
             .await;

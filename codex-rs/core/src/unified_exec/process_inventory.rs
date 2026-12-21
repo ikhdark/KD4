@@ -12,6 +12,11 @@ use codex_protocol::tool_failure::ToolOperationHandle;
 use serde_json::Value;
 
 const INVENTORY_ID: &str = "msg_sctx_process_inventory";
+pub(crate) const MAX_OBSERVATION_ERROR_CHARS: usize = 1024;
+
+pub(crate) fn observation_error(message: &str) -> String {
+    message.chars().take(MAX_OBSERVATION_ERROR_CHARS).collect()
+}
 
 pub(crate) fn is_process_inventory(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { id: Some(id), role, .. }
@@ -252,7 +257,7 @@ impl UnifiedExecProcessManager {
             "status": status,
             "exit_code": exit_code,
             "output_drained": output_drained,
-            "error": error.map(|message| message.chars().take(1024).collect::<String>()),
+            "error": error.as_deref().map(observation_error),
             "shutdown": shutdown,
             "shutdown_error": shutdown_error,
         });

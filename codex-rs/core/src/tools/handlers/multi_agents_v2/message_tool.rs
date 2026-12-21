@@ -358,9 +358,7 @@ async fn handle_message_string_tool(
         .agent_control
         .ensure_agent_known(receiver_thread_id)
         .map_err(|err| collab_agent_error(receiver_thread_id, err))?;
-    let receiver_agent_path = receiver_agent.agent_path.clone().ok_or_else(|| {
-        FunctionCallError::RespondToModel("target agent is missing an agent_path".to_string())
-    })?;
+    let receiver_agent_path = super::target::require_agent_path(receiver_agent.agent_path.clone())?;
     let author = turn
         .session_source
         .get_agent_path()

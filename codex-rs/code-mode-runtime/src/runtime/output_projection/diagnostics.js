@@ -275,9 +275,9 @@
     const code = nativeFailure ? descriptor(failure, 'code')?.value : undefined;
     const message = nativeFailure ? descriptor(failure, 'message')?.value : undefined;
     const details = nativeFailure ? descriptor(failure, 'details')?.value : undefined;
-    // Caught errors are projected here rather than as native tool results. Use
-    // the same verified duplicate-reason rule on just the bounded message, not
-    // on the original failure or its recovery fields.
+    // Project only the bounded message of a caught error with the native
+    // duplicate-reason rule. Keep the original failure and recovery fields.
+    const errorEvidenceUnavailable = '[error evidence unavailable]';
     const syntaxMessage = code === 'invalid_syntax' && typeof message === 'string' &&
       message.length <= remaining && details && typeof details === 'object' &&
       !isProxy(details) && descriptor(details, 'handler_refusal')?.value === 'powershell_syntax'
@@ -293,7 +293,7 @@
       }
       if (value === null || typeof value !== 'object') return value;
       if (unmodifiedNativeEvidence(value)) return value;
-      if (isProxy(value)) return '[error evidence unavailable]';
+      if (isProxy(value)) return errorEvidenceUnavailable;
       if (seen.has(value)) return "[circular error evidence]";
       seen.add(value);
       const nativeError = isNativeError(value);
@@ -307,7 +307,7 @@
         names = nativeError ? [...new Set(['name', 'message', 'cause', 'evidence', 'results',
           ...keys(value).filter(key => key !== 'stack')])] :
           keys(value).filter(key => !(array && key === 'length'));
-      } catch { return '[error evidence unavailable]'; }
+      } catch { return errorEvidenceUnavailable; }
       if (controlsFirst) {
         const controls = ['tool_failure', 'code', 'effects', 'retry_safe', 'safe_next_actions', 'live_operations', 'field_errors',
           'status', 'artifact_id', 'session_id', 'recovery', 'continuation',
@@ -344,7 +344,7 @@
               nativeError && key === 'results') : '[accessor omitted]';
             if (settledNodes) remaining = available - (allowance - remaining);
           }
-        } catch { fields[key] = '[error evidence unavailable]'; }
+        } catch { fields[key] = errorEvidenceUnavailable; }
       }
       if (names.length > 64) result.details_omitted = true;
       return result;

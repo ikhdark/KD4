@@ -275,7 +275,7 @@ pub(super) fn install_globals<'s>(
     let receiver = v8::undefined(scope).into();
     let projector = scope.get_slot::<RuntimeState>()
         .map(|state| v8::Local::new(scope, &state.output_projector))
-        .ok_or_else(|| "output projector unavailable".to_string())?;
+        .ok_or_else(|| super::output_projection::PROJECTOR_UNAVAILABLE.to_string())?;
     let register_command = projector.call(scope, receiver, &[])
         .ok_or_else(|| "failed to initialize command evidence registration".to_string())?;
     let read_file_full_snapshot = v8::Boolean::new(scope, enabled_tools.read_file_full_snapshot);

@@ -18,6 +18,19 @@ pub struct TurnAborted {
     pub guidance: String,
 }
 
+macro_rules! interrupted_guidance {
+    ($cause:literal) => {
+        concat!(
+            $cause,
+            " If tools, commands, or nested code-mode work were in flight, inspect only the affected state and live sessions needed to resolve uncertain effects before relying on them or repeating an operation.",
+            " If the app-server restarted, its previous exec session IDs are no longer registered; do not send those IDs to manage_process/interact.",
+            " Use read_file on context:resume-state for a read-only recovery inventory.",
+            " With full read access its work_graph identifies open plan IDs, stale validations and historical patch gaps; reconcile only affected evidence, without replay.",
+            " Reuse unaffected evidence and continue with the user's latest direction.",
+        )
+    };
+}
+
 impl TurnAborted {
     pub fn interrupted_guidance(
         history: &[ResponseItem],
@@ -85,8 +98,11 @@ impl TurnAborted {
         guidance
     }
 
-    pub const INTERRUPTED_GUIDANCE: &'static str = "The user interrupted the previous turn on purpose. If tools, commands, or nested code-mode work were in flight, inspect only the affected state and live sessions needed to resolve uncertain effects before relying on them or repeating an operation. If the app-server restarted, its previous exec session IDs are no longer registered; do not send those IDs to manage_process/interact. Use read_file on context:resume-state for a read-only recovery inventory. With full read access its work_graph identifies open plan IDs, stale validations and historical patch gaps; reconcile only affected evidence, without replay. Reuse unaffected evidence and continue with the user's latest direction.";
-    pub const INTERRUPTED_DEVELOPER_GUIDANCE: &'static str = "The previous turn was interrupted on purpose. If tools, commands, or nested code-mode work were in flight, inspect only the affected state and live sessions needed to resolve uncertain effects before relying on them or repeating an operation. If the app-server restarted, its previous exec session IDs are no longer registered; do not send those IDs to manage_process/interact. Use read_file on context:resume-state for a read-only recovery inventory. With full read access its work_graph identifies open plan IDs, stale validations and historical patch gaps; reconcile only affected evidence, without replay. Reuse unaffected evidence and continue with the user's latest direction.";
+    pub const INTERRUPTED_GUIDANCE: &'static str =
+        interrupted_guidance!("The user interrupted the previous turn on purpose.");
+    pub const INTERRUPTED_DEVELOPER_GUIDANCE: &'static str =
+        interrupted_guidance!("The previous turn was interrupted on purpose.");
+
     pub fn unfinished_guidance(tool_calls: usize, tool_results: usize) -> String {
         let process_guidance = if cfg!(windows) {
             "Local Windows children still attached to the app-server's kill-on-close jobs were terminated when it exited. This does not cover remote commands or deliberately detached/preserved descendants; inspect those only if relevant."
@@ -198,7 +214,7 @@ impl ContextualUserFragment for TurnAborted {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        ("<turn_aborted>", "</turn_aborted>")
+        codex_context_fragments::user_context::TURN_ABORTED
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {

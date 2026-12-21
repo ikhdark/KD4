@@ -309,14 +309,15 @@ pub fn resolve_batch(
             resolve_item(items.unwrap_or_default(), &selector, request.as_ref(), deadline,
                 metrics.ambiguous_count.get_or_insert(0))
         } else {
+            let exceeded = |limit: &str| format!("{limit}; use ordinary search or lines.");
             let reason = match metrics.limit.as_deref() {
-                Some("outline_bytes") => "Structural index exceeded its 8 MiB metadata budget; use ordinary search or lines.",
-                _ if Instant::now() >= deadline => "Structural selection exceeded its two-second deadline; use ordinary search or lines.",
+                Some("outline_bytes") => exceeded("Structural index exceeded its 8 MiB metadata budget"),
+                _ if Instant::now() >= deadline => exceeded("Structural selection exceeded its two-second deadline"),
                 _ if metrics.mode.as_deref() == Some("toml") && !has_toml =>
-                    "TOML table index unavailable; check syntax or use ordinary search or lines.",
-                _ => PARSE_LIMIT_MESSAGE,
+                    "TOML table index unavailable; check syntax or use ordinary search or lines.".into(),
+                _ => PARSE_LIMIT_MESSAGE.into(),
             };
-            Err(ReadToolOutputError::InvalidRange(reason.into()))
+            Err(ReadToolOutputError::InvalidRange(reason))
         };
         match result {
             Ok((resolved_selector, item)) => {

@@ -264,7 +264,7 @@ function project(value, original, projected, sourceFragments) {
         return stringify(value, (_key, item) => {
           if (typeof item !== 'bigint') return item;
           if (item < -9223372036854775808n || item > 18446744073709551615n)
-            throw new RangeError('BigInt exceeds the exact JSON integer transport range');
+            throw new RangeError(integerRangeError);
           return rawJSON(item.toString());
         });
       } finally { canonicalSerialization = previous; }

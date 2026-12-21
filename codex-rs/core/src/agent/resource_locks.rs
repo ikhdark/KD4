@@ -173,6 +173,18 @@ impl AgentLockResult {
         }
     }
 
+    fn timed_out(holder: Option<AgentResourceLock>) -> Self {
+        Self::new(
+            "timed_out",
+            holder,
+            Some("the lock-wait deadline elapsed; the waiter was removed and no ownership was granted. Retry in a later call; do not busy-loop"),
+        )
+    }
+
+    fn cancelled() -> Self {
+        Self::new("cancelled", None, Some("acquisition was cancelled"))
+    }
+
     fn with_wait(mut self, started: Option<tokio::time::Instant>, holder: Option<AgentResourceLock>) -> Self {
         self.wait = started.zip(holder).map(|(started, last_observed_holder)| AgentLockWait {
             admission_wait_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -221,11 +233,7 @@ impl AgentResourceLocks {
                     && !cancellation.is_cancelled()
                     && tokio::time::Instant::now() >= deadline
                 {
-                    AgentLockResult::new(
-                        "timed_out",
-                        state.locks.get(&resource).map(|held| held.info.clone()),
-                        Some("the lock-wait deadline elapsed; the waiter was removed and no ownership was granted. Retry in a later call; do not busy-loop"),
-                    )
+                    AgentLockResult::timed_out(state.locks.get(&resource).map(|held| held.info.clone()))
                 } else {
                     Self::acquire_locked(
                         &mut state,
@@ -287,7 +295,7 @@ impl AgentResourceLocks {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {
-                    return AgentLockResult::new("cancelled", None, Some("acquisition was cancelled"))
+                    return AgentLockResult::cancelled()
                         .with_wait(wait_started, last_observed_holder);
                 }
                 _ = tokio::time::sleep_until(deadline) => {
@@ -295,11 +303,7 @@ impl AgentResourceLocks {
                     // passes on any in-flight wakeup.
                     drop(registration.take());
                     let holder = self.lock().locks.get(&resource).map(|held| held.info.clone());
-                    return AgentLockResult::new(
-                        "timed_out",
-                        holder,
-                        Some("the lock-wait deadline elapsed; the waiter was removed and no ownership was granted. Retry in a later call; do not busy-loop"),
-                    ).with_wait(wait_started, last_observed_holder);
+                    return AgentLockResult::timed_out(holder).with_wait(wait_started, last_observed_holder);
                 }
                 signal = crate::tools::tool_dispatch_trace::observe_resource_wait(&prerequisite, receiver) => {
                     tracing::debug!(thread_id = %session.thread_id, resource = %resource, notified = signal.is_ok(), "agent_lock waiter retry");
@@ -319,7 +323,7 @@ impl AgentResourceLocks {
         // Check inside the critical section, including every notified retry:
         // cancelled callers must never commit a queued acquisition later.
         if cancellation.is_cancelled() {
-            return AgentLockResult::new("cancelled", None, Some("acquisition was cancelled"));
+            return AgentLockResult::cancelled();
         }
         if session.shutting_down.load(Ordering::Acquire) {
             return AgentLockResult::new(

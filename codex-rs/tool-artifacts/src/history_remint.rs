@@ -111,13 +111,16 @@ pub async fn remint_tool_history_artifact_for_thread(
 
     if let Some((residency, lease)) = verified_existing {
         let directory = target_path.parent().ok_or_else(|| "target artifact has no directory".to_string())?;
+        fn admission_error(err: impl std::fmt::Display) -> String {
+            format!("target artifact protection admission failed: {err}")
+        }
         let (root, semaphore) = retention_sweep_admission_for_directory(directory)
             .await
-            .map_err(|err| format!("target artifact protection admission failed: {err}"))?;
+            .map_err(admission_error)?;
         let process_permit = semaphore
             .acquire_owned()
             .await
-            .map_err(|err| format!("target artifact protection admission failed: {err}"))?;
+            .map_err(admission_error)?;
         tokio::task::spawn_blocking(move || {
             let (_residency, _lease) = (residency, lease);
             let _permit = retention_sweep_permit_blocking(&root, process_permit).map_err(|err| {

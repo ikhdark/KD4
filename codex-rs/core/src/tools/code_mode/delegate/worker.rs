@@ -137,12 +137,12 @@ impl CodeModeDispatchBroker {
                                 tokio::select! {
                                     biased;
                                     _ = cancellation_token.cancelled() => {
-                                        Err("code mode notification cancelled".to_string())
+                                        Err(super::NOTIFICATION_CANCELLED.to_string())
                                     }
                                     response = host.notify(call_id, cell_id.clone(), text) => response,
                                 }
                             } else {
-                                Err("code mode notification cancelled".to_string())
+                                Err(super::NOTIFICATION_CANCELLED.to_string())
                             };
                             let _ = response_tx.send(response);
                         });
@@ -197,12 +197,10 @@ impl CodeModeDispatchBroker {
                             .await;
                             if !ready {
                                 observation.outcome = "gate_cancelled";
-                                let _ = response_tx.send((Err(nested_tool_failure(
-                                    &cell_id,
-                                    ToolFailureCode::Cancelled,
-                                    "code mode nested tool call cancelled",
-                                    /*admitted*/ false,
-                                )), None));
+                                let _ = response_tx.send((
+                                    Err(super::nested_tool_cancelled(&cell_id, /*admitted*/ false)),
+                                    None,
+                                ));
                                 return;
                             }
                             let scope_matches = cells
@@ -265,12 +263,7 @@ impl CodeModeDispatchBroker {
                                         // process/runtime cleanup before this
                                         // dispatch task releases its handles.
                                         let _ = invocation.await;
-                                        Err(nested_tool_failure(
-                                            &cell_id,
-                                            ToolFailureCode::Cancelled,
-                                            "code mode nested tool call cancelled",
-                                            /*admitted*/ true,
-                                        ))
+                                        Err(super::nested_tool_cancelled(&cell_id, /*admitted*/ true))
                                     }
                                 }
                             };

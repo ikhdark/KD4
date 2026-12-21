@@ -21,6 +21,7 @@ use super::delegate::CodeModeDispatchBroker;
 use super::delegate::CodeModeDispatchWorker;
 
 pub(super) const CANCELLED_BEFORE_CELL_START: &str = "Code Mode execution was cancelled; no cell was started.";
+use codex_code_mode::SESSION_SHUTTING_DOWN;
 const RUNTIME_REPLACED_EARLIER_IN_STEP: &str = "This cell did not run: an earlier `exec` call in this response reported that the Code Mode runtime was replaced. Follow that result's recovery guidance before retrying this unstarted cell if still needed.";
 
 impl CodeModeService {
@@ -198,7 +199,7 @@ impl CodeModeService {
             .session
             .get_or_try_init(|| async {
                 Err::<Arc<dyn CodeModeSession>, String>(
-                    "code mode session is shutting down".to_string(),
+                    SESSION_SHUTTING_DOWN.to_string(),
                 )
             })
             .await
@@ -260,13 +261,13 @@ impl CodeModeService {
 
     async fn session(&self) -> Result<Arc<dyn CodeModeSession>, String> {
         if self.shutting_down.load(Ordering::Acquire) {
-            return Err("code mode session is shutting down".to_string());
+            return Err(SESSION_SHUTTING_DOWN.to_string());
         }
         let session = self
             .session
             .get_or_try_init(|| async {
                 if self.shutting_down.load(Ordering::Acquire) {
-                    return Err("code mode session is shutting down".to_string());
+                    return Err(SESSION_SHUTTING_DOWN.to_string());
                 }
                 // Publish successful creation even if shutdown races it. The shutdown
                 // waiter owns cleanup and must receive any error from that cleanup.
@@ -276,7 +277,7 @@ impl CodeModeService {
             })
             .await?;
         if self.shutting_down.load(Ordering::Acquire) {
-            return Err("code mode session is shutting down".to_string());
+            return Err(SESSION_SHUTTING_DOWN.to_string());
         }
         Ok(Arc::clone(session))
     }

@@ -84,6 +84,12 @@ pub(super) fn helper_failure_receipt(error: &str) -> Option<JsonValue> {
         .filter(|receipt| receipt["kind"] == "code_mode_helper_failure" && receipt["version"] == 1)
 }
 
+fn append_helper_summary(item: &mut FunctionCallOutputContentItem, receipt: &JsonValue) {
+    if let FunctionCallOutputContentItem::InputText { text } = item {
+        text.push_str(&format!("\nHelper summary:\n{receipt}"));
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Rendering consumes output budgets, timing, feedback, and terminal evidence together"
@@ -384,9 +390,7 @@ pub(super) fn format_runtime_response(
             helper_recovery_selector = Some(selector);
         }
         if let Some(index) = diagnostic_index {
-            if let FunctionCallOutputContentItem::InputText { text } = &mut canonical_content_items[index] {
-                text.push_str(&format!("\nHelper summary:\n{receipt}"));
-            }
+            append_helper_summary(&mut canonical_content_items[index], receipt);
             // The same diagnostic was placed verbatim under "Script error".
             // Keep its structured copy in custody, not twice in the display.
             // Both summaries occupy one JSON line for the selectors above.
@@ -395,9 +399,7 @@ pub(super) fn format_runtime_response(
             {
                 fields.shift_remove("diagnostic");
             }
-            if let FunctionCallOutputContentItem::InputText { text } = &mut content_items[index] {
-                text.push_str(&format!("\nHelper summary:\n{receipt}"));
-            }
+            append_helper_summary(&mut content_items[index], receipt);
         }
     }
     canonical_content_items.extend(helper_evidence);

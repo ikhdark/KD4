@@ -15,6 +15,7 @@ use super::mutation::PatchWriteState;
 use super::mutation::conditional_mutation_with_retention;
 use super::mutation::reconcile_failed_mutation;
 use super::mutation::retain_deletion;
+use super::mutation::write_context;
 use super::mutation::write_file_with_missing_parent_retry;
 use crate::AppliedPatch;
 use crate::AppliedPatchChange;
@@ -72,19 +73,12 @@ pub(super) async fn apply_hunks_to_files(
         let previous_update = previous_updates.get(index).copied().flatten();
         let source = match previous_update {
             Some(previous_update) => {
-                let Some(update) = &prepared[previous_update] else {
-                    anyhow::bail!(
-                        "update was not prepared before writes: {}",
-                        path.inferred_native_path_string()
-                    );
-                };
+                let update = prepared[previous_update].as_ref().ok_or_else(|| unprepared_update(&path))?;
                 update.new_contents.clone()
             }
             None => fs.read_file_text(&path, sandbox).await?.into(),
         };
-        anyhow::ensure!(source == previous.original_contents,
-            "source changed after verified edit-site preparation; refusing to reselect an update in {}",
-            path.inferred_native_path_string());
+        verify_prepared_source(&path, previous, &source)?;
     }
 
     // Recheck read-only dependencies and absence as well as mutation sources.
@@ -206,17 +200,8 @@ pub(super) async fn apply_hunks_to_files(
             }
             Hunk::UpdateFile { .. } => {
                 note_existing_path_delta_support(&path_uri, fs, sandbox, &mut delta.exact).await;
-                let Some(update) = prepared[hunk_index].take() else {
-                    anyhow::bail!(
-                        "update was not prepared before writes: {}",
-                        path_uri.inferred_native_path_string()
-                    );
-                };
-                anyhow::ensure!(
-                    fs.read_file_text(&path_uri, sandbox).await? == update.original_contents.as_ref(),
-                    "source changed after verified edit-site preparation; refusing to reselect an update in {}",
-                    path_uri.inferred_native_path_string()
-                );
+                let update = prepared[hunk_index].take().ok_or_else(|| unprepared_update(&path_uri))?;
+                verify_prepared_source(&path_uri, &update, &fs.read_file_text(&path_uri, sandbox).await?)?;
                 let AppliedPatch {
                     original_contents,
                     new_contents,
@@ -339,10 +324,7 @@ pub(super) async fn apply_hunks_to_files(
                             &mut delta.manifest,
                         )
                         .await
-                        .with_context(|| format!(
-                            "Failed to write file {}",
-                            path_uri.inferred_native_path_string()
-                        )),
+                        .with_context(|| write_context(&path_uri)),
                         &path_uri,
                         Some(original_contents.as_ref())
                     );
@@ -370,6 +352,19 @@ pub(super) async fn apply_hunks_to_files(
         }
         delta.manifest.finish_hunk();
     }
+    Ok(())
+}
+
+fn unprepared_update(path: &PathUri) -> anyhow::Error {
+    anyhow::anyhow!("update was not prepared before writes: {}", path.inferred_native_path_string())
+}
+
+fn verify_prepared_source(path: &PathUri, prepared: &AppliedPatch, source: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        source == prepared.original_contents.as_ref(),
+        "source changed after verified edit-site preparation; refusing to reselect an update in {}",
+        path.inferred_native_path_string()
+    );
     Ok(())
 }
 

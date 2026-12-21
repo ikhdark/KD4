@@ -127,7 +127,7 @@ pub(crate) async fn wait_for_account_change(
     let minutes = remaining.as_secs().div_ceil(60);
     let message = match reason {
         AccountChangeWait::UsageLimit(error, _) => format!(
-            "{error} Waiting up to {minutes} min for an account switch{} before retrying this request; interrupt the turn to stop waiting.",
+            "{error} Waiting up to {minutes} min for an account switch{} before retrying this request",
             if reset_at.is_some() {
                 " or the limit reset"
             } else if known_reset_at.is_some() {
@@ -137,11 +137,14 @@ pub(crate) async fn wait_for_account_change(
             }
         ),
         AccountChangeWait::MissingCredentials => format!(
-            "No model credentials are loaded (logged out or switching accounts). Waiting up to {minutes} min for a login before sending this request; interrupt the turn to stop waiting."
+            "No model credentials are loaded (logged out or switching accounts). Waiting up to {minutes} min for a login before sending this request"
         ),
     };
-    let message = format!("{message}{} Account wait remaining: {} ms.",
-        retry_state.visible_budget(turn_context), remaining.as_millis());
+    let message = format!(
+        "{message}; interrupt the turn to stop waiting.{} Account wait remaining: {} ms.",
+        retry_state.visible_budget(turn_context),
+        remaining.as_millis(),
+    );
     warn!(target: "codex_core::responses_retry", turn_id = %turn_context.sub_id, "{message}");
     let notice = sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }));
     let _retry_timing_guard = turn_context.turn_timing_state.begin_retry_backoff();

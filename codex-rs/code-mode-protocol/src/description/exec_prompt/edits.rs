@@ -6,7 +6,33 @@ pub(super) const RECIPES: &str = r#"- Use the exact single-line and generated-fi
 
 pub(super) fn file_workflows() -> serde_json::Value {
     serde_json::json!({
-        "edit_recipes": ["- For an exact literal replacement on a generated or minified file, call `await apply_literal_edits(from, to, [{path, count: 1}])` to acquire the digest, apply the guarded change and verify the result without transferring the whole source. Supply `source_sha256` when the edit depends on a previously observed revision.","- For an authorized edit naming one existing local file and two distinct nonempty exact lines, with clear no-op and ambiguity handling, call `await guarded_line(path, before, after)` in the same cell; do not reimplement it. Use complete `VERIFIED` or `UNCHANGED` content when needed. On `AMBIGUOUS`, stop without switching edit forms; on refusal or failed readback preserve evidence and do not retry the write. Contract: `/workflows/file_workflows/guarded_line` in `context:exec-reference`.","- For new UTF-8 artifacts use `await create_verified_text(path, content)` (create-only patch + exact byte readback; returns `{patch,readback}`); use `await verify_file_bytes(path, textOrUint8Array)` for an existing output. Exact readback receipts include `readback_sha256`. Both are bounded to 64 KiB. For a raw prefix bound to a prior original-byte digest, use await read_verified_prefix(path,{source_sha256,length?}) (one complete raw read up to 64 KiB; default prefix 3 bytes). For one text input (including empty), launch with `pipe_stdin:true` (non-TTY), then use `const {collection}=await finish_stdin(launch,text)` (send nonempty text once, close, collect; no relaunch). Save complete separate UTF-8 stdout/stderr from exit 0 with `await save_command_streams(collection, stdoutPath, stderrPath)` (or pass a complete native terminal receipt; new files, byte-verified, 64 KiB total). Use `await verify_paths_absent([path,...])` for absence rather than a read expected to fail. For grouped create + readback use `await create_verified_texts([[path,text], ...])` (returns `{patch,readbacks}`, one patch, 64 KiB total); use `readbacks[i].readback_sha256` for each verified file, also with `save_command_streams`. A successful return already verifies the bytes; no second read is needed. `apply_patch_plan` also supports line arrays and mixed edits. Include `remove:[[path,source_sha256], ...]` in the same plan for authorized file removals; it emits the native guard and delete hunk."],
+        "edit_recipes": [
+            concat!(
+                "- For an exact literal replacement on a generated or minified file, call `await apply_literal_edits(from, to, [{path, count: 1}])` to acquire the digest, apply the guarded change and verify the result without transferring the whole source. ",
+                "Supply `source_sha256` when the edit depends on a previously observed revision.",
+            ),
+            concat!(
+                "- For an authorized edit naming one existing local file and two distinct nonempty exact lines, with clear no-op and ambiguity handling, call `await guarded_line(path, before, after)` in the same cell; do not reimplement it. ",
+                "Use complete `VERIFIED` or `UNCHANGED` content when needed. ",
+                "On `AMBIGUOUS`, stop without switching edit forms; on refusal or failed readback preserve evidence and do not retry the write. ",
+                "Contract: `/workflows/file_workflows/guarded_line` in `",
+                exec_reference_locator!(),
+                "`.",
+            ),
+            concat!(
+                "- For new UTF-8 artifacts use `await create_verified_text(path, content)` (create-only patch + exact byte readback; returns `{patch,readback}`); use `await verify_file_bytes(path, textOrUint8Array)` for an existing output. ",
+                "Exact readback receipts include `readback_sha256`. ",
+                "Both are bounded to 64 KiB. ",
+                "For a raw prefix bound to a prior original-byte digest, use await read_verified_prefix(path,{source_sha256,length?}) (one complete raw read up to 64 KiB; default prefix 3 bytes). ",
+                "For one text input (including empty), launch with `pipe_stdin:true` (non-TTY), then use `const {collection}=await finish_stdin(launch,text)` (send nonempty text once, close, collect; no relaunch). ",
+                "Save complete separate UTF-8 stdout/stderr from exit 0 with `await save_command_streams(collection, stdoutPath, stderrPath)` (or pass a complete native terminal receipt; new files, byte-verified, 64 KiB total). ",
+                "Use `await verify_paths_absent([path,...])` for absence rather than a read expected to fail. ",
+                "For grouped create + readback use `await create_verified_texts([[path,text], ...])` (returns `{patch,readbacks}`, one patch, 64 KiB total); use `readbacks[i].readback_sha256` for each verified file, also with `save_command_streams`. ",
+                "A successful return already verifies the bytes; no second read is needed. ",
+                "`apply_patch_plan` also supports line arrays and mixed edits. ",
+                "Include `remove:[[path,source_sha256], ...]` in the same plan for authorized file removals; it emits the native guard and delete hunk.",
+            ),
+        ],
         "helpers": ["guarded_line", "apply_literal_edits", "apply_patch_plan", "stage_patch_plan", "review_patch", "diff_turn_changes", "verify_paths_absent",
             "review_patch.sections", "review_patch.pages", "preview_patch_plan",
             "write_scratch_files", "remove_scratch_files", "with_scratch_files",

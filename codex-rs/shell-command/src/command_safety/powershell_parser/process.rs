@@ -160,14 +160,12 @@ impl PowershellParserProcess {
             None,
         );
         let mut child = Some(ManagedParserChild { child, _slot: slot });
+        let unavailable = || {
+            std::io::Error::new(ErrorKind::BrokenPipe, "PowerShell parser child was unavailable")
+        };
         let stdin_result = child
             .as_mut()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    ErrorKind::BrokenPipe,
-                    "PowerShell parser child was unavailable",
-                )
-            })
+            .ok_or_else(unavailable)
             .and_then(|process| take_child_stdin(&mut process.child));
         let stdin = match stdin_result {
             Ok(stdin) => stdin,
@@ -178,12 +176,7 @@ impl PowershellParserProcess {
         };
         let stdout_result = child
             .as_mut()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    ErrorKind::BrokenPipe,
-                    "PowerShell parser child was unavailable",
-                )
-            })
+            .ok_or_else(unavailable)
             .and_then(|process| take_child_stdout(&mut process.child));
         let stdout = match stdout_result {
             Ok(stdout) => stdout,

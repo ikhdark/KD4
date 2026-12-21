@@ -13,7 +13,6 @@ use super::index::ToolSearchDocumentId;
 use super::index::ToolSearchQueryTerms;
 use super::result_budget::ToolSearchResultBuilder;
 use super::result_budget::compact_exact_match_recovery;
-use super::result_budget::loadable_tool_names;
 use super::result_budget::serialize_loadable_tools;
 
 impl ToolSearchHandler {
@@ -43,7 +42,7 @@ impl ToolSearchHandler {
         'results: while let Some(result_id) = results.next() {
             let result = &result_id.info(&self.search_infos).entry;
             let exact_match = exact_query.is_none_or(|raw_query| {
-                let identity_list = query.source_qualifiers.is_empty() && self.is_identity_list(raw_query);
+                let identity_list = self.is_identity_list(raw_query, query);
                 std::iter::once(raw_query)
                     .chain(raw_query.split_whitespace().filter(|_| identity_list))
                     .chain(identity_terms.iter().map(String::as_str).filter(|_| identity_list))
@@ -56,7 +55,7 @@ impl ToolSearchHandler {
             if !exact_match
                 && self.search_index.relevance(&evidence, result_id) < MIN_TOOL_ACTIVATION_RELEVANCE
             {
-                for name in loadable_tool_names(result.output.as_ref()) {
+                for name in result.output.callable_tool_names() {
                     let name = name.to_string();
                     let bytes = serde_json::to_vec(&name)
                         .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
@@ -165,7 +164,7 @@ impl ToolSearchHandler {
             };
             let mut candidates = candidates.peekable();
             while let Some(candidate) = candidates.next() {
-                let names = loadable_tool_names(&candidate);
+                let names = candidate.callable_tool_names();
                 if names.iter().all(|name| selected.contains(name)) {
                     continue;
                 }
@@ -201,7 +200,7 @@ impl ToolSearchHandler {
             }
         }
         let (tools, encoded_tools_len) = retained.finish();
-        activation_tools.extend(tools.iter().flat_map(loadable_tool_names));
+        activation_tools.extend(tools.iter().flat_map(LoadableToolSpec::callable_tool_names));
         activation_tools.sort_unstable();
         activation_tools.dedup();
         let serialized_tools = serialize_loadable_tools(&tools);

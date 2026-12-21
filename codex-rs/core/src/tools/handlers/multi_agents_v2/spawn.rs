@@ -46,16 +46,10 @@ use launch::emit_admission_rejection_metric;
 use launch::spawn_cancelled;
 use launch::wait_for_live_spawn_dependency;
 
-use capsule::TYPED_DEPENDENCY_RECEIPTS;
-use capsule::TYPED_READ_ONLY;
-use capsule::TYPED_RECEIPT_LIFECYCLE;
-use capsule::TYPED_RELATION_HANDOFF;
-use capsule::TYPED_WRITABLE_VALIDATION;
+use capsule::append_worker_instructions;
 use capsule::capsule_with_launch_pins;
 use capsule::construct_and_attach_task_capsule;
 use capsule::model_capsule_payload;
-use capsule::typed_assignment_guidance;
-use capsule::typed_receipt_arguments;
 
 #[derive(Default)]
 pub(crate) struct Handler {
@@ -498,26 +492,11 @@ async fn spawn_agent_with_coverage(
             .unwrap_or_else(|| model_capsule_payload(canonical_capsule));
         (assignment, attempt, launch_payload)
     };
-    // Keep receipt instructions in child configuration, not the canonical capsule.
-    let instructions = config.developer_instructions.get_or_insert_default();
-    if !instructions.is_empty() {
-        instructions.push_str("\n\n");
-    }
-    let assignment = &typed_task.0;
-    instructions.push_str(TYPED_RECEIPT_LIFECYCLE);
-    instructions.push_str(typed_assignment_guidance(assignment));
-    if assignment.write_scope.is_empty() {
-        instructions.push_str(TYPED_READ_ONLY);
-    } else {
-        instructions.push_str(TYPED_WRITABLE_VALIDATION);
-    }
-    if assignment.relation.is_some() {
-        instructions.push_str(TYPED_RELATION_HANDOFF);
-    }
-    if !assignment.dependencies.is_empty() {
-        instructions.push_str(TYPED_DEPENDENCY_RECEIPTS);
-    }
-    instructions.push_str(&typed_receipt_arguments(assignment, &typed_task.1));
+    append_worker_instructions(
+        config.developer_instructions.get_or_insert_default(),
+        &typed_task.0,
+        &typed_task.1,
+    );
     let options = SpawnAgentOptions {
         parent_turn_id: Some(turn.sub_id.clone()),
         captured_environments: Some(step_context.environments.clone()),
@@ -700,28 +679,16 @@ async fn spawn_agent_with_coverage(
     });
 
     let hide_agent_metadata = turn.config.multi_agent_v2.hide_spawn_agent_metadata;
-    if hide_agent_metadata {
-        Ok(SpawnAgentResult::HiddenMetadata {
-            effective_capabilities,
-            task_name,
-            assignment_id,
-            attempt_id,
-            integration_plan,
-            overlap_warnings,
-            coverage_id,
-        })
-    } else {
-        Ok(SpawnAgentResult::WithNickname {
-            effective_capabilities,
-            task_name,
-            nickname,
-            assignment_id,
-            attempt_id,
-            integration_plan,
-            overlap_warnings,
-            coverage_id,
-        })
-    }
+    Ok(SpawnAgentResult {
+        effective_capabilities,
+        task_name,
+        nickname: (!hide_agent_metadata).then_some(nickname),
+        assignment_id,
+        attempt_id,
+        integration_plan,
+        overlap_warnings,
+        coverage_id,
+    })
 }
 
 impl CoreToolRuntime for Handler {
@@ -915,29 +882,18 @@ fn typed_task_store_error_message(error: StoreError) -> String {
 }
 
 #[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub(crate) enum SpawnAgentResult {
-    WithNickname {
-        effective_capabilities: JsonValue,
-        task_name: String,
-        nickname: Option<String>,
-        assignment_id: String,
-        attempt_id: String,
-        integration_plan: IntegrationPlan,
-        overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        coverage_id: Option<String>,
-    },
-    HiddenMetadata {
-        effective_capabilities: JsonValue,
-        task_name: String,
-        assignment_id: String,
-        attempt_id: String,
-        integration_plan: IntegrationPlan,
-        overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        coverage_id: Option<String>,
-    },
+pub(crate) struct SpawnAgentResult {
+    effective_capabilities: JsonValue,
+    task_name: String,
+    // Hidden metadata omits the key. A visible but unknown nickname is JSON null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nickname: Option<Option<String>>,
+    assignment_id: String,
+    attempt_id: String,
+    integration_plan: IntegrationPlan,
+    overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage_id: Option<String>,
 }
 
 impl SpawnAgentResult {

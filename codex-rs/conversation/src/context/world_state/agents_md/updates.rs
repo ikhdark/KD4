@@ -15,7 +15,7 @@ use sha2::Sha256;
 /// slots must keep the complete body it applies to.
 const UPDATE_SOURCE: &str = "agents_md_update";
 pub(super) const UPDATE_OPEN: &str = "<codex_internal_context source=\"agents_md_update\">";
-const UPDATE_CLOSE: &str = "</codex_internal_context>";
+const UPDATE_CLOSE: &str = codex_context_fragments::user_context::INTERNAL_CONTEXT.1;
 const UPDATE_IDENTITY: &str = "(diff identity: base ";
 /// A changed body is sent as a line diff only when the diff is at most this
 /// large and at most half the size of the body.
@@ -149,7 +149,8 @@ impl AgentsMdState {
 fn escaped_update_len(text: &str, allowance: usize) -> Option<usize> {
     let mut bytes = text.len();
     allowance.checked_sub(bytes)?;
-    for (delimiter, expansion) in [("<codex_internal_context", 3), ("</codex_internal_context>", 6)] {
+    let (open, close) = codex_context_fragments::user_context::INTERNAL_CONTEXT;
+    for (delimiter, expansion) in [(open, 3), (close, 6)] {
         for _ in text.matches(delimiter) {
             bytes = bytes.checked_add(expansion)?;
             allowance.checked_sub(bytes)?;

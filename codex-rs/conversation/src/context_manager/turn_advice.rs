@@ -55,14 +55,20 @@ pub(super) fn append_turn_advice_expiry_notices(items: &mut Vec<ResponseItem>) {
                 let previous_count = advice_owners.len();
                 advice_owners.retain(|owner| *owner == turn);
                 if advice_owners.len() != previous_count {
-                    notices.push((index, "Turn-scoped advice from earlier turns has expired. Do not follow it in any later turn. Persistent developer instructions and tool availability are unchanged."));
+                    notices.push((index, concat!(
+                        "Turn-scoped advice from earlier turns has expired. ",
+                        "Do not follow it in any later turn.",
+                    )));
                 }
             }
         } else if is_turn_local_advice(item)
             && let Some(owner) = item.turn_id()
         {
             if current_turn.is_some_and(|turn| owner != turn) {
-                notices.push((index + 1, "The immediately preceding turn-scoped advice is from a different turn. It is historical only; do not follow it. Persistent developer instructions and tool availability are unchanged."));
+                notices.push((index + 1, concat!(
+                    "The immediately preceding turn-scoped advice is from a different turn. ",
+                    "It is historical only; do not follow it.",
+                )));
             } else {
                 advice_owners.insert(owner);
             }
@@ -79,7 +85,9 @@ pub(super) fn append_turn_advice_expiry_notices(items: &mut Vec<ResponseItem>) {
         projected.push(ResponseItem::Message {
             id: None,
             role: "developer".into(),
-            content: vec![ContentItem::InputText { text: text.into() }],
+            content: vec![ContentItem::InputText {
+                text: format!("{text} Persistent developer instructions and tool availability are unchanged."),
+            }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
         });

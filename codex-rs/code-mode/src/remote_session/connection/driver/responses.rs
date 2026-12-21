@@ -26,11 +26,21 @@ use super::request_tracker::AbandonedControl;
 use super::request_tracker::CancellationAction;
 use super::session_registry::CellAdmissionError;
 
+const INVALID_CELL_RESPONSE: &str = "code-mode host returned an invalid cell response";
+
+fn mismatched_cell_response(actual: &WireCellId, expected: &WireCellId) -> String {
+    format!(
+        "code-mode host returned cell {} for request targeting {}",
+        actual.as_str(),
+        expected.as_str()
+    )
+}
+
 impl ConnectionDriver {
     fn resume_deferred_waits(&mut self, session: &RemoteSession, cell_id: &WireCellId) -> bool {
         while let Some(wait) = self.requests.pop_ready_deferred_wait(session, cell_id) {
             if wait.caller_cancellation.is_cancelled() || wait.response_tx.is_closed() {
-                let _ = wait.response_tx.send(Err("code-mode request cancelled".to_string()));
+                let _ = wait.response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
                 continue;
             }
             if !self.start_wait(
@@ -228,11 +238,7 @@ impl ConnectionDriver {
                 let result = match result {
                     Ok(HostResponse::WaitCompleted { outcome }) => {
                         if wait_outcome_cell_id(&outcome) != &cell_id {
-                            let reason = format!(
-                                "code-mode host returned cell {} for request targeting {}",
-                                wait_outcome_cell_id(&outcome).as_str(),
-                                cell_id.as_str()
-                            );
+                            let reason = mismatched_cell_response(wait_outcome_cell_id(&outcome), &cell_id);
                             let _ = response_tx.send(Err(reason.clone()));
                             self.fail(reason);
                             return false;
@@ -254,7 +260,7 @@ impl ConnectionDriver {
                         }
                     }
                     Ok(_) => {
-                        let reason = "code-mode host returned an invalid cell response".to_string();
+                        let reason = INVALID_CELL_RESPONSE.to_string();
                         let _ = response_tx.send(Err(reason.clone()));
                         self.fail(reason);
                         return false;
@@ -273,11 +279,7 @@ impl ConnectionDriver {
                 let result = match result {
                     Ok(HostResponse::WaitCompleted { outcome }) => {
                         if wait_outcome_cell_id(&outcome) != &cell_id {
-                            let reason = format!(
-                                "code-mode host returned cell {} for request targeting {}",
-                                wait_outcome_cell_id(&outcome).as_str(),
-                                cell_id.as_str()
-                            );
+                            let reason = mismatched_cell_response(wait_outcome_cell_id(&outcome), &cell_id);
                             let _ = response_tx.send(Err(reason.clone()));
                             self.fail(reason);
                             return false;
@@ -285,7 +287,7 @@ impl ConnectionDriver {
                         public_wait_outcome(session.generation, outcome.into())
                     }
                     Ok(_) => {
-                        let reason = "code-mode host returned an invalid cell response".to_string();
+                        let reason = INVALID_CELL_RESPONSE.to_string();
                         let _ = response_tx.send(Err(reason.clone()));
                         self.fail(reason);
                         return false;
@@ -358,7 +360,7 @@ impl ConnectionDriver {
         match action {
             CancellationAction::Send(id) => self.send_cancel_request(id),
             CancellationAction::DropWait(wait) => {
-                let _ = wait.response_tx.send(Err("code-mode request cancelled".to_string()));
+                let _ = wait.response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
                 true
             }
             CancellationAction::Terminate {

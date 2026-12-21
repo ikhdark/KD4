@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
 
+pub const UNCHANGED_SUMMARY: &str = "Success. unchanged: no file bytes were written.";
+
 use anyhow::Context;
 use anyhow::Result;
 use codex_exec_server::ExecutorFileSystem;
@@ -121,7 +123,7 @@ pub(super) async fn apply_hunks_with_verified_action(
                 return Err(ApplyPatchFailure::new(error.into(), delta));
             }
             let summary = if delta.is_exact() && delta.is_empty() {
-                writeln!(stdout, "Success. unchanged: no file bytes were written.")
+                writeln!(stdout, "{UNCHANGED_SUMMARY}")
             } else {
                 print_committed_summary(hunks, cwd, &delta, stdout)
             };
@@ -296,7 +298,7 @@ fn print_committed_summary(
     let requested: HashMap<_, _> = hunks.iter()
         .filter_map(|hunk| Some((hunk.resolve_path(cwd).ok()?, hunk)))
         .collect();
-    writeln!(out, "Success. Updated the following files:")?;
+    super::print_summary_header(out)?;
     let mut printed = HashSet::new();
     for change in &delta.changes {
         let path = requested.get(&change.path_uri).map_or(change.path.as_path(), |hunk| hunk.source_path());
@@ -308,13 +310,13 @@ fn print_committed_summary(
                     Some(Hunk::UpdateFile { move_path: Some(dest), .. }) => dest,
                     _ => dest,
                 };
-                writeln!(out, "M {} -> {}", path.display(), dest.display())?;
+                super::print_update(out, path, Some(dest))?;
             }
             AppliedPatchFileChange::Update { move_path: None, .. } => {
                 let key = delta.endpoint_identities.get(&change.path).cloned()
                     .unwrap_or_else(|| change.path_uri.to_string());
                 if printed.insert(key) {
-                    writeln!(out, "M {}", path.display())?;
+                    super::print_update(out, path, None)?;
                 }
             }
         }

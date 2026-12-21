@@ -6,6 +6,7 @@ mod budget;
 mod code_mode_notification;
 mod fragment;
 mod rendered;
+pub mod user_context;
 mod user_turn;
 
 pub use additional_context::AdditionalContextDeveloperFragment;
@@ -18,4 +19,6 @@ pub use fragment::ContextualUserFragment;
 pub use fragment::FragmentRegistration;
 pub use fragment::FragmentRegistrationProxy;
 pub use rendered::RenderedContextFragment;
+pub use user_turn::is_trusted_stable_context_id;
+pub use user_turn::is_user_input_item_id;
 pub use user_turn::is_user_turn_boundary;

@@ -133,6 +133,18 @@ async fn resolve_endpoint_identity(
     sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
     fold_prospective: bool,
 ) -> Result<String, ApplyPatchError> {
+    let resolution_error = |source| {
+        ApplyPatchError::IoError(IoError {
+            context: format!("Failed to resolve mutation endpoint {}", path.inferred_native_path_string()),
+            source,
+        })
+    };
+    let no_ancestor = || {
+        resolution_error(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no existing ancestor for mutation endpoint",
+        ))
+    };
     let mut candidate = path.clone();
     let mut missing_segments = Vec::new();
     let mut resolved = loop {
@@ -163,41 +175,10 @@ async fn resolve_endpoint_identity(
                         }));
                     }
                 }
-                let segment = candidate.basename().ok_or_else(|| {
-                    ApplyPatchError::IoError(IoError {
-                        context: format!(
-                            "Failed to resolve mutation endpoint {}",
-                            path.inferred_native_path_string()
-                        ),
-                        source: std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "no existing ancestor for mutation endpoint",
-                        ),
-                    })
-                })?;
-                missing_segments.push(segment);
-                candidate = candidate.parent().ok_or_else(|| {
-                    ApplyPatchError::IoError(IoError {
-                        context: format!(
-                            "Failed to resolve mutation endpoint {}",
-                            path.inferred_native_path_string()
-                        ),
-                        source: std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "no existing ancestor for mutation endpoint",
-                        ),
-                    })
-                })?;
+                missing_segments.push(candidate.basename().ok_or_else(no_ancestor)?);
+                candidate = candidate.parent().ok_or_else(no_ancestor)?;
             }
-            Err(source) => {
-                return Err(ApplyPatchError::IoError(IoError {
-                    context: format!(
-                        "Failed to resolve mutation endpoint {}",
-                        path.inferred_native_path_string()
-                    ),
-                    source,
-                }));
-            }
+            Err(source) => return Err(resolution_error(source)),
         }
     };
 

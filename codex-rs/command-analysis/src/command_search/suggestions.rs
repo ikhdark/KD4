@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use tokio_util::sync::CancellationToken;
 
 use super::MAX_SUGGESTION_ENTRIES;
+use super::RG_PATH_ERROR_NOTE;
 use super::SearchDiagnosticBudget;
 use super::reexports;
 use super::rust_module_path;
@@ -95,17 +96,20 @@ fn missing_rg_path_advisory_with_budget(
             break;
         }
     }
+    let path_hint = |detail: std::fmt::Arguments<'_>| {
+        format!("Hint: {detail} The other paths still ran, and {RG_PATH_ERROR_NOTE}")
+    };
     let missing_hint = (!notes.is_empty()).then(|| {
-        format!(
-            "Hint: `rg` could not open these search paths; possible existing paths (not verified replacements) are {}. The other paths still ran, and a path error is not evidence of no matches.",
+        path_hint(format_args!(
+            "`rg` could not open these search paths; possible existing paths (not verified replacements) are {}.",
             notes.join("; ")
-        )
+        ))
     });
     let wildcard_hint = (!wildcards.is_empty()).then(|| {
-        format!(
-            "Hint: `rg` does not expand wildcard path operands, and PowerShell or cmd leave them literal for a native command, so {} reached it as a literal path (os error 123). Search the parent directory and pass the wildcard through `--glob`, for example `rg PATTERN src --glob \"gate*\"`. The other paths still ran, and a path error is not evidence of no matches.",
+        path_hint(format_args!(
+            "`rg` does not expand wildcard path operands, and PowerShell or cmd leave them literal for a native command, so {} reached it as a literal path (os error 123). Search the parent directory and pass the wildcard through `--glob`, for example `rg PATTERN src --glob \"gate*\"`.",
             wildcards.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", ")
-        )
+        ))
     });
     match (missing_hint, wildcard_hint) {
         (Some(missing), Some(wildcard)) => Some(format!("{missing}\n{wildcard}")),

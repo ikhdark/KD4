@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use codex_agent_task_store::AgentReceipt;
+use codex_agent_task_store::CriterionEvidenceKind;
 use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::GateStatus;
 use serde_json::json;
@@ -17,8 +18,32 @@ const MAX_PROJECTED_PROSE_BYTES: usize = 512;
 const MAX_PROJECTED_DETAIL_BYTES: usize = 384;
 const MAX_PREDETERMINED_JSON_POINTERS: usize = 64;
 
+const HANDOFF: &str = "/cold_review_context/target_receipt_handoff";
+const AMENDMENT: &str = "/task/current_attempt/amendment";
+const DEPENDENCY_BLOCKERS: &str = "/task/dependency_blockers";
+const CRITERION_ASSESSMENTS: &str = "/task/criterion_assessments";
+
+// Keep inline proof selection and the recovery pointers for omitted
+// references on the same limits. Task reads give blockers higher priority.
+struct ReceiptView {
+    pointer_prefix: &'static str,
+    id_prefix: &'static str,
+    proof_limit: usize,
+}
+
+const SUBMITTED: ReceiptView = ReceiptView {
+    pointer_prefix: "/receipt",
+    id_prefix: "receipt",
+    proof_limit: MAX_PROJECTED_PROOF_REFERENCES,
+};
+const EMBEDDED: ReceiptView = ReceiptView {
+    pointer_prefix: "/task/receipt",
+    id_prefix: "task-receipt",
+    proof_limit: 0,
+};
+
 pub(super) fn bounded_receipt_projection(receipt: &AgentReceipt) -> JsonValue {
-    bounded_receipt_projection_with_proof_limit(receipt, MAX_PROJECTED_PROOF_REFERENCES)
+    bounded_receipt_projection_with_proof_limit(receipt, SUBMITTED.proof_limit)
 }
 
 fn bounded_receipt_projection_with_proof_limit(
@@ -36,16 +61,42 @@ fn bounded_receipt_projection_with_proof_limit(
         receipt.validation_call_ids.iter().map(String::as_str),
         proof_limit,
     );
-    let passed = receipt
-        .criterion_results
-        .iter()
-        .filter(|result| result.status == CriterionStatus::Passed)
-        .count();
-    let failed = receipt
-        .criterion_results
-        .iter()
-        .filter(|result| result.status == CriterionStatus::Failed)
-        .count();
+    let mut passed = 0_usize;
+    let mut failed = 0_usize;
+    let mut executions = 0_usize;
+    let mut inspections = 0_usize;
+    let mut passed_without_execution = 0_usize;
+    let mut passed_without_evidence = 0_usize;
+    let mut execution_refs = Vec::new();
+    let mut inspection_refs = Vec::new();
+    for result in &receipt.criterion_results {
+        let reported_pass = result.status == CriterionStatus::Passed;
+        passed += usize::from(reported_pass);
+        failed += usize::from(result.status == CriterionStatus::Failed);
+        let Some(reference) = &result.evidence_ref else {
+            passed_without_evidence += usize::from(reported_pass);
+            passed_without_execution += usize::from(reported_pass);
+            continue;
+        };
+        let (references, key) = match reference.kind {
+            CriterionEvidenceKind::ValidationExecution => {
+                executions += 1;
+                (&mut execution_refs, "execution")
+            }
+            CriterionEvidenceKind::SourceInspection => {
+                inspections += 1;
+                passed_without_execution += usize::from(reported_pass);
+                (&mut inspection_refs, "source_inspection")
+            }
+        };
+        if references.len() < proof_limit
+            && result.criterion_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES
+            && reference.call_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES
+            && reference.workspace_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES
+        {
+            references.push(json!({"criterion_id": result.criterion_id, (key): reference}));
+        }
+    }
     json!({
         "assignment_id": receipt.assignment_id,
         "attempt_id": receipt.attempt_id,
@@ -58,22 +109,16 @@ fn bounded_receipt_projection_with_proof_limit(
             "total": receipt.criterion_results.len(),
             "passed": passed,
             "reported_passed": passed,
-            "with_evidence_reference": receipt.criterion_results.iter().filter(|result| result.evidence_ref.is_some()).count(),
-            "with_execution_reference": receipt.criterion_results.iter().filter(|result| result.evidence_ref.as_ref().is_some_and(|reference| reference.kind == codex_agent_task_store::CriterionEvidenceKind::ValidationExecution)).count(),
-            "with_source_inspection_reference": receipt.criterion_results.iter().filter(|result| result.evidence_ref.as_ref().is_some_and(|reference| reference.kind == codex_agent_task_store::CriterionEvidenceKind::SourceInspection)).count(),
-            "reported_passed_without_execution_reference": receipt.criterion_results.iter().filter(|result| result.status == CriterionStatus::Passed && !result.evidence_ref.as_ref().is_some_and(|reference| reference.kind == codex_agent_task_store::CriterionEvidenceKind::ValidationExecution)).count(),
-            "reported_passed_without_evidence_reference": receipt.criterion_results.iter().filter(|result| result.status == CriterionStatus::Passed && result.evidence_ref.is_none()).count(),
+            "with_evidence_reference": executions + inspections,
+            "with_execution_reference": executions,
+            "with_source_inspection_reference": inspections,
+            "reported_passed_without_execution_reference": passed_without_execution,
+            "reported_passed_without_evidence_reference": passed_without_evidence,
             "failed": failed,
             "not_run": receipt.criterion_results.len().saturating_sub(passed + failed),
         },
-        "criterion_execution_references": receipt.criterion_results.iter().filter_map(|result| {
-            result.evidence_ref.as_ref().filter(|reference| reference.kind == codex_agent_task_store::CriterionEvidenceKind::ValidationExecution && result.criterion_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES && reference.call_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES && reference.workspace_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES)
-                .map(|reference| json!({"criterion_id": result.criterion_id, "execution": reference}))
-        }).take(proof_limit).collect::<Vec<_>>(),
-        "criterion_source_inspection_references": receipt.criterion_results.iter().filter_map(|result| {
-            result.evidence_ref.as_ref().filter(|reference| reference.kind == codex_agent_task_store::CriterionEvidenceKind::SourceInspection && result.criterion_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES && reference.call_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES && reference.workspace_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES)
-                .map(|reference| json!({"criterion_id": result.criterion_id, "source_inspection": reference}))
-        }).take(proof_limit).collect::<Vec<_>>(),
+        "criterion_execution_references": execution_refs,
+        "criterion_source_inspection_references": inspection_refs,
         "evidence_scope": "Recorded source acquisitions and validation executions, distinguished by producer kind. Source acquisition is not execution or semantic review; test coverage and current freshness are not established by this receipt alone.",
         "omitted_item_counts": {
             "changed_paths": omitted_changed_paths,
@@ -85,6 +130,10 @@ fn bounded_receipt_projection_with_proof_limit(
     })
 }
 
+fn retain_exact_string(value: &str, retained: usize, limit: usize) -> bool {
+    retained < limit && value.len() <= MAX_PROJECTED_EXACT_STRING_BYTES
+}
+
 fn bounded_exact_strings<'a>(
     values: impl IntoIterator<Item = &'a str>,
     limit: usize,
@@ -92,7 +141,7 @@ fn bounded_exact_strings<'a>(
     let mut retained = Vec::new();
     let mut omitted = 0;
     for value in values {
-        if retained.len() < limit && value.len() <= MAX_PROJECTED_EXACT_STRING_BYTES {
+        if retain_exact_string(value, retained.len(), limit) {
             retained.push(value.to_owned());
         } else {
             omitted += 1;
@@ -121,14 +170,17 @@ fn bounded_prose_to(value: Option<&str>, limit: usize) -> Option<String> {
     Some(format!("{}...", &value[..end]))
 }
 
+fn recent_observations(len: usize) -> std::ops::Range<usize> {
+    len.saturating_sub(MAX_PROJECTED_RECENT_OBSERVATIONS)..len
+}
+
+fn unresolved_gate(status: GateStatus) -> bool {
+    !matches!(status, GateStatus::Passed | GateStatus::Waived)
+}
 
 pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
     let task = &result.task;
-    let recent_observation_start = task
-        .observations
-        .len()
-        .saturating_sub(MAX_PROJECTED_RECENT_OBSERVATIONS);
-    let recent_observations = task.observations[recent_observation_start..]
+    let recent_observations = task.observations[recent_observations(task.observations.len())]
         .iter()
         .map(|observation| {
             json!({
@@ -194,7 +246,7 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
     });
     let handoffs = result.receipt_handoffs.iter()
         .map(|handoff| {
-            let pointer = "/cold_review_context/target_receipt_handoff";
+            let pointer = HANDOFF;
             json!({
                 "assignment_id": handoff.assignment_id,
                 "attempt_id": handoff.current_attempt.attempt_id,
@@ -234,11 +286,11 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
                 "/cold_review_context/nearest_tests",
             ]),
             "recovery_json_pointer": result.cold_review_context.as_ref()
-                .map(|_| "/cold_review_context/target_receipt_handoff"),
+                .map(|_| HANDOFF),
         },
         "assignment_id": task.assignment.assignment_id,
         "attempt_id": task.current_attempt.attempt_id,
-        "contract_recovery_json_pointers": ["/task/assignment", "/task/current_attempt/amendment"],
+        "contract_recovery_json_pointers": ["/task/assignment", AMENDMENT],
         "bootstrap_recovery": result.bootstrap_recovery,
         "assignment_kind": task.assignment.assignment_kind,
         "attempt_state": task.current_attempt.state,
@@ -247,13 +299,13 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             "captured": task.dependency_admissions.len(),
             "recovery_json_pointer": "/task/dependency_admissions",
             "current_blockers": task.dependency_blockers.len(),
-            "blockers_recovery_json_pointer": "/task/dependency_blockers",
+            "blockers_recovery_json_pointer": DEPENDENCY_BLOCKERS,
         },
         "gates": task.gates.iter().map(|gate| json!({
             "kind": gate.kind,
             "status": gate.status,
         })).collect::<Vec<_>>(),
-        "unresolved_gates": task.gates.iter().filter(|gate| !matches!(gate.status, GateStatus::Passed | GateStatus::Waived)).map(|gate| json!({
+        "unresolved_gates": task.gates.iter().filter(|gate| unresolved_gate(gate.status)).map(|gate| json!({
             "kind": gate.kind,
             "status": gate.status,
             "reason": bounded_detail(Some(&gate.reason)),
@@ -266,10 +318,10 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             "scope": "Explicit evidence policies only: source acquisition, exact historical execution, or source- and binary-bound native syntax. Not general semantic correctness.",
             "satisfied": task.criterion_assessments.iter().filter(|assessment| assessment.satisfied).count(),
             "unsatisfied": task.criterion_assessments.iter().filter(|assessment| !assessment.satisfied).count(),
-            "recovery_json_pointer": "/task/criterion_assessments",
+            "recovery_json_pointer": CRITERION_ASSESSMENTS,
         },
         "recent_observations": recent_observations,
-        "receipt": task.receipt.as_ref().map(|receipt| bounded_receipt_projection_with_proof_limit(receipt, 0)),
+        "receipt": task.receipt.as_ref().map(|receipt| bounded_receipt_projection_with_proof_limit(receipt, EMBEDDED.proof_limit)),
         "workspace": {
             "last_progress_at": task.workspace_status.last_progress_at,
             "lease_state": task.workspace_status.lease_state,
@@ -305,23 +357,29 @@ fn push_predetermined_json_pointer(
     selectors.push(codex_tools::ToolOutputProjectionJsonPointer { id, pointer });
 }
 
-fn append_receipt_projection_json_pointers(
+fn append_blocker_pointers(
     selectors: &mut Vec<codex_tools::ToolOutputProjectionJsonPointer>,
     receipt: &AgentReceipt,
-    pointer_prefix: &str,
-    id_prefix: &str,
-    proof_limit: usize,
+    view: &ReceiptView,
 ) {
-    for (index, _) in receipt.blockers.iter().enumerate() {
+    for index in 0..receipt.blockers.len() {
         if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
             return;
         }
         push_predetermined_json_pointer(
             selectors,
-            format!("{id_prefix}:blocker:{index}"),
-            format!("{pointer_prefix}/blockers/{index}"),
+            format!("{}:blocker:{index}", view.id_prefix),
+            format!("{}/blockers/{index}", view.pointer_prefix),
         );
     }
+}
+
+fn append_receipt_details(
+    selectors: &mut Vec<codex_tools::ToolOutputProjectionJsonPointer>,
+    receipt: &AgentReceipt,
+    view: &ReceiptView,
+) {
+    let ReceiptView { pointer_prefix, id_prefix, proof_limit } = *view;
     for (index, _) in receipt.risks.iter().enumerate() {
         if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
             return;
@@ -378,9 +436,7 @@ fn append_receipt_projection_json_pointers(
         if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
             return;
         }
-        let inline_eligible = call_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES;
-        let retained_inline = inline_eligible && retained_proofs < proof_limit;
-        if retained_inline {
+        if retain_exact_string(call_id, retained_proofs, proof_limit) {
             retained_proofs = retained_proofs.saturating_add(1);
         } else {
             push_predetermined_json_pointer(
@@ -396,13 +452,8 @@ pub(super) fn receipt_projection_json_pointers(
     receipt: &AgentReceipt,
 ) -> Vec<codex_tools::ToolOutputProjectionJsonPointer> {
     let mut selectors = Vec::new();
-    append_receipt_projection_json_pointers(
-        &mut selectors,
-        receipt,
-        "/receipt",
-        "receipt",
-        MAX_PROJECTED_PROOF_REFERENCES,
-    );
+    append_blocker_pointers(&mut selectors, receipt, &SUBMITTED);
+    append_receipt_details(&mut selectors, receipt, &SUBMITTED);
     selectors
 }
 
@@ -412,16 +463,16 @@ pub(super) fn task_projection_json_pointers(
     let task = &result.task;
     let mut selectors = Vec::new();
     if !task.dependency_blockers.is_empty() {
-        push_predetermined_json_pointer(&mut selectors, "task:dependency-blockers", "/task/dependency_blockers");
+        push_predetermined_json_pointer(&mut selectors, "task:dependency-blockers", DEPENDENCY_BLOCKERS);
     }
     if !task.criterion_assessments.is_empty() {
-        push_predetermined_json_pointer(&mut selectors, "task:criterion-assessments", "/task/criterion_assessments");
+        push_predetermined_json_pointer(&mut selectors, "task:criterion-assessments", CRITERION_ASSESSMENTS);
     }
     if result.cold_review_context.is_some() {
         push_predetermined_json_pointer(
             &mut selectors,
             "task:target-receipt-handoff",
-            "/cold_review_context/target_receipt_handoff",
+            HANDOFF,
         );
     }
     for index in 0..task.dependency_admissions.len() {
@@ -432,16 +483,10 @@ pub(super) fn task_projection_json_pointers(
         );
     }
     if let Some(receipt) = task.receipt.as_ref() {
-        for (index, _) in receipt.blockers.iter().enumerate() {
-            push_predetermined_json_pointer(
-                &mut selectors,
-                format!("task-receipt:blocker:{index}"),
-                format!("/task/receipt/blockers/{index}"),
-            );
-        }
+        append_blocker_pointers(&mut selectors, receipt, &EMBEDDED);
     }
     for (index, gate) in task.gates.iter().enumerate() {
-        if matches!(gate.status, GateStatus::Passed | GateStatus::Waived) {
+        if !unresolved_gate(gate.status) {
             continue;
         }
         push_predetermined_json_pointer(
@@ -495,7 +540,7 @@ pub(super) fn task_projection_json_pointers(
         push_predetermined_json_pointer(
             &mut selectors,
             "task:active-amendment",
-            "/task/current_attempt/amendment",
+            AMENDMENT,
         );
     }
     if task
@@ -556,11 +601,7 @@ pub(super) fn task_projection_json_pointers(
             "/cold_review_context",
         );
     }
-    let observation_start = task
-        .observations
-        .len()
-        .saturating_sub(MAX_PROJECTED_RECENT_OBSERVATIONS);
-    for index in observation_start..task.observations.len() {
+    for index in recent_observations(task.observations.len()) {
         push_predetermined_json_pointer(
             &mut selectors,
             format!("task:recent-observation:{index}"),
@@ -581,13 +622,7 @@ pub(super) fn task_projection_json_pointers(
                 );
             }
         }
-        append_receipt_projection_json_pointers(
-            &mut selectors,
-            receipt,
-            "/task/receipt",
-            "task-receipt",
-            0,
-        );
+        append_receipt_details(&mut selectors, receipt, &EMBEDDED);
     }
     selectors
 }

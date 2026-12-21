@@ -169,13 +169,14 @@ fn lint_rg_literal_glob_paths(
     }
     for arg in rg_search_path_operands(&[argv.to_vec()]).unwrap_or_default() {
         if looks_like_unexpanded_glob_path(&arg) {
+            let shell_detail = |shell: &str| {
+                format!(
+                    "{shell} does not POSIX-expand native-command wildcard path arguments; `rg` receives `{arg}` as a literal path."
+                )
+            };
             let detail = match syntax {
-                Some(CommandSyntax::PowerShell) => format!(
-                    "PowerShell does not POSIX-expand native-command wildcard path arguments; `rg` receives `{arg}` as a literal path."
-                ),
-                Some(CommandSyntax::Cmd) => format!(
-                    "cmd does not POSIX-expand native-command wildcard path arguments; `rg` receives `{arg}` as a literal path."
-                ),
+                Some(CommandSyntax::PowerShell) => shell_detail("PowerShell"),
+                Some(CommandSyntax::Cmd) => shell_detail("cmd"),
                 _ => format!(
                     "`rg` direct argv path arguments are not shell-expanded; `{arg}` is passed as a literal path."
                 ),

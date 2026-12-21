@@ -42,6 +42,11 @@ const SPILL_RETENTION_POLICY: SpillRetentionPolicy = SpillRetentionPolicy {
     max_bytes: 64 * 1024 * 1024,
 };
 
+/// Check a whole hook fragment before any host-specific framing or turn budget.
+pub fn hook_output_fits_inline(text: &str) -> bool {
+    approx_token_count(text) <= HOOK_OUTPUT_TOKEN_LIMIT
+}
+
 struct SpillFile {
     path: PathBuf,
     modified: SystemTime,
@@ -108,7 +113,7 @@ impl HookOutputSpiller {
         // Avoid carrying closure-backed iterator adapters across awaits.
         for item in items {
             let text = text_of(item);
-            if approx_token_count(text) <= HOOK_OUTPUT_TOKEN_LIMIT {
+            if hook_output_fits_inline(text) {
                 continue;
             }
             let (_, thread_dir) = match spool {

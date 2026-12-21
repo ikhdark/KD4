@@ -56,6 +56,36 @@ impl SkillInstructionRevision {
 }
 
 impl SkillInjection {
+    /// Shared by host delivery and the extension's budget counter and renderer.
+    /// Only complete host injections include an in-band revision.
+    pub fn write_body(
+        output: &mut impl std::fmt::Write,
+        name: &str,
+        path: &str,
+        contents: &str,
+        scope: Option<SkillScope>,
+        source_id: Option<&str>,
+    ) -> std::fmt::Result {
+        write!(
+            output,
+            "\n<name>{}</name>\n<path>{}</path>",
+            escape_fragment_text(name),
+            escape_fragment_text(path)
+        )?;
+        if let Some(scope) = scope {
+            write!(output, "\n<scope>{}</scope>", crate::skill_scope_label(scope))?;
+        }
+        output.write_str("\n")?;
+        if let Some(source) = source_id {
+            let revision = SkillInstructionRevision::content_digest(contents);
+            writeln!(output, "<source_id>{source}</source_id>\n<revision>{revision}</revision>")?;
+            output.write_str(
+                "This successful read replaces earlier instructions from this same source_id and authority role only; independent user constraints remain.\n",
+            )?;
+        }
+        writeln!(output, "{}", escape_fragment_text(contents))
+    }
+
     /// Only callers delivering the complete body may stamp this identity.
     pub fn revision_identity(&self) -> Option<SkillInstructionRevision> {
         self.source_id
@@ -104,22 +134,20 @@ impl ContextualUserFragment for SkillInjection {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        ("<skill>", "</skill>")
+        codex_context_fragments::user_context::SKILL
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
-        let identity = self.source_id.as_ref().map(|source| {
-            let revision = SkillInstructionRevision::content_digest(&self.contents);
-            format!("<source_id>{source}</source_id>\n<revision>{revision}</revision>\nThis successful read replaces earlier instructions from this same source_id and authority role only; independent user constraints remain.\n")
-        }).unwrap_or_default();
-        std::borrow::Cow::Owned(format!(
-            "\n<name>{}</name>\n<path>{}</path>\n<scope>{}</scope>\n{}{}\n",
-            escape_fragment_text(&self.name),
-            escape_fragment_text(&self.path),
-            crate::skill_scope_label(self.scope),
-            identity,
-            escape_fragment_text(&self.contents)
-        ))
+        let mut body = String::new();
+        let _ = Self::write_body(
+            &mut body,
+            &self.name,
+            &self.path,
+            &self.contents,
+            Some(self.scope),
+            self.source_id.as_deref(),
+        );
+        std::borrow::Cow::Owned(body)
     }
 }
 

@@ -32,13 +32,6 @@ pub(super) async fn bounded_failure_read<T>(
     }
 }
 
-pub(super) fn append_failure_notice(output: &mut ExecCommandToolOutput, notice: String) {
-    output.repair_notice = Some(match output.repair_notice.take() {
-        Some(previous) => format!("{previous}\n{notice}"),
-        None => notice,
-    });
-}
-
 /// Publish a separate, exact byte locator before storage can block. Do not
 /// replace the process owner's cumulative log, rewrite its byte map, or
 /// invent producer bytes from a failure notice. A durability failure can
@@ -95,7 +88,7 @@ pub(super) fn retain_nested_failure_output(
                 .await;
         }
     });
-    append_failure_notice(output, format!(
+    super::append_notice(&mut output.repair_notice, "\n", format!(
         "Recovery storage pending for {scope}; this is separate from the process log. Do not rerun or resend input. {}",
         serde_json::json!({
             "tool": "read_tool_output", "arguments": {

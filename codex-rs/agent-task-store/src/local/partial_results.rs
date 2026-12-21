@@ -7,6 +7,10 @@ use serde::Deserialize;
 
 const MAX_PARTIAL_RESULT_BYTES: usize = 64 * 1024;
 
+fn version_exhausted() -> StoreError {
+    StoreError::InvalidAssignment("partial result version exhausted".into())
+}
+
 fn checked_partial(
     assignment: &Assignment,
     attempt_id: AttemptId,
@@ -138,9 +142,7 @@ impl LocalAgentTaskStore {
             .fetch_optional(&mut *transaction).await?
             .map(|row| checked_partial(&assignment, attempt_id, row)).transpose()?;
         let current_version = latest.as_ref().map_or(0, |result| result.version);
-        let version = expected_version.checked_add(1).ok_or_else(|| {
-            StoreError::InvalidAssignment("partial result version exhausted".into())
-        })?;
+        let version = expected_version.checked_add(1).ok_or_else(version_exhausted)?;
         if current_version != expected_version {
             if let Some(latest) = latest
                 && latest.version == version
@@ -161,9 +163,7 @@ impl LocalAgentTaskStore {
             )));
         }
         if version >= HOST_PARTIAL_VERSION_BASE {
-            return Err(StoreError::InvalidAssignment(
-                "partial result version exhausted".into(),
-            ));
+            return Err(version_exhausted());
         }
         // Historical attempts can replay committed data, but cannot append.
         require_loaded_active_current_attempt_tx(&mut transaction, &attempt).await?;
@@ -224,7 +224,7 @@ impl LocalAgentTaskStore {
             .fetch_one(&mut *transaction).await?;
         let version = u32::try_from(
             latest_host.unwrap_or_else(|| i64::from(HOST_PARTIAL_VERSION_BASE)) + 1,
-        ).map_err(|_| StoreError::InvalidAssignment("partial result version exhausted".into()))?;
+        ).map_err(|_| version_exhausted())?;
         // Periodic host checkpoints contain no handoff or authority change.
         // Keep them retrievable without publishing a parent wake event.
         let result = Self::persist_partial_result_tx(

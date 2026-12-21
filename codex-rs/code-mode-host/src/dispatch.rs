@@ -36,6 +36,7 @@ use super::catalog::CatalogTurn;
 use super::delegate::RemoteDelegate;
 use super::peer::HostPeer;
 
+const HOST_SHUTTING_DOWN: &str = "code-mode host is shutting down";
 const MAX_RECENT_REQUEST_IDS: usize = 4096;
 const MAX_RECENT_SESSION_IDS: usize = 4096;
 
@@ -182,7 +183,7 @@ impl HostState {
         if self.closing.load(Ordering::Acquire) {
             self.respond(
                 request_id,
-                Err("code-mode host is shutting down".to_string()),
+                Err(HOST_SHUTTING_DOWN.to_string()),
             );
             return;
         }
@@ -224,7 +225,7 @@ impl HostState {
         // Started. Cancellation or a runtime rejection leaves the catalog as-is.
         let result = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => Err("code-mode request cancelled".to_string()),
+            _ = cancellation.cancelled() => Err(super::REQUEST_CANCELLED.to_string()),
             result = session.execute(request) => result,
         };
         match result {
@@ -261,7 +262,7 @@ impl HostState {
         if self.closing.load(Ordering::Acquire) {
             self.respond(
                 request_id,
-                Err("code-mode host is shutting down".to_string()),
+                Err(HOST_SHUTTING_DOWN.to_string()),
             );
             return;
         }
@@ -341,7 +342,7 @@ impl HostState {
                                 .to_string())
                         }
                     },
-                    None => Err(format!("unknown code-mode session {session_id}")),
+                    None => Err(session_id.unknown_session_error()),
                 };
                 self.respond(request_id, result);
             }
@@ -356,7 +357,7 @@ impl HostState {
             ));
         }
         if self.closing.load(Ordering::Acquire) {
-            return Err("code-mode host is shutting down".to_string());
+            return Err(HOST_SHUTTING_DOWN.to_string());
         }
         if sessions.len() >= MAX_OPEN_SESSIONS {
             return Err(SESSION_OPEN_CAPACITY.to_string());
@@ -397,7 +398,7 @@ impl HostState {
             .unwrap_or_else(PoisonError::into_inner)
             .get(session_id)
             .cloned()
-            .ok_or_else(|| format!("unknown code-mode session {session_id}"))
+            .ok_or_else(|| session_id.unknown_session_error())
     }
 
     fn respond(&self, id: RequestId, result: Result<HostResponse, String>) {

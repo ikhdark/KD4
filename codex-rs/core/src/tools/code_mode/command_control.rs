@@ -344,13 +344,18 @@ pub(super) fn cancellation_confirmed(state: &JsonValue) -> bool {
             == Some(&JsonValue::from("shutdown_confirmed"))
 }
 
+pub(super) fn expected_nonzero_exit(state: &JsonValue) -> bool {
+    (state["search_no_match"] == true
+        || (state["outcome"] == "differences_found" && state["success"] == true))
+        && state["exit_code"] == 1
+}
+
 /// Completed successful commands already have exact packet/history custody.
 pub(super) fn command_state_proven_success(state: &JsonValue) -> bool {
     state["execution_state"] == "exited"
         && state["process_exited"] == true
         && state["session_id"].is_null()
-        && (state["exit_code"] == 0
-            || ((state["search_no_match"] == true || (state["outcome"] == "differences_found" && state["success"] == true)) && state["exit_code"] == 1))
+        && (state["exit_code"] == 0 || expected_nonzero_exit(state))
         && state["error"].is_null()
         && state["streams_complete"] == true
         && state["unobserved_settlement_output"] != true

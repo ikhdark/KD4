@@ -1,6 +1,6 @@
+const previewLimitMessage = "preview exceeds 8 Mi UTF-16 units";
 function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey, originals}, planBuilder) {
-  // Match the native counted-replacement model: every site is located on
-  // the same original image, even when a replacement contains another term.
+  // As in native counted replacements, locate every site in one original, even if a replacement contains another term.
   const previewReplacements = (before, edits) => {
     if (!Array.isArray(before) || !before.length || before.length > 32 ||
         !Array.isArray(edits) || !edits.length || edits.length > patchLimit)
@@ -51,12 +51,12 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
       for (const { at, end, to } of sites.sort((a, b) => a.at - b.at)) {
         if (at < offset) throw new Error("overlapping replacements: " + path);
         remainingChars -= at - offset + to.length;
-        if (remainingChars < 0) throw new RangeError("preview exceeds 8 Mi UTF-16 units");
+        if (remainingChars < 0) throw new RangeError(previewLimitMessage);
         parts.push(original.slice(offset, at), to);
         offset = end;
       }
       remainingChars -= original.length - offset;
-      if (remainingChars < 0) throw new RangeError("preview exceeds 8 Mi UTF-16 units");
+      if (remainingChars < 0) throw new RangeError(previewLimitMessage);
       parts.push(original.slice(offset));
       const text = parts.join("");
       if (text === original) throw new Error("unchanged original: " + path);

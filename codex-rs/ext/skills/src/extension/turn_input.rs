@@ -196,9 +196,9 @@ where
                 match read {
                     Ok(prompt) => prompt.complete_cost(entry),
                     Err(message) => {
-                        let contents = format!("Instructions were not loaded. {message}");
+                        let contents = SkillInstructions::failure_contents(message);
                         SkillInstructions::rendered_len_parts(
-                            &entry.name, entry.main_prompt.as_str(), &[&contents], entry.source_scope,
+                            &entry.name, entry.main_prompt.as_str(), &contents, entry.source_scope,
                         )
                     }
                 }
@@ -309,12 +309,10 @@ where
                             &input.turn_id,
                             format!("Failed to load skill `{}`: {message}", entry.name),
                         );
-                        let failure = SkillInstructions {
-                            name: entry.name.clone(),
-                            path: entry.main_prompt.as_str().to_string(),
-                            contents: format!("Instructions were not loaded. {message}"),
-                            source_scope: entry.source_scope,
-                        };
+                        let failure = SkillInstructions::for_entry(
+                            entry,
+                            SkillInstructions::failure_contents(&message),
+                        );
                         if failure.rendered_len() <= budget {
                             fragments.push(Box::new(failure));
                         } else {

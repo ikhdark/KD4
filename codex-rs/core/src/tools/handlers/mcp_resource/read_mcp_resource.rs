@@ -1,6 +1,5 @@
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
-use crate::tools::context::ToolPayload;
 use codex_tools::builtin_specs::create_read_mcp_resource_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -23,7 +22,7 @@ pub struct ReadMcpResourceHandler;
 
 impl ToolExecutor<ToolInvocation> for ReadMcpResourceHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("read_mcp_resource")
+        ToolName::plain(Self::TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
@@ -40,6 +39,8 @@ impl ToolExecutor<ToolInvocation> for ReadMcpResourceHandler {
 }
 
 impl ReadMcpResourceHandler {
+    const TOOL_NAME: &'static str = "read_mcp_resource";
+
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
@@ -55,16 +56,7 @@ impl ReadMcpResourceHandler {
         let turn = std::sync::Arc::clone(&step_context.turn);
         let manager = step_context.mcp.manager();
 
-        let arguments = match payload {
-            ToolPayload::Function { arguments } => arguments,
-            _ => {
-                return Err(super::settled_recovery_failure(FunctionCallError::RespondToModel(
-                    "read_mcp_resource handler received unsupported payload".to_string(),
-                )));
-            }
-        };
-
-        let arguments = parse_arguments(arguments.as_str())?;
+        let arguments = parse_arguments(&payload, Self::TOOL_NAME)?;
         let args: ReadResourceArgs = parse_args(arguments.clone())?;
         let ReadResourceArgs { server, uri } = args;
         let server = normalize_required_string("server", server)?;
@@ -72,7 +64,7 @@ impl ReadMcpResourceHandler {
 
         let invocation = McpInvocation {
             server: server.clone(),
-            tool: "read_mcp_resource".to_string(),
+            tool: Self::TOOL_NAME.to_string(),
             arguments,
         };
 

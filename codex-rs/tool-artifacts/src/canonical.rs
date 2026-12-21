@@ -29,7 +29,8 @@ use crate::logical_transaction::finish_logical_artifact_transaction;
 use crate::retention::index::{RetentionIndexToken, publish_known_path, reject_stale_delta};
 use crate::retention::listing::artifact_retention_record_with_bytes_blocking;
 use crate::retention::locks::{
-    record_retention_sweep_permit_failure, retention_sweep_admission_for_directory,
+    RetentionSweepPermit, record_retention_sweep_permit_failure, retention_sweep_admission_for_directory,
+    retention_sweep_permit_blocking_with_deadline,
 };
 
 pub(super) struct StagedCanonicalOutput {
@@ -126,7 +127,49 @@ impl PreparedCanonicalCommit {
     }
 }
 
+const RETENTION_LOCK_LOST: &str = "lost the canonical artifact retention lock";
+const METADATA_OVER_BUDGET: &str = "artifact metadata does not fit the retained-family budget";
+
+fn commit_retention_permit(
+    root: &Path,
+    process_permit: OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+) -> Result<RetentionSweepPermit, String> {
+    let lock_started = std::time::Instant::now();
+    let permit = retention_sweep_permit_blocking_with_deadline(root, process_permit, Some(deadline));
+    record_slow_artifact_commit_phase(root, "shared_lock", lock_started);
+    permit.map_err(|error| {
+        record_retention_sweep_permit_failure(root, &error);
+        format!("failed to acquire canonical artifact retention lock: {error}")
+    })
+}
+
+fn reconciliation_error(err: std::io::Error) -> String {
+    format!("failed to reconcile artifact transactions: {err}")
+}
+
+fn begin_transaction_error(err: std::io::Error) -> String {
+    format!("failed to begin artifact transaction: {err}")
+}
+
+fn metadata_write_error(err: std::io::Error) -> String {
+    format!("failed to write artifact metadata: {err}")
+}
+
 impl StagedCanonicalOutput {
+    fn failed_install(&self, start: u64, staged_path: &Path, err: std::io::Error) -> CanonicalOutputArtifact {
+        CanonicalOutputArtifact {
+            id: Some(self.id),
+            retained_bytes: start,
+            complete: false,
+            unavailable_ranges: vec![CanonicalByteRange::new(start, self.canonical.exact_bytes)],
+            error: Some(format!(
+                "failed to install staged artifact segment `{}`: {err}",
+                staged_path.display()
+            )),
+        }
+    }
+
     pub(super) fn failed(&self, error: String) -> CanonicalOutputArtifact {
         let retained_bytes = self.existing_bytes.unwrap_or_default();
         CanonicalOutputArtifact {

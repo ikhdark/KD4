@@ -85,6 +85,7 @@ pub(crate) use edit_intents::Handler as DeclareEditIntentsHandler;
 mod list_agents;
 mod message_tool;
 mod resource_lock;
+mod schema;
 mod spawn;
 mod task;
 mod target;
@@ -128,6 +129,33 @@ async fn retain_snapshot(
         .await;
     complete_snapshot_id(&artifact, canonical)
         .ok_or_else(|| artifact.error.unwrap_or_else(|| "incomplete snapshot".into()))
+}
+
+enum ReportSnapshot {
+    Agents,
+    Receipts(usize),
+}
+
+impl ReportSnapshot {
+    fn recovery(self, artifact_id: &str, bytes: u64, sha256: &str) -> JsonValue {
+        let (pointer, count) = match self {
+            Self::Agents => ("/agents", None),
+            Self::Receipts(count) => ("/receipts", Some(count)),
+        };
+        let mut recovery = serde_json::json!({
+            "tool": "read_tool_output",
+            "arguments": {
+                "artifact_id": artifact_id,
+                "selectors": [{"kind": "json_pointer", "pointer": pointer}],
+            },
+        });
+        if let Some(count) = count {
+            recovery["receipt_count"] = count.into();
+        }
+        recovery["canonical_sha256"] = sha256.into();
+        recovery["canonical_bytes"] = bytes.into();
+        recovery
+    }
 }
 
 /// The kind of a host-side storage failure, or `None` when the store rejected

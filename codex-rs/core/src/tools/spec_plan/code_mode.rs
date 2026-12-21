@@ -16,6 +16,15 @@ use super::CoreToolPlanContext;
 use super::PlannedTools;
 use super::warm_tool_contract_hashes;
 
+#[derive(Clone, Copy)]
+enum EagerBuiltin {
+    ExecCommand,
+    ApplyPatch,
+    ReadFile,
+    ReadToolOutput,
+    UpdatePlan,
+}
+
 fn build_code_mode_executors(
     turn_context: &TurnContext,
     scoped_read_only_assignment: bool,
@@ -38,13 +47,13 @@ fn build_code_mode_executors(
     phases.mark("contract_hashes");
     for executor in executors {
         let exposure = executor.exposure();
-        if exposure == ToolExposure::DirectModelOnly {
-            direct_only_tool_names.push(executor.tool_name().to_string());
-            continue;
-        }
-
-        if exposure == ToolExposure::Hidden {
-            continue;
+        match exposure {
+            ToolExposure::DirectModelOnly => {
+                direct_only_tool_names.push(executor.tool_name().to_string());
+                continue;
+            }
+            ToolExposure::Hidden => continue,
+            ToolExposure::Deferred | ToolExposure::Direct => {}
         }
 
         let mut spec = executor.spec().clone();
@@ -58,17 +67,22 @@ fn build_code_mode_executors(
         // An external tool can use a built-in name when the native runtime
         // is absent. Its own contract must not advertise native capabilities.
         let native_name = executor.native_name();
-        match native_name {
-            Some("exec_command") => has_native_exec_command = true,
-            Some("apply_patch") => has_native_apply_patch = true,
-            Some("inspect_files") => {
-                let routes = executor.runtime().operation_routes();
-                has_nested_list_files |= routes.contains_key("list");
-                has_nested_file_search |= routes.get("search") == Some(&ToolName::plain("file_search"));
-            }
-            _ => {}
+        let eager = match native_name {
+            Some("exec_command") => Some(EagerBuiltin::ExecCommand),
+            Some("apply_patch") => Some(EagerBuiltin::ApplyPatch),
+            Some("read_file") => Some(EagerBuiltin::ReadFile),
+            Some("read_tool_output") => Some(EagerBuiltin::ReadToolOutput),
+            Some("update_plan") => Some(EagerBuiltin::UpdatePlan),
+            _ => None,
+        };
+        has_native_exec_command |= matches!(eager, Some(EagerBuiltin::ExecCommand));
+        has_native_apply_patch |= matches!(eager, Some(EagerBuiltin::ApplyPatch));
+        if native_name == Some("inspect_files") {
+            let routes = executor.runtime().operation_routes();
+            has_nested_list_files |= routes.contains_key("list");
+            has_nested_file_search |= routes.get("search") == Some(&ToolName::plain("file_search"));
         }
-        if native_name == Some("read_file")
+        if matches!(eager, Some(EagerBuiltin::ReadFile))
             && let ToolSpec::Function(tool) = &mut spec
             && let Some(properties) = &mut tool.parameters.properties
         {
@@ -90,10 +104,7 @@ fn build_code_mode_executors(
             // plugin, extension, and other dynamic-external tools remain discoverable at runtime but
             // keep their schemas lazy to avoid rebuilding the prompt around
             // an external inventory that can change between turns.
-            if matches!(
-                native_name,
-                Some("exec_command" | "apply_patch" | "read_file" | "read_tool_output" | "update_plan")
-            )
+            if let Some(kind) = eager
                 && let Some(mut definition) = codex_tools::code_mode_tool_definition_for_spec(&spec)
             {
                 // Detailed result contracts are available through resolve_tool.
@@ -101,23 +112,23 @@ fn build_code_mode_executors(
                 // replay the large transport union on every model generation.
                 // Command results get one compact named shape instead: with an
                 // `unknown` result, cells reconstruct these fields every turn.
-                definition.output_schema =
-                    (definition.name == "exec_command")
-                        .then(crate::tools::handlers::shell_spec::unified_exec_eager_output_schema);
+                definition.output_schema = matches!(kind, EagerBuiltin::ExecCommand)
+                    .then(crate::tools::handlers::shell_spec::unified_exec_eager_output_schema);
                 // Eager prompt projection only: registration and resolve_tool keep
                 // the full contract, and the handlers still decode these fields.
                 // Keep legacy and specialized fields off the eager surface; a rejected
                 // update_plan names `superseded` and `scope_change_refs` when they apply.
-                let withdrawn: &[&str] = match &*definition.name {
-                    "read_file" => &[
+                let is_read = matches!(kind, EagerBuiltin::ReadFile | EagerBuiltin::ReadToolOutput);
+                let withdrawn: &[&str] = match kind {
+                    EagerBuiltin::ReadFile => &[
                         "encoding",
                         "if_file_revision",
                         "resume_filter",
                         "revision",
                     ],
-                    "read_tool_output" => &["audit_only", "cell_recovery", "source_thread_id"],
-                    "exec_command" => &["login", "tty", "stall_timeout_ms"],
-                    "update_plan" => &[
+                    EagerBuiltin::ReadToolOutput => &["audit_only", "cell_recovery", "source_thread_id"],
+                    EagerBuiltin::ExecCommand => &["login", "tty", "stall_timeout_ms"],
+                    EagerBuiltin::UpdatePlan => &[
                         "inventory",
                         "measurements",
                         "report_blocked",
@@ -126,14 +137,14 @@ fn build_code_mode_executors(
                         "scope_change_reviewed_revision",
                         "superseded",
                     ],
-                    _ => &[],
+                    EagerBuiltin::ApplyPatch => &[],
                 };
                 if let Some(schema) = definition
                     .input_schema
                     .as_mut()
                     .and_then(serde_json::Value::as_object_mut)
                 {
-                    if definition.name == "update_plan"
+                    if matches!(kind, EagerBuiltin::UpdatePlan)
                         && let Some(checklist) = schema
                             .get_mut("oneOf")
                             .and_then(serde_json::Value::as_array_mut)
@@ -153,7 +164,7 @@ fn build_code_mode_executors(
                         .get_mut("properties")
                         .and_then(serde_json::Value::as_object_mut)
                     {
-                        if matches!(&*definition.name, "read_file" | "read_tool_output") {
+                        if is_read {
                             defer_nested_selector_details(properties);
                         }
                         for field in withdrawn {
@@ -194,18 +205,15 @@ fn build_code_mode_executors(
                             schema.remove(combinator);
                         }
                     }
-                    if &*definition.name == "read_file" {
-                        // `path` is the only advertised locator once its alias is withdrawn.
+                    // Only the ordinary path or selector mode remains after withdrawal.
+                    let required = match kind {
+                        EagerBuiltin::ReadFile => Some(serde_json::json!(["path"])),
+                        EagerBuiltin::ReadToolOutput => Some(serde_json::json!(["artifact_id", "selectors"])),
+                        EagerBuiltin::ApplyPatch | EagerBuiltin::ExecCommand | EagerBuiltin::UpdatePlan => None,
+                    };
+                    if let Some(required) = required {
                         schema.remove("oneOf");
-                        schema.insert("required".to_string(), serde_json::json!(["path"]));
-                    }
-                    if &*definition.name == "read_tool_output" {
-                        // Selectors are the only advertised mode once audit_only is withdrawn.
-                        schema.remove("oneOf");
-                        schema.insert(
-                            "required".to_string(),
-                            serde_json::json!(["artifact_id", "selectors"]),
-                        );
+                        schema.insert("required".to_string(), required);
                     }
                 }
                 // A field's first sentence states its purpose; every request repeats it.
@@ -214,25 +222,28 @@ fn build_code_mode_executors(
                         keep_first_description_sentences(schema);
                     }
                 }
-                if definition.name == "apply_patch" {
-                    definition.description = codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end().into();
-                } else if definition.name == "exec_command" {
-                    definition.description = crate::tools::handlers::shell_spec::eager_exec_command_description(
+                definition.description = match kind {
+                    EagerBuiltin::ApplyPatch => codex_prompts::APPLY_PATCH_EAGER_INSTRUCTIONS.trim_end().into(),
+                    EagerBuiltin::ExecCommand => crate::tools::handlers::shell_spec::eager_exec_command_description(
                         definition.description.contains("Windows safety rules"),
                     )
-                    .into();
-                } else if definition.name == "read_tool_output" {
-                    definition.description =
-                        crate::tools::handlers::read_tool_output_spec::EAGER_READ_TOOL_OUTPUT_DESCRIPTION.into();
-                } else if definition.name == "read_file" {
-                    definition.description =
-                        crate::tools::handlers::read_file::eager_read_file_description().into();
-                } else if definition.name == "update_plan" {
-                    definition.description = "Update a progress checklist or pin task requirements. Choose one action: set for status changes, plan to replace rows, nonempty pin to add requirements, or inventory. At most one step may be in_progress. Combine final status changes and resolve with the current expected_revision. For stored rows needing no change, send only nonempty resolve and exact current expected_revision. Checklist statuses are not proof of task correctness. Use the latest update receipt and retained plan context for revision, step_ids and unresolved obligations. A blocker receipt gives blocked_prerequisite.plan_revision, not the full checklist. For an ordinary inventory:<id> obligation without a bound proof, send inventory separately from checklist actions and resolve, using the current expected_revision and inventory: {dispositions: [{id: \"inventory:<id>\", status: \"verified\", evidence: \"<reference or concrete rationale>\"}]} (no_defect also closes; not_applicable, blocked and unverified leave it open). For registering inventory, native or worker proof, report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description.".into();
-                }
-                if read_task_eager_only
-                    && !matches!(&*definition.name, "read_file" | "read_tool_output")
-                {
+                    .into(),
+                    EagerBuiltin::ReadToolOutput => {
+                        crate::tools::handlers::read_tool_output_spec::EAGER_READ_TOOL_OUTPUT_DESCRIPTION.into()
+                    }
+                    EagerBuiltin::ReadFile => crate::tools::handlers::read_file::eager_read_file_description().into(),
+                    EagerBuiltin::UpdatePlan => "Update a progress checklist or pin task requirements. \
+                        Choose one action: set for status changes, plan to replace rows, nonempty pin to add requirements, or inventory. \
+                        At most one step may be in_progress. \
+                        Combine final status changes and resolve with the current expected_revision. \
+                        For stored rows needing no change, send only nonempty resolve and exact current expected_revision. \
+                        Checklist statuses are not proof of task correctness. \
+                        Use the latest update receipt and retained plan context for revision, step_ids and unresolved obligations. \
+                        A blocker receipt gives blocked_prerequisite.plan_revision, not the full checklist. \
+                        For an ordinary inventory:<id> obligation without a bound proof, send inventory separately from checklist actions and resolve, using the current expected_revision and inventory: {dispositions: [{id: \"inventory:<id>\", status: \"verified\", evidence: \"<reference or concrete rationale>\"}]} (no_defect also closes; not_applicable, blocked and unverified leave it open). \
+                        For registering inventory, native or worker proof, report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description.".into(),
+                };
+                if read_task_eager_only && !is_read {
                     // Advertise the name, not the full eager contract. Keep
                     // registration and authoritative deferred resolution unchanged.
                     lazy_builtin_tool_names.push(definition.name.to_string());

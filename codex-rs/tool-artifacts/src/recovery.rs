@@ -121,6 +121,12 @@ enum ContinuationStopReason {
     NoProgress,
 }
 
+impl ContinuationStopReason {
+    fn is_limit(self) -> bool {
+        matches!(self, Self::Budget | Self::PageLimit)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RecoveryContinuationStopV1 {
     version: u8,
@@ -196,26 +202,33 @@ impl RecoveryContinuationState {
         reason: ContinuationStopReason,
         selector: Option<ToolOutputSelector>,
     ) {
-        let resumable = matches!(
-            reason,
-            ContinuationStopReason::Budget
-                | ContinuationStopReason::PageLimit
-                | ContinuationStopReason::Cancelled
+        let resumable = reason.is_limit() || reason == ContinuationStopReason::Cancelled;
+        let reached_limit = |limit: &str| format!(
+            "Recovery reached its {limit}. \
+             Continue with the unconsumed selector in a new call."
         );
         let message = match reason {
-            ContinuationStopReason::Budget => "Recovery reached its output budget. Continue with the unconsumed selector in a new call.",
-            ContinuationStopReason::PageLimit => "Recovery reached its automatic page limit. Continue with the unconsumed selector in a new call.",
-            ContinuationStopReason::Cancelled => "Recovery was cancelled. Already recovered pages are retained; the unconsumed selector can be retried.",
-            ContinuationStopReason::IdentityDrift => "The artifact identity or continuation changed. Re-identify the artifact and start a new recovery; do not combine pages from different identities.",
-            ContinuationStopReason::EnrichmentUnavailable => "This snapshot has no complete enclosing enrichment. Ordinary search evidence was retained; repeating this selector cannot add the missing enrichment.",
-            ContinuationStopReason::IncompleteOwnerResult => "The artifact has unavailable ranges or returned an incomplete continuation result. Inspect the retained evidence and obtain the missing source before claiming complete recovery.",
-            ContinuationStopReason::InvalidSelector => "The selector is invalid. Correct it using the selector result message and the read_tool_output schema.",
-            ContinuationStopReason::SelectorNotFound => "The selector did not find the requested content. Inspect the artifact structure or revise the selector.",
-            ContinuationStopReason::RepeatedSelector => "The continuation repeated an already consumed selector. Stop this traversal and choose a different selector.",
-            ContinuationStopReason::NoProgress => "The continuation did not advance within the original selection. Preserve recovered pages and inspect the remaining selectors; do not rerun the producer.",
-            ContinuationStopReason::PageReadError => "The continuation page could not be read.",
+            ContinuationStopReason::Budget => reached_limit("output budget"),
+            ContinuationStopReason::PageLimit => reached_limit("automatic page limit"),
+            ContinuationStopReason::Cancelled => "Recovery was cancelled. \
+                Already recovered pages are retained; the unconsumed selector can be retried.".to_owned(),
+            ContinuationStopReason::IdentityDrift => "The artifact identity or continuation changed. \
+                Re-identify the artifact and start a new recovery; do not combine pages from different identities.".to_owned(),
+            ContinuationStopReason::EnrichmentUnavailable => "This snapshot has no complete enclosing enrichment. \
+                Ordinary search evidence was retained; repeating this selector cannot add the missing enrichment.".to_owned(),
+            ContinuationStopReason::IncompleteOwnerResult => "The artifact has unavailable ranges or returned an incomplete continuation result. \
+                Inspect the retained evidence and obtain the missing source before claiming complete recovery.".to_owned(),
+            ContinuationStopReason::InvalidSelector => "The selector is invalid. \
+                Correct it using the selector result message and the read_tool_output schema.".to_owned(),
+            ContinuationStopReason::SelectorNotFound => "The selector did not find the requested content. \
+                Inspect the artifact structure or revise the selector.".to_owned(),
+            ContinuationStopReason::RepeatedSelector => "The continuation repeated an already consumed selector. \
+                Stop this traversal and choose a different selector.".to_owned(),
+            ContinuationStopReason::NoProgress => "The continuation did not advance within the original selection. \
+                Preserve recovered pages and inspect the remaining selectors; do not rerun the producer.".to_owned(),
+            ContinuationStopReason::PageReadError => "The continuation page could not be read.".to_owned(),
         };
-        self.set_stop(reason, selector, resumable, message.to_string());
+        self.set_stop(reason, selector, resumable, message);
     }
 
     fn record_page_read_error(
@@ -630,12 +643,7 @@ impl RecoveryContinuationState {
         }
         merge_adjacent_recovery_pages(&mut self.output.results);
         if self.output.complete
-            && self.continuation_stop.as_ref().is_some_and(|stop| {
-                matches!(
-                    stop.reason,
-                    ContinuationStopReason::Budget | ContinuationStopReason::PageLimit
-                )
-            })
+            && self.continuation_stop.as_ref().is_some_and(|stop| stop.reason.is_limit())
             && recovery_envelope_fits(&self.output, None, self.token_ceiling)
         {
             // Reconstruction can satisfy overlapping owners from bytes already
@@ -799,9 +807,7 @@ pub fn recovery_call_succeeded(
     output: &ReadToolOutputResult,
     stop: Option<&RecoveryContinuationStopV1>,
 ) -> bool {
-    let bounded_stop = stop.is_some_and(|stop| matches!(
-        stop.reason, ContinuationStopReason::Budget | ContinuationStopReason::PageLimit
-    ));
+    let bounded_stop = stop.is_some_and(|stop| stop.reason.is_limit());
     if stop.is_some() && !bounded_stop {
         return false;
     }

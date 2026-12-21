@@ -430,7 +430,7 @@ async fn run_cell<H: CellHost>(
                     finalization = Some(drain(
                         RuntimeCompletion {
                             writes: HashMap::new(),
-                            error_text: Some("exec runtime ended unexpectedly".to_string()),
+                            error_text: Some(codex_code_mode_protocol::RUNTIME_ENDED.to_string()),
                             output_loss: None,
                         },
                         std::mem::take(&mut notification_tasks),

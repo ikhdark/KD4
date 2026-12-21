@@ -227,7 +227,10 @@ impl Candidates {
         mut cursor: usize,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Option<(usize, usize)>, &'static str> {
-        const LIMIT: &str = "regex candidate budget exceeded; narrow the literal prefix or use exact byte/line selections of this artifact, never rerun its producer";
+        const LIMIT: &str = concat!(
+            "regex candidate budget exceeded; narrow the literal prefix or use ",
+            crate::selector::search::exact_selection_hint!(),
+        );
         let origin = cursor;
         while cursor < bytes.len() {
             if selection_cancelled(cancellation) {

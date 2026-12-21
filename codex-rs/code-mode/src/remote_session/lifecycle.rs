@@ -35,7 +35,7 @@ impl SessionInner {
         self.runtime.get_or_init(tokio::runtime::Handle::current);
         loop {
             if self.shutdown_requested.load(Ordering::Acquire) {
-                return Err("code mode session is shutting down".to_string());
+                return Err(super::SESSION_SHUTTING_DOWN.to_string());
             }
             let (result_rx, start) = {
                 let mut state = self
@@ -74,7 +74,7 @@ impl SessionInner {
                         continue;
                     }
                     SessionState::Closing | SessionState::Closed => {
-                        return Err("code mode session is shutting down".to_string());
+                        return Err(super::SESSION_SHUTTING_DOWN.to_string());
                     }
                 }
             };

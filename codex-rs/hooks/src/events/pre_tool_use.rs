@@ -308,7 +308,10 @@ fn parse_completed(
                 );
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,
-                    text: "PreToolUse hook exited with code 2 but did not write a blocking reason to stderr".to_string(),
+                    text: common::missing_block_feedback(
+                        HookEventName::PreToolUse,
+                        "a blocking reason",
+                    ),
                 });
             }
         }

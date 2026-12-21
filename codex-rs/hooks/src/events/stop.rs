@@ -283,8 +283,9 @@ fn parse_completed(
                     text: reason,
                 });
             } else {
-                let reason = format!(
-                    "{hook_event_name:?} hook exited with code 2 but did not write a continuation prompt to stderr"
+                let reason = common::missing_block_feedback(
+                    hook_event_name,
+                    "a continuation prompt",
                 );
                 block_reason = Some(reason.clone());
                 entries.push(HookOutputEntry {

@@ -24,6 +24,7 @@ use super::ToolOutput;
 use super::boxed_tool_output;
 use super::function_arguments;
 use super::parse_arguments;
+use super::require_typed_store;
 use super::task_store_error;
 
 pub(super) async fn handle_submit_agent_receipt(
@@ -57,24 +58,21 @@ pub(super) async fn handle_submit_agent_receipt(
             binding.attempt_id, task.current_attempt.attempt_id
         )));
     }
-    let store = coordinator.store().ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!(
-            "{SUBMIT_AGENT_RECEIPT_TOOL}: the typed task store is unavailable"
-        ))
-    })?;
+    let store = require_typed_store(coordinator, SUBMIT_AGENT_RECEIPT_TOOL)?;
     let mut draft = args.into_receipt_draft(&task)?;
     // The change check can only blame this worker for paths it patched itself.
     draft.host_written_paths = coordinator.attempt_written_paths(binding.attempt_id);
     // Plan publication is session-local and can run outside workspace admission.
     // Order completed admission with that owner through the durable seal; a
     // durable plan update in flight must not be mistaken for an empty plan.
+    let admission_cancelled = || FunctionCallError::RespondToModel(
+        "receipt cancelled before completed admission".into(),
+    );
     let plan_store = &session.services.plan_store;
     let (plan_publication, mut completed_plan) = if draft.status == AgentStatusClaim::Completed {
         let publication = tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(
-                "receipt cancelled before completed admission".into(),
-            )),
+            _ = cancellation_token.cancelled() => return Err(admission_cancelled()),
             guard = plan_store.publication_guard() => guard,
         };
         let plan = plan_store.execution_snapshot().await;
@@ -111,9 +109,7 @@ pub(super) async fn handle_submit_agent_receipt(
         // after any workspace wait, before entering the durable receipt store.
         tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(
-                "receipt cancelled before completed admission".into(),
-            )),
+            _ = cancellation_token.cancelled() => return Err(admission_cancelled()),
             () = crate::session::turn_execution::observe_plan_validation(&session, &turn, plan) => {}
         }
         require_resolved_receipt_plan(plan)?;

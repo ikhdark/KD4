@@ -30,6 +30,7 @@ pub(crate) use self::contract::OutputItem;
 pub(crate) use self::contract::SessionRuntimeDelegate;
 pub(crate) use self::contract::ToolKind;
 pub(crate) use self::contract::ToolName;
+pub(crate) use self::contract::unavailable_result;
 use self::terminal::CachedCellEvent;
 use self::terminal::TERMINAL_REPLAY_MAX_BYTES;
 use self::terminal::TerminalCellCache;
@@ -50,6 +51,7 @@ type CachedToolCatalog = (
     Arc<crate::runtime::EnabledToolCatalog>,
 );
 const TRACE_TARGET: &str = module_path!();
+pub(crate) use codex_code_mode_protocol::REQUEST_CANCELLED;
 const MAX_ACTIVE_CELLS: usize = 8;
 const CELL_INPUT_BYTES_PER_SLOT: usize = 2 * 1024 * 1024;
 const TERMINAL_SPILL_JOBS: usize = 2;
@@ -647,7 +649,7 @@ fn actor_error(cell_id: &CellId, error: CellError) -> Error {
         CellError::Busy => Error::BusyObserver(cell_id.clone()),
         CellError::AlreadyTerminating => Error::AlreadyTerminating(cell_id.clone()),
         CellError::Closed => Error::ClosedCell(cell_id.clone()),
-        CellError::ObservationReleased => Error::Runtime("code-mode request cancelled".to_string()),
+        CellError::ObservationReleased => Error::Runtime(REQUEST_CANCELLED.to_string()),
         CellError::CleanupFailed => Error::Runtime(format!(
             "code-mode cell {cell_id} cleanup failed; external effects must not be replayed"
         )),

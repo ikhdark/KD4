@@ -39,7 +39,7 @@ use input::track_turn_resolved_config_analytics;
 use request_context::ContextNoticeUpdate;
 use request_context::context_notice_item_if_changed;
 use request_context::no_prose_authorized;
-use request_context::record_context_notice_if_changed;
+use request_context::record_developer_steering;
 use request_context::record_sampling_notices;
 use request_context::request_policy;
 pub(crate) use request_context::validation_mode_base_instructions;
@@ -95,12 +95,9 @@ use std::sync::Arc;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_async_utils::OrCancelExt;
-use codex_context_fragments::RenderedContextFragment;
 use codex_features::Feature;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::models::ContentItem;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
@@ -117,7 +114,6 @@ use tracing::trace_span;
 
 use crate::client::ModelClientSession;
 use crate::client_common::Prompt;
-use crate::context::ContextualUserFragment;
 use crate::context_manager::ContextManager;
 use crate::context_manager::PreparedPromptInput;
 use crate::hook_runtime::emit_hook_stop_reason;
@@ -737,9 +733,7 @@ pub(crate) fn run_turn<'a>(
                     (tracker.take_pending_model_warning(), tracker.workflow_checkpoint_activity())
                 };
                 if let Some(message) = diff_warning {
-                    let item = ContextualUserFragment::into(RenderedContextFragment::new(
-                        "developer", message,
-                    ));
+                    let item = request_context::developer_message(message);
                     sess.record_conversation_items(turn_context.as_ref(), std::slice::from_ref(&item))
                         .await?;
                 }
@@ -770,38 +764,13 @@ pub(crate) fn run_turn<'a>(
                     .turn_timing_state
                     .begin_request_preparation(&mut preparation_timing_guard);
 
-                // Construct the input that we will send to the model.
-                let mcp_snapshot = step_context.mcp_tool_snapshot().await;
-                // Keep pending discovery distinct from a failed or cancelled
-                // attempt. Ordering alone is not a change in availability.
-                use crate::context::mcp_catalog_notice::MCP_DISCOVERY_COMPLETE_NOTICE;
-                use crate::context::mcp_catalog_notice::mcp_catalog_incomplete_notice;
-                if let Some(notice) = mcp_catalog_incomplete_notice(
-                    mcp_snapshot.pending_servers.iter().map(String::as_str),
-                    mcp_snapshot.failed_servers.iter().map(String::as_str),
-                ) {
-                    record_context_notice_if_changed(
-                        sess.as_ref(), turn_context.as_ref(), "mcp_catalog_availability",
-                        ContextNoticeUpdate::Upsert(&notice),
-                    ).await?;
-                } else if !mcp_snapshot.temporarily_unavailable {
-                    // A coherent capture with nothing pending or failed supersedes an
-                    // earlier incomplete-discovery notice; a timed-out capture proves nothing.
-                    record_context_notice_if_changed(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                        "mcp_catalog_availability",
-                        ContextNoticeUpdate::Supersede(MCP_DISCOVERY_COMPLETE_NOTICE),
-                    )
-                    .await?;
-                }
                 record_sampling_notices(
                     sess.as_ref(),
                     turn_context.as_ref(),
                     step_context.plan_sampling_revision.as_ref(),
-                    mcp_snapshot.temporarily_unavailable,
+                    step_context.mcp_tool_snapshot().await,
                     budget_forced_terminal,
-                    logical_generation_budget.context_pressure_events(),
+                    *logical_generation_budget,
                 )
                 .await?;
                 sess.record_reasoning_effort_override(&turn_context).await?;
@@ -1013,18 +982,7 @@ pub(crate) fn run_turn<'a>(
                         .map_err(|_| CodexErr::TurnAborted)??;
                     let has_terminal_feedback = !terminal_feedback.is_empty();
                     for text in terminal_feedback {
-                        sess.record_conversation_items(
-                            &turn_context,
-                            &[ResponseItem::Message {
-                                id: None,
-                                role: "developer".into(),
-                                content: vec![ContentItem::InputText { text }],
-                                phase: None,
-                                internal_chat_message_metadata_passthrough: None,
-                            }],
-                        )
-                        .await?;
-                        sess.note_steering(&turn_context, "developer_message", "terminal_feedback").await;
+                        record_developer_steering(&sess, &turn_context, "terminal_feedback", text).await?;
                     }
                     let output_revision = turn_execution
                         .baselines_with_tool_exposure_revision(
@@ -1404,7 +1362,7 @@ pub(crate) fn run_turn<'a>(
                             Ok(ContextPressureRelief::BudgetExhausted) => {
                                 defer_pending_input = true;
                                 last_agent_message = Some(
-                                    "Work incomplete: the final handback did not fit the remaining worker context. Resume from retained evidence.".to_string(),
+                                    generation_budget::HANDOFF_DID_NOT_FIT.to_string(),
                                 );
                                 break;
                             }
@@ -1465,16 +1423,17 @@ pub(crate) fn run_turn<'a>(
                         // the generation limit.
                         if recover_pending_validation {
                             validation_stop_recovery_attempted = true;
-                            sess.record_conversation_items(&turn_context, &[ResponseItem::Message {
-                                id: None,
-                                role: "developer".to_string(),
-                                content: vec![ContentItem::InputText {
-                                    text: "Final answer deferred: a validation check already launched in this turn has no terminal result. Collect the exact existing operation through its owner using the retained launch receipt. Do not launch or replay the check. If the owner cannot deliver a terminal result, report the pending validation honestly.".to_string(),
-                                }],
-                                phase: None,
-                                internal_chat_message_metadata_passthrough: None,
-                            }]).await?;
-                            sess.note_steering(&turn_context, "developer_message", "final_answer_deferred").await;
+                            record_developer_steering(
+                                &sess,
+                                &turn_context,
+                                "final_answer_deferred",
+                                concat!(
+                                    "Final answer deferred: a validation check already launched in this turn has no terminal result. ",
+                                    "Collect the exact existing operation through its owner using the retained launch receipt. ",
+                                    "Do not launch or replay the check. ",
+                                    "If the owner cannot deliver a terminal result, report the pending validation honestly.",
+                                ).to_string(),
+                            ).await?;
                             output_state.invalidate_for_repair();
                             let _ = turn_context.extension_data
                                 .remove::<crate::stream_events_utils::DeferredFinalOutput>();
@@ -1520,21 +1479,21 @@ pub(crate) fn run_turn<'a>(
                                 if logical_generation_budget.can_admit(true)
                                     && turn_context.claim_final_response_repair()
                                 {
-                                    sess.record_conversation_items(
+                                    record_developer_steering(
+                                        &sess,
                                         &turn_context,
-                                        &[ResponseItem::Message {
-                                            id: None,
-                                            role: "developer".to_string(),
-                                            content: vec![ContentItem::InputText {
-                                                text: format!(
-                                                    "Final response validation failed: {validation}\nRepair the final JSON to satisfy the explicitly requested output schema. Preserve its types and constraints; do not coerce values or replay tools. Return only the corrected final JSON. This is the single tool-free final-schema repair attempt; another failure ends this turn with a recoverable validation error."
-                                                ),
-                                            }],
-                                            phase: None,
-                                            internal_chat_message_metadata_passthrough: None,
-                                        }],
+                                        "schema_repair",
+                                        format!(
+                                            concat!(
+                                                "Final response validation failed: {}\n",
+                                                "Repair the final JSON to satisfy the explicitly requested output schema. ",
+                                                "Preserve its types and constraints; do not coerce values or replay tools. ",
+                                                "Return only the corrected final JSON. ",
+                                                "This is the single tool-free final-schema repair attempt; another failure ends this turn with a recoverable validation error.",
+                                            ),
+                                            validation,
+                                        ),
                                     ).await?;
-                                    sess.note_steering(&turn_context, "developer_message", "schema_repair").await;
                                     pending_generation_request = Some(GenerationRequestDisposition {
                                         purpose: Some(TurnTimingGenerationPurpose::Repair),
                                         relevant_state_fingerprint: turn_execution
@@ -1570,19 +1529,12 @@ pub(crate) fn run_turn<'a>(
                                 let repair_revision = turn_diff_tracker.lock().await.current_mutation_revision();
                                 // Missing delivery grants one tool-free answer, not a
                                 // new implementation or validation attempt.
-                                sess.record_conversation_items(
+                                record_developer_steering(
+                                    &sess,
                                     &turn_context,
-                                    &[ResponseItem::Message {
-                                        id: None,
-                                        role: "developer".to_string(),
-                                        content: vec![ContentItem::InputText {
-                                            text: MISSING_ANSWER_REPAIR_DIRECTIVE.to_string(),
-                                        }],
-                                        phase: None,
-                                        internal_chat_message_metadata_passthrough: None,
-                                    }],
+                                    "missing_answer_repair",
+                                    MISSING_ANSWER_REPAIR_DIRECTIVE.to_string(),
                                 ).await?;
-                                sess.note_steering(&turn_context, "developer_message", "missing_answer_repair").await;
                                 let fingerprint = turn_execution.baselines_with_tool_exposure_revision(
                                     repair_revision, settled_state.tool_exposure_revision,
                                 ).relevant_state_fingerprint();
@@ -1871,24 +1823,20 @@ pub(crate) fn run_turn<'a>(
                         break;
                     }
                     if next_delivery_proof.is_some() {
-                        sess.record_conversation_items(
-                            &turn_context,
-                            &[ResponseItem::Message {
-                                id: None,
-                                role: "developer".into(),
-                                content: vec![ContentItem::InputText {
-                                    text: if turn_execution.plan_snapshot().is_some_and(|plan| !plan.stale_validation_ids.is_empty()) {
-                                        "Native final delivery is held: a retained validation receipt does not verify the current inputs. Keep the affected inventory IDs unresolved until current evidence is available."
-                                    } else {
-                                        "Native final delivery is held by open plan obligations. If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). The runtime can publish the original result after reconciliation. If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result."
-                                    }.into(),
-                                }],
-                                phase: None,
-                                internal_chat_message_metadata_passthrough: None,
-                            }],
-                        )
-                        .await?;
-                        sess.note_steering(&turn_context, "developer_message", "delivery_held").await;
+                        let notice = if turn_execution.plan_snapshot().is_some_and(|plan| !plan.stale_validation_ids.is_empty()) {
+                            concat!(
+                                "Native final delivery is held: a retained validation receipt does not verify the current inputs. ",
+                                "Keep the affected inventory IDs unresolved until current evidence is available.",
+                            )
+                        } else {
+                            concat!(
+                                "Native final delivery is held by open plan obligations. ",
+                                "If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). ",
+                                "The runtime can publish the original result after reconciliation. ",
+                                "If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.",
+                            )
+                        };
+                        record_developer_steering(&sess, &turn_context, "delivery_held", notice.into()).await?;
                     }
                     blocked_delivery = next_delivery_proof;
                     pending_continuation_cause = ordinary_continuation_cause(
@@ -1975,7 +1923,7 @@ pub(crate) fn run_turn<'a>(
                         Ok(ContextPressureRelief::BudgetExhausted) => {
                             defer_pending_input = true;
                             last_agent_message = Some(
-                                "Work incomplete: the final handback did not fit the remaining worker context. Resume from retained evidence.".to_string(),
+                                generation_budget::HANDOFF_DID_NOT_FIT.to_string(),
                             );
                             break;
                         }

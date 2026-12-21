@@ -4,6 +4,8 @@ use std::borrow::Cow;
 
 pub const LOCATOR: &str = "context:desktop";
 
+pub(crate) const OPEN: &str = "<app-context>";
+pub(crate) const CLOSE: &str = "</app-context>";
 const SECTION_SEPARATOR: &str = "\n### ";
 
 /// The callable names in the supported Desktop guidance, by section. Do not
@@ -80,18 +82,18 @@ pub fn unavailable_tools(
 }
 
 pub fn full(instructions: &str) -> Option<&str> {
-    let start = instructions.find("<app-context>")?;
-    let end = start + instructions[start..].find("</app-context>")? + "</app-context>".len();
+    let start = instructions.find(OPEN)?;
+    let end = start + instructions[start..].find(CLOSE)? + CLOSE.len();
     Some(&instructions[start..end])
 }
 
 fn supported_body(instructions: &str) -> Option<(&str, &str)> {
     let block = full(instructions)?;
     // Do not interpret arbitrary XML/Markdown as the Desktop's supported envelope.
-    if instructions.matches("<app-context>").count() != 1
-        || instructions.matches("</app-context>").count() != 1
+    if instructions.matches(OPEN).count() != 1
+        || instructions.matches(CLOSE).count() != 1
         || !block
-            .trim_start_matches("<app-context>")
+            .trim_start_matches(OPEN)
             .trim_start()
             .lines()
             .next()
@@ -102,9 +104,9 @@ fn supported_body(instructions: &str) -> Option<(&str, &str)> {
         return None;
     }
     let body = block
-        .strip_prefix("<app-context>")
+        .strip_prefix(OPEN)
         .unwrap_or(block)
-        .strip_suffix("</app-context>")
+        .strip_suffix(CLOSE)
         .unwrap_or(block);
     // The supported projection is flat H3 sections under the Desktop title.
     // Fail open at any potential H1–H3 boundary this splitter cannot preserve.
@@ -161,7 +163,7 @@ pub fn project(instructions: &str) -> Cow<'_, str> {
     }
 
     kept.push_str(&locator);
-    Cow::Owned(instructions.replacen(block, &format!("<app-context>{kept}</app-context>"), 1))
+    Cow::Owned(instructions.replacen(block, &format!("{OPEN}{kept}{CLOSE}"), 1))
 }
 
 /// The locator supplies the recognized feature sections of a supported
@@ -181,7 +183,7 @@ pub fn deferred(instructions: &str) -> Option<Cow<'_, str>> {
         found = true;
     }
     Some(if found {
-        Cow::Owned(format!("<app-context>{retained}</app-context>"))
+        Cow::Owned(format!("{OPEN}{retained}{CLOSE}"))
     } else {
         Cow::Borrowed(block)
     })

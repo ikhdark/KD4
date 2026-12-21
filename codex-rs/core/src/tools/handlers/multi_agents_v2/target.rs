@@ -7,6 +7,12 @@ use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use std::sync::Arc;
 
+pub(super) fn require_agent_path(
+    path: Option<codex_protocol::AgentPath>,
+) -> Result<codex_protocol::AgentPath, FunctionCallError> {
+    path.ok_or_else(|| FunctionCallError::RespondToModel("target agent is missing an agent_path".into()))
+}
+
 /// Resolves a single tool-facing agent target to a thread id.
 pub(super) async fn resolve_agent_target(
     session: &Arc<Session>,

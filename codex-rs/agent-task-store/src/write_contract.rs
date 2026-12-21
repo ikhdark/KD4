@@ -77,6 +77,14 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
     Ok(())
 }
 
+fn contains_git_directory(path: &str) -> bool {
+    path.split('/').any(|part| part.eq_ignore_ascii_case(".git"))
+}
+
+fn outside_write_authority(path: &str) -> StoreError {
+    StoreError::InvalidScope(format!("source write outside declared authority: {path}"))
+}
+
 /// Authorize a normalized repository-relative endpoint against the actual
 /// directory lookup policy. Absolute paths and traversal are never authority.
 pub fn authorize_source_write(root: &Path, assignment: &Assignment, amendment: Option<&AttemptAmendment>,
@@ -84,8 +92,8 @@ pub fn authorize_source_write(root: &Path, assignment: &Assignment, amendment: O
 {
     let mut authorizer = SourceWriteAuthorizer::new(root, assignment, amendment)?;
     crate::scope::require_normalized_write_path(path)?;
-    if path.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
-        return Err(StoreError::InvalidScope(format!("source write outside declared authority: {path}")));
+    if contains_git_directory(path) {
+        return Err(outside_write_authority(path));
     }
     let canonical = crate::scope::normalize_endpoint_path(root, path)?;
     authorizer.authorize(&canonical, operation)
@@ -113,10 +121,10 @@ impl<'a> SourceWriteAuthorizer<'a> {
         crate::scope::require_normalized_write_path(path)?;
         let assignment = self.assignment;
         if assignment.capability_profile != CapabilityProfile::ScopedSourceWrite
-            || path.split('/').any(|part| part.eq_ignore_ascii_case(".git"))
+            || contains_git_directory(path)
             || !assignment.write_scope.iter().any(|scope| self.paths.covers(scope, path, false))
         {
-            return Err(StoreError::InvalidScope(format!("source write outside declared authority: {path}")));
+            return Err(outside_write_authority(path));
         }
         for prohibition in &assignment.prohibited_changes {
             let denied = match prohibition {
@@ -164,10 +172,11 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
     const NODE_LIMIT: usize = 8192;
     const FILE_BYTES: u64 = 8 * 1024 * 1024;
     const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    let file_limit_exceeded = || StoreError::InvalidScope("source manifest exceeds bounded file count".into());
     let root = std::fs::canonicalize(root)?;
     let identity = crate::scope::repository_identity(&root)?;
     if scopes.len() > FILE_LIMIT {
-        return Err(StoreError::InvalidScope("source manifest exceeds bounded file count".into()));
+        return Err(file_limit_exceeded());
     }
     let scopes = crate::normalize_repo_scopes(&root, scopes)?;
     let mut pending = scopes.iter().map(|scope| (scope.path.clone(), scope.recursive, 0_usize)).collect::<Vec<_>>();
@@ -186,9 +195,9 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
             return Err(StoreError::InvalidScope("source manifest exceeds the maximum depth of 64; declare narrower scopes".into()));
         }
         if pending.len() + entries.len() >= FILE_LIMIT {
-            return Err(StoreError::InvalidScope("source manifest exceeds bounded file count".into()));
+            return Err(file_limit_exceeded());
         }
-        if path.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
+        if contains_git_directory(&path) {
             return Err(StoreError::InvalidScope("source manifest includes a repository administration directory (.git); declare scopes that exclude it".into()));
         }
         if entries.contains_key(&path) || recursive && scanned.contains(&path) { continue; }
@@ -223,7 +232,7 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
                 let child = crate::normalize_repo_path(&root, &child)?;
                 pending.push((child, true, depth + 1));
                 if pending.len() + entries.len() > FILE_LIMIT {
-                    return Err(StoreError::InvalidScope("source manifest exceeds bounded file count".into()));
+                    return Err(file_limit_exceeded());
                 }
             }
             continue;

@@ -354,7 +354,7 @@ async fn retain_agent_reports(
             &cached.call_id, cached.bytes, &cached.sha256,
         ).await
     {
-        return Ok(agent_report_recovery(&artifact_id, cached.bytes, &cached.sha256));
+        return Ok(ReportSnapshot::Agents.recovery(&artifact_id, cached.bytes, &cached.sha256));
     }
 
     // The visible polling revision does not include hidden report contents.
@@ -378,19 +378,7 @@ async fn retain_agent_reports(
             bytes: canonical.exact_bytes,
             sha256: canonical.sha256.clone(),
         }));
-    Ok(agent_report_recovery(&artifact_id, canonical.exact_bytes, &canonical.sha256))
-}
-
-fn agent_report_recovery(artifact_id: &str, bytes: u64, sha256: &str) -> JsonValue {
-    json!({
-        "tool": "read_tool_output",
-        "arguments": {
-            "artifact_id": artifact_id,
-            "selectors": [{"kind": "json_pointer", "pointer": "/agents"}],
-        },
-        "canonical_sha256": sha256,
-        "canonical_bytes": bytes,
-    })
+    Ok(ReportSnapshot::Agents.recovery(&artifact_id, canonical.exact_bytes, &canonical.sha256))
 }
 
 fn agent_path_matches_prefix(agent_path: &str, prefix: &AgentPath) -> bool {

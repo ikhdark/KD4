@@ -88,7 +88,34 @@ pub(super) fn failed_turn_stops_agents(error: &ErrorEvent, outcome: &TurnTermina
         )
 }
 
+const FAILED_TURN_NOTICE: &str = "This turn ended on an error, so it will not read results from agents.";
+
 impl Session {
+    fn agent_notice_label(&self, thread_id: codex_protocol::ThreadId) -> String {
+        self.services
+            .agent_control
+            .get_agent_metadata(thread_id)
+            .and_then(|metadata| metadata.agent_path)
+            .map_or_else(|| thread_id.to_string(), |path| path.as_str().to_string())
+    }
+
+    async fn queued_agent_results_notice(&self) -> String {
+        let mut queued = Vec::new();
+        for author in self.input_queue.pending_mailbox_authors().await {
+            let author = author.as_str().to_string();
+            if !queued.contains(&author) {
+                queued.push(author);
+            }
+        }
+        if queued.is_empty() {
+            return String::new();
+        }
+        format!(
+            " Results queued from {} will be delivered with your next message.",
+            crate::session::turn_execution::bounded_path_list(&queued)
+        )
+    }
+
     /// A failed turn is not restarted, and completions from the agents it
     /// started do not wake it, so agents still running would spend tokens on
     /// results no turn reads. Interrupt them (they keep their work and can be
@@ -111,12 +138,6 @@ impl Session {
     /// still reach them.
     pub(super) async fn leave_spawned_agents_running_after_failed_turn(&self, turn_context: &TurnContext) {
         let control = &self.services.agent_control;
-        let label = |thread_id: codex_protocol::ThreadId| {
-            control
-                .get_agent_metadata(thread_id)
-                .and_then(|metadata| metadata.agent_path)
-                .map_or_else(|| thread_id.to_string(), |path| path.as_str().to_string())
-        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut running = Vec::new();
         let mut unlisted = false;
@@ -143,7 +164,7 @@ impl Session {
                     .await
                 {
                     match outcome {
-                        "running" => running.push(label(thread_id)),
+                        "running" => running.push(self.agent_notice_label(thread_id)),
                         "not_running" => {}
                         _ => unlisted = true,
                     }
@@ -151,13 +172,7 @@ impl Session {
             }
             _ => unlisted = true,
         }
-        let mut queued = Vec::new();
-        for author in self.input_queue.pending_mailbox_authors().await {
-            let author = author.as_str().to_string();
-            if !queued.contains(&author) {
-                queued.push(author);
-            }
-        }
+        let queued = self.queued_agent_results_notice().await;
         let followup_work = turn_context.followup_owner().has_work();
         if !running.is_empty() || unlisted || followup_work {
             self.remember_failed_turn_stop_target(turn_context);
@@ -165,8 +180,7 @@ impl Session {
         if running.is_empty() && queued.is_empty() && !unlisted && !followup_work {
             return;
         }
-        let mut message =
-            "This turn ended on an error, so it will not read results from agents.".to_string();
+        let mut message = FAILED_TURN_NOTICE.to_string();
         if !running.is_empty() {
             message.push_str(&format!(
                 " Agents it started or reused keep running until their current work is done: {}. The failure does not request new agent work. Each result is stored with its task assignment and delivered with your next message; after a restart it is not delivered again, so read it with agent_task/get or agent_team/list. A stop request for this thread stops them.",
@@ -183,12 +197,7 @@ impl Session {
                 " Previously requested follow-ups may still run. A stop request for this turn revokes their pending wakes and targets only their associated running turns.",
             );
         }
-        if !queued.is_empty() {
-            message.push_str(&format!(
-                " Results queued from {} will be delivered with your next message.",
-                crate::session::turn_execution::bounded_path_list(&queued)
-            ));
-        }
+        message.push_str(&queued);
         self.send_terminal_record_warning(&turn_context.sub_id, message)
             .await;
     }
@@ -275,7 +284,7 @@ impl Session {
                 &turn_context.followup_owner(),
                 /*include_spawn_branch*/ true,
                 if failed {
-                    "This turn ended on an error, so it will not read results from agents."
+                    FAILED_TURN_NOTICE
                 } else {
                     "Cancellation was requested for this turn and its owned agents."
                 },
@@ -300,12 +309,6 @@ impl Session {
     ) -> (Vec<String>, Option<String>, bool) {
         followup_owner.seal();
         let control = &self.services.agent_control;
-        let label = |thread_id: codex_protocol::ThreadId| {
-            control
-                .get_agent_metadata(thread_id)
-                .and_then(|metadata| metadata.agent_path)
-                .map_or_else(|| thread_id.to_string(), |path| path.as_str().to_string())
-        };
         // One owned budget covers discovery, status reads and independent
         // queues. Dropping this future cancels all outstanding attempts; no
         // detached task can enqueue a late or duplicate interrupt.
@@ -374,18 +377,12 @@ impl Session {
         });
         for (thread_id, outcome) in exact_outcomes.into_iter().chain(spawn_outcomes) {
             match outcome {
-                "enqueued" => interrupted.push(label(thread_id)),
+                "enqueued" => interrupted.push(self.agent_notice_label(thread_id)),
                 "not_running" => {}
-                _ => unconfirmed.push(format!("{} ({outcome})", label(thread_id))),
+                _ => unconfirmed.push(format!("{} ({outcome})", self.agent_notice_label(thread_id))),
             }
         }
-        let mut queued = Vec::new();
-        for author in self.input_queue.pending_mailbox_authors().await {
-            let author = author.as_str().to_string();
-            if !queued.contains(&author) {
-                queued.push(author);
-            }
-        }
+        let queued = self.queued_agent_results_notice().await;
         let needs_retry = !unconfirmed.is_empty();
         if interrupted.is_empty() && queued.is_empty() && !needs_retry {
             return (interrupted, None, false);
@@ -403,12 +400,7 @@ impl Session {
                 crate::session::turn_execution::bounded_path_list(&unconfirmed)
             ));
         }
-        if !queued.is_empty() {
-            message.push_str(&format!(
-                " Results queued from {} will be delivered with your next message.",
-                crate::session::turn_execution::bounded_path_list(&queued)
-            ));
-        }
+        message.push_str(&queued);
         (interrupted, Some(message), needs_retry)
     }
 }

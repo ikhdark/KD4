@@ -153,14 +153,24 @@ fn unawaited_tool_error(scope: &v8::PinScope<'_, '_>) -> Option<String> {
     })
 }
 
-// Drop the oversized backing buffer before notification drain.
-fn clip_runtime_error(text: &str) -> String {
-    let mut end = MAX_ERROR_TEXT_BYTES - ERROR_TRUNCATION_SUFFIX.len();
+fn helper_evidence(text: &str) -> (String, String) {
+    let prefix = format!("Code mode helper evidence {}\n", uuid::Uuid::new_v4());
+    let evidence = format!("{prefix}{text}");
+    (prefix, evidence)
+}
+
+fn diagnostic_prefix(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
+    &text[..end]
+}
+
+// Drop the oversized backing buffer before notification drain.
+fn clip_runtime_error(text: &str) -> String {
     let mut bounded = String::with_capacity(MAX_ERROR_TEXT_BYTES);
-    bounded.push_str(&text[..end]);
+    bounded.push_str(diagnostic_prefix(text, MAX_ERROR_TEXT_BYTES - ERROR_TRUNCATION_SUFFIX.len()));
     bounded.push_str(ERROR_TRUNCATION_SUFFIX);
     bounded
 }
@@ -193,7 +203,7 @@ pub(super) fn send_result(
     // cancellation and quota rejection. Never replay code or replace a user key.
     let mut error_text = error_text;
     if let Some(error) = error_text.as_mut()
-        && !error.contains("\nHelper ")
+        && !error.contains(value::HELPER_MARKER)
         && let Some(state) = scope.get_slot::<RuntimeState>()
         && state.next_tool_call_id == 1
         && state.next_notification_id == 1
@@ -214,7 +224,9 @@ pub(super) fn send_result(
             {
                 stored_value_writes.insert(key.clone(), draft);
                 error.push_str(&format!(
-                    "\nDraft source: load({key:?}) after store commit. Reuse only needed text; revalidate anchors and guards, do not replay the cell. Retire with deleteStored."
+                    "\nDraft source: load({key:?}) after store commit. \
+                     Reuse only needed text; revalidate anchors and guards, do not replay the cell. \
+                     Retire with deleteStored."
                 ));
             }
         }
@@ -229,11 +241,10 @@ pub(super) fn send_result(
         }
     }
     let error_text = error_text.map(|text| {
-        if let Some((diagnostic, graph)) = text.split_once("\nHelper results:\n")
+        if let Some((diagnostic, graph)) = text.split_once(value::RESULTS_HEADER)
             && let Some(state) = scope.get_slot::<RuntimeState>()
         {
-            let evidence_prefix = format!("Code mode helper evidence {}\n", uuid::Uuid::new_v4());
-            let evidence_text = format!("{evidence_prefix}{text}");
+            let (evidence_prefix, evidence_text) = helper_evidence(&text);
             let evidence_bytes = evidence_text.len();
             // The full item uses the normal bounded output owner. The core
             // hides it only after matching this host envelope and exact size;
@@ -260,12 +271,10 @@ pub(super) fn send_result(
                 if summaries.len() >= 16 || summary_bytes > 4096 { break; }
                 summaries.push(summary);
             }
-            let mut end = diagnostic.len().min(1024);
-            while !diagnostic.is_char_boundary(end) { end -= 1; }
             let omitted_node_summaries = nodes.map_or(0, |nodes| nodes.len().saturating_sub(summaries.len()));
             return serde_json::json!({
                 "kind": "code_mode_helper_failure", "version": 1,
-                "diagnostic": &diagnostic[..end],
+                "diagnostic": diagnostic_prefix(diagnostic, 1024),
                 "evidence_prefix": evidence_prefix, "evidence_bytes": evidence_bytes,
                 "node_count": nodes.map(serde_json::Map::len),
                 "omitted_node_summaries": omitted_node_summaries,
@@ -275,20 +284,16 @@ pub(super) fn send_result(
                 "retry_safe": false,
             }).to_string();
         }
-        if let Some((diagnostic, _)) = text.split_once("\nHelper evidence:\n")
+        if let Some((diagnostic, _)) = text.split_once(value::EVIDENCE_HEADER)
             && text.len() > 1024
             && let Some(state) = scope.get_slot::<RuntimeState>()
         {
-            let prefix = format!("Code mode helper evidence {}\n", uuid::Uuid::new_v4());
-            let bytes = prefix.len() + text.len();
-            if state.try_emit_output(FunctionCallOutputContentItem::InputText {
-                text: format!("{prefix}{text}"),
-            }) {
-                let mut end = diagnostic.len().min(640);
-                while !diagnostic.is_char_boundary(end) { end -= 1; }
+            let (prefix, evidence_text) = helper_evidence(&text);
+            let bytes = evidence_text.len();
+            if state.try_emit_output(FunctionCallOutputContentItem::InputText { text: evidence_text }) {
                 return serde_json::json!({
                     "kind":"code_mode_helper_failure", "version":1, "attachment":"evidence",
-                    "diagnostic":&diagnostic[..end], "evidence_prefix":prefix,
+                    "diagnostic":diagnostic_prefix(diagnostic, 640), "evidence_prefix":prefix,
                     "evidence_bytes":bytes, "retry_safe":false,
                 }).to_string();
             }
@@ -297,7 +302,7 @@ pub(super) fn send_result(
         if text.len() > MAX_ERROR_TEXT_BYTES {
             // Error frames stay small, but settled helper evidence belongs
             // in the existing bounded content/artifact path before clipping.
-            if text.contains("\nHelper ")
+            if text.contains(value::HELPER_MARKER)
                 && let Some(state) = scope.get_slot::<RuntimeState>()
             {
                 state.emit_output(FunctionCallOutputContentItem::InputText { text: text.clone() });

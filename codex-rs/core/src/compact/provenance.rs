@@ -142,16 +142,10 @@ pub(crate) fn install(
     let json = serde_json::to_string(&receipt).map_err(|error| {
         CodexErr::Fatal(format!("failed to encode compaction provenance: {error}"))
     })?;
-    let mut notice = ResponseItem::Message {
-        id: None,
-        role: "developer".to_string(),
-        content: vec![ContentItem::InputText {
-            text: format!("{EVIDENCE_NOTICE}{PREFIX}{json}{SUFFIX}"),
-        }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    };
-    crate::stable_context::mark_trusted_stable_context_item(&mut notice);
+    let mut notice = crate::context_manager::updates::trusted_text_message(
+        "developer",
+        [format!("{EVIDENCE_NOTICE}{PREFIX}{json}{SUFFIX}")],
+    );
     notice.set_turn_id_if_missing(&turn_id);
     // Keep host metadata before the handoff, not in its unconsumed user tail:
     // the existing reuse predicate must still recognize an unchanged summary.

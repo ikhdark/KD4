@@ -6,6 +6,7 @@ use std::time::Instant;
 use crate::FunctionCallError;
 use crate::mcp_tool_call::HandledMcpToolCall;
 use crate::mcp_tool_call::handle_mcp_tool_call;
+use crate::mcp_tool_call::mcp_owner_call_id;
 use crate::tools::context::McpToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -276,10 +277,7 @@ impl McpHandler {
         };
         Err(FunctionCallError::structured(ToolFailure::no_effects(
             ToolFailureCode::Failed,
-            format!(
-                "tool `{}` rejected before execution: argument schema could not be compiled: {reason}",
-                self.tool_name()
-            ),
+            crate::tools::registry::schema_compile_error(&self.tool_name, reason),
         )))
     }
 }
@@ -301,28 +299,31 @@ impl ToolExecutor<ToolInvocation> for McpHandler {
         &self,
         registered_spec: &ToolSpec,
     ) -> Option<ToolSearchInfo> {
-        let source_name = self.tool_info.server_name.trim();
-        let source_info = (!source_name.is_empty()).then(|| ToolSearchSourceInfo {
-            name: source_name.to_string(),
-            description: self
-                .tool_info
-                .namespace_description
-                .as_deref()
-                .map(str::trim)
-                .filter(|description| !description.is_empty())
-                .map(str::to_string),
+        let source_info = mcp_metadata_text(&self.tool_info.server_name).map(|name| {
+            ToolSearchSourceInfo {
+                name: name.to_string(),
+                description: self
+                    .tool_info
+                    .namespace_description
+                    .as_deref()
+                    .and_then(mcp_metadata_text)
+                    .map(str::to_string),
+            }
         });
 
         let search_text = build_mcp_search_text(&self.tool_info, registered_spec);
         // Registration may override the callable contract; only share an unchanged definition.
-        let unchanged = match (registered_spec, self.spec.as_ref()) {
+        // A namespace description override changes the shared spec, not the callable title.
+        let (unchanged, unchanged_callable) = match (registered_spec, self.spec.as_ref()) {
             (ToolSpec::Namespace(left), codex_tools::LoadableToolSpec::Namespace(right)) => {
-                left == right
+                let unchanged = left == right;
+                (unchanged, unchanged || (left.name == right.name && left.tools == right.tools))
             }
             (ToolSpec::Function(left), codex_tools::LoadableToolSpec::Function(right)) => {
-                left == right
+                let unchanged = left == right;
+                (unchanged, unchanged)
             }
-            _ => false,
+            _ => (false, false),
         };
         let mut info = if unchanged {
             ToolSearchInfo::from_shared_spec(search_text, Arc::clone(&self.spec), source_info)
@@ -331,21 +332,13 @@ impl ToolExecutor<ToolInvocation> for McpHandler {
         };
         // Titles describe this operation. They must survive the retrieval /
         // activation boundary without becoming duplicated model-visible prose.
-        let unchanged_callable = unchanged
-            || match (registered_spec, self.spec.as_ref()) {
-                (ToolSpec::Namespace(left), codex_tools::LoadableToolSpec::Namespace(right)) => {
-                    left.name == right.name && left.tools == right.tools
-                }
-                _ => false,
-            };
         if unchanged_callable {
             info.entry.callable_title = self
                 .tool_info
                 .tool
                 .title
                 .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
+                .and_then(mcp_metadata_text)
                 .map(str::to_owned);
         }
         Some(info)
@@ -396,12 +389,12 @@ impl McpHandler {
             self.input_contract.schema(),
             &tool_input_value,
         ) {
-            failure.message = format!("tool `{}` rejected before execution: {}", self.tool_name(), failure.message);
+            failure.message = crate::tools::registry::rejection_message(&self.tool_name, &failure.message);
             return Err(FunctionCallError::structured(failure));
         }
         let started = Instant::now();
         let jobs = session_deferred_jobs(&session);
-        let logical_call_id = format!("{}/{call_id}", turn.sub_id);
+        let logical_call_id = mcp_owner_call_id(&turn, &call_id);
         let job_key = McpDeferredJobs::job_key(&self.tool_info, &tool_input_value, &logical_call_id);
         // TODO(sayan): Use StepContext for MCP file arguments when MCP follows dynamic environments.
         let call = {
@@ -555,6 +548,11 @@ impl CoreToolRuntime for McpHandler {
     }
 }
 
+fn mcp_metadata_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
 fn create_tool_spec(
     tool_info: &ToolInfo,
     tool_name: &ToolName,
@@ -566,10 +564,8 @@ fn create_tool_spec(
     let description = tool_info
         .namespace_description
         .as_deref()
-        .map(str::trim)
-        .filter(|description| !description.is_empty())
+        .and_then(mcp_metadata_text)
         .map(str::to_string)
-
         .unwrap_or_default();
 
     Ok(codex_tools::LoadableToolSpec::Namespace(
@@ -595,28 +591,17 @@ fn build_mcp_search_text(info: &ToolInfo, registered_spec: &ToolSpec) -> String 
             parts.push(words);
         }
     }
-    if let Some(title) = info.tool.title.as_deref().map(str::trim)
-        && !title.is_empty()
-    {
-        parts.push(title.to_string());
-    }
-    if let Some(description) = info.tool.description.as_deref().map(str::trim)
-        && !description.is_empty()
-    {
-        parts.push(description.to_string());
-    }
-    if let Some(namespace_description) = info.namespace_description.as_deref().map(str::trim)
-        && !namespace_description.is_empty()
-    {
-        parts.push(namespace_description.to_string());
-    }
     parts.extend(
-        info.plugin_display_names
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|display_name| !display_name.is_empty())
-            .map(str::to_string),
+        [
+            info.tool.title.as_deref(),
+            info.tool.description.as_deref(),
+            info.namespace_description.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(info.plugin_display_names.iter().map(String::as_str))
+        .filter_map(mcp_metadata_text)
+        .map(str::to_string),
     );
     if let ToolSpec::Function(tool) = registered_spec {
         parts.push(schema_search_text(&tool.parameters));

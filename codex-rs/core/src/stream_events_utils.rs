@@ -313,9 +313,7 @@ pub(crate) async fn handle_output_item_done(
                     native_analysis_cwd.is_some(),
                 )
                 .await
-                .map_err(|error| {
-                    CodexErr::Fatal(format!("workspace admission analysis failed: {error}"))
-                })?;
+                .map_err(|error| CodexErr::Fatal(crate::tools::parallel::workspace_admission_error(error)))?;
             output.eager_read_eligible = ctx.tool_runtime.take_eager_read_eligibility_with_proof(
                 &call,
                 &mut next_earlier_tool_calls_eligible,
@@ -529,13 +527,8 @@ pub(crate) async fn handle_output_item_done(
                 &call_id,
                 &crate::tools::handlers::argument_refusal(message, "search_arguments"),
             );
-            let response = ResponseInputItem::ToolSearchOutput {
-                call_id,
-                status: "incomplete".to_string(),
-                execution: "client".to_string(),
-                tools: Vec::new(),
-                omitted_result_count: None,
-            };
+            let response = codex_tools::CodeModeToolSearchStatus::Incomplete
+                .response_item(call_id, Vec::new(), None);
             // A malformed tool item is deferred and closes the eager prefix for
             // every later call in this model response.
             *earlier_tool_calls_eligible = false;

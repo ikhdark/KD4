@@ -248,6 +248,12 @@ pub(super) fn websocket_closed_before_dispatch() -> ApiError {
     }
 }
 
+pub(super) fn websocket_dispatch_outcome_unknown(reason: impl std::fmt::Display) -> ApiError {
+    ApiError::dispatch_outcome_unknown(format!(
+        "{reason}; automatic replay was stopped to avoid duplicate generation."
+    ))
+}
+
 pub(super) fn websocket_read_error(err: WsError, from_socket: bool) -> ApiError {
     let connection_interrupted = from_socket
         && match &err {

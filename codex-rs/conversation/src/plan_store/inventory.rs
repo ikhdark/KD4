@@ -69,6 +69,10 @@ impl InventoryUpdate {
 }
 
 impl PlanLineage {
+    pub fn native_followup_refusal(id: &str) -> String {
+        format!("inventory ID {id:?}: exact native follow-up settlement is owner-managed; no changes were made")
+    }
+
     /// Receipt-only guidance for an exhausted checklist, including a pin- or
     /// inventory-only plan. Never treat absence of a row as proof of completion.
     pub fn pending_after_checklist(&self, unresolved: &[String]) -> BTreeMap<String, serde_json::Value> {
@@ -335,7 +339,7 @@ impl PlanLineage {
                 return Err(format!("inventory ID {id:?} is not active; no changes were made"));
             };
             if item.native_followup && (status.closes() || requirement.status == StepStatus::Completed) {
-                return Err(format!("inventory ID {id:?}: exact native follow-up settlement is owner-managed; no changes were made"));
+                return Err(Self::native_followup_refusal(&id));
             }
             let worker_proof = match (&item.worker_evidence, status, worker_proof) {
                 (Some(expected), InventoryStatus::Verified, Some(target))

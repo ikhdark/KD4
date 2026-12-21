@@ -172,11 +172,7 @@ impl LocalAgentTaskStore {
         root_session_id: String,
         limit: Option<usize>,
     ) -> StoreResult<Vec<AgentTaskBinding>> {
-        if root_session_id.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "root session id cannot be empty".to_string(),
-            ));
-        }
+        crate::model::validate_nonempty("root session id", &root_session_id)?;
         let limit = match limit {
             Some(limit) if limit > MAX_BINDING_LIMIT => {
                 return Err(StoreError::InvalidBindingLimit(limit));

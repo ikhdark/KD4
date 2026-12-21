@@ -11,6 +11,7 @@ impl AgentControl {
         &self,
         turn: &crate::session::turn_context::TurnContext,
     ) -> Result<(), String> {
+        const INACTIVE_ROOT_TURN: &str = "validation root turn is no longer active";
         if !turn.session_source.is_non_root_agent() {
             return Ok(());
         }
@@ -28,7 +29,7 @@ impl AgentControl {
             let active = session.active_turn.lock().await;
             let root_turn = active.as_ref().and_then(|active| active.task.as_ref())
                 .map(|task| &task.turn_context)
-                .ok_or_else(|| "validation root turn is no longer active".to_string())?;
+                .ok_or_else(|| INACTIVE_ROOT_TURN.to_string())?;
             if root_turn.validation_root_turn != turn.validation_root_turn
                 || !Arc::ptr_eq(&root_turn.full_suite_budget, &turn.full_suite_budget)
             {
@@ -42,7 +43,7 @@ impl AgentControl {
             if !active.as_ref().and_then(|active| active.task.as_ref())
                 .is_some_and(|task| Arc::ptr_eq(&task.turn_context, &root_turn))
             {
-                return Err("validation root turn is no longer active".to_string());
+                return Err(INACTIVE_ROOT_TURN.to_string());
             }
         }
         session.persist_rollout_items_then_sync(&[RolloutItem::TurnContext(item)]).await

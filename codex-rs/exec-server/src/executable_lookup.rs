@@ -12,6 +12,20 @@ use crate::protocol::LookupExecutableResponse;
 
 const MAX_CANDIDATES: usize = 4096;
 const MAX_CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_LOOKUP_NAMES: usize = 32;
+pub const MAX_LOOKUP_NAME_BYTES: usize = 4096;
+pub const MAX_LOOKUP_PROBES: usize = 16_384;
+
+pub fn executable_lookup_name_error(name: &str) -> Option<String> {
+    (name.is_empty() || name.len() > MAX_LOOKUP_NAME_BYTES || name.contains(['\0', '*', '?', '"']))
+        .then(|| format!("name must be a literal executable name or path, 1-{MAX_LOOKUP_NAME_BYTES} UTF-8 bytes"))
+}
+
+pub fn is_ambiguous_executable_path(name: &str) -> bool {
+    let path = Path::new(name);
+    !path.is_absolute()
+        && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))))
+}
 
 /// Resolve files only: never start a shell, inspect shell profiles or launch the result.
 /// Called on the executor so host PATH/PATHEXT cannot leak into remote lookups.
@@ -23,20 +37,15 @@ fn prepare_lookup(
 ) -> io::Result<LookupPlan> {
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message.to_owned());
     let name = &params.name;
-    if name.is_empty() || name.len() > 4096 || name.contains(['\0', '*', '?', '"']) {
-        return Err(invalid(
-            "name must be a literal executable name or path, 1-4096 UTF-8 bytes",
-        ));
+    if let Some(message) = executable_lookup_name_error(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     }
     let cwd = params
         .cwd
         .to_abs_path()
         .map_err(|error| invalid(&error.to_string()))?;
     let program = Path::new(name);
-    if program.has_root() && !program.is_absolute()
-        || !program.is_absolute()
-            && matches!(program.components().next(), Some(Component::Prefix(_)))
-    {
+    if is_ambiguous_executable_path(name) {
         return Err(invalid(
             "drive-relative and rooted-without-drive executable paths are ambiguous; use an absolute or cwd-relative path",
         ));
@@ -235,13 +244,16 @@ pub(crate) async fn lookup_executables(
 ) -> io::Result<Vec<codex_file_system::FileSystemLookupResult>> {
     use codex_file_system::FileSystemLookup;
     use codex_file_system::FileSystemLookupResult;
-    if params.names.is_empty() || params.names.len() > 32 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected 1-32 executable names"));
+    if params.names.is_empty() || params.names.len() > MAX_LOOKUP_NAMES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected 1-{MAX_LOOKUP_NAMES} executable names"),
+        ));
     }
     let mut results = Vec::with_capacity(params.names.len());
     let mut requests = Vec::new();
     let mut pending = Vec::new();
-    let mut probes_left = 16_384usize;
+    let mut probes_left = MAX_LOOKUP_PROBES;
     let mut bytes_left = MAX_CANDIDATE_BYTES;
     for name in &params.names {
         let lookup = LookupExecutableParams { name: name.clone(), all_matches: false, cwd: params.cwd.clone(), sandbox: None };

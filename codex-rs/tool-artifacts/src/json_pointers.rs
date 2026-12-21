@@ -250,11 +250,11 @@ impl ValidatedJsonPointers {
                                 .is_some_and(|entry| matches(key, &entry))
                         })
                 };
-            mismatch.then_some("Persisted JSON pointer index does not match the retained bytes; recover bytes instead.")
+            mismatch.then_some(selective_json::pointer_failure!(
+                "Persisted JSON pointer index does not match the retained bytes"
+            ))
         } else {
-            Some(
-                "JSON semantic-address index is unavailable; recover bytes or select a narrower pointer.",
-            )
+            Some(selective_json::pointer_failure!(narrow, "JSON semantic-address index is unavailable"))
         };
         let mut verified = metadata.clone();
         verified.json_pointers = CanonicalJsonIndex::from_wire_map(index
@@ -287,7 +287,9 @@ impl ValidatedJsonPointers {
             return Some(error);
         }
         self.error.as_deref().or_else(|| self.index.as_ref().filter(|index| index.ambiguous(pointer))
-            .map(|_| "JSON pointer is ambiguous because a decoded object member name is duplicated; recover bytes instead."))
+            .map(|_| selective_json::pointer_failure!(
+                "JSON pointer is ambiguous because a decoded object member name is duplicated"
+            )))
     }
 }
 

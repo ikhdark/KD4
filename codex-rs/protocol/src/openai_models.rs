@@ -36,7 +36,7 @@ pub use presets::{
     ModelAvailabilityNux, ModelInfoUpgrade, ModelPreset, ModelUpgrade, ModelVisibility,
 };
 
-const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
+pub const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
 pub const SPEED_TIER_FAST: &str = "fast";
 
 /// See https://platform.openai.com/docs/guides/reasoning?api-mode=responses#get-started-with-reasoning
@@ -503,25 +503,27 @@ impl ModelInfo {
             .is_some_and(ModelMessages::supports_personality)
     }
 
+    /// Render an authored template without falling back to the base instructions.
+    /// `None` selects the catalog default; `Some(Personality::None)` removes the style.
+    pub fn render_instructions_template(&self, personality: Option<Personality>) -> Option<String> {
+        let messages = self.model_messages.as_ref()?;
+        let template = messages.instructions_template.as_ref()?;
+        let style = messages.personality_message(personality).unwrap_or_default();
+        Some(template.replace(PERSONALITY_PLACEHOLDER, style))
+    }
+
     pub fn get_model_instructions(&self, personality: Option<Personality>) -> String {
-        if let Some(model_messages) = &self.model_messages
-            && let Some(template) = &model_messages.instructions_template
-        {
-            // if we have a template, always use it
-            let personality_message = model_messages
-                .personality_message(personality)
-                .unwrap_or_default();
-            template.replace(PERSONALITY_PLACEHOLDER, personality_message)
-        } else if let Some(personality) = personality {
+        if let Some(instructions) = self.render_instructions_template(personality) {
+            return instructions;
+        }
+        if let Some(personality) = personality {
             warn!(
                 model = %self.slug,
                 %personality,
                 "Model personality requested but model_messages is missing, falling back to base instructions."
             );
-            self.base_instructions.clone()
-        } else {
-            self.base_instructions.clone()
         }
+        self.base_instructions.clone()
     }
 }
 

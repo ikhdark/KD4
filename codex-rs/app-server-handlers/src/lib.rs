@@ -19,7 +19,6 @@ mod extensions;
 mod filters;
 mod fs_watch;
 mod fuzzy_file_search;
-mod image_url;
 mod mcp_refresh;
 mod message_processor;
 mod models;

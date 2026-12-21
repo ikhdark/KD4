@@ -7,6 +7,7 @@ use sha2::Sha256;
 use std::io;
 
 use super::EnvironmentProjectInstructions;
+use super::INSTRUCTION_ENTRY_SEPARATOR;
 use super::InstructionEntry;
 use super::InstructionProvenance;
 use super::LoadedAgentsMd;
@@ -52,7 +53,7 @@ pub(super) fn render_project_docs(
         mut read,
     }) = project_docs.next()
     {
-        let separator_bytes = usize::from(!entries.is_empty()) * 2;
+        let separator_bytes = usize::from(!entries.is_empty()) * INSTRUCTION_ENTRY_SEPARATOR.len();
         let source_header_bytes = ContextUserInstructions::escaped_text_len(
             &project_instruction_source_header(&candidate.path),
         );
@@ -140,7 +141,7 @@ pub(super) fn project_doc_omission_notice(documents: &[ProjectDocOmission], reco
             + ContextUserInstructions::escaped_text_len(&row)
             + ContextUserInstructions::escaped_text_len(recovery)
             + 80
-            + 2
+            + INSTRUCTION_ENTRY_SEPARATOR.len()
             > PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES
         {
             break;

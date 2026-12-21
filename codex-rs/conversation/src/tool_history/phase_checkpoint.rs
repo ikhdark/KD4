@@ -2,6 +2,13 @@
 
 use codex_protocol::models::ResponseItem;
 
+const CHECKPOINT_START: &str = "<completed_phase_checkpoint>\n";
+const CHECKPOINT_END: &str = "\n</completed_phase_checkpoint>";
+
+pub(super) fn phase_checkpoint_body(text: &str) -> Option<&str> {
+    text.strip_prefix(CHECKPOINT_START)?.strip_suffix(CHECKPOINT_END)
+}
+
 pub fn phase_checkpoint_ids(item: &ResponseItem) -> Option<Vec<String>> {
     Some(
         phase_checkpoint_payload(item)?["receipts"]
@@ -58,7 +65,7 @@ pub fn pressure_retirement_checkpoint(
         "source": PRESSURE_RETIREMENT_SOURCE,
         "trigger": trigger.as_str(),
         "lifecycle": lifecycle,
-        "recovery_lookup": {"tool": "read_file", "path": "context:resume-state",
+        "recovery_lookup": {"tool": "read_file", "path": crate::RESUME_STATE_LOCATOR,
             "filter_field": "resume_filter.call_id", "key_source": "receipts object key",
             "scope": "lookup keys, not independently authenticated artifact or semantic-review receipts"},
         "note": "The runtime retired consumed tool results to exact recovery pins. Receipts below name call lookup keys, not artifact identities. Use their filtered resume-state route; missing durable evidence remains explicitly unresolved. Retirement is not semantic review or task completion.",
@@ -69,7 +76,7 @@ pub fn pressure_retirement_checkpoint(
         id: None,
         role: "developer".to_string(),
         content: vec![codex_protocol::models::ContentItem::InputText {
-            text: format!("<completed_phase_checkpoint>\n{payload}\n</completed_phase_checkpoint>"),
+            text: format!("{CHECKPOINT_START}{payload}{CHECKPOINT_END}"),
         }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,
@@ -95,8 +102,7 @@ pub(crate) fn pressure_reasoning_receipts(text: &str) -> Option<Vec<serde_json::
 }
 
 fn pressure_retirement_payload(text: &str) -> Option<serde_json::Value> {
-    let body = text.strip_prefix("<completed_phase_checkpoint>\n")?
-        .strip_suffix("\n</completed_phase_checkpoint>")?;
+    let body = phase_checkpoint_body(text)?;
     serde_json::from_str::<serde_json::Value>(body).ok()
         .filter(|payload| payload["source"] == PRESSURE_RETIREMENT_SOURCE)
 }
@@ -112,9 +118,7 @@ pub(super) fn phase_checkpoint_payload(item: &ResponseItem) -> Option<serde_json
         let codex_protocol::models::ContentItem::InputText { text } = part else {
             return None;
         };
-        let body = text
-            .strip_prefix("<completed_phase_checkpoint>\n")?
-            .strip_suffix("\n</completed_phase_checkpoint>")?;
+        let body = phase_checkpoint_body(text)?;
         let payload = serde_json::from_str::<serde_json::Value>(body).ok()?;
         // Runtime retirement removes the entire message from sampling. Its
         // producer emits a standalone item, never a section of developer policy.

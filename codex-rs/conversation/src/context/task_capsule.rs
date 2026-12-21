@@ -1,8 +1,5 @@
 use super::ContextualUserFragment;
 
-pub(crate) const TASK_CAPSULE_OPEN_TAG: &str = "<task_capsule_v1>";
-pub(crate) const TASK_CAPSULE_CLOSE_TAG: &str = "</task_capsule_v1>";
-
 /// The sole model-visible bootstrap for a typed TaskCapsule child.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskCapsuleFragment {
@@ -29,7 +26,7 @@ impl ContextualUserFragment for TaskCapsuleFragment {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        (TASK_CAPSULE_OPEN_TAG, TASK_CAPSULE_CLOSE_TAG)
+        codex_context_fragments::user_context::TASK_CAPSULE
     }
 }
 

@@ -123,7 +123,9 @@ impl CommandPreflightIssue {
             rendered.push_str(" To search it, ");
             rendered.push_str(guidance);
         }
-        rendered.push_str(" The script is unchanged. Inspect this search's exit status and stderr; a path error is not evidence of no matches. Preserve successful results from other commands and correct only the failed search.");
+        rendered.push_str(" The script is unchanged. Inspect this search's exit status and stderr; ");
+        rendered.push_str(crate::command_search::RG_PATH_ERROR_NOTE);
+        rendered.push_str(" Preserve successful results from other commands and correct only the failed search.");
         rendered
     }
 }

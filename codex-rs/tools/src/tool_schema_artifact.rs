@@ -28,12 +28,7 @@ impl ToolSchemaArtifact {
         specs.sort_by(|left, right| left.name().cmp(right.name()));
         for spec in &mut specs {
             if let ToolSpec::Namespace(namespace) = spec {
-                namespace.tools.sort_by(|left, right| match (left, right) {
-                    (
-                        crate::ResponsesApiNamespaceTool::Function(left),
-                        crate::ResponsesApiNamespaceTool::Function(right),
-                    ) => left.name.cmp(&right.name),
-                });
+                namespace.sort_tools_by_name();
             }
         }
         let specs: Arc<[ToolSpec]> = specs.into();

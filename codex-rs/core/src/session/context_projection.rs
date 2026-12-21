@@ -1,7 +1,6 @@
 use super::*;
 use super::context_contributors::*;
 use crate::context::AvailableSkillsInstructions;
-use crate::context::PersonalitySpecInstructions;
 use crate::context::SkillsUsageInstructions;
 use crate::default_skill_metadata_budget;
 use crate::skills::SkillRenderSideEffects;
@@ -75,12 +74,8 @@ impl Session {
             let rendered_personality = turn_context
                 .personality
                 .and_then(|personality| {
-                    crate::context_manager::updates::personality_message_for(
-                        &turn_context.model_info,
-                        personality,
-                    )
-                })
-                .map(|message| PersonalitySpecInstructions::new(message).render());
+                    crate::context_manager::updates::render_personality(turn_context, personality)
+                });
             // Catalog text can change under the same model slug and personality.
             // Track effective text, not a one-time reset, in the accepted receipt.
             stable_developer_sections.extend(rendered_personality.iter().cloned());
@@ -381,20 +376,11 @@ impl Session {
                 .config
                 .include_permissions_instructions
                 .then(|| {
-                    PermissionsInstructions::from_permission_profile(
-                        &turn_context.permission_profile,
-                        turn_context.approval_policy.value(),
-                        ApprovalPromptContext::new(
-                            turn_context
-                                .model_info
-                                .model_messages
-                                .as_ref()
-                                .and_then(|messages| messages.approvals.as_ref()),
-                        ),
+                    crate::context_manager::updates::render_permissions(
+                        turn_context,
                         self.services.exec_policy.current().as_ref(),
                         turn_context.cwd(),
                     )
-                    .render()
                 });
         let mut fragment_digests = digest_context_fragments(&stable_items);
         fragment_digests.push(ContextFragmentDigest {

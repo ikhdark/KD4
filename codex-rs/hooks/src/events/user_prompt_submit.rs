@@ -169,7 +169,10 @@ fn parse_completed(
                     text: reason,
                 });
             } else {
-                let reason = "UserPromptSubmit hook exited with code 2 but did not write a blocking reason to stderr".to_string();
+                let reason = common::missing_block_feedback(
+                    HookEventName::UserPromptSubmit,
+                    "a blocking reason",
+                );
                 stop_reason = Some(reason.clone());
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,

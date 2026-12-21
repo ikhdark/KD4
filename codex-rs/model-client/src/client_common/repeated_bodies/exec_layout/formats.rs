@@ -32,6 +32,8 @@ pub(super) mod line_ranges {
     // Consecutive source coordinates: keep a literal block and an inclusive range.
     // Do not manufacture intervening lines across gaps or changed separators.
     const MARK: &str = "@@ consecutive lines ";
+    const PREFIX: &str = "; prefix = ";
+    const NUMBER: &str = "number + ";
 
     pub fn project(s: &str, mut offer: impl FnMut(Option<String>)) {
         let mut mixed = false;
@@ -73,7 +75,7 @@ pub(super) mod line_ranges {
             if block.len() >= 12 {
                 changed = true;
                 out.push_str(&format!(
-                    "{MARK}{start}..{}; prefix = {prefix}number + {sep:?}\n",
+                    "{MARK}{start}..{}{PREFIX}{prefix}{NUMBER}{sep:?}\n",
                     start + block.len() - 1
                 ));
                 out.extend(block);
@@ -93,8 +95,8 @@ pub(super) mod line_ranges {
                 out.push_str(l);
                 continue;
             };
-            let (range, rest) = meta.split_once("; prefix = ")?;
-            let (prefix, quote) = rest.split_once("number + ")?;
+            let (range, rest) = meta.split_once(PREFIX)?;
+            let (prefix, quote) = rest.split_once(NUMBER)?;
             if !matches!(prefix, "" | "#") {
                 return None;
             }
@@ -146,6 +148,7 @@ pub(super) mod hit_sections {
     // Group adjacent path:line: rows even when the script printed raw stdout
     // rather than a command receipt. No sorting or separator normalization.
     const KEY: &str = "@@ prepend to next ";
+    const LINES: &str = " lines: ";
     pub fn project(s: &str) -> Option<String> {
         if s.contains(KEY) {
             return None;
@@ -160,7 +163,7 @@ pub(super) mod hit_sections {
             };
             if hits.len() >= 3 {
                 used = true;
-                out.push_str(&format!("{KEY}{} lines: {p}\n", hits.len()));
+                out.push_str(&format!("{KEY}{}{LINES}{p}\n", hits.len()));
                 out.extend(hits);
             } else {
                 for h in hits {
@@ -176,7 +179,7 @@ pub(super) mod hit_sections {
         let mut it = s.split_inclusive('\n');
         while let Some(line) = it.next() {
             if let Some(meta) = line.strip_prefix(KEY) {
-                let (n, p) = meta.strip_suffix('\n')?.split_once(" lines: ")?;
+                let (n, p) = meta.strip_suffix('\n')?.split_once(LINES)?;
                 for _ in 0..n.parse::<usize>().ok()? {
                     out.push_str(p);
                     out.push_str(it.next()?)
@@ -428,7 +431,7 @@ pub(super) mod visible_spans {
     use super::super::Owner;
     use std::collections::HashMap;
     const OPEN: &str = "⟦exact output ";
-    const CLOSE: &str = "⟧";
+    const CLOSE: &str = " inclusive⟧\n";
     pub fn project(s: &str, owners: &[Owner<'_>]) -> Option<String> {
         if owners.is_empty() || s.contains(OPEN) {
             return None;
@@ -473,7 +476,7 @@ pub(super) mod visible_spans {
                 continue;
             }
             out.push_str(&format!(
-                "{OPEN}{} lines {}..{} inclusive{CLOSE}\n",
+                "{OPEN}{} lines {}..{}{CLOSE}",
                 owners[o].0,
                 start + 1,
                 start + n
@@ -488,7 +491,7 @@ pub(super) mod visible_spans {
         let mut rest = s;
         while let Some((pre, tail)) = rest.split_once(OPEN) {
             out.push_str(pre);
-            let (meta, after) = tail.split_once(" inclusive⟧\n")?;
+            let (meta, after) = tail.split_once(CLOSE)?;
             let (id, range) = meta.split_once(" lines ")?;
             let (_, text) = owners.iter().find(|(k, _)| *k == id)?;
             let (a, b) = range.split_once("..")?;
@@ -511,6 +514,8 @@ pub(super) mod window_bridge {
     use super::super::Owner;
     use std::collections::HashMap;
     const OPEN: &str = "⟦renumber ";
+    const REPLACE: &str = " inclusive, replace consecutive [prefix,first,separator] ";
+    const CLOSE: &str = " (0=none)⟧\n";
     #[derive(Clone, Copy)]
     struct Line<'a> {
         prefix: &'a str,
@@ -587,7 +592,7 @@ pub(super) mod window_bridge {
             let (size, n, o, j) = best;
             if size >= 256 && n >= 3 {
                 let first = src[o][j];
-                out.push_str(&format!("{OPEN}{} output rows {}..{} inclusive, replace consecutive [prefix,first,separator] {} with {} (0=none)⟧\n",
+                out.push_str(&format!("{OPEN}{} output rows {}..{}{REPLACE}{} with {}{CLOSE}",
                     owners[o].0, j + 1, j + n, serde_json::json!([first.prefix, first.n, first.sep]),
                     serde_json::json!([current.prefix, current.n, current.sep])));
                 i += n;
@@ -609,11 +614,10 @@ pub(super) mod window_bridge {
         let mut rest = s;
         while let Some((pre, tail)) = rest.split_once(OPEN) {
             out.push_str(pre);
-            let (meta, after) = tail.split_once(" (0=none)⟧\n")?;
+            let (meta, after) = tail.split_once(CLOSE)?;
             let (id, detail) = meta.split_once(" output rows ")?;
             let (_, text) = owners.iter().find(|(k, _)| *k == id)?;
-            let (range, gutters) =
-                detail.split_once(" inclusive, replace consecutive [prefix,first,separator] ")?;
+            let (range, gutters) = detail.split_once(REPLACE)?;
             let (a, b) = range.split_once("..")?;
             let (old, new) = gutters.split_once(" with ")?;
             let (before, old, from): (String, usize, String) = serde_json::from_str(old).ok()?;

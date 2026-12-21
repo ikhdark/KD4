@@ -37,7 +37,6 @@ use index::loadable_tool_spec_diversity_count;
 use index::matches_source;
 use index::promote_exact_name_matches;
 use index::tool_search_info_diversity_count;
-use result_budget::loadable_tool_names;
 use result_budget::tool_search_cache_entry_fits_budget;
 
 const MAX_TOOL_SEARCH_RESULT_CACHE: usize = 32;
@@ -262,7 +261,7 @@ impl ToolSearchHandler {
         let returned_names = result
             .tools
             .iter()
-            .flat_map(loadable_tool_names)
+            .flat_map(LoadableToolSpec::callable_tool_names)
             .collect::<HashSet<_>>();
         Ok(boxed_tool_output(ToolSearchOutput {
             search_complete: self.search_complete(&result),
@@ -293,6 +292,37 @@ impl CoreToolRuntime for ToolSearchHandler {
 }
 
 impl ToolSearchHandler {
+    fn scoped_exact_documents<'a>(
+        &'a self,
+        term: &'a str,
+        source: Option<&'a str>,
+    ) -> impl Iterator<Item = ToolSearchDocumentId> + 'a {
+        self.exact_name_index
+            .get(term)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |id| matches_source(id.info(&self.search_infos), source))
+    }
+
+    // Both default limit selection and ambiguity reporting need the actual
+    // matching callables, not the number of matching namespace documents.
+    fn scoped_exact_names<'a>(
+        &'a self,
+        term: &'a str,
+        source: Option<&'a str>,
+    ) -> impl Iterator<Item = ToolName> + 'a {
+        self.scoped_exact_documents(term, source).flat_map(move |id| {
+            let selected = id.name_index(&self.name_indexes).output_names_for(term);
+            id.info(&self.search_infos)
+                .entry
+                .output
+                .callable_tool_names()
+                .into_iter()
+                .filter(move |name| selected.is_some_and(|names| names.contains(&name.name)))
+        })
+    }
+
     fn identity_query_key(
         &self,
         query: &str,
@@ -302,9 +332,7 @@ impl ToolSearchHandler {
         if !self.exact_name_index.contains_key(&key.query) {
             let folded = key.query.to_lowercase();
             let alternatives = self.folded_name_index.get(&folded).into_iter().flatten()
-                .filter(|name| self.exact_name_index.get(*name).is_some_and(|ids| {
-                    ids.iter().any(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
-                }))
+                .filter(|name| self.scoped_exact_documents(name, key.source.as_deref()).next().is_some())
                 .map(String::as_str).collect::<Vec<_>>();
             match alternatives.as_slice() {
                 [name] => key.query = (*name).to_owned(),
@@ -351,21 +379,7 @@ impl ToolSearchHandler {
             return Ok(key);
         }
         let names = self
-            .exact_name_index
-            .get(&key.query)
-            .into_iter()
-            .flatten()
-            .filter(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
-            .flat_map(|id| {
-                let selected = id
-                    .name_index(&self.name_indexes)
-                    .output_names_for(&key.query);
-                loadable_tool_names(id.info(&self.search_infos).entry.output.as_ref())
-                    .into_iter()
-                    .filter(move |name| {
-                        selected.is_some_and(|selected| selected.contains(&name.name))
-                    })
-            })
+            .scoped_exact_names(&key.query, key.source.as_deref())
             .collect::<HashSet<_>>();
         if names.len() == 1 {
             key.limit = 1;
@@ -373,13 +387,12 @@ impl ToolSearchHandler {
         Ok(key)
     }
 
-
-
-    fn is_identity_list(&self, query: &str) -> bool {
-        query.split_whitespace().all(|term| {
-            self.exact_name_index.contains_key(term)
-                || (term.contains('_') && !term.starts_with('+'))
-        })
+    fn is_identity_list(&self, query: &str, terms: &ToolSearchQueryTerms) -> bool {
+        terms.source_qualifiers.is_empty()
+            && query.split_whitespace().all(|term| {
+                self.exact_name_index.contains_key(term)
+                    || (term.contains('_') && !term.starts_with('+'))
+            })
     }
 
     fn search_resolved(
@@ -417,13 +430,11 @@ impl ToolSearchHandler {
         let query = self.search_index.query_terms(&key.query, &self.exact_name_index);
         let query_terms = &query.tokens;
         let in_scope = |name: &str| {
-            self.exact_name_index.get(name).is_some_and(|ids| {
-                ids.iter().any(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
-            })
+            self.scoped_exact_documents(name, key.source.as_deref()).next().is_some()
         };
         // Check scope for each explicit name, even when another member of
         // the same batch is missing globally. Keep capability queries ranked.
-        let identity_list = query.source_qualifiers.is_empty() && self.is_identity_list(&key.query);
+        let identity_list = self.is_identity_list(&key.query, &query);
         let named_batch = key.source.is_some() && identity_list;
         let missing_names = if named_batch {
             key.query.split_whitespace().filter(|name| !in_scope(name)).map(str::to_owned).collect()
@@ -513,10 +524,7 @@ impl ToolSearchHandler {
         };
         let exact_matches = exact_terms
             .into_iter()
-            .filter_map(|term| self.exact_name_index.get(term))
-            .flatten()
-            .copied()
-            .filter(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
+            .flat_map(|term| self.scoped_exact_documents(term, key.source.as_deref()))
             .filter(|id| {
                 self.search_index.matches_source_qualifiers(&query, *id)
                     && self.search_index.matches_required_callables(&query, *id)
@@ -630,17 +638,13 @@ impl ToolSearchHandler {
         let mut ambiguous = std::collections::BTreeSet::new();
         let terms = if self.exact_name_index.contains_key(&key.query) {
             vec![key.query.as_str()]
-        } else if query.source_qualifiers.is_empty() && self.is_identity_list(&key.query) {
+        } else if self.is_identity_list(&key.query, query) {
             key.query.split_whitespace().collect()
         } else { Vec::new() };
         for term in terms {
-            let names = self.exact_name_index.get(term).into_iter().flatten()
-                .filter(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
-                .flat_map(|id| {
-                    let selected = id.name_index(&self.name_indexes).output_names_for(term);
-                    loadable_tool_names(id.info(&self.search_infos).entry.output.as_ref()).into_iter()
-                        .filter(move |name| selected.is_some_and(|names| names.contains(&name.name)))
-                }).collect::<std::collections::BTreeSet<_>>();
+            let names = self
+                .scoped_exact_names(term, key.source.as_deref())
+                .collect::<std::collections::BTreeSet<_>>();
             if names.len() > 1 { ambiguous.extend(names); }
         }
         if !ambiguous.is_empty() {

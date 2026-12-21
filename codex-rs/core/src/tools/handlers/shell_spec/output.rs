@@ -3,6 +3,9 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+use crate::unified_exec::ProcessEventFilter;
+use crate::unified_exec::process_inventory::MAX_OBSERVATION_ERROR_CHARS;
+
 use super::bounded_integer;
 
 pub(super) fn process_output_cursor_schema() -> JsonSchema {
@@ -57,14 +60,19 @@ pub(super) fn process_output_cursor_schema() -> JsonSchema {
 pub(super) fn process_status_output_schema() -> Value {
     json!({
         "type":"object",
-        "description":"Read-only lifecycle snapshot, not output collection or a command completion receipt. A session_id identifies the queried handle, not proof it remains controllable. Unavailable means the owner no longer retains its observation; it must not be treated as exited. Process error messages are capped at 1024 characters.",
+        "description":format!(
+            "Read-only lifecycle snapshot, not output collection or a command completion receipt. \
+             A session_id identifies the queried handle, not proof it remains controllable. \
+             Unavailable means the owner no longer retains its observation; it must not be treated as exited. \
+             Process error messages are capped at {MAX_OBSERVATION_ERROR_CHARS} characters."
+        ),
         "properties":{
             "status_only":{"const":true},
             "session_id":{"type":"integer"},
             "incarnation":{"type":"string"},
             "status":{"enum":["running","exited","uncertain","unavailable"]},
             "exit_code":{"type":["integer","null"]},
-            "error":{"type":["string","null"],"maxLength":1024},
+            "error":{"type":["string","null"],"maxLength":MAX_OBSERVATION_ERROR_CHARS},
             "tool_failure":{"type":"object","additionalProperties":true},
             "durable_evidence_error":{"type":"string"},
             "shutdown":{"enum":["cancellation_requested","shutdown_confirmed","shutdown_uncertain",null]},
@@ -81,7 +89,18 @@ pub(super) fn process_status_output_schema() -> Value {
 pub(super) fn process_event_output_schema() -> Value {
     json!({
         "type":"object",
-        "description":"Read-only conditional observation, not command completion collection. Retained stdout/stderr are replayed unless event_filter.after is supplied, then only new bytes are examined. Reuse output_cursor as after to avoid old matches across waits; a split literal ending after the cursor still matches. No normal output is consumed. Exit/failure always end the wait, even without a match; a literal wait first drains output still open at exit, up to the timeout. history_complete=false means bytes a literal wait would examine were lost, or output was still open. At most 20 events and 16 literals (256 UTF-8 bytes each); failure messages cap at 1024 Unicode characters. Collect final output with ordinary manage_process/interact.",
+        "description":format!(
+            "Read-only conditional observation, not command completion collection. \
+             Retained stdout/stderr are replayed unless event_filter.after is supplied, then only new bytes are examined. \
+             Reuse output_cursor as after to avoid old matches across waits; a split literal ending after the cursor still matches. \
+             No normal output is consumed. \
+             Exit/failure always end the wait, even without a match; a literal wait first drains output still open at exit, up to the timeout. history_complete=false means bytes a literal wait would examine were lost, or output was still open. \
+             At most {} events and {} literals ({} UTF-8 bytes each); failure messages cap at {MAX_OBSERVATION_ERROR_CHARS} Unicode characters. \
+             Collect final output with ordinary manage_process/interact.",
+            ProcessEventFilter::MAX_EVENTS,
+            ProcessEventFilter::MAX_FILTERS,
+            ProcessEventFilter::MAX_LITERAL_BYTES,
+        ),
         "properties":{
             "session_id":{"type":"integer"}, "incarnation":{"type":"string"},
             "exit_status":{"enum":["exited","timed_out","unavailable","not_observed"], "description":"Confirmed process exit, subscription timeout, unavailable lifecycle ownership/evidence, or a literal event without confirmed exit. Exit does not certify command success or output delivery."},
@@ -92,7 +111,7 @@ pub(super) fn process_event_output_schema() -> Value {
             "output_drained":{"type":["boolean","null"]},
             "output_reference":{"type":"object","additionalProperties":true},
             "output_cursor":process_output_cursor_schema(),
-            "events":{"type":"array","maxItems":20,"items":{
+            "events":{"type":"array","maxItems":ProcessEventFilter::MAX_EVENTS,"items":{
                 "type":"object","properties":{
                     "kind":{"enum":["output_match","output_gap","exited","failed"]},
                     "stream":{"enum":["stdout","stderr","unknown"]},
@@ -107,7 +126,27 @@ pub(super) fn process_event_output_schema() -> Value {
     })
 }
 
+fn recovery_schema(description: Option<&str>) -> Value {
+    let mut schema = json!({"type": "object"});
+    if let Some(description) = description {
+        schema["description"] = description.into();
+    }
+    schema["properties"] = json!({"tool": {"const": "read_tool_output"}, "arguments": {"type": "object"}});
+    schema["required"] = json!(["tool", "arguments"]);
+    schema
+}
+
 pub(super) fn unified_exec_output_schema() -> Value {
+    let stream = |name: &str, index: usize, budget: &str| {
+        json!({
+            "type": "string",
+            "description": format!(
+                "Exact {name} (UTF-8 unless output_encoding is supplied) for this receipt's stream_ranges[{index}] when stream_chunks_complete is true. \
+                 Earlier ranges are not repeated unless recover_streams is requested. \
+                 Whole-command data only when streams_complete is true.{budget}"
+            )
+        })
+    };
     json!({
         "type": "object",
         "properties": {
@@ -124,14 +163,8 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "output_encoding": {"enum":super::OUTPUT_ENCODINGS, "description":"Requested separate-stream decoding. Ranges count original bytes, not decoded characters."},
             "stream_decode_error": {"type":"string"},
             "stream_recovery_status": {"type":"string"},
-            "stdout": {
-                "type": "string",
-                "description": "Exact stdout (UTF-8 unless output_encoding is supplied) for this receipt's stream_ranges[0] when stream_chunks_complete is true. Earlier ranges are not repeated unless recover_streams is requested. Whole-command data only when streams_complete is true. Independent of display budget; both slices must fit 1 MiB."
-            },
-            "stderr": {
-                "type": "string",
-                "description": "Exact stderr (UTF-8 unless output_encoding is supplied) for this receipt's stream_ranges[1] when stream_chunks_complete is true. Earlier ranges are not repeated unless recover_streams is requested. Whole-command data only when streams_complete is true."
-            },
+            "stdout": stream("stdout", 0, " Independent of display budget; both slices must fit 1 MiB."),
+            "stderr": stream("stderr", 1, ""),
             "retained_output": {
                 "type": "string",
                 "description": "Complete process-owned combined UTF-8 transcript, at most 4096 bytes, supplied when an empty terminal drain would otherwise require another read. Separate from output and per-pipe deltas; never append it to those streams. Larger, incomplete, binary or quiet output keeps its existing recovery route."
@@ -266,7 +299,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                     "missing_bytes": {"type":["integer","null"],"minimum":0},
                     "missing_bytes_reason": {"type":"string"},
                     "retrieval_availability": {"enum":["available","pending","unavailable","unknown"]},
-                    "recovery": {"type":"object","properties":{"tool":{"const":"read_tool_output"},"arguments":{"type":"object"}},"required":["tool","arguments"]}
+                    "recovery": recovery_schema(None)
                 },
                 "required":["owner_thread_id","artifact_id","capture_complete","retained_bytes","missing_bytes","retrieval_availability"],
                 "additionalProperties":false
@@ -286,12 +319,11 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "type": "string",
                 "description": "Artifact persistence failure, when retention was unavailable."
             },
-            "recovery": {
-                "type": "object",
-                "description": "Ready-to-pass read_tool_output call for omitted ranges or a retained-log fallback that may overlap displayed bytes. Read after capture finalizes, not merely after exit. Selection completeness does not imply full artifact delivery.",
-                "properties": {"tool":{"const":"read_tool_output"}, "arguments":{"type":"object"}},
-                "required": ["tool", "arguments"]
-            },
+            "recovery": recovery_schema(Some(
+                "Ready-to-pass read_tool_output call for omitted ranges or a retained-log fallback that may overlap displayed bytes. \
+                 Read after capture finalizes, not merely after exit. \
+                 Selection completeness does not imply full artifact delivery.",
+            )),
             "recovery_scope": {
                 "type": "string",
                 "description": "retained_command_log means recovery selects the whole retained producer log because excerpt coordinates cannot be mapped exactly. It may include already displayed bytes; follow bounded recovery continuations. Capture completeness remains separate."
@@ -401,6 +433,15 @@ pub(super) fn unified_exec_output_schema() -> Value {
 /// The named shape replaces an `unknown` result in every exec prompt; the
 /// registered specs keep the complete lifecycle contract above for resolve_tool.
 pub(crate) fn unified_exec_eager_output_schema() -> Value {
+    let stream = |name: &str| {
+        json!({
+            "type": "string",
+            "description": format!(
+                "Exact {name}. \
+                 It can be a slice; streams_complete identifies whole-command streams."
+            )
+        })
+    };
     let mut schema = json!({
         "$ref": "#/$defs/ExecCommandResult",
         "$defs": {
@@ -426,14 +467,8 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
                         "maximum": u32::MAX,
                         "description": "Exit status; null while running or when unavailable."
                     },
-                    "stdout": {
-                        "type": "string",
-                        "description": "Exact stdout. It can be a slice; streams_complete identifies whole-command streams."
-                    },
-                    "stderr": {
-                        "type": "string",
-                        "description": "Exact stderr. It can be a slice; streams_complete identifies whole-command streams."
-                    },
+                    "stdout": stream("stdout"),
+                    "stderr": stream("stderr"),
                     "streams_complete": {"type": "boolean"},
                     "session_id": {
                         "type": "integer",
@@ -441,12 +476,9 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
                         "maximum": u32::MAX,
                         "description": "Present while the process runs, or after exit while output remains unread: pass the whole result to await_command, or use it with manage_process/interact."
                     },
-                    "recovery": {
-                        "type": "object",
-                        "description": "Ready read_tool_output call for omitted output, present when output was truncated.",
-                        "properties": {"tool": {"const": "read_tool_output"}, "arguments": {"type": "object"}},
-                        "required": ["tool", "arguments"]
-                    }
+                    "recovery": recovery_schema(Some(
+                        "Ready read_tool_output call for omitted output, present when output was truncated.",
+                    ))
                 },
                 "required": ["output", "exit_code"]
             }

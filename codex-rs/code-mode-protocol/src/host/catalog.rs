@@ -81,18 +81,10 @@ fn embedded_namespace_description<'a>(
     description: &'a str,
     namespace_description: Option<&str>,
 ) -> Cow<'a, str> {
-    if let Some(guidance) = namespace_description.map(str::trim).filter(|text| !text.is_empty()) {
-        let guidance = if guidance.contains('\u{1e}') {
-            Cow::Owned(guidance.replace('\u{1e}', " "))
-        } else {
-            Cow::Borrowed(guidance)
-        };
-        if !description
-            .strip_prefix(guidance.as_ref())
-            .is_some_and(|rest| rest.starts_with("\n\n"))
-        {
-            return Cow::Owned(format!("{guidance}\n\n{description}"));
-        }
+    if let Some(guidance) = crate::description::namespace_guidance(namespace_description)
+        && crate::description::strip_namespace_guidance(description, &guidance).is_none()
+    {
+        return Cow::Owned(format!("{guidance}\n\n{description}"));
     }
     Cow::Borrowed(description)
 }

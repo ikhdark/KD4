@@ -11,13 +11,70 @@ use super::render_schema_position;
 use super::sanitize_comment;
 use super::strip_description_prefix;
 
+const STRING_KEYWORDS: &[&str] = &["pattern", "minLength", "maxLength", "format"];
+const NUMERIC_KEYWORDS: &[&str] = &[
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+];
+const UNPROJECTED_KEYWORDS: &[&str] = &[
+    "not",
+    "if",
+    "then",
+    "else",
+    "$dynamicRef",
+    "$recursiveRef",
+    "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "unevaluatedItems",
+    "minProperties",
+    "maxProperties",
+    "propertyNames",
+    "unevaluatedProperties",
+    "dependentRequired",
+    "dependentSchemas",
+    "dependencies",
+];
+
+// Keep validation-only siblings in sync with the projection's annotation lists.
+// The default annotation alone is not a validation constraint.
+pub(super) fn has_validation_siblings(map: &serde_json::Map<String, JsonValue>) -> bool {
+    map.keys().any(|key| {
+        let key = key.as_str();
+        matches!(
+            key,
+            "type"
+                | "properties"
+                | "required"
+                | "additionalProperties"
+                | "items"
+                | "prefixItems"
+                | "const"
+                | "enum"
+                | "allOf"
+                | "anyOf"
+                | "oneOf"
+                | "minItems"
+                | "maxItems"
+                | "additionalItems"
+                | "patternProperties"
+        ) || STRING_KEYWORDS.contains(&key)
+            || NUMERIC_KEYWORDS.contains(&key)
+            || UNPROJECTED_KEYWORDS.contains(&key)
+    })
+}
+
 pub(super) fn annotate_schema_constraints(
     rendered: String,
     map: &serde_json::Map<String, JsonValue>,
     budget: &mut RenderBudget,
 ) -> Rendered {
     let mut annotations = Vec::new();
-    for keyword in ["pattern", "minLength", "maxLength", "format"] {
+    for &keyword in STRING_KEYWORDS {
         if let Some(value) = map.get(keyword) {
             let value = sanitize_comment(&render_bounded_literal(value, budget)?);
             annotations.push(format!("{keyword}: {value}"));
@@ -30,13 +87,7 @@ pub(super) fn annotate_schema_constraints(
         ));
     }
     if !map.contains_key("type") {
-        for keyword in [
-            "minimum",
-            "maximum",
-            "exclusiveMinimum",
-            "exclusiveMaximum",
-            "multipleOf",
-        ] {
+        for &keyword in NUMERIC_KEYWORDS {
             if let Some(value) = map.get(keyword) {
                 let value = sanitize_comment(&render_bounded_literal(value, budget)?);
                 annotations.push(format!("{keyword} (numbers only): {value}"));
@@ -49,26 +100,7 @@ pub(super) fn annotate_schema_constraints(
     // These constraints are not expressible by the current structural
     // projection. Preserve the authoritative schema through the existing
     // incomplete-projection recovery path rather than silently dropping them.
-    for keyword in [
-        "not",
-        "if",
-        "then",
-        "else",
-        "$dynamicRef",
-        "$recursiveRef",
-        "uniqueItems",
-        "contains",
-        "minContains",
-        "maxContains",
-        "unevaluatedItems",
-        "minProperties",
-        "maxProperties",
-        "propertyNames",
-        "unevaluatedProperties",
-        "dependentRequired",
-        "dependentSchemas",
-        "dependencies",
-    ] {
+    for &keyword in UNPROJECTED_KEYWORDS {
         if map.contains_key(keyword) {
             budget.incomplete = true;
             annotations.push(format!("unprojected keyword: {keyword}"));
@@ -114,16 +146,17 @@ fn render_numeric_schema(
     {
         budget.incomplete = true;
     }
+    let safe_integer = crate::MAX_JS_SAFE_INTEGER as f64;
     let safe = map
         .get("minimum")
         .or_else(|| map.get("exclusiveMinimum"))
         .and_then(JsonValue::as_f64)
-        .is_some_and(|bound| bound >= -9_007_199_254_740_991.0)
+        .is_some_and(|bound| bound >= -safe_integer)
         && map
             .get("maximum")
             .or_else(|| map.get("exclusiveMaximum"))
             .and_then(JsonValue::as_f64)
-            .is_some_and(|bound| bound <= 9_007_199_254_740_991.0);
+            .is_some_and(|bound| bound <= safe_integer);
     // `number` includes integral JSON lexemes too. The lossless decoder uses
     // BigInt for unsafe integers regardless of the provider's schema label.
     let numeric_type = if !safe {
@@ -135,20 +168,14 @@ fn render_numeric_schema(
     if integer {
         constraints.push("integer".to_string());
     }
-    for (keyword, label) in [
-        ("minimum", "minimum"),
-        ("maximum", "maximum"),
-        ("exclusiveMinimum", "exclusiveMinimum"),
-        ("exclusiveMaximum", "exclusiveMaximum"),
-        ("multipleOf", "multipleOf"),
-    ] {
+    for &keyword in NUMERIC_KEYWORDS {
         if let Some(value) = map.get(keyword).filter(|value| value.is_number()) {
             let label = match (draft4, keyword) {
                 (true, "minimum") if map.get("exclusiveMinimum").and_then(JsonValue::as_bool) == Some(true) =>
                     "exclusiveMinimum",
                 (true, "maximum") if map.get("exclusiveMaximum").and_then(JsonValue::as_bool) == Some(true) =>
                     "exclusiveMaximum",
-                _ => label,
+                _ => keyword,
             };
             constraints.push(format!("{label}: {value}"));
         }

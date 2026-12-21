@@ -56,7 +56,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
             token_usage,
         },
         ApiError::ProviderFailure { code, message } => {
-            let unknown_outcome = code.as_deref() == Some("dispatch_outcome_unknown");
+            let unknown_outcome = code.as_deref() == Some(ApiError::DISPATCH_OUTCOME_UNKNOWN_CODE);
             let source = CodexErr::ProviderFailure { code, message };
             if unknown_outcome {
                 CodexErr::ResponseDispatchOutcomeUnknown { source: Box::new(source) }

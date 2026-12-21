@@ -12,6 +12,7 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
+use spec::ITEM_LANGUAGES;
 use spec::READ_TOOL_OUTPUT_MAX_BYTES;
 use spec::READ_TOOL_OUTPUT_MAX_SELECTORS;
 use spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
@@ -629,7 +630,14 @@ fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOutputArgs, Fu
 /// reports only the schema's accepted selector kinds.
 pub(crate) fn file_only_selector_hint(arguments: &str) -> Option<String> {
     file_only_selector_kind(arguments).map(|kind| format!(
-        "`{kind}` selectors are read_file-only; snapshots take bytes, lines, tail, section, json_pointer, structured or search selectors. On a Rust/Python/JavaScript/TypeScript/TSX/PowerShell, Markdown or TOML snapshot saved with structure, select {{\"kind\":\"section\",\"id\":\"outline\"}} for item IDs, then {{\"kind\":\"section\",\"id\":\"<item id>\"}}; otherwise search or select lines here, or use read_file on the current file"
+        concat!(
+            "`{kind}` selectors are read_file-only; ",
+            "snapshots take bytes, lines, tail, section, json_pointer, structured or search selectors. ",
+            "On a {ITEM_LANGUAGES}, Markdown or TOML snapshot saved with structure, select {{\"kind\":\"section\",\"id\":\"outline\"}} for item IDs, then {{\"kind\":\"section\",\"id\":\"<item id>\"}}; ",
+            "otherwise search or select lines here, or use read_file on the current file",
+        ),
+        kind = kind,
+        ITEM_LANGUAGES = ITEM_LANGUAGES,
     ))
 }
 

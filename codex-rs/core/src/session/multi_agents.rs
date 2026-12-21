@@ -10,19 +10,24 @@ pub(crate) use codex_conversation::MULTI_AGENT_USAGE_HINT_LOCATOR as USAGE_HINT_
 
 /// Defer assignment mechanics for the built-in root policy. The mode fragment
 /// itself is eager so root can make the delegation decision before reading the guide.
-const DEFERRED_ROOT_USAGE_HINT_TEXT: &str = "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals. When delegation is authorized, use `agent_control/spawn` for new assignments and `followup_task` for eligible continuations. Use the advertised namespace and entrypoints. Before spawning, messaging or waiting on agents, read the team guidance with `read_file(path=\"context:multi-agent\")`.";
+const DEFERRED_ROOT_USAGE_HINT_TEXT: &str = concat!(
+    "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals. ",
+    "When delegation is authorized, use `agent_control/spawn` for new assignments and `followup_task` for eligible continuations. ",
+    "Use the advertised namespace and entrypoints. ",
+    "Before spawning, messaging or waiting on agents, read the team guidance with `read_file(path=\"context:multi-agent\")`.",
+);
 
 pub(super) fn usage_hint_text<'a>(
     turn_context: &'a TurnContext,
     session_source: &SessionSource,
 ) -> Option<Cow<'a, str>> {
     let config = &turn_context.config.multi_agent_v2;
-    let text = configured_usage_hint_text_for_source(config, session_source)?;
-    let root = !matches!(session_source, SessionSource::SubAgent(_));
-    if root {
-        return Some(Cow::Borrowed(DEFERRED_ROOT_USAGE_HINT_TEXT));
-    }
-    Some(Cow::Owned(render_usage_hint(text, config)))
+    let audience = guidance_audience(session_source)?;
+    let text = audience.configured_hint(config)?;
+    Some(match audience {
+        GuidanceAudience::Root => Cow::Borrowed(DEFERRED_ROOT_USAGE_HINT_TEXT),
+        GuidanceAudience::Worker => Cow::Owned(render_usage_hint(text, config)),
+    })
 }
 
 /// The configured guidance, deferred or not, that the locator serves.
@@ -31,49 +36,50 @@ pub(crate) fn full_usage_hint_text(
     session_source: &SessionSource,
 ) -> Option<String> {
     let config = &turn_context.config.multi_agent_v2;
-    let text = configured_usage_hint_text_for_source(config, session_source)?;
+    let text = guidance_audience(session_source)?.configured_hint(config)?;
     Some(render_usage_hint(text, config))
 }
 
 fn render_usage_hint(text: &str, config: &MultiAgentV2Config) -> String {
+    const CAPACITY_SUFFIX: &str = " concurrent executions including the root, not a count of free slots or a workload budget.";
     let slots = config.max_concurrent_threads_per_session;
     let effective = config.child_capacity() + 1;
     if effective < slots {
-        return format!("{text}\nThe configured limit is {slots}; the runtime supports {effective} concurrent executions including the root, not a count of free slots or a workload budget.");
+        return format!("{text}\nThe configured limit is {slots}; the runtime supports {effective}{CAPACITY_SUFFIX}");
     }
-    format!("{text}\nThe configured limit is {slots} concurrent executions including the root, not a count of free slots or a workload budget.")
+    format!("{text}\nThe configured limit is {slots}{CAPACITY_SUFFIX}")
 }
 
-fn configured_usage_hint_text_for_source<'a>(
-    multi_agent_v2: &'a MultiAgentV2Config,
-    session_source: &SessionSource,
-) -> Option<&'a str> {
-    match session_source {
-        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => {
-            multi_agent_v2.subagent_usage_hint_text.as_deref()
+enum GuidanceAudience {
+    Root,
+    Worker,
+}
+
+impl GuidanceAudience {
+    fn configured_hint<'a>(&self, config: &'a MultiAgentV2Config) -> Option<&'a str> {
+        match self {
+            Self::Root => config.root_agent_usage_hint_text.as_deref(),
+            Self::Worker => config.subagent_usage_hint_text.as_deref(),
         }
+    }
+}
+
+// An absent configured hint disables only the hint, not the delegation policy.
+fn guidance_audience(session_source: &SessionSource) -> Option<GuidanceAudience> {
+    match session_source {
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => Some(GuidanceAudience::Worker),
         SessionSource::Cli
         | SessionSource::VSCode
         | SessionSource::Exec
         | SessionSource::Mcp
         | SessionSource::Custom(_)
-        | SessionSource::Unknown => multi_agent_v2.root_agent_usage_hint_text.as_deref(),
+        | SessionSource::Unknown => Some(GuidanceAudience::Root),
         SessionSource::SubAgent(_) => None,
     }
 }
 
-
 pub(super) fn policy_instructions(
     session_source: &SessionSource,
 ) -> Option<MultiAgentModeInstructions> {
-    match session_source {
-        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
-        | SessionSource::Cli
-        | SessionSource::VSCode
-        | SessionSource::Exec
-        | SessionSource::Mcp
-        | SessionSource::Custom(_)
-        | SessionSource::Unknown => Some(MultiAgentModeInstructions),
-        SessionSource::SubAgent(_) => None,
-    }
+    guidance_audience(session_source).map(|_| MultiAgentModeInstructions)
 }

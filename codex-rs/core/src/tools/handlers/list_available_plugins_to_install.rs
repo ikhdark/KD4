@@ -22,35 +22,18 @@ const MAX_PREVIEW_ENTRIES: usize = 32;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 const TRUNCATION_MARKER: &str = "...";
 
-pub struct ListAvailablePluginsToInstallHandler {
-    tools: Vec<RequestPluginInstallEntry>,
-    on_demand: bool,
-}
+pub struct ListAvailablePluginsToInstallHandler;
 
 impl ListAvailablePluginsToInstallHandler {
-    pub(crate) fn new(mut tools: Vec<RequestPluginInstallEntry>) -> Self {
+    fn output(mut tools: Vec<RequestPluginInstallEntry>) -> Result<JsonToolOutput, FunctionCallError> {
         tools.sort_by(|left, right| {
             left.name
                 .cmp(&right.name)
                 .then_with(|| left.id.cmp(&right.id))
         });
-        Self {
-            tools,
-            on_demand: false,
-        }
-    }
-
-    pub(crate) fn on_demand() -> Self {
-        Self {
-            tools: Vec::new(),
-            on_demand: true,
-        }
-    }
-
-    fn output(&self) -> Result<JsonToolOutput, FunctionCallError> {
         // Serialize the sorted catalog once without cloning its owned entries.
         // The model preview must never replace the canonical catalog.
-        let tools = serde_json::to_value(&self.tools).map_err(|err| {
+        let tools = serde_json::to_value(&tools).map_err(|err| {
             FunctionCallError::Fatal(format!(
                 "failed to serialize {LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME} response: {err}"
             ))
@@ -76,7 +59,7 @@ impl ToolExecutor<ToolInvocation> for ListAvailablePluginsToInstallHandler {
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
-        !self.on_demand
+        false
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
@@ -99,17 +82,14 @@ impl ListAvailablePluginsToInstallHandler {
             }
         }
 
-        if self.on_demand {
-            let tools = super::request_plugin_install::discover_plugin_install_candidates(
-                invocation.session.as_ref(),
-                invocation.step_context.as_ref(),
-            )
-            .await?;
-            return Ok(boxed_tool_output(
-                Self::new(codex_tools::collect_request_plugin_install_entries(&tools)).output()?,
-            ));
-        }
-        Ok(boxed_tool_output(self.output()?))
+        let tools = super::request_plugin_install::discover_plugin_install_candidates(
+            invocation.session.as_ref(),
+            invocation.step_context.as_ref(),
+        )
+        .await?;
+        Ok(boxed_tool_output(Self::output(
+            codex_tools::collect_request_plugin_install_entries(&tools),
+        )?))
     }
 }
 

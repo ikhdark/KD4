@@ -4,12 +4,7 @@ use codex_protocol::validation::ValidationTerminalStatus;
 use codex_protocol::validation::validate_direct_validation_values;
 
 fn validate_call_id(call_id: &str) -> StoreResult<()> {
-    if call_id.trim().is_empty() {
-        return Err(StoreError::InvalidAssignment(
-            "validation call id cannot be empty".to_string(),
-        ));
-    }
-    Ok(())
+    crate::model::validate_nonempty("validation call id", call_id)
 }
 
 impl LocalAgentTaskStore {
@@ -27,11 +22,7 @@ impl LocalAgentTaskStore {
         native_worker: Option<(&str, &str)>,
     ) -> StoreResult<()> {
         validate_call_id(&call.call_id)?;
-        if call.command_summary.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "validation command summary cannot be empty".to_string(),
-            ));
-        }
+        crate::model::validate_nonempty("validation command summary", &call.command_summary)?;
         let mut transaction = self.pool.begin().await?;
         lock_attempt_tx(&mut transaction, call.attempt_id).await?;
         let attempt = load_attempt_tx(&mut transaction, call.attempt_id).await?;

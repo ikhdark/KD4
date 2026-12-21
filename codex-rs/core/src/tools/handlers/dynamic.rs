@@ -24,8 +24,7 @@ use codex_protocol::items::DynamicToolCallItem;
 use codex_protocol::items::DynamicToolCallStatus;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
-use codex_protocol::models::ImageUrlKind;
-use codex_protocol::models::classify_image_url;
+use codex_protocol::models::image_url_error;
 use codex_protocol::tool_failure::ToolDispatchState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -318,14 +317,8 @@ fn validate_dynamic_image_url(
     cancellation: &CancellationToken,
 ) -> DynamicImageValidation {
     use DynamicImageValidation::{Deferred, Invalid, Valid};
-    match classify_image_url(image_url) {
-        ImageUrlKind::Remote => {
-            return Invalid("remote image URLs are not supported; use an inline data URL instead");
-        }
-        ImageUrlKind::Unsupported => {
-            return Invalid("unsupported image representation; use an inline base64 data URL instead");
-        }
-        ImageUrlKind::InlineData => {}
+    if let Some(error) = image_url_error(image_url) {
+        return Invalid(error);
     }
 
     // Match the model loader without allocating the decoded payload or
@@ -339,10 +332,11 @@ fn validate_dynamic_image_url(
     if encoded.is_empty() {
         return Invalid("inline image data URL has an empty payload");
     }
+    const TOO_LARGE: &str = "inline image data URL exceeds the supported size limit";
     let encoded_limit = base64::encoded_len(MAX_PROMPT_IMAGE_SOURCE_BYTES, true)
         .unwrap_or(usize::MAX);
     if encoded.len() > encoded_limit {
-        return Invalid("inline image data URL exceeds the supported size limit");
+        return Invalid(TOO_LARGE);
     }
     let mut decoder = DecoderReader::new(encoded.as_bytes(), &STANDARD);
     let mut buffer = [0_u8; 16 * 1024];
@@ -356,7 +350,7 @@ fn validate_dynamic_image_url(
             Ok(count) => {
                 decoded += count;
                 if decoded > MAX_PROMPT_IMAGE_SOURCE_BYTES {
-                    return Invalid("inline image data URL exceeds the supported size limit");
+                    return Invalid(TOO_LARGE);
                 }
             }
             Err(_) => return Invalid("inline image data URL contains invalid base64"),

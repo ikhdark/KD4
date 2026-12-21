@@ -44,7 +44,7 @@ pub(super) fn tool_callback(
     let invocation = (|| {
         let state = scope
             .get_slot::<RuntimeState>()
-            .ok_or_else(|| "runtime state unavailable".to_string())?;
+            .ok_or_else(|| RuntimeState::UNAVAILABLE.to_string())?;
         let tool = state
             .enabled_tools
             .get(tool_index)
@@ -135,7 +135,7 @@ pub(super) fn tool_callback(
     let resolver = v8::Global::new(scope, resolver);
     let (id, event_tx) = {
         let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
-            throw_type_error(scope, "runtime state unavailable");
+            throw_type_error(scope, RuntimeState::UNAVAILABLE);
             return;
         };
         let id = format!("{}:tool-{}", state.tool_call_id, state.next_tool_call_id);
@@ -219,7 +219,7 @@ pub(super) fn notify_callback(
     }
     let resolver = v8::Global::new(scope, resolver);
     let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
-        throw_type_error(scope, "runtime state unavailable");
+        throw_type_error(scope, RuntimeState::UNAVAILABLE);
         return;
     };
     let id = format!("notify-{}", state.next_notification_id);

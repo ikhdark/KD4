@@ -42,11 +42,7 @@ impl LocalAgentTaskStore {
         root_session_id: String,
         after_event_id: Option<WakeEventId>,
     ) -> StoreResult<WakeRead> {
-        if root_session_id.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "root session id cannot be empty".to_string(),
-            ));
-        }
+        crate::model::validate_nonempty("root session id", &root_session_id)?;
         let mut transaction = self.pool.begin().await?;
         let Some(stream) = sqlx::query("SELECT next_sequence, retained_from_sequence, latest_event_id FROM wake_streams WHERE root_session_id = ?")
             .bind(&root_session_id)

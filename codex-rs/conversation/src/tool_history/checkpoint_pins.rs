@@ -388,13 +388,14 @@ fn checkpoint_argument(index: usize, item: &ResponseItem) -> Option<CheckpointAr
     // context:resume-state, rather than being rewritten in canonical history.
     let sha256 = sha256(original.as_bytes());
     let bytes = original.len();
+    const RESTORE: &str = "read_file path=context:resume-state with resume_filter.call_id";
     let stub = if function {
         serde_json::json!({"evicted_arguments": {
             "call_id": call_id, "bytes": bytes, "sha256": sha256,
-            "restore": "read_file path=context:resume-state with resume_filter.call_id",
+            "restore": RESTORE,
         }}).to_string()
     } else {
-        format!("/* evicted_arguments call_id={call_id} bytes={bytes} sha256={sha256} restore: read_file path=context:resume-state with resume_filter.call_id */")
+        format!("/* evicted_arguments call_id={call_id} bytes={bytes} sha256={sha256} restore: {RESTORE} */")
     };
     let estimated_savings = approx_token_count(original).checked_sub(approx_token_count(&stub))?;
     let original_tokens = codex_utils_output_truncation::model_token_count(original);

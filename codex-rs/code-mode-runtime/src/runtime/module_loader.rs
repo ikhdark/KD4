@@ -24,7 +24,7 @@ pub(super) fn evaluate_main_module(
         let mut text = tc
             .exception()
             .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| "unknown code mode exception".to_string());
+            .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string());
         text.push_str(&location.unwrap_or_default());
         text
     })?;
@@ -33,7 +33,7 @@ pub(super) fn evaluate_main_module(
         .ok_or_else(|| {
             tc.exception()
                 .map(|exception| value_to_error_text(&mut tc, exception))
-                .unwrap_or_else(|| "unknown code mode exception".to_string())
+                .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string())
         })?;
     let result = match module.evaluate(&tc) {
         Some(result) => result,
@@ -44,7 +44,7 @@ pub(super) fn evaluate_main_module(
             if let Some(exception) = tc.exception() {
                 return Err(value_to_error_text(&mut tc, exception));
             }
-            return Err("unknown code mode exception".to_string());
+            return Err(super::value::UNKNOWN_EXCEPTION.to_string());
         }
     };
     tc.perform_microtask_checkpoint();
@@ -121,7 +121,7 @@ pub(super) fn resolve_tool_response(
     let (resolver, tool_name) = {
         let state = scope
             .get_slot_mut::<RuntimeState>()
-            .ok_or_else(|| "runtime state unavailable".to_string())?;
+            .ok_or_else(|| RuntimeState::UNAVAILABLE.to_string())?;
         state.pending_tool_calls.remove(&id)
     }
     .ok_or_else(|| format!("unknown tool call `{id}`"))?;
@@ -173,7 +173,7 @@ pub(super) fn resolve_tool_response(
         return Err(tc
             .exception()
             .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| "unknown code mode exception".to_string()));
+            .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string()));
     }
     if settled != Some(true) {
         return Ok(None);
@@ -207,7 +207,7 @@ pub(super) fn resolve_notification_response(
     let resolver = {
         let state = scope
             .get_slot_mut::<RuntimeState>()
-            .ok_or_else(|| "runtime state unavailable".to_string())?;
+            .ok_or_else(|| RuntimeState::UNAVAILABLE.to_string())?;
         state.pending_notifications.remove(id)
     }
     .ok_or_else(|| format!("unknown notification `{id}`"))?;
@@ -229,7 +229,7 @@ pub(super) fn resolve_notification_response(
         return Err(tc
             .exception()
             .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| "unknown code mode exception".to_string()));
+            .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string()));
     }
     Ok(())
 }

@@ -19,6 +19,8 @@ use arguments::Arguments;
 pub(crate) struct FileSearchHandler;
 
 pub(crate) const FILE_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+const TIMEOUT_REASON: &str = "file search timed out";
 
 impl FileSearchHandler {
     // Admission and dispatch must agree. Only a local publisher build pins a
@@ -214,8 +216,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                         packet = process.stderr_rx.recv(), if err_open => (packet, &mut stderr, &mut err_open),
                     };
                     if let Some(packet) = packet {
-                        if target.len() + packet.len() > 8 * 1024 * 1024 {
-                            let remaining = 8 * 1024 * 1024 - target.len();
+                        if target.len() + packet.len() > MAX_STREAM_BYTES {
+                            let remaining = MAX_STREAM_BYTES - target.len();
                             target.extend_from_slice(&packet[..remaining]);
                             capture_overflowed = true;
                             return Err(
@@ -234,14 +236,10 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 }
                 Ok(code)
             };
-            let mut cancelled_after_launch = false;
             let result = tokio::select! {
                 biased;
-                _ = invocation.cancellation_token.cancelled() => {
-                    cancelled_after_launch = true;
-                    Err("file search cancelled after launch".to_owned())
-                },
-                result = tokio::time::timeout(FILE_SEARCH_TIMEOUT, collect) => result.unwrap_or_else(|_| Err("file search timed out".to_owned())),
+                _ = invocation.cancellation_token.cancelled() => None,
+                result = tokio::time::timeout(FILE_SEARCH_TIMEOUT, collect) => Some(result),
             };
             // Confirm custody settlement even after a successful root exit; a PATH
             // shim must not leave a descendant behind this read-only operation.
@@ -266,23 +264,23 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             // Preserve the captured prefix without claiming full search coverage.
             // Overflow has its own recovery route even if cleanup also failed;
             // cancellation and empty streams otherwise keep their original errors.
+            let cleanup_failure = |error: &str| format!("file search cleanup failed: {error}");
             let capture_failure = match (&cleanup_error, &result) {
                 _ if capture_overflowed => Some((
                     "exact_capture_overflow",
                     ToolFailureCode::Failed,
                     "file search exceeded exact capture".to_owned(),
                 )),
-                _ if cancelled_after_launch || (stdout.is_empty() && stderr.is_empty()) => None,
+                (_, None) => None,
+                _ if stdout.is_empty() && stderr.is_empty() => None,
                 (Some(error), _) => Some((
                     "cleanup_failed",
                     ToolFailureCode::Failed,
-                    format!("file search cleanup failed: {error}"),
+                    cleanup_failure(error),
                 )),
-                (None, Err(reason)) if reason == "file search timed out" => {
-                    Some(("timeout", ToolFailureCode::TimedOut, reason.clone()))
-                }
-                (None, Err(reason)) => Some(("collection_failed", ToolFailureCode::Failed, reason.clone())),
-                (None, Ok(_)) => None,
+                (None, Some(Err(_))) => Some(("timeout", ToolFailureCode::TimedOut, TIMEOUT_REASON.to_owned())),
+                (None, Some(Ok(Err(reason)))) => Some(("collection_failed", ToolFailureCode::Failed, reason.clone())),
+                (None, Some(Ok(Ok(_)))) => None,
             };
             if let Some((capture_failure, code, reason)) = capture_failure {
                 let mut captures = Vec::new();
@@ -320,9 +318,9 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 return Err(FunctionCallError::structured(failure));
             }
             if let Some(error) = cleanup_error {
-                return Err(FunctionCallError::RespondToModel(format!("file search cleanup failed: {error}")));
+                return Err(FunctionCallError::RespondToModel(cleanup_failure(&error)));
             }
-            if cancelled_after_launch {
+            let Some(result) = result else {
                 let mut failure = ToolFailure::new(
                     ToolFailureCode::Cancelled,
                     "file search cancelled after launch",
@@ -333,8 +331,9 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     "handler_entered": true,
                 }));
                 return Err(FunctionCallError::structured(failure));
-            }
-            let exit_code = result.map_err(FunctionCallError::RespondToModel)?;
+            };
+            let exit_code = result.unwrap_or_else(|_| Err(TIMEOUT_REASON.to_owned()))
+                .map_err(FunctionCallError::RespondToModel)?;
             let stdout = String::from_utf8(stdout)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
             let stderr = String::from_utf8(stderr)

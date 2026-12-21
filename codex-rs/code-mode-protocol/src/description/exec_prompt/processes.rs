@@ -23,7 +23,27 @@ text("Compilation passed.");
     }
 }
 
-pub(super) const COLLECTION: &str = r#"- `await await_command(r, {max_wait_ms?, max_bytes?, expected_exit_code?, recover_streams?})`: pass the complete receipt from `exec_command` or `manage_process` (`interact`) as r, not a reconstruction; for a new noninteractive command use `await run_command(args)` to launch once and collect in the same cell under the same limits. If a retained result has `compilation_evidence_reused`, `await_command` returns it unchanged without polling unless an exit code or exact streams were requested. It proves no new execution; use earlier evidence only if it still covers the current compilation inputs. A finished command returns at once. After closing stdin, use the final `.terminal` receipt from collecting that close result, not an earlier live receipt. For a command that ran, collects into {terminal,observations,exit_code,ok,success,output} (limits: unattended non-TTY closed-input commands automatically continue across silence and 300-second windows for up to 1 hour total; other commands 300 seconds. Explicit max_wait_ms (5000–300000) sets a single total budget. 256 observations by default (maximum 1024), 4 MiB; max_bytes is not a display budget), where output joins observed display text, falling back to a complete retained transcript if empty. If any observed chunk was reduced, done.output_reduced is true; never parse display text as JSON or JSONL; use `done.stdout` and `done.stderr` only if `done.streams_complete === true`. `run_command` and `await_command` reject unexpected nonzero exits and collection failures; inspect caught `.evidence` rather than checking a return value after rejection. When the failure itself is the result to read, as with a build or check, use `exec_command` or catch. ok requires a clean drained zero exit; success mirrors the terminal outcome when known. Collection can also settle a native no-match, a direct comparison reporting differences_found, or confirmed shutdown. Partial paths and formatting failures are not passes; use the terminal outcome to establish task success. For exact streams after owner retirement use retained recovery, not live polling; see `/workflows/processes` in `context:exec-reference`. For a deliberately nonzero exit, pass `expected_exit_code` to collect a matching, drained terminal receipt; the native exit code and failure status are unchanged. A collection limit is not process failure; resume only a live retained handle, never restart completed work."#;
+pub(super) const COLLECTION: &str = concat!(
+    "- `await await_command(r, {max_wait_ms?, max_bytes?, expected_exit_code?, recover_streams?})`: pass the complete receipt from `exec_command` or `manage_process` (`interact`) as r, not a reconstruction; for a new noninteractive command use `await run_command(args)` to launch once and collect in the same cell under the same limits. ",
+    "If a retained result has `compilation_evidence_reused`, `await_command` returns it unchanged without polling unless an exit code or exact streams were requested. ",
+    "It proves no new execution; use earlier evidence only if it still covers the current compilation inputs. ",
+    "A finished command returns at once. ",
+    "After closing stdin, use the final `.terminal` receipt from collecting that close result, not an earlier live receipt. ",
+    "For a command that ran, collects into {terminal,observations,exit_code,ok,success,output} (limits: unattended non-TTY closed-input commands automatically continue across silence and 300-second windows for up to 1 hour total; other commands 300 seconds. ",
+    "Explicit max_wait_ms (5000–300000) sets a single total budget. ",
+    "256 observations by default (maximum 1024), 4 MiB; max_bytes is not a display budget), where output joins observed display text, falling back to a complete retained transcript if empty. ",
+    "If any observed chunk was reduced, done.output_reduced is true; never parse display text as JSON or JSONL; use `done.stdout` and `done.stderr` only if `done.streams_complete === true`. ",
+    "`run_command` and `await_command` reject unexpected nonzero exits and collection failures; inspect caught `.evidence` rather than checking a return value after rejection. ",
+    "When the failure itself is the result to read, as with a build or check, use `exec_command` or catch. ",
+    "ok requires a clean drained zero exit; success mirrors the terminal outcome when known. ",
+    "Collection can also settle a native no-match, a direct comparison reporting differences_found, or confirmed shutdown. ",
+    "Partial paths and formatting failures are not passes; use the terminal outcome to establish task success. ",
+    "For exact streams after owner retirement use retained recovery, not live polling; see `/workflows/processes` in `",
+    exec_reference_locator!(),
+    "`. ",
+    "For a deliberately nonzero exit, pass `expected_exit_code` to collect a matching, drained terminal receipt; the native exit code and failure status are unchanged. ",
+    "A collection limit is not process failure; resume only a live retained handle, never restart completed work.",
+);
 
 pub(super) const WAIT: &str = r#"- Wait only after `exec` reports a live `Script running with cell ID ...`, for example after `yield_control()` or an input interruption. `exec` buffers output while an awaited continuation runs; a completed cell needs no wait.
 - `wait` buffers output until an explicit yield, input activity, final completion or termination, or 10 minutes without output, nested-call completion or notification completion. An idle handoff leaves the cell running; inspect before waiting again.

@@ -16,6 +16,8 @@ pub use contract_sections::contract_core;
 pub use contract_sections::contract_section;
 pub use contract_sections::contract_section_names;
 pub use contract_sections::first_sentence;
+pub(crate) use contract_sections::namespace_guidance;
+pub(crate) use contract_sections::strip_namespace_guidance;
 pub use exec_prompt::EXEC_REFERENCE_LOCATOR;
 pub use exec_prompt::build_exec_tool_description;
 pub use exec_prompt::build_wait_tool_description;

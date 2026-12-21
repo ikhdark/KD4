@@ -1,10 +1,11 @@
 use super::*;
 use crate::agent::resource_locks::AgentLockResult;
 use codex_tools::JsonSchema;
-use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+const TOOL: &str = "agent_lock";
 
 pub(crate) struct Handler;
 
@@ -29,7 +30,7 @@ enum Args {
 
 impl ToolExecutor<ToolInvocation> for Handler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("agent_lock")
+        ToolName::plain(TOOL)
     }
 
     fn spec(&self) -> ToolSpec {
@@ -63,9 +64,9 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 Some(false.into()),
             ));
         }
-        ToolSpec::Function(ResponsesApiTool {
-            name: "agent_lock".into(),
-            description: concat!(
+        schema::function_spec(
+            TOOL,
+            concat!(
                 "Cooperative named locks within this live root-agent tree, not filesystem isolation: ",
                 "ordinary write tools remain unrestricted. Acquire is atomic. Acquire multiple resources ",
                 "in strictly increasing case-sensitive UTF-8 order, or release held locks first. ",
@@ -80,16 +81,12 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 "Waited acquisitions may report `wait.admission_wait_ms` and `wait.last_observed_holder` ",
                 "(resource, owner, acquisition token). That owner-verified snapshot is historical, not ",
                 "current ownership, execution time, or queue rank. The terminal status and lock are authoritative.",
-            )
-            .into(),
-            strict: false,
-            defer_loading: None,
-            parameters: JsonSchema {
+            ),
+            JsonSchema {
                 one_of: Some(variants),
                 ..JsonSchema::object(BTreeMap::new(), None, None)
             },
-            output_schema: None,
-        })
+        )
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
@@ -178,4 +175,4 @@ impl CoreToolRuntime for Handler {
 // not failed invocations. Code Mode must return them, not throw away
 // their structured status in an exception. Invalid/unauthorized calls
 // still use FunctionCallError before constructing this result.
-impl_json_output!(AgentLockResult, "agent_lock");
+impl_json_output!(AgentLockResult, TOOL);

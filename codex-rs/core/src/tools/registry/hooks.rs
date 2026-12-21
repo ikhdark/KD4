@@ -56,16 +56,21 @@ impl ToolRegistry {
     }
 }
 
+pub(super) fn check_post_tool_stop(invocation: &ToolInvocation) -> Result<(), FunctionCallError> {
+    if let Some(reason) = invocation.step_context.turn.post_tool_stop_reason.get() {
+        return Err(FunctionCallError::RespondToModel(format!(
+            "Tool call not run: a PostToolUse hook stopped this turn: {reason}"
+        )));
+    }
+    Ok(())
+}
+
 impl ToolRegistry {
     pub(crate) async fn prepare_hook_input(
         &self,
         mut invocation: ToolInvocation,
     ) -> Result<(ToolInvocation, Option<String>), FunctionCallError> {
-        if let Some(reason) = invocation.step_context.turn.post_tool_stop_reason.get() {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "Tool call not run: a PostToolUse hook stopped this turn: {reason}"
-            )));
-        }
+        check_post_tool_stop(&invocation)?;
         let original_name = invocation.tool_name.clone();
         if let Some(registered) = self.tools.get(&invocation.tool_name) {
             invocation = registered.runtime().prepare_invocation(invocation).await?;

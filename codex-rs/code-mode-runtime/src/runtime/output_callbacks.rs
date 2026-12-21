@@ -14,6 +14,9 @@ pub(super) fn format_tool_result_callback(
     args: v8::FunctionCallbackArguments,
     mut retval: v8::ReturnValue<v8::Value>,
 ) {
+    const NAME_REQUIRED: &str = "format_tool_result requires an enabled tool name";
+    const FORMAT_ERROR: &str = "failed to format result";
+
     let Some(name) = args.get(0).to_string(scope) else {
         throw_type_error(
             scope,
@@ -25,7 +28,7 @@ pub(super) fn format_tool_result_callback(
         state.enabled_tools.max_requested_name_bytes()
     });
     let Ok(name) = super::value::bounded_string(scope, name, max_name_bytes) else {
-        throw_type_error(scope, "format_tool_result requires an enabled tool name");
+        throw_type_error(scope, NAME_REQUIRED);
         return;
     };
     let tool = scope.get_slot::<RuntimeState>().and_then(|state| {
@@ -36,7 +39,7 @@ pub(super) fn format_tool_result_callback(
             .map(|tool| tool.tool_name.clone())
     });
     let Some(tool) = tool else {
-        throw_type_error(scope, "format_tool_result requires an enabled tool name");
+        throw_type_error(scope, NAME_REQUIRED);
         return;
     };
     let raw = match v8_value_to_json(scope, args.get(1)) {
@@ -47,7 +50,7 @@ pub(super) fn format_tool_result_callback(
         }
     };
     let Some(value) = super::value::json_to_v8(scope, &raw) else {
-        throw_type_error(scope, "failed to format result");
+        throw_type_error(scope, FORMAT_ERROR);
         return;
     };
     if let Some(projected) = codex_code_mode_protocol::printed_tool_result(&tool, &raw)
@@ -59,7 +62,7 @@ pub(super) fn format_tool_result_callback(
     }
     match super::output_projection::stringify(scope, value) {
         Some(text) => retval.set(text.into()),
-        None => throw_type_error(scope, "failed to format result"),
+        None => throw_type_error(scope, FORMAT_ERROR),
     }
 }
 
@@ -107,7 +110,7 @@ pub(super) fn console_log_callback(
     for index in 0..args.length() {
         if index != 0 {
             if output.len() >= super::value::MAX_PAYLOAD_BYTES {
-                throw_type_error(scope, &format!("payload exceeds its limit of {} bytes", super::value::MAX_PAYLOAD_BYTES));
+                throw_type_error(scope, &super::value::payload_limit_error(super::value::MAX_PAYLOAD_BYTES));
                 return;
             }
             output.push(' ');
@@ -180,22 +183,11 @@ pub(super) fn image_callback<'s>(
     } else {
         args.get(0)
     };
-    let detail_override = if args.length() < 2 {
-        None
-    } else {
-        let detail = args.get(1);
-        if let Ok(detail_text) = v8::Local::<v8::String>::try_from(detail) {
-            match super::value::bounded_string(scope, detail_text, 8) {
-                Ok(detail) => Some(detail),
-                Err(error) => {
-                    throw_type_error(scope, &error);
-                    return;
-                }
-            }
-        } else if detail.is_null() || detail.is_undefined() {
-            None
-        } else {
-            throw_type_error(scope, "image detail must be a string when provided");
+    let detail = (args.length() >= 2).then(|| args.get(1));
+    let detail_override = match super::value::parse_image_detail_value(scope, detail) {
+        Ok(detail) => detail,
+        Err(error) => {
+            throw_type_error(scope, &error);
             return;
         }
     };
@@ -319,10 +311,7 @@ fn generated_image_output_hint<'s>(
     let output_hint = v8::Local::<v8::String>::try_from(output_hint)
         .map_err(|_| "generatedImage output_hint must be a string when provided".to_string())?;
     if output_hint.utf8_length(scope) > super::MAX_BUFFERED_OUTPUT_BYTES {
-        return Err(format!(
-            "payload exceeds its limit of {} bytes",
-            super::MAX_BUFFERED_OUTPUT_BYTES,
-        ));
+        return Err(super::value::payload_limit_error(super::MAX_BUFFERED_OUTPUT_BYTES));
     }
     // Validate once, but keep the V8 handle until the image is charged. The
     // text admission guard can then reject a hint without copying its payload.

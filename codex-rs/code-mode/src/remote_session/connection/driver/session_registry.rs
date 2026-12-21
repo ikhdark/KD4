@@ -102,7 +102,7 @@ impl SessionRegistry {
         let record = self
             .records
             .get_mut(&session.id)
-            .ok_or_else(|| format!("unknown code-mode session {}", session.id))?;
+            .ok_or_else(|| session.id.unknown_session_error())?;
         if record.remote != *session {
             return Err("stale code-mode session generation".to_string());
         }

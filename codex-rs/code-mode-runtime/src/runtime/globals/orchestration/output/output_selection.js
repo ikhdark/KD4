@@ -24,7 +24,7 @@ function installOutputSelection({
     }
     return { kind: windowKind, start, end };
   }
-
+  const continuationFailure = " continuation failed; inspect its owner receipt";
   // Byte ranges name their exact retained scope even when an earlier window
   // exhausts the page. Complete the already-selected gaps without asking the
   // model to interpret aggregate omission, re-read a prefix, or fill holes.
@@ -41,7 +41,7 @@ function installOutputSelection({
     }
     return scopes.length > 1 ? scopes : null;
   }
-
+  const byteWindowsLimit = "command-log byte windows exceed the recovery limits";
   async function recoverCommandByteWindows(evidence, scopes, read, reject,
     maxCalls = 64, maxBytes = 8 * 1024 * 1024) {
     const { initial, pages } = evidence;
@@ -55,7 +55,7 @@ function installOutputSelection({
           packet.delivered_selection_complete !== !partial || packet.results?.length !== expected.length)
         reject("command-log byte windows changed identity or coverage");
       retained += bytes(nativeStringify(packet));
-      if (retained > maxBytes) reject("command-log byte windows exceed the recovery limits");
+      if (retained > maxBytes) reject(byteWindowsLimit);
       const pending = [];
       for (let index = 0; index < expected.length; ++index) {
         const window = expected[index], row = packet.results[index];
@@ -99,7 +99,7 @@ function installOutputSelection({
     let remaining = pending.reduce((total, { start, end }) => total + end - start, 0);
     while (pending.length) {
       if (Math.ceil(remaining / chunkSize) > maxCalls - pages.length || remaining > maxBytes - retained)
-        reject("command-log byte windows exceed the recovery limits");
+        reject(byteWindowsLimit);
       const selectors = [];
       let budget = chunkSize;
       while (pending.length && budget > 0) {
@@ -116,7 +116,7 @@ function installOutputSelection({
         page = await read({ artifact_id, source_thread_id, selectors, max_bytes });
       } catch (cause) {
         evidence.cause = cause;
-        reject("command-log byte continuation failed; inspect its owner receipt");
+        reject("command-log byte" + continuationFailure);
       }
       arrayPush(pages, page);
       consume(page, selectors, false);
@@ -125,7 +125,7 @@ function installOutputSelection({
     evidence.selection_complete = true;
     return evidence;
   }
-
+  const lineContinuationLimit = "command-log line continuation exceeds the recovery limits";
   // Follow one requested window. A line cursor can switch to exact bytes;
   // direct byte windows use the same decoder, bounds and receipt chain.
   async function recoverCommandWindow(
@@ -193,7 +193,7 @@ function installOutputSelection({
       retained += bytes(nativeStringify(page));
       if (retained > maxBytes) {
         if (kind === "bytes") byteLimitReached(range.end);
-        reject("command-log line continuation exceeds the recovery limits");
+        reject(lineContinuationLimit);
       }
 
       offset = range.end;
@@ -237,7 +237,7 @@ function installOutputSelection({
         selector = { kind: "bytes", start: offset, end };
       } else {
         if (pages.length >= maxCalls || budget === 0)
-          reject("command-log line continuation exceeds the recovery limits");
+          reject(lineContinuationLimit);
         max_bytes = Math.min(pageBytes ?? budget, budget);
       }
       try {
@@ -247,7 +247,7 @@ function installOutputSelection({
         });
       } catch (cause) {
         evidence.cause = cause;
-        reject(`command-log ${selector.kind === "lines" ? "line" : "byte"} continuation failed; inspect its owner receipt`);
+        reject(`command-log ${selector.kind === "lines" ? "line" : "byte"}` + continuationFailure);
       }
       arrayPush(pages, page);
     }

@@ -126,17 +126,15 @@ impl SkillProvider for ExecutorSkillProvider {
                     "executor skill resource is not bound to an environment",
                 ));
             };
-            if environment_id != LOCAL_ENVIRONMENT_ID {
-                return Err(SkillProviderError::new(format!(
+            let unavailable_environment = || {
+                SkillProviderError::new(format!(
                     "executor skill resource references unavailable environment `{environment_id}`"
                 ))
-                .with_kind(SkillProviderErrorKind::InvalidResource));
-            }
-            let Some(environment) = request.resource.executor_environment() else {
-                return Err(SkillProviderError::new(format!(
-                    "executor skill resource references unavailable environment `{environment_id}`"
-                )));
             };
+            if environment_id != LOCAL_ENVIRONMENT_ID {
+                return Err(unavailable_environment().with_kind(SkillProviderErrorKind::InvalidResource));
+            }
+            let environment = request.resource.executor_environment().ok_or_else(unavailable_environment)?;
             // A cached catalog entry never authorizes the read: it runs under the
             // requesting turn's current filesystem permissions or is refused.
             let Some(sandbox) = local_sandbox_for(

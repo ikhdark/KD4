@@ -58,9 +58,7 @@ async fn handle_interrupt_agent(
                 .to_string(),
         ));
     }
-    let receiver_agent_path = receiver_agent.agent_path.clone().ok_or_else(|| {
-        FunctionCallError::RespondToModel("target agent is missing an agent_path".to_string())
-    })?;
+    let receiver_agent_path = super::target::require_agent_path(receiver_agent.agent_path.clone())?;
     let status = session.services.agent_control.get_status(agent_id).await;
     let result = match session
         .services

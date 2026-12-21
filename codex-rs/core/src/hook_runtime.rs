@@ -464,15 +464,19 @@ impl HookRuntimeOutcome {
     }
 }
 
+fn hook_reason_or_default(reason: Option<&str>) -> &str {
+    reason
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or("no reason was provided by the hook")
+}
+
 pub(crate) async fn emit_hook_stop_reason(
     sess: &Session,
     turn_context: &TurnContext,
     hook_name: &str,
     stop_reason: Option<&str>,
 ) {
-    let stop_reason = stop_reason
-        .filter(|reason| !reason.trim().is_empty())
-        .unwrap_or("no reason was provided by the hook");
+    let stop_reason = hook_reason_or_default(stop_reason);
     sess.send_event(
         turn_context,
         EventMsg::Warning(WarningEvent {

@@ -548,7 +548,7 @@ impl AgentTaskCoordinator {
                     "Execution stopped: {stop_cause:?}. {}",
                     last_agent_message
                         .as_deref()
-                        .unwrap_or("No authored report was delivered.")
+                        .unwrap_or(crate::agent_communication::completion::NO_AUTHORED_REPORT)
                 ),
             ),
             AgentStatus::Completed(Some(message)) if !message.trim().is_empty() => {

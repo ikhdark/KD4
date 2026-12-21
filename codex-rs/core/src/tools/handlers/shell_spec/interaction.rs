@@ -5,6 +5,9 @@ use codex_utils_output_truncation::adaptive_output_budget_description;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+use crate::unified_exec::ProcessEventFilter;
+
+use super::DO_NOT_RESTART;
 use super::bounded_integer;
 use super::output::process_event_output_schema;
 use super::output::process_output_cursor_schema;
@@ -36,7 +39,13 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
         (
             "event_filter".to_string(),
             JsonSchema { description: Some("Conditional process wait for readiness/error literals or exit. Observation-only: omit other controls/output budgets. Replays retained producer bytes unless after is supplied, then waits through irrelevant output until a match or terminal event. Empty contains subscribes only to the incarnation-bound lifecycle owner, without reading logs or advancing output_cursor. exit_status distinguishes confirmed exited, timed_out, unavailable exit ownership/evidence, and not_observed (a literal event without exit). Each call closes on return, deadline or cancellation; cancellation never terminates the process. Exit/failure are always included, even without a literal match.".into()), ..JsonSchema::object(BTreeMap::from([
-                ("contains".into(), JsonSchema::array(JsonSchema::string(Some("Nonempty literal, at most 256 UTF-8 bytes. At most 16 literals; duplicates match once per call across selected streams. Empty array waits only for exit/failure.".into())), None)),
+                ("contains".into(), JsonSchema::array(JsonSchema::string(Some(format!(
+                    "Nonempty literal, at most {} UTF-8 bytes. \
+                     At most {} literals; duplicates match once per call across selected streams. \
+                     Empty array waits only for exit/failure.",
+                    ProcessEventFilter::MAX_LITERAL_BYTES,
+                    ProcessEventFilter::MAX_FILTERS,
+                ))), None)),
                 ("stream".into(), JsonSchema::string_enum(vec!["any".into(), "stdout".into(), "stderr".into()], Some("Default any. PTY output is stdout.".into()))),
                 ("timeout_ms".into(), bounded_integer("Required subscription lifetime; nested Code Mode deadlines may shorten it. The first match, exit/failure, output gap, timeout or cancellation closes this call's subscription. Cancellation never terminates the process.".into(), 1, max_timeout_ms)),
                 ("after".into(), JsonSchema { description: Some("Reuse the complete output_cursor unchanged. It binds observed (not consumed) positions to the process session/incarnation and each stream; unbound, foreign and swapped-stream cursors are rejected. Omit to replay retained output. Matches must end after the cursor; split literals still match. Unselected streams and exit-only waits keep their positions. Expired retention or lost lookbehind returns output_gap, never a clean skip. Runtime-only; ordinary collection remains independent.".into()), ..process_output_cursor_schema() }),
@@ -81,7 +90,16 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
             "yield_time_ms".to_string(),
             bounded_integer(
                 format!(
-                    "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms. Bounded empty polls default to {default_timeout_ms} ms directly or {nested_timeout_ms} ms in Code Mode and cap at {max_timeout_ms} ms, subject to any earlier nested deadline. Closing stdin is input, capped at 30000 ms; waits below 5000 ms are honored down to 250 ms only when new output is pending, otherwise a 5000 ms floor applies. Omitting this on an empty poll defaults to waiting for output or exit. A wait deadline does not terminate the process."
+                    "Wait before yielding output. \
+                     Non-empty writes default to {write_default} ms and cap at {input_cap} ms. \
+                     Bounded empty polls default to {default_timeout_ms} ms directly or {nested_timeout_ms} ms in Code Mode and cap at {max_timeout_ms} ms, subject to any earlier nested deadline. \
+                     Closing stdin is input, capped at {input_cap} ms; waits below {idle_floor} ms are honored down to {minimum} ms only when new output is pending, otherwise a {idle_floor} ms floor applies. \
+                     Omitting this on an empty poll defaults to waiting for output or exit. \
+                     A wait deadline does not terminate the process.",
+                    write_default = super::super::unified_exec::DEFAULT_WRITE_STDIN_YIELD_TIME_MS,
+                    input_cap = crate::unified_exec::MAX_YIELD_TIME_MS,
+                    idle_floor = crate::unified_exec::MIN_EMPTY_YIELD_TIME_MS,
+                    minimum = crate::unified_exec::MIN_YIELD_TIME_MS,
                 ),
                 crate::unified_exec::MIN_YIELD_TIME_MS,
                 // The request is an upper bound, not permission to exceed the
@@ -105,9 +123,15 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
 
     ToolSpec::Function(ResponsesApiTool {
         name: "write_stdin".to_string(),
-        description:
-            "Writes characters to an existing unified exec session and returns recent output. Use only a session_id returned by exec_command. Inspect session_capabilities first: send characters only with stdin=true, Ctrl-C by sending `chars: \"\\u0003\"` only when session_capabilities.interrupt=true, and empty input to poll with polling=true. `interrupt` is a returned capability, not an input parameter. Use terminate=true with empty chars to stop a process when session_capabilities.cancellation=true, including non-PTY Windows sessions. Stop when no session_id is returned. Poll again only for an identified pending transition; do not restart the command while it is live or its effects are uncertain."
-                .to_string(),
+        description: format!(
+            "Writes characters to an existing unified exec session and returns recent output. \
+             Use only a session_id returned by exec_command. \
+             Inspect session_capabilities first: send characters only with stdin=true, Ctrl-C by sending `chars: \"\\u0003\"` only when session_capabilities.interrupt=true, and empty input to poll with polling=true. \
+             `interrupt` is a returned capability, not an input parameter. \
+             Use terminate=true with empty chars to stop a process when session_capabilities.cancellation=true, including non-PTY Windows sessions. \
+             Stop when no session_id is returned. \
+             Poll again only for an identified pending transition; {DO_NOT_RESTART}"
+        ),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(

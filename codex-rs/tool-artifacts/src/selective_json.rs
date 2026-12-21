@@ -15,13 +15,27 @@ pub(super) enum IndexError {
     Cancelled,
 }
 
+// Keep the same guidance for owned parser diagnostics and borrowed pointer errors.
+macro_rules! pointer_failure {
+    ($reason:literal) => {
+        concat!($reason, "; recover bytes instead.")
+    };
+    (narrow, $reason:literal) => {
+        concat!($reason, "; recover bytes or select a narrower pointer.")
+    };
+}
+pub(super) use pointer_failure;
+
 impl IndexError {
     pub(super) fn message(&self) -> String {
         match self {
-            Self::Parser(error) => format!("JSON parser rejected the snapshot: {error}; recover bytes instead."),
-            Self::DepthLimit => "JSON address traversal exceeded depth 128; recover bytes instead.".into(),
+            Self::Parser(error) => format!(pointer_failure!("JSON parser rejected the snapshot: {}"), error),
+            Self::DepthLimit => format!(pointer_failure!("JSON address traversal exceeded depth {}"), MAX_DEPTH),
             Self::Cancelled => "JSON address traversal was cancelled.".into(),
-            Self::AddressBudget => format!("JSON address index exceeded its {MAX_POINTER_ENTRIES}-entry or {MAX_POINTER_BYTES}-byte budget; recover bytes or select a narrower pointer."),
+            Self::AddressBudget => format!(
+                pointer_failure!(narrow, "JSON address index exceeded its {}-entry or {}-byte budget"),
+                MAX_POINTER_ENTRIES, MAX_POINTER_BYTES,
+            ),
         }
     }
 

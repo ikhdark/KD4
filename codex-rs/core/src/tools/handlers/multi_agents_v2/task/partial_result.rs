@@ -9,6 +9,7 @@ use codex_agent_task_store::PartialResultDraft;
 
 const PUBLISH_TOOL: &str = "publish_agent_partial_result";
 const GET_TOOL: &str = "get_agent_partial_result";
+const GROUP_TOOL: &str = "group_agent_findings";
 
 pub(crate) struct PublishAgentPartialResultHandler;
 pub(crate) struct GetAgentPartialResultHandler;
@@ -22,7 +23,7 @@ define_handler!(
     false
 );
 define_handler!(GetAgentPartialResultHandler, GET_TOOL, get_spec, get, true);
-define_handler!(GroupAgentFindingsHandler, "group_agent_findings", group_spec, group, true);
+define_handler!(GroupAgentFindingsHandler, GROUP_TOOL, group_spec, group, true);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +56,9 @@ async fn reports_fit(output: &(dyn ToolOutput + Sync), invocation: &ToolInvocati
 
 async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let ToolPayload::Function { ref arguments } = invocation.payload else {
-        return Err(FunctionCallError::RespondToModel("group_agent_findings requires function arguments".into()));
+        return Err(FunctionCallError::RespondToModel(format!(
+            "{GROUP_TOOL} requires function arguments"
+        )));
     };
     let args: GroupArgs = parse_arguments(arguments)?;
     if args.results.is_empty() {
@@ -71,10 +74,10 @@ async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Functi
             return Err(FunctionCallError::RespondToModel("duplicate report reference; no occurrence counts were combined".into()));
         }
         let task = load_authorized_task(coordinator, &invocation.step_context.turn,
-            reference.assignment_id, 0, "group_agent_findings").await?;
+            reference.assignment_id, 0, GROUP_TOOL).await?;
         let result = store.get_agent_partial_result(task.assignment.root_session_id,
             reference.assignment_id, Some(reference.attempt_id), Some(reference.version)).await
-            .map_err(|error| task_store_error("group_agent_findings", error))?
+            .map_err(|error| task_store_error(GROUP_TOOL, error))?
             .ok_or_else(|| FunctionCallError::RespondToModel("selected immutable finding report is unavailable; selection was not silently omitted".into()))?;
         reports.push(result);
     }
@@ -144,8 +147,16 @@ async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Functi
 }
 
 fn group_spec() -> ToolSpec {
-    function_spec("group_agent_findings",
-        "Losslessly group findings from exact immutable worker partial-result versions. Only identical defect, trigger, remedy, locations, repository/workspace, source identities/hashes, finding and report evidence, and report limitations form a group; each original report, finding ID, location, evidence and occurrence count remains in reports, indexed by group members. Counts sum reported occurrences, not unique physical defects. Matching defect/trigger/remedy with distinct evidence, locations or limitations remains a verification candidate, not permission to discard a report or skip any occurrence. Provisional claims are not independently verified by grouping. Missing, unauthorized or duplicate report selections fail the whole call instead of silently narrowing coverage. Reports without structured findings remain intact. This read-only tool does not change acceptance, receipts, gates or work obligations.",
+    function_spec(GROUP_TOOL,
+        "Losslessly group findings from exact immutable worker partial-result versions. \
+         Only identical defect, trigger, remedy, locations, repository/workspace, source identities/hashes, finding and report evidence, and report limitations form a group; \
+         each original report, finding ID, location, evidence and occurrence count remains in reports, indexed by group members. \
+         Counts sum reported occurrences, not unique physical defects. \
+         Matching defect/trigger/remedy with distinct evidence, locations or limitations remains a verification candidate, not permission to discard a report or skip any occurrence. \
+         Provisional claims are not independently verified by grouping. \
+         Missing, unauthorized or duplicate report selections fail the whole call instead of silently narrowing coverage. \
+         Reports without structured findings remain intact. \
+         This read-only tool does not change acceptance, receipts, gates or work obligations.",
         object_schema([("results", JsonSchema::array(object_schema([
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(None)),
@@ -230,16 +241,19 @@ fn reconstruct_statuses(
     {
         return Err("expected exact versions 1 and 2 of the same attempt");
     }
+    const INVALID_BASE: &str = "invalid base snapshot";
+    const INVALID_DELTA: &str = "invalid status delta";
+    const INVALID_FULL: &str = "invalid full snapshot";
     let mut statuses: StatusMap =
-        serde_json::from_str(&base.result.evidence).map_err(|_| "invalid base snapshot")?;
+        serde_json::from_str(&base.result.evidence).map_err(|_| INVALID_BASE)?;
     if !valid_status_ids(&statuses) {
-        return Err("invalid base snapshot");
+        return Err(INVALID_BASE);
     }
     let wire: JsonValue =
         serde_json::from_str(&next.result.evidence).map_err(|_| "invalid status publication")?;
     if wire.get("base").is_some() {
         let delta: StatusDelta =
-            serde_json::from_value(wire).map_err(|_| "invalid status delta")?;
+            serde_json::from_value(wire).map_err(|_| INVALID_DELTA)?;
         let removals: BTreeSet<_> = delta.remove.iter().collect();
         if delta.base != base.version
             || !valid_status_ids(&delta.set)
@@ -248,16 +262,16 @@ fn reconstruct_statuses(
                 .iter()
                 .any(|id| !statuses.contains_key(*id) || delta.set.contains_key(*id))
         {
-            return Err("invalid status delta");
+            return Err(INVALID_DELTA);
         }
         for id in &delta.remove {
             statuses.remove(id);
         }
         statuses.extend(delta.set);
     } else {
-        statuses = serde_json::from_value(wire).map_err(|_| "invalid full snapshot")?;
+        statuses = serde_json::from_value(wire).map_err(|_| INVALID_FULL)?;
         if !valid_status_ids(&statuses) {
-            return Err("invalid full snapshot");
+            return Err(INVALID_FULL);
         }
     }
     Ok(ReconstructedStatuses {
@@ -354,17 +368,8 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
             args.result,
         )
         .await
-        .map_err(|error| match error {
-            // Draft validation and version refusals occur before any write.
-            StoreError::InvalidAssignment(_) => FunctionCallError::structured(
-                codex_protocol::tool_failure::ToolFailure::handler_refusal(
-                    codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-                    format!("{PUBLISH_TOOL}: {error}"),
-                    "partial_result_validation",
-                ),
-            ),
-            _ => task_store_error(PUBLISH_TOOL, error),
-        })?;
+        // Draft validation and version refusals occur before any write.
+        .map_err(|error| assignment_refusal(PUBLISH_TOOL, "partial_result_validation", error))?;
     Ok(boxed_tool_output(output(
         binding.assignment_id,
         Some(result),
@@ -469,7 +474,15 @@ async fn record_result_consumption(
 fn publish_spec() -> ToolSpec {
     function_spec(
         PUBLISH_TOOL,
-        "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. Supply expected_version=0 initially, then the last worker publication version for this attempt, never a host checkpoint; conflicting publications are rejected and an identical immediate retry is idempotent. Copy actual intermediate evidence into result.evidence (not merely a worker-private artifact pointer), preserve source identities/hashes and limitations. Source declarations are not host-verified acquisition or freshness proof. The full result JSON is limited to 64 KiB. Publication produces a task wake observation, not ancestor progress mail, accepted deliverables, a sealed receipt or terminal completion. The parent retrieves it through agent_task/partial_result and independently evaluates it; final receipt/completion workflows are unchanged.",
+        "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. \
+         Supply expected_version=0 initially, then the last worker publication version for this attempt, never a host checkpoint; \
+         conflicting publications are rejected and an identical immediate retry is idempotent. \
+         Copy actual intermediate evidence into result.evidence (not merely a worker-private artifact pointer), preserve source identities/hashes and limitations. \
+         Source declarations are not host-verified acquisition or freshness proof. \
+         The full result JSON is limited to 64 KiB. \
+         Publication produces a task wake observation, not ancestor progress mail, accepted deliverables, a sealed receipt or terminal completion. \
+         The parent retrieves it through agent_task/partial_result and independently evaluates it; \
+         final receipt/completion workflows are unchanged.",
         object_schema([
             ("expected_version", JsonSchema::integer(Some("Latest worker version for this attempt, or 0 before the first worker publication even if host checkpoints exist.".into()))),
             ("result", object_schema([
@@ -497,7 +510,15 @@ fn publish_spec() -> ToolSpec {
 fn get_spec() -> ToolSpec {
     function_spec(
         GET_TOOL,
-        "Retrieve durable PROVISIONAL evidence. Supply attempt_id and version for an exact immutable publication. Omit both for the current attempt. Without version, get the latest worker publication (numbered from 1 per attempt) or, if none, the latest host checkpoint (1000001 or higher), not worker analysis. Null means no matching publication, not successful completion. Evidence, source identities and limitations are retained here, independently of worker-private artifacts; oversized delivery uses the caller's ordinary read_tool_output recovery. Partial results never establish acceptance or terminal completion. Team read restrictions are identical to agent_task/get.",
+        "Retrieve durable PROVISIONAL evidence. \
+         Supply attempt_id and version for an exact immutable publication. \
+         Omit both for the current attempt. \
+         Without version, get the latest worker publication (numbered from 1 per attempt) or, if none, the latest host checkpoint (1000001 or higher), not worker analysis. \
+         Null means no matching publication, not successful completion. \
+         Evidence, source identities and limitations are retained here, independently of worker-private artifacts; \
+         oversized delivery uses the caller's ordinary read_tool_output recovery. \
+         Partial results never establish acceptance or terminal completion. \
+         Team read restrictions are identical to agent_task/get.",
         object_schema([
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(Some("Optional exact producer attempt; omitted selects the current attempt.".into()))),

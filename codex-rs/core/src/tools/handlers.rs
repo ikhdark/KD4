@@ -35,7 +35,6 @@ mod read_status;
 mod read_tool_output;
 pub(crate) use read_tool_output::spec as read_tool_output_spec;
 mod request_plugin_install;
-pub(crate) use request_plugin_install::spec as request_plugin_install_spec;
 mod request_user_input;
 mod save_turn_diff;
 pub(crate) mod shell_spec;
@@ -267,11 +266,7 @@ fn updated_hook_command(updated_input: &Value) -> Result<&str, FunctionCallError
     updated_input
         .get("command")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            FunctionCallError::RespondToModel(
-                "hook returned updatedInput without string field `command`".to_string(),
-            )
-        })
+        .ok_or_else(codex_command_analysis::command_shape::missing_updated_command)
 }
 
 fn rewrite_function_arguments(
@@ -354,6 +349,10 @@ pub(crate) fn resolve_tool_environment(
     Ok(environments.primary())
 }
 
+pub(crate) fn environment_startup_error(error: impl std::fmt::Display) -> String {
+    format!("The local execution environment failed to start: {error}")
+}
+
 /// Read-only tools may wait for the captured local environment to finish startup.
 pub(crate) async fn wait_for_tool_environment(
     environments: &TurnEnvironmentSnapshot,
@@ -373,8 +372,7 @@ pub(crate) async fn wait_for_tool_environment(
         _ = cancellation.cancelled() => Err(FunctionCallError::RespondToModel(
             "Cancelled while waiting for execution environment startup; no operation was started.".into())),
         result = starting.wait_until_ready() => result.map_err(|error|
-            FunctionCallError::RespondToModel(format!(
-                "The local execution environment failed to start: {error}"))),
+            FunctionCallError::RespondToModel(environment_startup_error(error))),
     }?;
     Ok(Some(ready))
 }

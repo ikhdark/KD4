@@ -17,7 +17,6 @@ use crate::catalog::SkillAuthority;
 use crate::catalog::SharedSkillCatalog;
 use crate::catalog::SkillPackageId;
 use crate::catalog::SkillProviderError;
-use crate::catalog::SkillProviderErrorKind;
 use crate::catalog::SkillProviderResult;
 use crate::catalog::SkillReadResult;
 use crate::catalog::SkillResourceId;
@@ -37,11 +36,6 @@ const MAX_CACHED_EXECUTOR_ROOTS: usize = 64;
 // another projection cannot restart a full wait. Explicit cancellation still
 // leaves the cell retryable, and no background task survives its caller.
 const CATALOG_DISCOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
-
-fn discovery_timeout() -> SkillProviderError {
-    SkillProviderError::new("Skill discovery timed out; retry discovery to try again.")
-        .with_kind(SkillProviderErrorKind::Timeout)
-}
 
 pub(crate) struct ExecutorCatalogSnapshot {
     pub(crate) catalog: SharedSkillCatalog,
@@ -175,7 +169,7 @@ impl SkillsThreadState {
         catalog.extend_refs(resolved.iter().map(Arc::as_ref));
         if incomplete {
             catalog.discovery_incomplete = true;
-            catalog.warnings.push(discovery_timeout().message);
+            catalog.warnings.push(SkillProviderError::discovery_timeout().message);
         }
         ExecutorCatalogSnapshot {
             catalog,

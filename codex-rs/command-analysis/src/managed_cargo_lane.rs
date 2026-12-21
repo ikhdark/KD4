@@ -35,9 +35,16 @@ use configuration::workspace_root;
 pub use source_selection::CargoCompilationSources;
 pub use source_selection::compilation_sources;
 
-fn rejected(detail: &str) -> String {
+fn rejection_with_guidance(detail: &str, guidance: impl std::fmt::Display) -> String {
     format!(
-        "Raw Cargo launch rejected; no build started. {detail} Cargo admission resolves the command's effective target/build directories; ordinary Rust workspaces do not require a repository-specific runner."
+        "Raw Cargo launch rejected; no build started. {detail} Cargo admission resolves the command's effective target/build directories; {guidance}"
+    )
+}
+
+fn rejected(detail: &str) -> String {
+    rejection_with_guidance(
+        detail,
+        "ordinary Rust workspaces do not require a repository-specific runner.",
     )
 }
 
@@ -50,10 +57,13 @@ fn rejected_build(detail: &str, cwd: &Path, allow_native_filesystem_reads: bool)
         return rejected("Cannot inspect managed target ownership under restricted filesystem read permissions.");
     }
     match managed_target(cwd) {
-        Ok(Some(root)) => format!(
-            "Raw Cargo launch rejected; no build started. {detail} Cargo admission resolves the command's effective target/build directories; this tree is reserved by a lane marker under {}, so use the managed test/build entrypoint documented for it rather than a raw Cargo command.{}",
-            root.display(),
-            lane_entrypoint(cwd),
+        Ok(Some(root)) => rejection_with_guidance(
+            detail,
+            format_args!(
+                "this tree is reserved by a lane marker under {}, so use the managed test/build entrypoint documented for it rather than a raw Cargo command.{}",
+                root.display(),
+                lane_entrypoint(cwd),
+            ),
         ),
         _ => rejected(detail),
     }
@@ -194,8 +204,9 @@ fn check(
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
                 .map_err(|_| rejected("Cannot decode PowerShell EncodedCommand."))?;
+            const INVALID_UTF16: &str = "PowerShell EncodedCommand is not UTF-16LE.";
             if bytes.len() % 2 != 0 {
-                return Err(rejected("PowerShell EncodedCommand is not UTF-16LE."));
+                return Err(rejected(INVALID_UTF16));
             }
             let units = bytes
                 .as_chunks::<2>()
@@ -203,8 +214,7 @@ fn check(
                 .iter()
                 .map(|pair| u16::from_le_bytes(*pair))
                 .collect::<Vec<_>>();
-            let script = String::from_utf16(&units)
-                .map_err(|_| rejected("PowerShell EncodedCommand is not UTF-16LE."))?;
+            let script = String::from_utf16(&units).map_err(|_| rejected(INVALID_UTF16))?;
             let mut decoded = command[..index + 1].to_vec();
             decoded.extend(["-Command".into(), script]);
             return check(&decoded, cwd, env, depth + 1, allow_native_filesystem_reads, config, aliases);

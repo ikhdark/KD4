@@ -186,6 +186,33 @@ pub(crate) trait SessionRuntimeDelegate: Send + Sync + 'static {
     fn cell_closed(&self, cell_id: &CellId);
 }
 
+// Only retained lifecycle evidence can distinguish eviction from an unknown ID.
+pub(crate) fn unavailable_result(cell_id: &str, completed: Option<bool>) -> JsonValue {
+    let (status, terminal_state, message) = match completed {
+        Some(completed) => (
+            "expired_result",
+            if completed { "completed" } else { "interrupted" },
+            "The terminal result was evicted. \
+             No retained result locator is known; inspect previously retained tool receipts and do not replay effects blindly.",
+        ),
+        None => (
+            "unknown_cell",
+            "unknown",
+            "No retained lifecycle evidence is available for this cell. \
+             It may be unknown, unstarted, or outside retention; absence does not prove completion or safe replay.",
+        ),
+    };
+    serde_json::json!({
+        "kind": "exec_result_unavailable",
+        "cell_id": cell_id,
+        "status": status,
+        "terminal_state": terminal_state,
+        "recovery": null,
+        "automatic_replay_allowed": false,
+        "message": message,
+    })
+}
+
 /// A failure reported by a session runtime operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Error {
@@ -208,7 +235,7 @@ pub(crate) enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ShuttingDown => formatter.write_str("code mode session is shutting down"),
+            Self::ShuttingDown => formatter.write_str(codex_code_mode_protocol::SESSION_SHUTTING_DOWN),
             Self::ActiveCellLimit(active) => {
                 let active = active
                     .iter()
@@ -241,19 +268,9 @@ impl fmt::Display for Error {
             }
             Self::DuplicateCell(cell_id) => write!(formatter, "exec cell {cell_id} already exists"),
             Self::MissingCell(cell_id) => write!(formatter, "exec cell {cell_id} not found"),
-            Self::ExpiredResult { cell_id, completed } => write!(
-                formatter,
-                "{}",
-                serde_json::json!({
-                    "kind": "exec_result_unavailable",
-                    "cell_id": cell_id.as_str(),
-                    "status": "expired_result",
-                    "terminal_state": if *completed { "completed" } else { "interrupted" },
-                    "recovery": null,
-                    "automatic_replay_allowed": false,
-                    "message": "The terminal result was evicted. No retained result locator is known; inspect previously retained tool receipts and do not replay effects blindly.",
-                })
-            ),
+            Self::ExpiredResult { cell_id, completed } => {
+                write!(formatter, "{}", unavailable_result(cell_id.as_str(), Some(*completed)))
+            }
             Self::BusyObserver(cell_id) => {
                 write!(
                     formatter,

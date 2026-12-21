@@ -21,6 +21,10 @@ pub(super) fn build_nested_tool_payload(
     }
 }
 
+fn expected_object(tool_name: &ToolName) -> String {
+    format!("tool `{tool_name}` expects a JSON object for arguments")
+}
+
 fn build_tool_search_payload(
     tool_name: &ToolName,
     input: Option<JsonValue>,
@@ -28,11 +32,7 @@ fn build_tool_search_payload(
     let input = match input {
         None => serde_json::json!({}),
         Some(input @ JsonValue::Object(_)) => input,
-        Some(_) => {
-            return Err(format!(
-                "tool `{tool_name}` expects a JSON object for arguments"
-            ));
-        }
+        Some(_) => return Err(expected_object(tool_name)),
     };
     let arguments = serde_json::from_value(input)
         .map_err(|err| format!("failed to parse tool `{tool_name}` arguments: {err}"))?;
@@ -55,9 +55,7 @@ fn serialize_function_tool_arguments(
         None => Ok("{}".to_string()),
         Some(JsonValue::Object(map)) => serde_json::to_string(&JsonValue::Object(map))
             .map_err(|err| format!("failed to serialize tool `{tool_name}` arguments: {err}")),
-        Some(_) => Err(format!(
-            "tool `{tool_name}` expects a JSON object for arguments"
-        )),
+        Some(_) => Err(expected_object(tool_name)),
     }
 }
 

@@ -96,11 +96,7 @@ impl ToolSearchInfo {
         output: Arc<LoadableToolSpec>,
         source_info: Option<ToolSearchSourceInfo>,
     ) -> Self {
-        let tool_names = output
-            .callable_tool_names()
-            .into_iter()
-            .map(|name| name.name)
-            .collect();
+        let tool_names = tool_names(&output);
         match output.as_ref() {
             LoadableToolSpec::Function(tool) => append_output_search_text(tool, &mut search_text),
             LoadableToolSpec::Namespace(namespace) => {
@@ -169,7 +165,7 @@ impl ToolSearchInfo {
             entry: ToolSearchEntry {
                 search_text,
                 callable_title: None,
-                tool_names: tool_names(spec),
+                tool_names: tool_names(&output),
                 output: Arc::new(output),
                 normalize_on_selection: false,
             },
@@ -191,7 +187,7 @@ fn search_function(tool: &ResponsesApiTool) -> ResponsesApiTool {
     }
 }
 
-fn tool_names(spec: &ToolSpec) -> Vec<String> {
+fn tool_names(spec: &LoadableToolSpec) -> Vec<String> {
     spec.callable_tool_names()
         .into_iter()
         .map(|tool_name| tool_name.name)

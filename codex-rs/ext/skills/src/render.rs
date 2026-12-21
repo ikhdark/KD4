@@ -189,12 +189,7 @@ pub(crate) fn main_prompt_fragment(
     entry: &SkillCatalogEntry,
     budget: usize,
 ) -> Option<(SkillInstructions, bool)> {
-    let fragment = |contents| SkillInstructions {
-        name: entry.name.clone(),
-        path: entry.main_prompt.as_str().to_string(),
-        contents,
-        source_scope: entry.source_scope,
-    };
+    let fragment = |contents| SkillInstructions::for_entry(entry, contents);
     let body_room = budget.checked_sub(prompt_envelope_len(entry))?;
     if prompt.full_escaped_bytes <= body_room {
         return Some((fragment(prompt.prefix), false));
@@ -225,7 +220,7 @@ pub(crate) fn prompt_envelope_len(entry: &SkillCatalogEntry) -> usize {
     SkillInstructions::rendered_len_parts(
         &entry.name,
         entry.main_prompt.as_str(),
-        &[],
+        "",
         entry.source_scope,
     )
 }

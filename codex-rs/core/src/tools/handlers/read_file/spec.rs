@@ -4,8 +4,9 @@ use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 
-use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_SELECTORS;
+use crate::tools::handlers::read_tool_output_spec::ITEM_LANGUAGES;
 use crate::tools::handlers::read_tool_output_spec::file_selector_schema;
+use crate::tools::handlers::read_tool_output_spec::selection_batch;
 
 use super::DEFAULT_FILE_READ_TOKEN_CEILING;
 use super::MAX_FILE_MIB;
@@ -27,26 +28,53 @@ const READ_FILE_NOT_FOUND_HELP: &str = concat!(
     "use a node accept predicate that accepts this exact absence only if the dependent work can use it.",
 );
 
+// Shared literals expand inside concat! so both projections keep their original formatting.
+macro_rules! file_help {
+    (intro) => { "Read a file without shell quoting. " };
+    (preview) => {
+        concat!(
+            "Path alone returns a first page capped at about {DEFAULT_FILE_READ_TOKEN_CEILING} tokens plus continuation; ",
+            "small files fit inline. ",
+        )
+    };
+    (known_code) => {
+        concat!(
+            "Use lines for known ranges and tail for the end of a text snapshot. ",
+            "Prefer explicit line ranges or supported symbols for known code; ",
+            "do not dump whole files to locate one function",
+        )
+    };
+    (structure) => { "Symbol, enclosing and search with enclosing:true support Rust (.rs), Python (.py), JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), and PowerShell (.ps1, .psm1)" };
+    (script_selection) => { "In code mode explicit selections return up to 1 MiB to the script independently of its display budget: consume it there and print only needed evidence" };
+    (recovery) => { "Use read_tool_output with the artifact_id and continuation only for needed remaining ranges" };
+    (inline) => {
+        concat!(
+            "A complete inline read may have no retained artifact; ",
+            "that is not a read failure. ",
+        )
+    };
+}
+
 /// Eager prompt projection of the read_file contract. It is part of the logical
 /// request when advertised; incremental transports can reuse the earlier prefix.
 /// resolve_tool keeps the complete contract, including paging and encoding detail.
 pub(crate) fn eager_read_file_description() -> String {
     format!(
         concat!(
-            "Read a file without shell quoting. ",
-            "Path alone returns a first page capped at about {DEFAULT_FILE_READ_TOKEN_CEILING} tokens plus continuation; ",
-            "small files fit inline. ",
-            "Use lines for known ranges and tail for the end of a text snapshot. ",
-            "Prefer explicit line ranges or supported symbols for known code; ",
-            "do not dump whole files to locate one function, and do not print a data file that a command will process: sample it with a structured selector if its shape is unknown (`resolve_tool(\"read_file\").section(\"structured\")`; ",
+            file_help!(intro),
+            file_help!(preview),
+            file_help!(known_code),
+            ", and do not print a data file that a command will process: sample it with a structured selector if its shape is unknown (`resolve_tool(\"read_file\").section(\"structured\")`; ",
             "use `section(\"json_pointer\")` for an exact JSON value). ",
-            "Symbol, enclosing and search with enclosing:true support Rust (.rs), Python (.py), JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), and PowerShell (.ps1, .psm1); ",
+            file_help!(structure),
+            "; ",
             "section outline/item IDs also support Markdown and TOML tables (≤256 KiB); ",
             "for other languages use fixed-string search or line ranges. ",
-            "In code mode explicit selections return up to 1 MiB to the script independently of its display budget: consume it there and print only needed evidence. ",
-            "Use read_tool_output with the artifact_id and continuation only for needed remaining ranges. ",
-            "A complete inline read may have no retained artifact; ",
-            "that is not a read failure. ",
+            file_help!(script_selection),
+            ". ",
+            file_help!(recovery),
+            ". ",
+            file_help!(inline),
             "Text snapshots are limited to {MAX_FILE_MIB} MiB; ",
             "larger files take bytes selectors. ",
             "For original bytes pass encoding:\"hex\" or \"base64\" beside path, not inside the bytes selector. ",
@@ -74,15 +102,27 @@ pub(crate) fn eager_read_file_description() -> String {
 }
 
 pub(super) fn create_read_file_tool() -> ToolSpec {
-    let mut selectors = JsonSchema::array(file_selector_schema(), Some("Omit to read the first page; batch known ranges here. On text snapshots, tail selects the last lines within a byte limit; check value.requested_lines_complete. Other selectors: search returns text in results[].value.hydrated_ranges (enclosing:true adds enclosing Rust/Python/JavaScript/TypeScript/TSX/PowerShell items), json_pointer a complete JSON value, structured projects/filters JSON, JSONL, CSV or TSV rows, {\"kind\":\"section\",\"id\":\"outline\"} lists items, symbol and enclosing share its parser with qualified names (Type::method or Class.method) to disambiguate. Oversized selections return child_selectors.".to_string()));
-    selectors.min_items = Some(1);
-    selectors.max_items = Some(READ_TOOL_OUTPUT_MAX_SELECTORS as u64);
-    let output = output::read_file_output_schema();
+    let selector = file_selector_schema();
+    let output = output::read_file_output_schema(&selector);
+    let selectors = selection_batch(
+        selector,
+        format!(
+            concat!(
+                "Omit to read the first page; ",
+                "batch known ranges here. ",
+                "On text snapshots, tail selects the last lines within a byte limit; ",
+                "check value.requested_lines_complete. ",
+                "Other selectors: search returns text in results[].value.hydrated_ranges (enclosing:true adds enclosing {ITEM_LANGUAGES} items), json_pointer a complete JSON value, structured projects/filters JSON, JSONL, CSV or TSV rows, {{\"kind\":\"section\",\"id\":\"outline\"}} lists items, symbol and enclosing share its parser with qualified names (Type::method or Class.method) to disambiguate. ",
+                "Oversized selections return child_selectors.",
+            ),
+            ITEM_LANGUAGES = ITEM_LANGUAGES,
+        ),
+    );
     ToolSpec::Function(ResponsesApiTool {
         name: "read_file".to_string(),
         description: format!(
             concat!(
-                "Read a file without shell quoting. ",
+                file_help!(intro),
                 "{READ_FILE_NOT_FOUND_HELP} ",
                 "{MODULE_BROWSE_HELP} ",
                 "Unsupported display text is withheld before selection: read_mode:unsupported_text returns file_bytes and classification (kind/confidence/reason, not proof of binary). ",
@@ -107,28 +147,28 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
                 "Changed identity/metadata refuses the page; ",
                 "this is not an immutable snapshot. ",
                 "Line/search/structural selectors, host locators and Git revision reads retain the snapshot limit. ",
-                "Symbol, enclosing and search with enclosing:true support Rust (.rs), Python (.py), JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), and PowerShell (.ps1, .psm1). ",
+                file_help!(structure),
+                ". ",
                 "Section outline/item IDs also support explicit TOML tables (.toml ≤256 KiB, header to next header or EOF) and Markdown (.md, .markdown): headings have source-bound IDs, levels, parent IDs and exact byte ranges; ",
                 "sections include descendants until the next equal/shallower heading. ",
                 "Duplicate titles are distinct; ",
                 "fenced code is ignored and Setext headings are recognized. ",
                 "For other languages, use fixed-string search without enclosing or explicit line ranges; ",
                 "unsupported structural requests are rejected. ",
-                "Use lines for known ranges and tail for the end of a text snapshot. ",
-                "Prefer explicit line ranges or supported symbols for known code; ",
-                "do not dump whole files to locate one function. ",
-                "Path alone returns a first page capped at about {DEFAULT_FILE_READ_TOKEN_CEILING} tokens plus continuation; ",
-                "small files fit inline. ",
+                file_help!(known_code),
+                ". ",
+                file_help!(preview),
                 "Host-owned skill/context guidance keeps its existing delivery budget. ",
                 "Default HTML outside the workspace may be rendered as text: hashes, ranges and recovery then describe that text; ",
                 "use explicit selectors for exact original markup. ",
-                "Use read_tool_output with the artifact_id and continuation only for needed remaining ranges of the immutable snapshot. ",
+                file_help!(recovery),
+                " of the immutable snapshot. ",
                 "complete describes the requested page or selectors; ",
                 "file_complete describes acquired source coverage, not final script display or semantic review. ",
-                "A complete inline read may have no retained artifact; ",
-                "that is not a read failure. ",
+                file_help!(inline),
                 "Explicit lines, bytes and fixed-string search selectors remain exact. ",
-                "In code mode explicit selections return up to 1 MiB to the script independently of its display budget: consume it there and print only needed evidence, not the entire recovered result. ",
+                file_help!(script_selection),
+                ", not the entire recovered result. ",
                 "Omit revision for current contents; ",
                 "revision reads resolve immutable Git objects and reuse the same selectors and snapshots. ",
                 "Pass a skill: locator to read its SKILL.md; ",

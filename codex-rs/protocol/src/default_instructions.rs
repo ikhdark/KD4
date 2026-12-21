@@ -125,13 +125,18 @@ fn read_override<'a>(
     read_buffer: &'a mut String,
     normalized_buffer: &'a mut String,
 ) -> io::Result<&'a str> {
+    let require_file = |metadata: &fs::Metadata| {
+        if metadata.is_file() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "default instructions must be a regular file",
+            ))
+        }
+    };
     // Check before opening as well, since opening a FIFO can block.
-    if !fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "default instructions must be a regular file",
-        ));
-    }
+    require_file(&fs::metadata(path)?)?;
     let mut options = File::options();
     options.read(true);
     #[cfg(windows)]
@@ -146,12 +151,7 @@ fn read_override<'a>(
     }
     let file = options.open(path)?;
     let before = file.metadata()?;
-    if !before.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "default instructions must be a regular file",
-        ));
-    }
+    require_file(&before)?;
 
     read_buffer.clear();
     if before.len() <= MAX_BYTES {

@@ -265,6 +265,40 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         ToolOutputOutcome::Yielded => "yielded",
         ToolOutputOutcome::Skipped => "skipped",
     };
+    // Inline and artifact-backed projections expose the same selection facts.
+    let new_envelope = |essential_inline: &Value, projected_text: &str, artifact_id: Option<String>| {
+        let result_value = serde_json::json!({
+            "essential": essential_inline,
+            "selection": {
+                "mode": selection_facts.mode,
+                "origin_call_id": origin_call_id,
+                "available_fragments": selection_facts.available_fragments,
+                "selected_fragments": selection_facts.selected_fragments,
+                "exact_duplicates_removed": selection_facts.exact_duplicates_removed,
+                "selected_ids": selection_facts.selected_ids,
+                "omitted_inline_ids": selection_facts.omitted_inline_ids,
+                "partial_ids": selection_facts.partial_ids,
+            },
+            "selected_text": projected_text,
+            "preserved_content": preserved_content,
+            "artifact": null,
+        });
+        ToolProjectionV1 {
+            version: 1,
+            tool: tool_name.clone(),
+            outcome: outcome.to_string(),
+            canonical_sha256: canonical.sha256.clone(),
+            canonical_bytes: canonical.exact_bytes,
+            canonical_approximate_tokens: canonical.approximate_tokens,
+            canonical_complete: canonical.complete,
+            model_bytes: 0,
+            model_approximate_tokens: 0,
+            artifact_id,
+            sections: Vec::new(),
+            omitted_sections: Vec::new(),
+            result: result_value,
+        }
+    };
     let inline_carrier = materialization == ProjectionMaterialization::InlineCarrier;
     if inline_carrier {
         let mut essential_inline = essential_inline.clone();
@@ -292,37 +326,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         } else if visible_output_truncated {
             essential_inline["cell_output_recovery"] = serde_json::json!({"status":"saved_output_unavailable"});
         }
-        let result_value = serde_json::json!({
-            "essential": essential_inline,
-            "selection": {
-                "mode": selection_facts.mode,
-                "origin_call_id": origin_call_id,
-                "available_fragments": selection_facts.available_fragments,
-                "selected_fragments": selection_facts.selected_fragments,
-                "exact_duplicates_removed": selection_facts.exact_duplicates_removed,
-                "selected_ids": selection_facts.selected_ids,
-                "omitted_inline_ids": selection_facts.omitted_inline_ids,
-                "partial_ids": selection_facts.partial_ids,
-            },
-            "selected_text": projected_text,
-            "preserved_content": preserved_content,
-            "artifact": null,
-        });
-        let mut envelope = ToolProjectionV1 {
-            version: 1,
-            tool: tool_name.clone(),
-            outcome: outcome.to_string(),
-            canonical_sha256: canonical.sha256.clone(),
-            canonical_bytes: canonical.exact_bytes,
-            canonical_approximate_tokens: canonical.approximate_tokens,
-            canonical_complete: canonical.complete,
-            model_bytes: 0,
-            model_approximate_tokens: 0,
-            artifact_id,
-            sections: Vec::new(),
-            omitted_sections: Vec::new(),
-            result: result_value,
-        };
+        let mut envelope = new_envelope(&essential_inline, projected_text, artifact_id);
         let rendered = render_projection_with_exact_metrics(&mut envelope)?;
         // If the header alone displaces producer output, use ordinary
         // admission below, including its compact recovery notice. Recutting
@@ -611,48 +615,20 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         });
     }
     let preserved_content_start = preserved_content.len();
-    let result_value = serde_json::json!({
-        "essential": essential_inline,
-        "selection": {
-            "mode": selection_facts.mode,
-            "origin_call_id": origin_call_id.clone(),
-            "available_fragments": selection_facts.available_fragments,
-            "selected_fragments": selection_facts.selected_fragments,
-            "exact_duplicates_removed": selection_facts.exact_duplicates_removed,
-            "selected_ids": selection_facts.selected_ids,
-            "omitted_inline_ids": selection_facts.omitted_inline_ids,
-            "partial_ids": selection_facts.partial_ids,
-        },
-        "selected_text": "",
-        "preserved_content": preserved_content,
-        "artifact": {
-            "retained_bytes": artifact.retained_bytes,
-            "complete": artifact.complete,
-            "unavailable_ranges": artifact.unavailable_ranges,
-            "error": artifact.error,
-        }
+    let mut envelope = new_envelope(&essential_inline, "", Some(artifact_id.clone()));
+    envelope.result["artifact"] = serde_json::json!({
+        "retained_bytes": artifact.retained_bytes,
+        "complete": artifact.complete,
+        "unavailable_ranges": artifact.unavailable_ranges,
+        "error": artifact.error,
     });
-    let omitted_sections = canonical
+    envelope.sections = canonical.sections.clone();
+    envelope.omitted_sections = envelope
         .sections
         .iter()
         .filter(|section| section.inclusion == ToolProjectionInclusion::Omitted)
         .map(|section| section.id.clone())
-        .collect::<Vec<_>>();
-    let envelope = ToolProjectionV1 {
-        version: 1,
-        tool: tool_name.clone(),
-        outcome: outcome.to_string(),
-        canonical_sha256: canonical.sha256.clone(),
-        canonical_bytes: canonical.exact_bytes,
-        canonical_approximate_tokens: canonical.approximate_tokens,
-        canonical_complete: canonical.complete,
-        model_bytes: 0,
-        model_approximate_tokens: 0,
-        artifact_id: Some(artifact_id.clone()),
-        sections: canonical.sections.clone(),
-        omitted_sections,
-        result: result_value,
-    };
+        .collect();
     let (bounded, drained_content, deterministic_continuation_receipt) = {
         let may_drain = !predetermined_ranges.is_empty() || !predetermined_json_pointers.is_empty();
         let original_envelope = may_drain.then(|| envelope.clone());

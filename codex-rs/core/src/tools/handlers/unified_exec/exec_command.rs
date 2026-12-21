@@ -300,7 +300,7 @@ impl ExecCommandHandler {
                 original_invocation, policy_cwd,
             )
             .await
-            .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
+            .map_err(|error| diagnostics::analysis_failure("policy", error))?;
         if let Some(reason) = policy_classification.full_dot_five_refusal() {
             return Ok(Box::new(crate::validation_task::policy_refusal(&turn, reason)));
         }
@@ -329,7 +329,7 @@ impl ExecCommandHandler {
                     &command_invocation, policy_cwd,
                 )
                 .await
-                .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
+                .map_err(|error| diagnostics::analysis_failure("policy", error))?;
             args.replace_command_invocation(&command_invocation);
         }
         let resolved_command = if invocation_changed {
@@ -350,9 +350,7 @@ impl ExecCommandHandler {
                 rg_search_no_match_eligible(&command, shell_wrapper_is_owned)
             })
             .await
-            .map_err(|error| {
-                command_not_started(format!("command search worker failed: {error}"))
-            })
+            .map_err(|error| diagnostics::analysis_failure("search", error))
         };
         let managed_build_analysis = async {
             use crate::validation::ValidationPolicyClassification::{TargetedCompilation, Tooling};
@@ -375,7 +373,7 @@ impl ExecCommandHandler {
         let (validation_result, search_no_match_eligible, managed_build) =
             tokio::join!(validation_analysis, search_analysis, managed_build_analysis);
         let (mut validation, long_running) = validation_result
-            .map_err(|error| command_not_started(format!("command validation worker failed: {error}")))?;
+            .map_err(|error| diagnostics::analysis_failure("validation", error))?;
         args.apply_validation_observation_policy(
             long_running || validation
                 .as_ref()
@@ -606,10 +604,7 @@ impl ExecCommandHandler {
             .duplicate_running_command_notice(&session.services.command_execution, &attempt_key)
             .await
         {
-            repair_notice = Some(match repair_notice.take() {
-                Some(existing) => format!("{existing}\n{notice}"),
-                None => notice,
-            });
+            super::append_notice(&mut repair_notice, "\n", notice);
         }
         let process_id_reservation = manager
             .reserve_process_id()
@@ -739,10 +734,7 @@ impl ExecCommandHandler {
                         "Search collection incomplete ({} s observation window): the process may be running or have unread output after exit. This is not a no-match result. Poll with manage_process/interact using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
                         super::NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
                     );
-                    response.repair_notice = Some(match response.repair_notice.take() {
-                        Some(receipt) => format!("{receipt}\n{notice}"),
-                        None => notice,
-                    });
+                    super::append_notice(&mut response.repair_notice, "\n", notice);
                 }
                 if let Some(process_id) = response.process_id {
                     if let Some(capabilities) = &response.session_capabilities {

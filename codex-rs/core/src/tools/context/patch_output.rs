@@ -383,7 +383,7 @@ impl ApplyPatchToolOutput {
     fn model_text_with_diagnostics(&self, include_diagnostics: bool) -> String {
         let mut text = if self.success {
             if self.outcome == "unchanged" {
-                "Success. unchanged: no file bytes were written.".to_string()
+                codex_apply_patch::UNCHANGED_SUMMARY.to_string()
             } else if self.outcome == "unknown" {
                 let message = "Patch completed with unknown filesystem effects; inspect the affected files.";
                 if self.diagnostics.is_empty() || !include_diagnostics {

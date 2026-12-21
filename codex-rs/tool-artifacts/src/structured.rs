@@ -23,6 +23,13 @@ use snapshot_rows::{cancelled, parse_snapshot_json, snapshot_rows};
 const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ROW_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_ROWS: usize = 1_000;
+const SELECTION_CANCELLED: &str = "structured selection cancelled";
+// These failures must never be handled as malformed rows, even in skip mode.
+const ROW_READ_FAILURE: &str = "row read failed:";
+
+pub(super) fn row_read_failed(error: impl std::fmt::Display) -> String {
+    format!("{ROW_READ_FAILURE} {error}")
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,12 +193,12 @@ fn jsonl_row(reader: &mut impl BufRead) -> Option<Result<Value, String>> {
             if line.last() != Some(&b'\n')
                 && let Err(error) = reader.skip_until(b'\n')
             {
-                return Some(Err(format!("row read failed: {error}")));
+                return Some(Err(row_read_failed(error)));
             }
             Some(Err(format!("JSONL row exceeds {MAX_ROW_BYTES} bytes")))
         }
         Ok(_) => Some(serde_json::from_slice(&line).map_err(|error| error.to_string())),
-        Err(error) => Some(Err(format!("row read failed: {error}"))),
+        Err(error) => Some(Err(row_read_failed(error))),
     }
 }
 
@@ -226,6 +233,84 @@ impl<'a, R: BufRead> Rows<'a, R> {
     }
 }
 
+fn skip_jsonl_rows(
+    reader: &mut impl BufRead,
+    skip: usize,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), String> {
+    // Advance unindexed readers without buffering or parsing preceding lines.
+    for _ in 0..skip {
+        if cancelled(cancellation) {
+            return Err(SELECTION_CANCELLED.into());
+        }
+        match reader.skip_until(b'\n') {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => return Err(row_read_failed(error)),
+        }
+    }
+    Ok(())
+}
+
+fn check_document_size(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(
+            "JSON/CSV/TSV extraction supports at most 16 MiB; use JSONL for streaming logs".into(),
+        );
+    }
+    Ok(())
+}
+
+fn json_rows<'a, R>(
+    document: Cow<'a, Value>,
+    pointer: &str,
+    skip: usize,
+) -> Result<Rows<'a, R>, String> {
+    let selected = match document {
+        Cow::Borrowed(value) => value.pointer(pointer).map(Cow::Borrowed),
+        Cow::Owned(mut value) => value.pointer_mut(pointer).map(|row| Cow::Owned(row.take())),
+    }.ok_or("JSON rows pointer was not found")?;
+    let rows: Box<dyn Iterator<Item = Result<Cow<'a, Value>, String>> + 'a> = match selected {
+        Cow::Borrowed(Value::Array(rows)) => Box::new(rows.iter().skip(skip).map(|row| Ok(Cow::Borrowed(row)))),
+        Cow::Owned(Value::Array(rows)) => Box::new(rows.into_iter().skip(skip).map(|row| Ok(Cow::Owned(row)))),
+        row if row.is_object() => Box::new(std::iter::once(Ok(row)).skip(skip)),
+        _ => return Err("JSON rows pointer must select an array or object".into()),
+    };
+    Ok(Rows::Document(rows))
+}
+
+fn delimited_reader<R: Read>(
+    input: R,
+    format: Format,
+) -> Result<(csv::Reader<R>, csv::StringRecord), String> {
+    let mut csv = csv::ReaderBuilder::new()
+        .delimiter(if format == Format::Tsv { b'\t' } else { b',' })
+        .from_reader(input);
+    let headers = csv
+        .headers()
+        .map_err(|error| format!("invalid header: {error}"))?
+        .clone();
+    let mut seen = std::collections::BTreeSet::new();
+    if headers.is_empty()
+        || headers
+            .iter()
+            .any(|header| header.is_empty() || !seen.insert(header))
+    {
+        return Err("CSV/TSV requires nonempty, unique column names".into());
+    }
+    Ok((csv, headers))
+}
+
+fn delimited_row(headers: &csv::StringRecord, record: &csv::StringRecord) -> Value {
+    Value::Object(
+        headers
+            .iter()
+            .zip(record.iter())
+            .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
+            .collect(),
+    )
+}
+
 /// Yields rows numbered from `start_row`; earlier rows are skipped.
 fn rows<'a, R: BufRead + 'a>(
     reader: R,
@@ -237,18 +322,7 @@ fn rows<'a, R: BufRead + 'a>(
     let skip = start_row.saturating_sub(1);
     if format == Format::Jsonl {
         let mut reader = reader;
-        // A JSONL row is one line: skip earlier rows without buffering or
-        // parsing them. This streaming path starts at byte zero on each call.
-        for _ in 0..skip {
-            if cancelled(cancellation) {
-                return Err("structured selection cancelled".into());
-            }
-            match reader.skip_until(b'\n') {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) => return Err(format!("row read failed: {error}")),
-            }
-        }
+        skip_jsonl_rows(&mut reader, skip, cancellation)?;
         return Ok(Rows::Jsonl(reader));
     }
     // JSON documents and delimited records use a bounded source. JSONL remains
@@ -258,44 +332,16 @@ fn rows<'a, R: BufRead + 'a>(
         .take(MAX_DOCUMENT_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(
-            "JSON/CSV/TSV extraction supports at most 16 MiB; use JSONL for streaming logs".into(),
-        );
-    }
+    check_document_size(&bytes)?;
     if format == Format::Json {
-        let mut document = parse_snapshot_json(&bytes, cancellation)?;
-        let selected = document
-            .pointer_mut(pointer)
-            .ok_or("JSON rows pointer was not found")?
-            .take();
-        return match selected {
-            Value::Array(rows) => Ok(Rows::Document(Box::new(rows.into_iter().skip(skip).map(|row| Ok(Cow::Owned(row)))))),
-            row @ Value::Object(_) => {
-                Ok(Rows::Document(Box::new(std::iter::once(row).skip(skip).map(|row| Ok(Cow::Owned(row))))))
-            }
-            _ => Err("JSON rows pointer must select an array or object".into()),
-        };
+        let document = parse_snapshot_json(&bytes, cancellation)?;
+        return json_rows(Cow::Owned(document), pointer, skip);
     }
-    let mut csv = csv::ReaderBuilder::new()
-        .delimiter(if format == Format::Tsv { b'\t' } else { b',' })
-        .from_reader(std::io::Cursor::new(bytes));
-    let headers = csv
-        .headers()
-        .map_err(|error| format!("invalid header: {error}"))?
-        .clone();
-    let mut seen = std::collections::BTreeSet::new();
-    if headers.is_empty()
-        || headers
-            .iter()
-            .any(|header| header.is_empty() || !seen.insert(header.to_owned()))
-    {
-        return Err("CSV/TSV requires nonempty, unique column names".into());
-    }
+    let (csv, headers) = delimited_reader(std::io::Cursor::new(bytes), format)?;
     let mut records = csv.into_records();
     for _ in 0..skip {
         if cancelled(cancellation) {
-            return Err("structured selection cancelled".into());
+            return Err(SELECTION_CANCELLED.into());
         }
         if records.next().is_none() {
             break;
@@ -303,13 +349,7 @@ fn rows<'a, R: BufRead + 'a>(
     }
     Ok(Rows::Document(Box::new(records.map(move |record| {
         let record = record.map_err(|error| error.to_string())?;
-        Ok(Cow::Owned(Value::Object(
-            headers
-                .iter()
-                .zip(record.iter())
-                .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
-                .collect(),
-        )))
+        Ok(Cow::Owned(delimited_row(&headers, &record)))
     }))))
 }
 
@@ -450,7 +490,7 @@ fn fit_entry(
     impl Write for BudgetWriter<'_> {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if cancelled(self.cancellation) {
-                return Err(std::io::Error::other("structured selection cancelled"));
+                return Err(std::io::Error::other(SELECTION_CANCELLED));
             }
             self.remaining = self.remaining.checked_sub(buf.len())
                 .ok_or_else(|| std::io::Error::other("structured entry exceeds budget"))?;
@@ -546,7 +586,7 @@ fn select_from<'a, R: BufRead>(
     let input_rows = end_row.map_or(usize::MAX, |end| end - *start_row + 1);
     for index in 0..input_rows {
         if cancelled(cancellation) {
-            return invalid("structured selection cancelled".into());
+            return invalid(SELECTION_CANCELLED.into());
         }
         if page.entries() >= *max_rows {
             let cursor = source.needs_continuation().then(|| *start_row + index);
@@ -557,7 +597,7 @@ fn select_from<'a, R: BufRead>(
         };
         let number = *start_row + index;
         if let Err(error) = &row
-            && error.starts_with("row read failed:")
+            && error.starts_with(ROW_READ_FAILURE)
         {
             return invalid(error.clone());
         }
@@ -585,7 +625,7 @@ fn select_from<'a, R: BufRead>(
                     let mut seen = std::collections::HashSet::new();
                     for field in fields {
                         if cancelled(cancellation) {
-                            return invalid("structured selection cancelled".into());
+                            return invalid(SELECTION_CANCELLED.into());
                         }
                         if seen.insert(field.as_str())
                             && let Some(value) = row.pointer(field)
@@ -624,7 +664,7 @@ fn select_from<'a, R: BufRead>(
             }
         };
         if cancelled(cancellation) {
-            return invalid("structured selection cancelled".into());
+            return invalid(SELECTION_CANCELLED.into());
         }
         let Some((bytes, entry)) = admitted else {
             if page.entries() > 0 {

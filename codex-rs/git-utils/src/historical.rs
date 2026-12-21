@@ -365,14 +365,19 @@ pub(crate) fn disabled_filter_config(
         .collect())
 }
 
+pub fn validate_read_revision(revision: &str) -> Result<(), String> {
+    if revision.trim().is_empty() || revision.contains(['\0', '\n', '\r']) {
+        return Err("revision must be a nonempty Git commit revision".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_read_revision(
     root: &std::path::Path,
     revision: &str,
     control: &GitCommandControl,
 ) -> Result<String, String> {
-    if revision.trim().is_empty() || revision.contains(['\0', '\n', '\r']) {
-        return Err("revision must be a nonempty Git commit revision".into());
-    }
+    validate_read_revision(revision)?;
     let oid = read_git(root, &[
         "rev-parse", "--verify", "--end-of-options", &format!("{revision}^{{commit}}"),
     ], 1024, control)?.trim().to_string();

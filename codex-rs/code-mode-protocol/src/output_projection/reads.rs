@@ -408,8 +408,7 @@ fn compact_original_readback_digest(printed: &mut serde_json::Map<String, Value>
 }
 
 pub(super) fn is_complete_read(tool: &ToolName, raw: &Value) -> bool {
-    tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "read_file" | "read_tool_output")
+    super::is_read_tool(tool)
         && raw["complete"] == true
         && raw.get("tool_failure").is_none()
         && raw["results"].as_array().is_some_and(|rows| {

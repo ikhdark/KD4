@@ -1,12 +1,12 @@
 use codex_core_skills::injection::SkillInjection;
 use codex_core_skills::render_available_skills_body;
 use codex_core_skills::skill_instruction_role;
-use codex_core_skills::skill_scope_label;
 use codex_extension_api::ContextualUserFragment;
 use codex_protocol::protocol::EXTENSION_SKILLS_INSTRUCTIONS_CLOSE_TAG;
 use codex_protocol::protocol::EXTENSION_SKILLS_INSTRUCTIONS_OPEN_TAG;
 use codex_protocol::protocol::SkillScope;
-use codex_utils_string::xml_text as escape_fragment_text;
+
+use crate::catalog::SkillCatalogEntry;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct AvailableSkillsInstructions {
@@ -49,14 +49,27 @@ pub(crate) struct SkillInstructions {
 }
 
 impl SkillInstructions {
+    pub(crate) fn for_entry(entry: &SkillCatalogEntry, contents: String) -> Self {
+        Self {
+            name: entry.name.clone(),
+            path: entry.main_prompt.as_str().to_string(),
+            contents,
+            source_scope: entry.source_scope,
+        }
+    }
+
+    pub(crate) fn failure_contents(message: &str) -> String {
+        format!("Instructions were not loaded. {message}")
+    }
+
     pub(crate) fn rendered_len(&self) -> usize {
-        Self::rendered_len_parts(&self.name, &self.path, &[&self.contents], self.source_scope)
+        Self::rendered_len_parts(&self.name, &self.path, &self.contents, self.source_scope)
     }
 
     pub(crate) fn rendered_len_parts(
         name: &str,
         path: &str,
-        contents: &[&str],
+        contents: &str,
         scope: Option<SkillScope>,
     ) -> usize {
         struct Counter(usize);
@@ -68,27 +81,8 @@ impl SkillInstructions {
         }
         let (start, end) = Self::type_markers();
         let mut counter = Counter(start.len() + end.len());
-        let _ = Self::write_body(&mut counter, name, path, contents, scope);
+        let _ = SkillInjection::write_body(&mut counter, name, path, contents, scope, None);
         counter.0
-    }
-
-    fn write_body(
-        output: &mut impl std::fmt::Write,
-        name: &str,
-        path: &str,
-        contents: &[&str],
-        scope: Option<SkillScope>,
-    ) -> std::fmt::Result {
-        write!(output, "\n<name>{}</name>\n<path>{}</path>",
-            escape_fragment_text(name), escape_fragment_text(path))?;
-        if let Some(scope) = scope {
-            write!(output, "\n<scope>{}</scope>", skill_scope_label(scope))?;
-        }
-        output.write_str("\n")?;
-        for part in contents {
-            write!(output, "{}", escape_fragment_text(part))?;
-        }
-        output.write_str("\n")
     }
 }
 
@@ -109,7 +103,14 @@ impl ContextualUserFragment for SkillInstructions {
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         let mut body = String::new();
-        let _ = Self::write_body(&mut body, &self.name, &self.path, &[&self.contents], self.source_scope);
+        let _ = SkillInjection::write_body(
+            &mut body,
+            &self.name,
+            &self.path,
+            &self.contents,
+            self.source_scope,
+            None,
+        );
         std::borrow::Cow::Owned(body)
     }
 }

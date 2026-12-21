@@ -27,11 +27,7 @@ impl LocalAgentTaskStore {
         if let Some((origin, summary)) = host_completion {
             validate_host_completion_observation(origin, summary, None)?;
         }
-        if draft.summary.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "receipt summary cannot be empty".to_string(),
-            ));
-        }
+        crate::model::validate_nonempty("receipt summary", &draft.summary)?;
         let capsule_snapshot = if draft.status == AgentStatusClaim::Completed {
             let body: String = sqlx::query_scalar("SELECT assignments.body_json FROM assignments JOIN attempts USING (assignment_id) WHERE attempt_id = ?")
                 .bind(attempt_id.to_string()).fetch_optional(&self.pool).await?
@@ -255,9 +251,7 @@ async fn validate_declared_changes_tx(
         .ok_or(StoreError::RepositoryBindingMissing(assignment.assignment_id))?;
     let mut declared = BTreeSet::new();
     for change in &mut draft.declared_changes {
-        if change.summary.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment("declared change summary cannot be empty".into()));
-        }
+        crate::model::validate_nonempty("declared change summary", &change.summary)?;
         change.path = normalize_repo_path_async(Path::new(&canonical_root), &change.path).await?;
         if !declared.insert(change.path.clone()) {
             return Err(StoreError::InvalidAssignment(format!("duplicate declared change {}", change.path)));

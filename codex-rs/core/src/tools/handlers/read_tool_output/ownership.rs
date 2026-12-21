@@ -8,6 +8,10 @@ use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_BYTES;
 use codex_tools::JsonToolOutput;
 use serde_json::Value;
 
+const OWNERSHIP_CAVEAT: &str = "this ownership hint does not authenticate its bytes or retention. ";
+const DO_NOT_REPLAY: &str = "Do not replay its producer.";
+const PRIOR_OUTPUT: &str = "Output already in context remains usable.";
+
 /// Audit through the same owners as recovery. This is a point-in-time access
 /// observation, not content delivery, semantic evidence or a retention lease.
 pub(super) async fn audit_evidence_handle(
@@ -69,7 +73,13 @@ pub(crate) async fn route_audit_to_readable_owner(
             "tool": "read_tool_output",
             "owner_thread_id": owner_thread_id,
             "arguments": {"artifact_id": artifact_id, "audit_only": true},
-            "instruction": "The handle was found in the calling thread. Audit or read it directly through read_tool_output without source_thread_id. Do not replay its producer.",
+            "instruction": format!(
+                concat!(
+                    "The handle was found in the calling thread. ",
+                    "Audit or read it directly through read_tool_output without source_thread_id. {DO_NOT_REPLAY}",
+                ),
+                DO_NOT_REPLAY = DO_NOT_REPLAY,
+            ),
         });
         audit["message"] = caller_owned_handle_message(&owner_thread_id).into();
         return true;
@@ -87,7 +97,13 @@ pub(crate) async fn route_audit_to_readable_owner(
         "tool": "read_tool_output",
         "owner_thread_id": owner_thread_id,
         "arguments": {"artifact_id": artifact_id, "source_thread_id": owner_thread_id, "audit_only": true},
-        "instruction": "Audit or read it through read_tool_output with source_thread_id set to the owning descendant; that call re-verifies the descendant lineage. Do not replay its producer.",
+        "instruction": format!(
+            concat!(
+                "Audit or read it through read_tool_output with source_thread_id set to the owning descendant; ",
+                "that call re-verifies the descendant lineage. {DO_NOT_REPLAY}",
+            ),
+            DO_NOT_REPLAY = DO_NOT_REPLAY,
+        ),
     });
     audit["message"] = ReadToolOutputError::OwnedByOtherThread {
         owner_thread_id,
@@ -141,7 +157,15 @@ pub(super) async fn missing_artifact_error(
 // A handle the caller owns, addressed through a foreign `source_thread_id`.
 fn caller_owned_handle_message(owner_thread_id: &str) -> String {
     format!(
-        "artifact handle was found in the calling thread ({owner_thread_id}), not the named source thread; this ownership hint does not authenticate its bytes or retention. To recover it, call read_tool_output again with the same arguments but without source_thread_id. Output already in context remains usable. Do not replay its producer."
+        concat!(
+            "artifact handle was found in the calling thread ({owner_thread_id}), not the named source thread; {OWNERSHIP_CAVEAT}",
+            "To recover it, call read_tool_output again with the same arguments but without source_thread_id. ",
+            "{PRIOR_OUTPUT} {DO_NOT_REPLAY}",
+        ),
+        owner_thread_id = owner_thread_id,
+        OWNERSHIP_CAVEAT = OWNERSHIP_CAVEAT,
+        PRIOR_OUTPUT = PRIOR_OUTPUT,
+        DO_NOT_REPLAY = DO_NOT_REPLAY,
     )
 }
 
@@ -179,7 +203,18 @@ pub(in super::super) async fn thread_confined_artifact_error(
                 audit["recovery"]["arguments"]["source_thread_id"].as_str()
         {
             return format!(
-                "artifact handle {artifact_id} was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; this ownership hint does not authenticate its bytes or retention. Cross-thread access requires verified descendant ownership. To read it, call read_tool_output with source_thread_id \"{owner_thread_id}\" and artifact_id \"{artifact_id}\"; that call re-verifies the descendant lineage. Output already in context remains usable. Do not replay its producer."
+                concat!(
+                    "artifact handle {artifact_id} was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; {OWNERSHIP_CAVEAT}",
+                    "Cross-thread access requires verified descendant ownership. ",
+                    "To read it, call read_tool_output with source_thread_id \"{owner_thread_id}\" and artifact_id \"{artifact_id}\"; ",
+                    "that call re-verifies the descendant lineage. ",
+                    "{PRIOR_OUTPUT} {DO_NOT_REPLAY}",
+                ),
+                artifact_id = artifact_id,
+                owner_thread_id = owner_thread_id,
+                OWNERSHIP_CAVEAT = OWNERSHIP_CAVEAT,
+                PRIOR_OUTPUT = PRIOR_OUTPUT,
+                DO_NOT_REPLAY = DO_NOT_REPLAY,
             );
         }
         break;

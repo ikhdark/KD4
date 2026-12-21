@@ -54,10 +54,7 @@ pub(crate) async fn current_file_fingerprint(
     let Ok(args) = parse_arguments::<ReadFileArgs>(arguments) else {
         return None;
     };
-    if args.path.starts_with("skill:")
-        || args.path.starts_with("context:")
-        || args.encoding.is_some()
-    {
+    if super::is_host_locator(&args.path) || args.encoding.is_some() {
         return None;
     }
     let environment = step.environments.primary()?;
@@ -215,7 +212,7 @@ pub(super) async fn read_environment_file(
             }
         }
         if invocation.cancellation_token.is_cancelled() {
-            return Err(FunctionCallError::RespondToModel("read_file cancelled".into()));
+            return Err(super::read_cancelled());
         }
     }
     // Execution backends validate the opened regular file and enforce the
@@ -284,11 +281,12 @@ pub(super) async fn read_environment_file(
                 .await
                 .unwrap_or_default()
             };
+            const SUGGESTION_LABEL: &str = "Possible existing paths (not verified replacements):";
             let suggestion_note = async |kind: std::io::ErrorKind| -> Option<String> {
                 let suggestions = existing_suggestions(kind).await;
                 (!suggestions.is_empty()).then(|| {
                     format!(
-                        "\nPossible existing paths (not verified replacements): {}",
+                        "\n{SUGGESTION_LABEL} {}",
                         suggestions
                             .iter()
                             .map(|path| path.display().to_string())
@@ -347,7 +345,7 @@ pub(super) async fn read_environment_file(
                     );
                     if !existing.is_empty() {
                         note.push_str(&format!(
-                            " Possible existing paths (not verified replacements): {}.",
+                            " {SUGGESTION_LABEL} {}.",
                             existing.join(", ")
                         ));
                     }
@@ -454,15 +452,9 @@ pub(super) async fn read_environment_file(
                 }
                 return Err(diagnostic_error(format!("file exceeds the {MAX_FILE_MIB} MiB snapshot limit; use bounded byte selectors")));
             }
-            return Err(FunctionCallError::RespondToModel(match failure {
-                Err(err) => format!(
-                    "unable to read {}: {err}",
-                    path.inferred_native_path_string()
-                ),
-                Ok(_) => format!(
-                    "file exceeds the {MAX_FILE_MIB} MiB read limit or changed while being read"
-                ),
-            }));
+            return Err(FunctionCallError::RespondToModel(primary_error.unwrap_or_else(|| {
+                format!("file exceeds the {MAX_FILE_MIB} MiB read limit or changed while being read")
+            })));
         }
     };
     let file_bytes = contents.len();

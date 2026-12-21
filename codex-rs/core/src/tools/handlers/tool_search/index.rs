@@ -5,7 +5,6 @@ use std::collections::HashSet;
 
 use bm25::Tokenizer;
 use codex_tools::LoadableToolSpec;
-use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
 use unicode_segmentation::UnicodeSegmentation;
@@ -434,13 +433,8 @@ impl ToolSearchNameIndex {
                 );
             }
             LoadableToolSpec::Namespace(namespace) => {
-                for tool in &namespace.tools {
-                    let ResponsesApiNamespaceTool::Function(tool) = tool;
-                    index_output_name(
-                        &mut entry_names,
-                        &mut output_names,
-                        &ToolName::namespaced(namespace.name.clone(), tool.name.clone()),
-                    );
+                for name in namespace.callable_tool_names() {
+                    index_output_name(&mut entry_names, &mut output_names, &name);
                 }
             }
         }
@@ -488,10 +482,7 @@ fn index_output_name(
 }
 
 pub(super) fn matches_source(info: &ToolSearchInfo, source: Option<&str>) -> bool {
-    source.is_none_or(|source| match info.entry.output.as_ref() {
-        LoadableToolSpec::Namespace(namespace) => namespace.name == source,
-        LoadableToolSpec::Function(tool) => tool.name == source,
-    })
+    source.is_none_or(|source| super::spec::canonical_source(info) == source)
 }
 
 pub(super) fn promote_exact_name_matches(

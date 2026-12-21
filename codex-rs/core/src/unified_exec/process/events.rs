@@ -14,8 +14,10 @@ use super::super::UnifiedExecProcessManager;
 use super::super::head_tail_buffer::RetainedStream;
 use super::UnifiedExecProcess;
 
-const MAX_FILTERS: usize = 16;
-const MAX_LITERAL_BYTES: usize = 256;
+use crate::unified_exec::process_inventory::MAX_OBSERVATION_ERROR_CHARS;
+use crate::unified_exec::process_inventory::observation_error;
+
+const STALE_PROCESS: &str = "stale process incarnation; no subscription created";
 const CURSOR_BEYOND_OUTPUT: &str = "event_filter.after exceeds the output this process incarnation produced; reuse output_cursor from the same session and incarnation. No subscription was created.";
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -79,6 +81,11 @@ pub(crate) struct ProcessEventFilter {
 }
 
 impl ProcessEventFilter {
+    pub(crate) const MAX_FILTERS: usize = 16;
+    pub(crate) const MAX_LITERAL_BYTES: usize = 256;
+    // One match per literal, one gap per pipe, one failure and one exit.
+    pub(crate) const MAX_EVENTS: usize = Self::MAX_FILTERS + 4;
+
     pub(crate) fn exit_only(timeout_ms: u64) -> Self {
         Self {
             contains: Vec::new(),
@@ -89,13 +96,17 @@ impl ProcessEventFilter {
     }
 
     pub(crate) fn validate(&self, max_timeout_ms: u64) -> Result<(), String> {
-        if self.contains.len() > MAX_FILTERS
+        if self.contains.len() > Self::MAX_FILTERS
             || self
                 .contains
                 .iter()
-                .any(|s| s.is_empty() || s.len() > MAX_LITERAL_BYTES)
+                .any(|s| s.is_empty() || s.len() > Self::MAX_LITERAL_BYTES)
         {
-            return Err("event_filter.contains accepts at most 16 nonempty UTF-8 literals of at most 256 bytes each".into());
+            return Err(format!(
+                "event_filter.contains accepts at most {} nonempty UTF-8 literals of at most {} bytes each",
+                Self::MAX_FILTERS,
+                Self::MAX_LITERAL_BYTES,
+            ));
         }
         if !(1..=max_timeout_ms).contains(&self.timeout_ms) {
             return Err(format!(
@@ -275,7 +286,11 @@ impl Matcher {
             self.history_complete = false;
         }
         if let Some(message) = failure {
-            self.events.push(json!({"kind":"failed", "message":message.chars().take(1024).collect::<String>(), "message_truncated":message.chars().count() > 1024}));
+            self.events.push(json!({
+                "kind": "failed",
+                "message": observation_error(message),
+                "message_truncated": message.chars().count() > MAX_OBSERVATION_ERROR_CHARS
+            }));
         }
         if exited {
             self.events
@@ -425,12 +440,12 @@ impl UnifiedExecProcessManager {
             let store = self.process_store.lock().await;
             if let Some(entry) = store.processes.get(&process_id) {
                 if entry.process.incarnation() != incarnation {
-                    return Err("stale process incarnation; no subscription created".into());
+                    return Err(STALE_PROCESS.into());
                 }
                 Arc::clone(&entry.process)
             } else {
                 if store.issued_process_incarnation(process_id) != Some(incarnation) {
-                    return Err("stale process incarnation; no subscription created".into());
+                    return Err(STALE_PROCESS.into());
                 }
                 let Some((_, result, totals)) = store.finished.iter().find(|(id, _, _)| *id == process_id) else {
                     // The issued identity outlives retention, not the output

@@ -6,7 +6,6 @@ use codex_tools::LoadableToolSpec;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ResponsesApiTool;
-use codex_tools::ToolName;
 
 use super::MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES;
 use super::MAX_TOOL_SEARCH_RESULT_BYTES;
@@ -142,14 +141,10 @@ pub(super) fn serialize_loadable_tools(tools: &[LoadableToolSpec]) -> Vec<serde_
         .iter()
         .map(|tool| {
             serde_json::to_value(tool).unwrap_or_else(|err| {
-                serde_json::Value::String(format!("failed to serialize tool_search output: {err}"))
+                serde_json::Value::String(crate::tools::context::ToolSearchOutput::serialization_error(err))
             })
         })
         .collect()
-}
-
-pub(super) fn loadable_tool_names(spec: &LoadableToolSpec) -> Vec<ToolName> {
-    spec.callable_tool_names()
 }
 
 pub(super) fn compact_exact_match_recovery(

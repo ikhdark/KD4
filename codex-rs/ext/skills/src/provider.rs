@@ -14,7 +14,6 @@ use crate::catalog::SkillAuthority;
 use crate::catalog::SkillCatalog;
 use crate::catalog::SkillPackageId;
 use crate::catalog::SkillProviderError;
-use crate::catalog::SkillProviderErrorKind;
 use crate::catalog::SkillProviderResult;
 use crate::catalog::SkillReadResult;
 use crate::catalog::SkillResourceId;
@@ -86,12 +85,7 @@ pub trait SkillProvider: Send + Sync {
         Box::pin(async move {
             tokio::time::timeout_at(deadline, self.list_shared(query))
                 .await
-                .unwrap_or_else(|_| {
-                    Err(SkillProviderError::new(
-                        "Skill discovery timed out; retry discovery to try again.",
-                    )
-                    .with_kind(SkillProviderErrorKind::Timeout))
-                })
+                .unwrap_or_else(|_| Err(SkillProviderError::discovery_timeout()))
         })
     }
 

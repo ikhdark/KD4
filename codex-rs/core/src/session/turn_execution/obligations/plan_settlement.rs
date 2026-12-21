@@ -63,7 +63,7 @@ pub(crate) async fn observe_plan_validation(
         if let Err(reason) = observation {
             plan.reopen_stale_validation(receipt);
             plan.stale_validation_reasons.insert(receipt.obligation_id.clone(), reason);
-            if reason == "source or binary revision no longer matches the retained receipt" {
+            if reason == codex_agent_task_store::NativeCommandResult::REVISION_MISMATCH {
                 plan.changed_validation_dependencies.insert(receipt.obligation_id.clone());
             }
         }

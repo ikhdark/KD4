@@ -33,6 +33,10 @@ pub struct EditIntentWarning {
     pub omitted_overlaps: usize,
 }
 
+impl EditIntentWarning {
+    pub const AUTHORITY_NOTICE: &'static str = "Declarations are not locks or overwrite permission";
+}
+
 impl LocalAgentTaskStore {
     /// Replace this attempt's declarations (empty retires them). Selection is
     /// serialized with declaration replacement, not with filesystem mutations.
@@ -187,16 +191,21 @@ impl LocalAgentTaskStore {
             let overlaps: usize = warnings.iter().map(|warning| 1 + warning.omitted_overlaps).sum();
             append_observation_tx(
                 &mut tx, &assignment, expected_attempt_id, ObservationKind::Editing,
-                format!("Advisory edit-intent overlap: {overlaps} overlaps with {} active attempts. Declarations are not locks or overwrite permission.", warnings.len()),
+                format!(
+                    "Advisory edit-intent overlap: {overlaps} overlaps with {} active attempts. {}.",
+                    warnings.len(),
+                    EditIntentWarning::AUTHORITY_NOTICE,
+                ),
                 None,
             ).await?;
         }
         for warning in &warnings {
             let summary = format!(
-                "Advisory edit-intent overlap: assignment {assignment_id}, attempt {expected_attempt_id} and assignment {}, attempt {}: {}. Declarations are not locks or overwrite permission. {}",
+                "Advisory edit-intent overlap: assignment {assignment_id}, attempt {expected_attempt_id} and assignment {}, attempt {}: {}. {}. {}",
                 warning.assignment_id,
                 warning.attempt_id,
                 warning.declared.path,
+                EditIntentWarning::AUTHORITY_NOTICE,
                 encode(warning)?
             );
             let competing = load_assignment_tx(&mut tx, warning.assignment_id).await?;

@@ -71,6 +71,13 @@ impl ChunkMatcher<'_, '_> {
                 None,
             )
         };
+        let out_of_bounds = |excerpt| {
+            invalid(
+                PatchContextMismatchKind::RangeOutOfBounds,
+                "codex-range bounds must name an inclusive region within the current source",
+                excerpt,
+            )
+        };
         let (range, hash) = handle.split_once(" sha256:").ok_or_else(malformed)?;
         let (start, end) = range.split_once(':').ok_or_else(malformed)?;
         let end = end.parse::<usize>().map_err(|_| malformed())?;
@@ -92,11 +99,7 @@ impl ChunkMatcher<'_, '_> {
         } else {
             let first = start.parse::<usize>().map_err(|_| malformed())?;
             if first == 0 || end < first {
-                return Err(invalid(
-                    PatchContextMismatchKind::RangeOutOfBounds,
-                    "codex-range bounds must name an inclusive region within the current source",
-                    None,
-                ));
+                return Err(out_of_bounds(None));
             }
             first - 1
         };
@@ -116,11 +119,7 @@ impl ChunkMatcher<'_, '_> {
             ));
         }
         if end > original_lines.len() {
-            return Err(invalid(
-                PatchContextMismatchKind::RangeOutOfBounds,
-                "codex-range bounds must name an inclusive region within the current source",
-                excerpt(),
-            ));
+            return Err(out_of_bounds(excerpt()));
         }
         if start < cursor.line_index {
             return Err(invalid(

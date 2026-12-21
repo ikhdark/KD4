@@ -46,6 +46,16 @@ pub enum ParseError {
 }
 use ParseError::*;
 
+impl ParseError {
+    pub(crate) fn invalid_first_line() -> Self {
+        InvalidPatchError(format!("The first line of the patch must be '{BEGIN_PATCH_MARKER}'"))
+    }
+
+    pub(crate) fn invalid_last_line() -> Self {
+        InvalidPatchError(format!("The last line of the patch must be '{END_PATCH_MARKER}'"))
+    }
+}
+
 /// A patch-wide precondition on raw file bytes, or on the path being absent.
 /// `expected_sha256` may be a hash prefix; compare it only with `matches`.
 #[derive(Debug, PartialEq, Clone)]
@@ -187,11 +197,7 @@ fn check_start_and_end_lines_strict(
         (Some(first), Some(last)) if first == BEGIN_PATCH_MARKER && last == END_PATCH_MARKER => {
             Ok(())
         }
-        (Some(first), _) if first != BEGIN_PATCH_MARKER => Err(InvalidPatchError(String::from(
-            "The first line of the patch must be '*** Begin Patch'",
-        ))),
-        _ => Err(InvalidPatchError(String::from(
-            "The last line of the patch must be '*** End Patch'",
-        ))),
+        (Some(first), _) if first != BEGIN_PATCH_MARKER => Err(ParseError::invalid_first_line()),
+        _ => Err(ParseError::invalid_last_line()),
     }
 }

@@ -107,6 +107,12 @@ impl OutputDeltaLimiter {
 // indefinitely, effectively hanging the whole agent.
 pub const IO_DRAIN_TIMEOUT_MS: u64 = 2_000; // 2 s should be plenty for local pipes
 
+pub(crate) const EMPTY_COMMAND: &str = "command args are empty";
+
+fn empty_command() -> CodexErr {
+    CodexErr::Io(io::Error::new(io::ErrorKind::InvalidInput, EMPTY_COMMAND))
+}
+
 #[derive(Debug)]
 pub struct ExecParams {
     pub command: Vec<String>,
@@ -371,10 +377,7 @@ pub fn build_exec_request(
     } = params;
 
     if command.is_empty() {
-        return Err(CodexErr::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "command args are empty",
-        )));
+        return Err(empty_command());
     }
     codex_sandboxing::ensure_permission_profile_supported(permission_profile)?;
     let workspace_roots = if windows_sandbox_workspace_roots.is_empty() {
@@ -502,12 +505,7 @@ async fn exec(
         justification: _,
     } = params;
 
-    let (program, args) = command.split_first().ok_or_else(|| {
-        CodexErr::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "command args are empty",
-        ))
-    })?;
+    let (program, args) = command.split_first().ok_or_else(empty_command)?;
     let arg0_ref = arg0.as_deref();
     let check_before_spawn = || {
         if expiration.is_cancelled() {

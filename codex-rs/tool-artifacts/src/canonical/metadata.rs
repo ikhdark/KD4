@@ -43,6 +43,7 @@ pub(crate) fn normalized_unavailable_ranges(
 // allocate an unbounded second representation of a newline-dense result.
 pub(crate) const MAX_CANONICAL_LINE_OFFSETS: usize = 1024 * 1024;
 pub(crate) const MAX_CANONICAL_METADATA_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const METADATA_TOO_LARGE: &str = "artifact metadata exceeds its bounded representation";
 
 fn canonical_line_count(bytes: &[u8]) -> Result<usize, ReadToolOutputError> {
     let count = 1 + bytes
@@ -111,7 +112,7 @@ impl CanonicalMetadataBudget {
     pub(crate) fn for_segments(&self, segments: usize) -> Result<u64, String> {
         let bytes = self.invariant_bytes.saturating_add((segments as u64).saturating_mul(256));
         if bytes > MAX_CANONICAL_METADATA_BYTES {
-            return Err("artifact metadata exceeds its bounded representation".into());
+            return Err(METADATA_TOO_LARGE.into());
         }
         Ok(bytes)
     }
@@ -148,9 +149,7 @@ pub(crate) fn canonical_invariant_metadata_bytes(
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             self.0 = self.0.saturating_add(bytes.len() as u64);
             if self.0 > MAX_CANONICAL_METADATA_BYTES {
-                return Err(std::io::Error::other(
-                    "artifact metadata exceeds its bounded representation",
-                ));
+                return Err(std::io::Error::other(METADATA_TOO_LARGE));
             }
             Ok(bytes.len())
         }

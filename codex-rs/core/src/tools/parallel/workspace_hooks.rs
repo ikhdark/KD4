@@ -84,6 +84,7 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
     let blocking_timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();
     let run_hook = Box::pin(async move {
         let _commit = commit;
+        let cancelled = || FunctionCallError::RespondToModel("hook cancelled before execution".into());
         let coordinator = &turn.workspace_execution_coordinator;
         let mut permit = None;
         let _lease = match inherited {
@@ -105,12 +106,12 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
                 };
                 tokio::select! {
                     lease = acquire => Arc::new(lease),
-                    _ = cancellation.cancelled() => return Err(FunctionCallError::RespondToModel("hook cancelled before execution".into())),
+                    _ = cancellation.cancelled() => return Err(cancelled()),
                 }
             },
         };
         if cancellation.is_cancelled() {
-            return Err(FunctionCallError::RespondToModel("hook cancelled before execution".into()));
+            return Err(cancelled());
         }
         // The hook may have waited for a writer since its parent was checked.
         // Linearize its own effects against successful steering, without holding
@@ -130,9 +131,7 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
                     |state| (state & TOOL_HOOK_CLOSED == 0).then_some(state | TOOL_HOOK_ENTERED))
                     .is_err()
                 {
-                    return std::task::Poll::Ready(Err(FunctionCallError::RespondToModel(
-                        "hook cancelled before execution".into(),
-                    )));
+                    return std::task::Poll::Ready(Err(cancelled()));
                 }
             }
             let result = std::future::Future::poll(hook.as_mut(), cx);

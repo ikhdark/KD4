@@ -66,7 +66,7 @@ pub async fn read_complete_canonical_snapshot(
         snapshot.map_or_else(|| load_validated_logical_snapshot(&path, &metadata), Ok)
     })
     .await
-    .map_err(|err| ReadToolOutputError::Io(format!("failed to read artifact: {err}")))?
+    .map_err(ReadToolOutputError::read_failed)?
 }
 
 
@@ -394,7 +394,7 @@ pub(super) async fn load_tool_output_snapshot_with_limit(
         Ok(snapshot)
     })
     .await
-    .map_err(|err| ReadToolOutputError::Io(format!("failed to read artifact: {err}")))?
+    .map_err(ReadToolOutputError::read_failed)?
 }
 
 /// Shared by handle audits and compaction. Authentication stays with recovery's

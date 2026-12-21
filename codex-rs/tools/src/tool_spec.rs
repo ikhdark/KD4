@@ -44,7 +44,7 @@ impl ToolSpec {
                 })?;
                 &tool.parameters
             }
-            Self::ToolSearch { parameters, .. } if name == &ToolName::plain("tool_search") => {
+            Self::ToolSearch { parameters, .. } if name == &ToolName::plain(crate::TOOL_SEARCH_TOOL_NAME) => {
                 parameters
             }
             _ => return None,
@@ -183,7 +183,7 @@ impl ToolSpec {
         match self {
             ToolSpec::Function(tool) => tool.name.as_str(),
             ToolSpec::Namespace(namespace) => namespace.name.as_str(),
-            ToolSpec::ToolSearch { .. } => "tool_search",
+            ToolSpec::ToolSearch { .. } => crate::TOOL_SEARCH_TOOL_NAME,
             ToolSpec::Freeform(tool) => tool.name.as_str(),
         }
     }
@@ -195,31 +195,20 @@ impl ToolSpec {
     /// while merged specs may expose more than one.
     pub fn callable_tool_names(&self) -> Vec<ToolName> {
         match self {
-            ToolSpec::Function(tool) => vec![ToolName::plain(tool.name.clone())],
-            ToolSpec::Namespace(namespace) => namespace
-                .tools
-                .iter()
-                .map(|tool| match tool {
-                    crate::ResponsesApiNamespaceTool::Function(tool) => {
-                        ToolName::namespaced(namespace.name.clone(), tool.name.clone())
-                    }
-                })
-                .collect(),
-            ToolSpec::ToolSearch { .. } => vec![ToolName::plain("tool_search")],
-            ToolSpec::Freeform(tool) => vec![ToolName::plain(tool.name.clone())],
+            ToolSpec::Namespace(namespace) => namespace.callable_tool_names().collect(),
+            _ => vec![ToolName::plain(self.name())],
         }
     }
 
     /// Returns the callable identity when this spec declares exactly one.
     pub fn sole_callable_tool_name(&self) -> Option<ToolName> {
         match self {
-            ToolSpec::Namespace(namespace) => match namespace.tools.as_slice() {
-                [crate::ResponsesApiNamespaceTool::Function(tool)] => Some(ToolName::namespaced(
-                    namespace.name.clone(),
-                    tool.name.clone(),
-                )),
-                _ => None,
-            },
+            ToolSpec::Namespace(namespace) => {
+                if namespace.tools.len() != 1 {
+                    return None;
+                }
+                namespace.callable_tool_names().next()
+            }
             _ => Some(ToolName::plain(self.name())),
         }
     }

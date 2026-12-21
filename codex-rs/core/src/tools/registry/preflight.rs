@@ -23,6 +23,17 @@ struct CompiledArgumentValidator {
     schema: Value,
 }
 
+const SELECTOR_DIAGNOSTIC: &str =
+    "native error retains the full schema diagnostic in tool_failure.details.selector_branches.";
+
+pub(crate) fn rejection_message(tool_name: &ToolName, reason: impl std::fmt::Display) -> String {
+    format!("tool `{tool_name}` rejected before execution: {reason}")
+}
+
+pub(crate) fn schema_compile_error(tool_name: &ToolName, error: impl std::fmt::Display) -> String {
+    rejection_message(tool_name, format_args!("argument schema could not be compiled: {error}"))
+}
+
 fn compile_code_mode_argument_validator(
     tool_name: &ToolName,
     schema: Option<&Value>,
@@ -34,11 +45,10 @@ fn compile_code_mode_argument_validator(
     // schema is exactly a document another owner holds, as an MCP tool's
     // canonical input schema is, that owner's compiled validator is reused;
     // a schema that differs in any way gets its own.
-    let contract = codex_protocol::schema_validation::shared_schema_validator(schema).map_err(|error| {
-        format!("tool `{tool_name}` rejected before execution: argument schema could not be compiled: {error}")
-    })?;
-    let validator = contract.validator().map(Arc::clone).map_err(|err| {
-        format!("tool `{tool_name}` rejected before execution: argument schema could not be compiled: {}", bounded_preflight_diagnostic(err.masked()))
+    let contract = codex_protocol::schema_validation::shared_schema_validator(schema)
+        .map_err(|error| schema_compile_error(tool_name, error))?;
+    let validator = contract.validator().map(Arc::clone).map_err(|error| {
+        schema_compile_error(tool_name, bounded_preflight_diagnostic(error.masked()))
     })?;
     Ok(Some(CompiledArgumentValidator {
         validator,
@@ -89,7 +99,7 @@ impl CodeModeArgumentPreflight {
             && let Some(hint) =
                 crate::tools::handlers::read_tool_output_file_only_selector_hint(arguments)
         {
-            return Err(reject(format!("tool `{tool_name}` rejected before execution: {hint}")));
+            return Err(reject(rejection_message(tool_name, hint)));
         }
         let value = parsed_function_arguments
             .map(ParsedFunctionArguments::checked_value)
@@ -103,8 +113,9 @@ impl CodeModeArgumentPreflight {
                 }
             })?;
         if !value.is_object() {
-            let mut failure = reject(format!(
-                "tool `{tool_name}` rejected before execution: $: expected a JSON object for arguments"
+            let mut failure = reject(rejection_message(
+                tool_name,
+                "$: expected a JSON object for arguments",
             ));
             failure.field_errors.push(ToolFieldError {
                 path: String::new(), expected: "a JSON object".into(),
@@ -147,19 +158,27 @@ impl CodeModeArgumentPreflight {
         let diagnostic = match diagnostic {
             Some(failure) if is_validator_indeterminate(&failure) => {
                 let mut failure = native_rejection.map(reject).unwrap_or(failure);
-                failure.message = format!("tool `{tool_name}` rejected before execution: {}", failure.message);
+                failure.message = rejection_message(tool_name, &failure.message);
                 return Err(failure);
             }
             diagnostic => diagnostic,
         };
         match diagnostic.or_else(|| native_rejection.map(reject)) {
             Some(mut failure) => {
+                let selector_branches = |failure: &ToolFailure| serde_json::json!({
+                    "message": failure.message,
+                    "field_errors": failure.field_errors,
+                    "details": failure.details,
+                });
                 // A malformed tail selector is one error on that item, not
                 // a separate violation of every mutually exclusive branch.
                 if let Some(indices) = tail_selector_errors {
-                    let details = serde_json::json!({"message": failure.message, "field_errors": failure.field_errors,
-                        "details": failure.details});
-                    failure.message = "Invalid tail selector. Use kind=tail with optional integer lines (1..2000) and max_bytes (1..1048576). In Code Mode, the native error retains the full schema diagnostic in tool_failure.details.selector_branches.".into();
+                    let details = selector_branches(&failure);
+                    failure.message = format!(
+                        "Invalid tail selector. \
+                        Use kind=tail with optional integer lines (1..2000) and max_bytes (1..1048576). \
+                        In Code Mode, the {SELECTOR_DIAGNOSTIC}"
+                    );
                     failure.field_errors = indices
                         .into_iter()
                         .map(|index| ToolFieldError {
@@ -172,9 +191,11 @@ impl CodeModeArgumentPreflight {
                 } else if focus_read_file_selectors
                     && let Some(path) = misplaced_read_file_encoding(&value)
                 {
-                    let details = serde_json::json!({"message": failure.message, "field_errors": failure.field_errors,
-                        "details": failure.details});
-                    failure.message = "Bytes selectors do not accept encoding; pass it beside path and selectors. The native error retains the full schema diagnostic in tool_failure.details.selector_branches.".into();
+                    let details = selector_branches(&failure);
+                    failure.message = format!(
+                        "Bytes selectors do not accept encoding; pass it beside path and selectors. \
+                        The {SELECTOR_DIAGNOSTIC}"
+                    );
                     failure.field_errors = vec![ToolFieldError {
                         path,
                         expected: "encoding at the top level of read_file arguments".into(),
@@ -183,9 +204,11 @@ impl CodeModeArgumentPreflight {
                     failure.details = Some(serde_json::json!({"selector_branches": details}));
                 } else if focus_read_file_selectors && misplaced_resume_filter(&value)
                 {
-                    let details = serde_json::json!({"message": failure.message, "field_errors": failure.field_errors,
-                        "details": failure.details});
-                    failure.message = "For context:resume-state, pass resume_filter beside path, not inside selectors. The native error retains the full schema diagnostic in tool_failure.details.selector_branches.".into();
+                    let details = selector_branches(&failure);
+                    failure.message = format!(
+                        "For context:resume-state, pass resume_filter beside path, not inside selectors. \
+                        The {SELECTOR_DIAGNOSTIC}"
+                    );
                     failure.field_errors = vec![ToolFieldError {
                         path: "/selectors/0/resume_filter".into(),
                         expected: "a top-level resume_filter on context:resume-state".into(),
@@ -193,8 +216,7 @@ impl CodeModeArgumentPreflight {
                     }];
                     failure.details = Some(serde_json::json!({"selector_branches": details}));
                 } else if let Some(focused) = focused {
-                    let details = serde_json::json!({"message": failure.message, "field_errors": failure.field_errors,
-                        "details": failure.details});
+                    let details = selector_branches(&failure);
                     let examples = focused
                         .fields
                         .iter()
@@ -214,7 +236,9 @@ impl CodeModeArgumentPreflight {
                         "Correct the listed JSON Pointer locations."
                     };
                     failure.message = format!(
-                        "Invalid read_file selector fields for the declared kind: {}. {guidance} The native error retains the full schema diagnostic in tool_failure.details.selector_branches.",
+                        "Invalid read_file selector fields for the declared kind: {}. \
+                        {guidance} \
+                        The {SELECTOR_DIAGNOSTIC}",
                         bounded_preflight_diagnostic(examples)
                     );
                     failure.field_errors = focused.fields;
@@ -223,7 +247,7 @@ impl CodeModeArgumentPreflight {
                         "selector_branches": details,
                     }));
                 }
-                failure.message = format!("tool `{tool_name}` rejected before execution: {}", failure.message);
+                failure.message = rejection_message(tool_name, &failure.message);
                 Err(failure)
             }
             None => Ok(()),

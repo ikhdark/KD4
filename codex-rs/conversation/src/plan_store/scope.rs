@@ -19,7 +19,7 @@ use std::collections::HashSet;
 
 const KEEP_SCOPE_LABEL: &str = "Keep original scope";
 const APPROVE_REDUCTION_LABEL: &str = "Approve scope reduction";
-const APPROVE_REDUCTION_INDEX: u32 = 1;
+pub const APPROVE_REDUCTION_INDEX: u32 = 1;
 
 fn scope_reduction_question_id(
     revision: &str,

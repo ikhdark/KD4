@@ -15,6 +15,7 @@ use super::inventory::Transition;
 use super::relative_path;
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const OUTSIDE_MOVE: &str = "move destination is outside the checkout";
 const MAX_TRANSITIONS: usize = 128;
 
 /// Only a single verified in-place JavaScript edit can use the larger
@@ -38,9 +39,7 @@ pub(super) struct Impact {
 }
 
 pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> Result<Impact, &'static str> {
-    if action.changes().len() > super::FILE_LIMIT {
-        return Err("submitted endpoint count exceeds the reconciliation budget");
-    }
+    super::check_endpoint_count(action.changes().len())?;
     let args = codex_apply_patch::parse_patch(&action.patch)
         .map_err(|_| "cannot recover the verified operation endpoints")?;
     let mut endpoints = BTreeSet::new();
@@ -50,22 +49,14 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
             .resolve_path(&action.cwd)
             .map_err(|_| "invalid source path")?;
         let Some(source) = relative_path(root, &source) else {
-            return Err("an operation endpoint is outside the selected checkout");
+            return Err(super::OUTSIDE_CHECKOUT);
         };
         if !endpoints.insert(case.path(&source)) {
             return Err("overlapping operation endpoints have no independent projection");
         }
-        if let codex_apply_patch::Hunk::UpdateFile {
-            move_path: Some(dest),
-            ..
-        } = hunk
-        {
-            let dest = action
-                .cwd
-                .join(dest.to_str().ok_or("non-Unicode move path")?)
-                .map_err(|_| "invalid move destination")?;
+        if let Some(dest) = super::move_destination(hunk, &action.cwd)? {
             let dest =
-                relative_path(root, &dest).ok_or("move destination is outside the checkout")?;
+                relative_path(root, &dest).ok_or(OUTSIDE_MOVE)?;
             if !endpoints.insert(case.path(&dest)) {
                 return Err("overlapping move endpoints have no independent projection");
             }
@@ -127,7 +118,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
         } = change
         {
             let dest_path =
-                relative_path(root, dest).ok_or("move destination is outside the checkout")?;
+                relative_path(root, dest).ok_or(OUTSIDE_MOVE)?;
             if action.destination_preimage(dest).is_some() {
                 impact.diagnostics.push(format!("{dest_path}: move displaced existing content; destination interfaces require review"));
             }

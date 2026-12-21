@@ -232,9 +232,7 @@ impl StreamingPatchParser {
         }
 
         if !matches!(self.state.mode, StreamingParserMode::EndedPatch) {
-            return Err(InvalidPatchError(
-                "The last line of the patch must be '*** End Patch'".to_string(),
-            ));
+            return Err(ParseError::invalid_last_line());
         }
 
         Ok(())
@@ -285,9 +283,7 @@ impl StreamingPatchParser {
                     self.state.mode = StreamingParserMode::StartedPatch;
                     return Ok(());
                 }
-                Err(InvalidPatchError(
-                    "The first line of the patch must be '*** Begin Patch'".to_string(),
-                ))
+                Err(ParseError::invalid_first_line())
             }
             StreamingParserMode::GuardFile => {
                 let expected = trimmed.strip_prefix(EXPECT_MARKER).ok_or_else(||
@@ -429,9 +425,7 @@ impl StreamingPatchParser {
                 if trimmed.is_empty() {
                     Ok(())
                 } else {
-                    Err(InvalidPatchError(
-                        "The last line of the patch must be '*** End Patch'".to_string(),
-                    ))
+                    Err(ParseError::invalid_last_line())
                 }
             }
         }

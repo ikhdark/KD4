@@ -582,24 +582,12 @@ pub(super) async fn call_nested_tool(
                         }},
                     })
                 } else {
-                    serde_json::json!({"output": retained_output, "output_truncated":output_truncated,
-                        "recovery_available":!output_truncated,
-                        "notice":"Canonical retention failed; do not replay effects."})
+                    nested_results::retention_failure(&retained_output, output_truncated)
                 };
                 let settlement = serde_json::json!({"call_id":nested_call_id,"tool_name":tool_name.to_string(),
                         "failed":failed,
                         "outcome":recovery});
-                let delivered = exec.session.services.code_mode_service.record_packet_recovery(
-                    &cell_id, packet_ordinal, settlement.clone());
-                if !delivered {
-                    // Do not recreate a closed runtime cell. The already-issued
-                    // artifact id resolves successful storage; failures get an
-                    // explicit terminal settlement rather than permanent pending.
-                    exec.session.send_event(&exec.turn,
-                        codex_protocol::protocol::EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                            message: format!("Settled retained result for closed Code Mode cell {cell_id}: {settlement}. Do not replay effects."),
-                        })).await;
-                }
+                nested_results::settle_packet_recovery(&exec, &cell_id, packet_ordinal, settlement).await;
             }
             if let Some(parent_call_id) = parent_tool_call_id.as_ref()
                 && has_source_dependencies

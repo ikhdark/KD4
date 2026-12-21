@@ -15,6 +15,7 @@ use super::HookEvents;
 use super::context::admit_hook_feedback;
 use super::context::prepare_hook_feedback;
 use super::hook_permission_mode;
+use super::hook_reason_or_default;
 use super::record_additional_contexts;
 use super::thread_spawn_subagent_hook_context;
 use crate::session::session::Session;
@@ -112,22 +113,20 @@ pub(crate) async fn run_pre_tool_use_hooks(
     } else {
         None
     };
+    const CONTEXT_ERROR: &str = "Could not record hook context";
     let context_error = record_additional_contexts(sess, turn_context, additional_contexts)
         .await
         .err();
     if !should_block {
         return match context_error {
             Some(error) => PreToolUseHookResult::ContextRecordingFailed(format!(
-                "Could not record hook context: {error}"
+                "{CONTEXT_ERROR}: {error}"
             )),
             None => PreToolUseHookResult::Continue { updated_input },
         };
     }
 
-    let reason = block_reason
-        .as_deref()
-        .filter(|reason| !reason.trim().is_empty())
-        .unwrap_or("no reason was provided by the hook");
+    let reason = hook_reason_or_default(block_reason.as_deref());
 
     let message = format!(
         "Tool call blocked by PreToolUse hook: {reason}. Tool: {}",
@@ -135,7 +134,7 @@ pub(crate) async fn run_pre_tool_use_hooks(
     );
     // An optional context failure must not mask the hook's policy decision.
     let message = match context_error {
-        Some(error) => format!("{message}\nCould not record hook context: {error}"),
+        Some(error) => format!("{message}\n{CONTEXT_ERROR}: {error}"),
         None => message,
     };
     PreToolUseHookResult::Blocked(message)

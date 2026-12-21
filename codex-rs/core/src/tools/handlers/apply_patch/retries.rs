@@ -239,6 +239,17 @@ pub(super) fn validate_retry_hunks(hunks: &[Hunk]) -> Result<(), &'static str> {
     Ok(())
 }
 
+// A receipt replays the original revision guards. Stale guards and exact-site
+// edits both require a fresh reconciled patch, even when no writes occurred.
+pub(super) fn can_offer_retry(hunks: &[Hunk], revision_guard_mismatch: bool) -> bool {
+    !revision_guard_mismatch && validate_retry_hunks(hunks).is_ok()
+}
+
+/// Both hook replays and user-facing amendments use the parser's retry header.
+pub(super) fn retry_input(id: &str, amendments: &str) -> String {
+    format!("*** Begin Patch\n{RETRY_HEADER}{id}\n{amendments}*** End Patch")
+}
+
 impl RetainedPatches {
     fn take(&mut self, id: &str) -> Result<RetainedPatch, String> {
         let saved = self
@@ -449,8 +460,16 @@ impl RetainedPatches {
                 hook_recovery: None,
             },
         );
+        let example = retry_input(
+            &id,
+            "*** Replace Chunk: <hunk> <chunk>\n<the corrected @@ chunk>\n",
+        );
         let instruction = format!(
-            "Retry with this apply_patch input, keeping its first and last lines:\n*** Begin Patch\n*** Retry Patch: {id}\n*** Replace Chunk: <hunk> <chunk>\n<the corrected @@ chunk>\n*** End Patch\nTo replace a whole hunk, use *** Replace Hunk: <hunk> and its corrected file hunk. Omit unchanged contents. Indexes refer to remaining_hunks. The receipt is single-use and session-local; all source context and permissions are checked again."
+            "Retry with this apply_patch input, keeping its first and last lines:\n{example}\n\
+             To replace a whole hunk, use *** Replace Hunk: <hunk> and its corrected file hunk. \
+             Omit unchanged contents. \
+             Indexes refer to remaining_hunks. \
+             The receipt is single-use and session-local; all source context and permissions are checked again."
         );
         Some(serde_json::json!({
             "patch_id": id, "committed_hunks_excluded": count, "remaining_hunks": hunks,

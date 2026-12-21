@@ -74,11 +74,18 @@ pub use session::CodeModeSessionProviderFuture;
 pub use session::CodeModeSessionResultFuture;
 pub use session::NoopCodeModeSessionDelegate;
 pub use session::NotificationFuture;
+pub use session::REQUEST_CANCELLED;
 pub use session::RUNTIME_REPLACED_NOTICE;
+pub use session::SESSION_SHUTTING_DOWN;
+pub use session::HOST_QUEUE_FULL;
+pub use session::RUNTIME_ENDED;
 pub use session::StartedCell;
 pub use session::ToolInvocationFuture;
 pub use shared_clock::SharedMonotonicNanos;
 pub use shared_clock::shared_monotonic_now;
+
+// Inclusive safe-integer bound for JavaScript inputs, declarations and projections.
+const MAX_JS_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
 
 pub const PUBLIC_TOOL_NAME: &str = "exec";
 pub const WAIT_TOOL_NAME: &str = "wait";

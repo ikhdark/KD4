@@ -152,25 +152,18 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             std::future::poll_fn(|cx| {
                 cancellation_seen = cancellation_seen
                     || std::future::Future::poll(cancelled.as_mut(), cx).is_ready();
-                let cancelled = cancellation_seen;
-                if cancelled && !mutation_in_progress.load(std::sync::atomic::Ordering::Acquire) {
-                    return std::task::Poll::Ready(Err(
-                        crate::tools::sandboxing::ToolError::Denied(
-                            "apply_patch cancelled before mutation".to_string(),
-                        ),
-                    ));
+                let can_cancel = || {
+                    cancellation_seen && !mutation_in_progress.load(std::sync::atomic::Ordering::Acquire)
+                };
+                if !can_cancel() {
+                    let result = std::future::Future::poll(execution.as_mut(), cx);
+                    if result.is_ready() || !can_cancel() {
+                        return result;
+                    }
                 }
-                let result = std::future::Future::poll(execution.as_mut(), cx);
-                if result.is_pending()
-                    && cancelled
-                    && !mutation_in_progress.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    std::task::Poll::Ready(Err(crate::tools::sandboxing::ToolError::Denied(
-                        "apply_patch cancelled before mutation".to_string(),
-                    )))
-                } else {
-                    result
-                }
+                std::task::Poll::Ready(Err(ToolError::Denied(
+                    "apply_patch cancelled before mutation".to_string(),
+                )))
             })
             .await
             .map(|result| result.output)
@@ -296,12 +289,9 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             }
             Err(FunctionCallError::RespondToModel(text)) => {
                 let replayable = parsed.as_ref().is_some_and(|args| {
-                    super::retries::validate_retry_hunks(&args.hunks).is_ok()
+                    super::retries::can_offer_retry(&args.hunks, runtime.revision_guard_mismatch())
                 });
-                // A receipt replays its revision guards, so a stale guard
-                // needs a fresh reconciled patch instead.
-                let retry = (!runtime.revision_guard_mismatch()
-                    && replayable
+                let retry = (replayable
                     && !terminal_failure.as_ref().is_some_and(|failure|
                         matches!(failure.code, ToolFailureCode::PermissionDenied | ToolFailureCode::Cancelled)))
                     .then(|| {

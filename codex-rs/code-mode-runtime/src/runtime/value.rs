@@ -5,8 +5,11 @@ use serde_json::Value as JsonValue;
 use codex_code_mode_protocol::OutputAttribution;
 
 pub(super) use image::normalize_output_image;
+pub(super) use image::parse_image_detail_value;
 
 const EXECUTION_TERMINATED_MESSAGE: &str = "JavaScript execution terminated";
+pub(super) const UNKNOWN_EXCEPTION: &str = "unknown code mode exception";
+const TEXT_FORMAT_ERROR: &str = "failed to format text";
 
 // These bound Rust conversion copies, not V8 allocations or buffered output.
 pub(super) const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
@@ -15,13 +18,17 @@ pub(super) const MAX_NOTIFICATION_BYTES: usize = 1024 * 1024;
 // existing encoded-output admission still bounds its content/IPC publication.
 const MAX_HELPER_EVIDENCE_BYTES: usize = 16 * 1024 * 1024;
 
+pub(super) fn payload_limit_error(max_bytes: usize) -> String {
+    format!("payload exceeds its limit of {max_bytes} bytes")
+}
+
 pub(super) fn bounded_string(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::String>,
     max_bytes: usize,
 ) -> Result<String, String> {
     if value.utf8_length(scope) > max_bytes {
-        return Err(format!("payload exceeds its limit of {max_bytes} bytes"));
+        return Err(payload_limit_error(max_bytes));
     }
     Ok(copy_string(scope, value))
 }
@@ -78,7 +85,7 @@ fn serialize_output_text_with_limit_inner(
     {
         let value = value
             .to_string(scope)
-            .ok_or_else(|| "failed to format text".to_string())?;
+            .ok_or_else(|| TEXT_FORMAT_ERROR.to_string())?;
         return bounded_string(scope, value, max_bytes);
     }
 
@@ -94,11 +101,11 @@ fn serialize_output_text_with_limit_inner(
         return Err(tc
             .exception()
             .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| "unknown code mode exception".to_string()));
+            .unwrap_or_else(|| UNKNOWN_EXCEPTION.to_string()));
     }
     let value = value
         .to_string(&tc)
-        .ok_or_else(|| "failed to format text".to_string())?;
+        .ok_or_else(|| TEXT_FORMAT_ERROR.to_string())?;
     bounded_string(&mut tc, value, max_bytes)
 }
 
@@ -221,9 +228,7 @@ pub(super) fn v8_value_to_json(
     value: v8::Local<'_, v8::Value>,
 ) -> Result<Option<JsonValue>, String> {
     v8_value_to_json_with_limit(scope, value, MAX_PAYLOAD_BYTES).map_err(|error| match error {
-        JsonConversionError::TooLarge => {
-            format!("payload exceeds its limit of {MAX_PAYLOAD_BYTES} bytes")
-        }
+        JsonConversionError::TooLarge => payload_limit_error(MAX_PAYLOAD_BYTES),
         JsonConversionError::Invalid(message) => message,
     })
 }
@@ -260,7 +265,7 @@ pub(super) fn v8_value_to_json_with_limit(
             return Err(JsonConversionError::Invalid(
                 tc.exception()
                     .map(|exception| value_to_error_text(&mut tc, exception))
-                    .unwrap_or_else(|| "unknown code mode exception".to_string()),
+                    .unwrap_or_else(|| UNKNOWN_EXCEPTION.to_string()),
             ));
         }
         return Ok(None);
@@ -337,6 +342,12 @@ fn has_reserved_json_object_key(json: &str) -> bool {
     }
     false
 }
+
+// Completion recognizes these same headers when it moves an attachment to
+// canonical output. Other helper fields still suppress draft-source recovery.
+pub(super) const HELPER_MARKER: &str = "\nHelper ";
+pub(super) const RESULTS_HEADER: &str = "\nHelper results:\n";
+pub(super) const EVIDENCE_HEADER: &str = "\nHelper evidence:\n";
 
 pub(super) fn decode_helper_graph(json: &str) -> Option<JsonValue> {
     // The caller may supply the start of a larger diagnostic, so qualify the
@@ -444,11 +455,11 @@ pub(super) fn value_to_error_text(
     // fallback. Do not run this on successful results or emit extra tool calls.
     // A run_graph capability preflight carries its missing names instead.
     if let Some(object) = object {
-        for field in [
-            "results",
-            "evidence",
-            "missing_capabilities",
-            "omitted_capabilities",
+        for (field, header) in [
+            ("results", RESULTS_HEADER),
+            ("evidence", EVIDENCE_HEADER),
+            ("missing_capabilities", "\nHelper missing_capabilities:\n"),
+            ("omitted_capabilities", "\nHelper omitted_capabilities:\n"),
         ] {
             let Some(key) = v8::String::new(&tc, field) else {
                 continue;
@@ -501,7 +512,7 @@ pub(super) fn value_to_error_text(
                 }
                 tc.reset();
             }
-            text.push_str(&format!("\nHelper {field}:\n"));
+            text.push_str(header);
             text.push_str(serialized.as_deref().unwrap_or(
                 "[evidence unavailable: unserializable or exceeds remaining 16 MiB error-evidence budget]",
             ));

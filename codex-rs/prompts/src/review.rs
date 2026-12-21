@@ -19,9 +19,36 @@ pub struct ResolvedReviewRequest {
     pub source_scope: codex_git_utils::ReviewSourceScope,
 }
 
-const UNCOMMITTED_PROMPT: &str = "Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings. Run `git --no-optional-locks -c core.fsmonitor=false -c status.relativePaths=false status --short --untracked-files=all`, `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-renames --ignore-submodules=dirty --submodule=short --no-relative --`, and `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-renames --submodule=short --no-relative --cached --` to establish the scope. Read relevant untracked files directly; git diff does not include their contents. Anchor findings to the net change from HEAD to the worktree (index to worktree if unborn), staged changes or eligible untracked source. Check the net hunk when staged and unstaged edits overlap.";
+macro_rules! review_diff {
+    ($options:literal) => {
+        concat!(
+            "git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv ",
+            $options,
+            " --"
+        )
+    };
+}
 
-const BASE_BRANCH_PROMPT: &str = "Review the code changes against the base branch '{{base_branch}}'. The merge base commit for this comparison is {{merge_base_sha}}. Run `git --no-replace-objects --no-optional-locks -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-relative {{merge_base_sha}} --` to inspect tracked changes relative to {{base_branch}}, including staged and unstaged edits. Provide prioritized, actionable findings.";
+const UNCOMMITTED_PROMPT: &str = concat!(
+    "Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings. ",
+    "Run `git --no-optional-locks -c core.fsmonitor=false -c status.relativePaths=false status --short --untracked-files=all`, `",
+    review_diff!("--no-renames --ignore-submodules=dirty --submodule=short --no-relative"),
+    "`, and `",
+    review_diff!("--no-renames --submodule=short --no-relative --cached"),
+    "` to establish the scope. ",
+    "Read relevant untracked files directly; git diff does not include their contents. ",
+    "Anchor findings to the net change from HEAD to the worktree (index to worktree if unborn), staged changes or eligible untracked source. ",
+    "Check the net hunk when staged and unstaged edits overlap.",
+);
+
+const BASE_BRANCH_PROMPT: &str = concat!(
+    "Review the code changes against the base branch '{{base_branch}}'. ",
+    "The merge base commit for this comparison is {{merge_base_sha}}. ",
+    "Run `",
+    review_diff!("--no-relative {{merge_base_sha}}"),
+    "` to inspect tracked changes relative to {{base_branch}}, including staged and unstaged edits. ",
+    "Provide prioritized, actionable findings.",
+);
 static BASE_BRANCH_PROMPT_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
     Template::parse(BASE_BRANCH_PROMPT)
         .unwrap_or_else(|err| panic!("base branch review prompt must parse: {err}"))
@@ -46,10 +73,7 @@ pub fn resolve_review_request(
     let source_scope =
         codex_git_utils::ReviewSourceScope::capture(cwd, &target).map_err(anyhow::Error::msg)?;
     if let ReviewTarget::Commit { sha, .. } = &mut target {
-        *sha = source_scope
-            .comparison_revision()
-            .ok_or_else(|| anyhow::anyhow!("missing captured review commit"))?
-            .to_owned();
+        *sha = captured_review_commit(&source_scope)?.to_owned();
     }
     let prompt = review_prompt_for_scope(&target, cwd, &source_scope)?;
     let user_facing_hint = request
@@ -64,38 +88,51 @@ pub fn resolve_review_request(
     })
 }
 
+fn captured_review_commit(source_scope: &codex_git_utils::ReviewSourceScope) -> anyhow::Result<&str> {
+    source_scope
+        .comparison_revision()
+        .ok_or_else(|| anyhow::anyhow!("missing captured review commit"))
+}
+
+fn render_base_branch_prompt(branch: &str, revision: &str) -> String {
+    render_review_prompt(
+        &BASE_BRANCH_PROMPT_TEMPLATE,
+        [("base_branch", branch), ("merge_base_sha", revision)],
+    )
+}
+
 fn review_prompt_for_scope(
     target: &ReviewTarget,
     cwd: &AbsolutePathBuf,
     source_scope: &codex_git_utils::ReviewSourceScope,
 ) -> anyhow::Result<String> {
-    if let ReviewTarget::BaseBranch { branch } = target {
-        let revision = source_scope.comparison_revision()
-            .ok_or_else(|| anyhow::anyhow!("missing captured review comparison"))?;
-        return Ok(render_review_prompt(&BASE_BRANCH_PROMPT_TEMPLATE,
-            [("base_branch", branch.as_str()), ("merge_base_sha", revision)]));
+    match target {
+        ReviewTarget::BaseBranch { branch } => {
+            let revision = source_scope
+                .comparison_revision()
+                .ok_or_else(|| anyhow::anyhow!("missing captured review comparison"))?;
+            Ok(render_base_branch_prompt(branch, revision))
+        }
+        ReviewTarget::Commit { title, .. } => {
+            let revision = captured_review_commit(source_scope)?;
+            let diff_command = source_scope
+                .commit_diff_command()
+                .map_err(anyhow::Error::msg)?;
+            let title_suffix = title
+                .as_ref()
+                .map(|title| format!(" (\"{title}\")"))
+                .unwrap_or_default();
+            Ok(render_review_prompt(
+                &COMMIT_PROMPT_TEMPLATE,
+                [
+                    ("sha", revision),
+                    ("title_suffix", title_suffix.as_str()),
+                    ("diff_command", diff_command.as_str()),
+                ],
+            ))
+        }
+        ReviewTarget::UncommittedChanges | ReviewTarget::Custom { .. } => review_prompt(target, cwd),
     }
-    if let ReviewTarget::Commit { title, .. } = target {
-        let revision = source_scope
-            .comparison_revision()
-            .ok_or_else(|| anyhow::anyhow!("missing captured review commit"))?;
-        let diff_command = source_scope
-            .commit_diff_command()
-            .map_err(anyhow::Error::msg)?;
-        let title_suffix = title
-            .as_ref()
-            .map(|title| format!(" (\"{title}\")"))
-            .unwrap_or_default();
-        return Ok(render_review_prompt(
-            &COMMIT_PROMPT_TEMPLATE,
-            [
-                ("sha", revision),
-                ("title_suffix", title_suffix.as_str()),
-                ("diff_command", diff_command.as_str()),
-            ],
-        ));
-    }
-    review_prompt(target, cwd)
 }
 
 pub fn review_prompt(target: &ReviewTarget, cwd: &AbsolutePathBuf) -> anyhow::Result<String> {
@@ -107,13 +144,7 @@ pub fn review_prompt(target: &ReviewTarget, cwd: &AbsolutePathBuf) -> anyhow::Re
                     "cannot review base branch '{branch}': repository HEAD or base branch could not be resolved"
                 )
             })?;
-            Ok(render_review_prompt(
-                &BASE_BRANCH_PROMPT_TEMPLATE,
-                [
-                    ("base_branch", branch.as_str()),
-                    ("merge_base_sha", commit.as_str()),
-                ],
-            ))
+            Ok(render_base_branch_prompt(branch, &commit))
         }
         ReviewTarget::Commit { .. } => {
             let source_scope = codex_git_utils::ReviewSourceScope::capture(cwd, target)

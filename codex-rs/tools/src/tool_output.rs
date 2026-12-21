@@ -525,7 +525,7 @@ impl ToolOutput for codex_protocol::mcp::CallToolResult {
         {
             // This provider shape is just a newline join. Borrow text directly
             // instead of constructing and flattening a full provider payload.
-            let error = (!self.success()).then_some("MCP tool reported an error.");
+            let error = (!self.success()).then_some(Self::ERROR_NOTICE);
             return telemetry_preview_joined_parts(error.into_iter().chain(
                 self.content.iter().filter_map(|item| item["text"].as_str()),
             )).unwrap_or_default();
@@ -559,10 +559,17 @@ impl ToolOutput for codex_protocol::mcp::CallToolResult {
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        serde_json::to_value(self).unwrap_or_else(|err| {
-            JsonValue::String(format!("failed to serialize mcp result: {err}"))
-        })
+        mcp_code_mode_result(self)
     }
+}
+
+pub fn mcp_serialization_error(err: impl std::fmt::Display) -> String {
+    format!("failed to serialize mcp result: {err}")
+}
+
+fn mcp_code_mode_result(output: &codex_protocol::mcp::CallToolResult) -> JsonValue {
+    serde_json::to_value(output)
+        .unwrap_or_else(|err| JsonValue::String(mcp_serialization_error(err)))
 }
 
 fn response_input_to_code_mode_result(response: ResponseInputItem) -> JsonValue {
@@ -604,10 +611,7 @@ fn response_input_to_code_mode_result(response: ResponseInputItem) -> JsonValue 
             "tools": tools,
             "omitted_result_count": omitted_result_count,
         }),
-        ResponseInputItem::McpToolCallOutput { output, .. } => serde_json::to_value(output)
-            .unwrap_or_else(|err| {
-                JsonValue::String(format!("failed to serialize mcp result: {err}"))
-            }),
+        ResponseInputItem::McpToolCallOutput { output, .. } => mcp_code_mode_result(&output),
     }
 }
 

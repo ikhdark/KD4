@@ -165,6 +165,22 @@ struct Notes {
 }
 
 impl Notes {
+    fn valid_projection(&mut self, path: &str) -> bool {
+        if valid_path(path) {
+            return true;
+        }
+        self.gap(path, "projected endpoint is not portable");
+        false
+    }
+
+    fn within_projection_budget(&mut self, path: &str, text: &str, remaining: usize) -> bool {
+        if text.len() <= PER_FILE_LIMIT.min(remaining) {
+            return true;
+        }
+        self.gap(path, "projected postimage exceeds per-file or remaining byte budget");
+        false
+    }
+
     fn add(&mut self, text: String) {
         if self.entries.len() < DIAGNOSTIC_LIMIT {
             self.entries.push(text);
@@ -488,9 +504,10 @@ pub(super) fn scan(
     let mut overlay = BTreeMap::new();
     let mut projected_names = BTreeSet::new();
     for (path, text) in projected {
-        if !valid_path(path) {
-            notes.gap(path, "projected endpoint is not portable");
-        } else if eligible(path) {
+        if !notes.valid_projection(path) {
+            continue;
+        }
+        if eligible(path) {
             if let Some(previous) = names.get(&case.path(path)) {
                 files.remove(previous);
             }
@@ -552,11 +569,7 @@ pub(super) fn scan(
         let overlay_text = overlay.get(&path).and_then(|entry| entry.as_deref());
         let bytes;
         let value = if let Some(text) = overlay_text {
-            if text.len() > PER_FILE_LIMIT.min(remaining) {
-                notes.gap(
-                    &path,
-                    "projected postimage exceeds per-file or remaining byte budget",
-                );
+            if !notes.within_projection_budget(&path, text, remaining) {
                 continue;
             }
             remaining -= text.len();
@@ -687,15 +700,14 @@ fn projected_only(projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<
     let mut present = BTreeSet::new();
     let mut remaining = BYTE_LIMIT;
     for (path, text) in projected {
-        if !valid_path(path) {
-            notes.gap(path, "projected endpoint is not portable");
-        } else if let Some(text) = text {
-            if text.len() > PER_FILE_LIMIT.min(remaining) {
-                notes.gap(
-                    path,
-                    "projected postimage exceeds per-file or remaining byte budget",
-                );
-            } else if !present.insert(case.path(path)) {
+        if !notes.valid_projection(path) {
+            continue;
+        }
+        if let Some(text) = text {
+            if !notes.within_projection_budget(path, text, remaining) {
+                continue;
+            }
+            if !present.insert(case.path(path)) {
                 notes.gap(path, "case-equivalent projected endpoints are ambiguous");
             } else {
                 remaining -= text.len();

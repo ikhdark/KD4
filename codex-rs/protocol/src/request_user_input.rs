@@ -6,6 +6,15 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
+pub const MAX_QUESTION_HEADER_CHARS: usize = 12;
+pub const MAX_QUESTIONS: usize = 3;
+pub const MIN_QUESTION_OPTIONS: usize = 2;
+pub const MAX_QUESTION_OPTIONS: usize = 4;
+
+pub fn question_header_too_long(header: &str) -> bool {
+    header.len() > MAX_QUESTION_HEADER_CHARS && header.chars().nth(MAX_QUESTION_HEADER_CHARS).is_some()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct RequestUserInputQuestionOption {
     pub label: String,
@@ -33,7 +42,7 @@ pub struct RequestUserInputQuestion {
 #[schemars(deny_unknown_fields)]
 pub struct RequestUserInputArgs {
     /// Between one and three questions, with distinct nonblank IDs.
-    #[schemars(with = "Vec<RawRequestUserInputQuestion>", length(min = 1, max = 3))]
+    #[schemars(with = "Vec<RawRequestUserInputQuestion>", length(min = 1, max = "MAX_QUESTIONS"))]
     pub questions: Vec<RequestUserInputQuestion>,
     /// Accepted for legacy callers; this hint cannot set the host deadline.
     #[serde(rename = "autoResolutionMs", skip_serializing_if = "Option::is_none")]
@@ -54,14 +63,14 @@ struct RawRequestUserInputQuestionOption {
 struct RawRequestUserInputQuestion {
     #[schemars(schema_with = "crate::validation::nonblank_text_schema")]
     id: String,
-    #[schemars(length(max = 12))]
+    #[schemars(length(max = "MAX_QUESTION_HEADER_CHARS"))]
     header: String,
     question: String,
     #[serde(rename = "isOther", default)]
     is_other: bool,
     #[serde(rename = "isSecret", default)]
     is_secret: bool,
-    #[schemars(length(min = 2, max = 4))]
+    #[schemars(length(min = "MIN_QUESTION_OPTIONS", max = "MAX_QUESTION_OPTIONS"))]
     options: Option<Vec<RawRequestUserInputQuestionOption>>,
 }
 
@@ -111,7 +120,7 @@ impl<'de> Deserialize<'de> for RequestUserInputArgs {
 fn validate_request_user_input_questions(
     questions: &[RequestUserInputQuestion],
 ) -> Result<(), &'static str> {
-    if !(1..=3).contains(&questions.len()) {
+    if !(1..=MAX_QUESTIONS).contains(&questions.len()) {
         return Err("request_user_input requires 1 to 3 questions");
     }
 
@@ -123,11 +132,11 @@ fn validate_request_user_input_questions(
         if !question_ids.insert(question.id.as_str()) {
             return Err("question ids must be unique");
         }
-        if question.header.len() > 12 && question.header.chars().nth(12).is_some() {
+        if question_header_too_long(&question.header) {
             return Err("question header must be 12 characters or fewer");
         }
         if let Some(options) = &question.options
-            && !(2..=4).contains(&options.len())
+            && !(MIN_QUESTION_OPTIONS..=MAX_QUESTION_OPTIONS).contains(&options.len())
         {
             return Err("question options must contain 2 to 4 choices");
         }

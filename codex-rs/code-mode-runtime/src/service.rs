@@ -150,7 +150,7 @@ impl InProcessCodeModeSession {
             let restored = if let Some(release) = &release {
                 tokio::select! {
                     biased;
-                    _ = release.cancelled() => return Box::pin(async { Err("code-mode request cancelled".into()) }),
+                    _ = release.cancelled() => return Box::pin(async { Err(runtime::REQUEST_CANCELLED.into()) }),
                     restored = restore => restored,
                 }
             } else {
@@ -412,12 +412,7 @@ fn output_item(item: runtime::OutputItem) -> FunctionCallOutputContentItem {
 
 fn missing_cell_response(cell_id: CellId) -> RuntimeResponse {
     RuntimeResponse::Result {
-        error_text: Some(serde_json::json!({
-            "kind": "exec_result_unavailable", "cell_id": cell_id,
-            "status": "unknown_cell", "terminal_state": "unknown", "recovery": null,
-            "automatic_replay_allowed": false,
-            "message": "No retained lifecycle evidence is available for this cell. It may be unknown, unstarted, or outside retention; absence does not prove completion or safe replay.",
-        }).to_string()),
+        error_text: Some(runtime::unavailable_result(cell_id.as_str(), None).to_string()),
         output_loss: None,
         cell_id,
         content_items: Vec::new(),

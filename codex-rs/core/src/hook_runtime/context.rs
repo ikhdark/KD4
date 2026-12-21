@@ -2,13 +2,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use codex_context_fragments::ModelContextBudget;
 use codex_context_fragments::RenderedContextFragment;
+use codex_hooks::hook_output_fits_inline;
 use codex_protocol::items::HookPromptFragment;
 use codex_protocol::items::build_hook_prompt_message;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
-use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 use crate::context::ContextualUserFragment;
 use crate::context::HookAdditionalContext;
@@ -193,8 +193,6 @@ pub(crate) async fn prepare_additional_context_items(
     messages
 }
 
-// Keep the existing per-fragment limit in addition to the shared turn budget.
-const HOOK_OUTPUT_TOKEN_LIMIT: usize = 2_500;
 // Recovery controls are separate from optional hook bodies.
 const HOOK_CONTEXT_CONTROL_BYTES: usize = 1024;
 
@@ -285,7 +283,7 @@ pub(super) async fn admit_hook_feedback(
     role: &str,
     text: String,
 ) -> String {
-    if approx_token_count(&text) <= HOOK_OUTPUT_TOKEN_LIMIT
+    if hook_output_fits_inline(&text)
         && turn_context.hook_context_budget.lock().await.try_take(&text)
     {
         return text;
@@ -315,7 +313,7 @@ pub(super) async fn admit_stop_hook_fragments(
             if fragment.text.trim().is_empty() {
                 continue;
             }
-            if approx_token_count(&fragment.text) <= HOOK_OUTPUT_TOKEN_LIMIT
+            if hook_output_fits_inline(&fragment.text)
                 && let Some(ResponseItem::Message { content, .. }) =
                     build_hook_prompt_message(std::slice::from_ref(&fragment))
                 && let [ContentItem::InputText { text }] = content.as_slice()
@@ -362,7 +360,7 @@ fn additional_context_messages_with_budget(
         .into_iter()
         .enumerate()
         .filter_map(|(index, source)| {
-            let within_fragment_budget = approx_token_count(&source) <= HOOK_OUTPUT_TOKEN_LIMIT;
+            let within_fragment_budget = hook_output_fits_inline(&source);
             let text = HookAdditionalContext::new(source).render();
             if !within_fragment_budget || !budget.try_take(&text) {
                 omitted.push((index, text));

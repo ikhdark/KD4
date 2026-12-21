@@ -219,8 +219,9 @@ const __codex_paginate_search = (search) => {
         ? { ...options, hydrate: true } : options;
       return present(await search(pattern, effective), pattern);
     }
+    const invalidScope = "invalid paged search paths or globs";
     if (options.path === null || options.glob === null)
-      throw new TypeError("invalid paged search paths or globs");
+      throw new TypeError(invalidScope);
     const validPageSize = size => Number.isInteger(size) && size >= 1 && size <= 1000;
     if (options.page_size !== undefined && !validPageSize(options.page_size))
       throw new TypeError("page_size must be from 1 through 1000");
@@ -265,7 +266,7 @@ const __codex_paginate_search = (search) => {
         opts.path.some(path => typeof path !== "string" || !path.trim()) ||
         !Array.isArray(opts.glob) || opts.glob.length > 64 ||
         opts.glob.some(glob => typeof glob !== "string" || !glob))
-      throw new TypeError("invalid paged search paths or globs");
+      throw new TypeError(invalidScope);
     currentScope = __codex_search_scope({ ...opts, page_size: request.page_size });
     let state, key, index = 0, storageError;
     if (options.cursor !== undefined) {

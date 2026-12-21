@@ -45,8 +45,16 @@ impl LogicalGenerationBudget {
         ordinal
     }
 
-    pub(super) fn context_pressure_events(self) -> u32 {
-        self.context_pressure_events
+    /// Counted and remaining events for both the worker notice and the hard limit.
+    pub(super) fn subagent_context_pressure(self, turn: &TurnContext) -> Option<(u32, u32)> {
+        if !matches!(
+            &turn.session_source,
+            SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. })
+        ) {
+            return None;
+        }
+        let events = self.context_pressure_events;
+        Some((events, MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS.saturating_sub(events)))
     }
 
     pub(super) fn accepted_user_input(&mut self) {
@@ -143,17 +151,46 @@ pub(super) fn completion_pending_input_disposition(
     }
 }
 
-pub(super) const LOGICAL_GENERATION_BUDGET_FORCED_TERMINAL_DIRECTIVE: &str = "An explicit terminal boundary requires a final tool-free synthesis. Work is suspended, not completed. Do not call tools. Summarize completed work and truthfully report remaining work, failed validation, running processes, and how to resume.";
-
 /// A spawned agent that fills this many context windows in one turn reports
 /// what it covered instead of compacting again; its parent splits the rest.
 pub(super) const MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS: u32 = 2;
-pub(super) const SUBAGENT_CONTEXT_BUDGET_FORCED_TERMINAL_DIRECTIVE: &str = "This spawned agent reached its context budget. Work is suspended, not completed. This is the final tool-free synthesis request. Do not call tools. Report what you covered, and list the unread files or byte ranges and any unfinished work exactly, so the parent can split the remaining scope.";
+pub(super) const HANDOFF_DID_NOT_FIT: &str = concat!(
+    "Work incomplete: the final handback did not fit the remaining worker context. ",
+    "Resume from retained evidence.",
+);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ForcedTerminalReason {
     GenerationBudget,
     SubagentContextBudget,
+}
+
+impl ForcedTerminalReason {
+    pub(super) fn directive(self) -> &'static str {
+        macro_rules! synthesis {
+            ($trigger:literal, $detail:literal, $report:literal) => {
+                concat!(
+                    $trigger,
+                    "Work is suspended, not completed. ",
+                    $detail,
+                    "Do not call tools. ",
+                    $report,
+                )
+            };
+        }
+        match self {
+            Self::GenerationBudget => synthesis!(
+                "An explicit terminal boundary requires a final tool-free synthesis. ",
+                "",
+                "Summarize completed work and truthfully report remaining work, failed validation, running processes, and how to resume."
+            ),
+            Self::SubagentContextBudget => synthesis!(
+                "This spawned agent reached its context budget. ",
+                "This is the final tool-free synthesis request. ",
+                "Report what you covered, and list the unread files or byte ranges and any unfinished work exactly, so the parent can split the remaining scope."
+            ),
+        }
+    }
 }
 
 /// Counts a mid-turn context-pressure event. A spawned agent at its budget
@@ -163,15 +200,12 @@ pub(super) fn observe_context_pressure_event(
     budget: &mut LogicalGenerationBudget,
 ) -> bool {
     budget.context_pressure_events = budget.context_pressure_events.saturating_add(1);
-    if !matches!(
-        &turn.session_source,
-        SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn { .. })
-    ) {
+    let Some((events, remaining)) = budget.subagent_context_pressure(turn) else {
         return false;
-    }
-    let reached = budget.context_pressure_events >= MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS;
+    };
+    let reached = remaining == 0;
     let limit = i64::from(MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS);
-    let used = i64::from(budget.context_pressure_events);
+    let used = i64::from(events);
     turn.turn_timing_state.record_budget_decisions(
         &turn.model_info.slug, turn.model_context_window(), Some(&turn.sub_id),
         &[crate::turn_timing::BudgetDecision {

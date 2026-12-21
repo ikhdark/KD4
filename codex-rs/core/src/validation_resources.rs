@@ -24,9 +24,12 @@ const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 // Bounds queued and live blocking workers, including calls with a stalled
 // filesystem operation whose observers have timed out or been cancelled.
 static ADMISSION_WORKERS: Semaphore = Semaphore::const_new(8);
-const ADMISSION_TIMED_OUT: &str =
-    "Python test resource admission timed out; this validation did not run";
+const VALIDATION_NOT_RUN: &str = "this validation did not run";
 const LOCK_NAMESPACE: &str = "codex-python-test-resources-v2";
+
+fn admission_timed_out() -> String {
+    format!("Python test resource admission timed out; {VALIDATION_NOT_RUN}")
+}
 
 #[derive(Debug)]
 pub(crate) struct ValidationResourceLease {
@@ -78,7 +81,7 @@ pub(crate) async fn acquire_python_test_resource(
         return Ok(None);
     }
     if !codex_shell_command::validation::validation_resource_cwd_is_unambiguous(program, args) {
-        return Err("Python test resource cwd is ambiguous inside this shell/wrapper command. Use the tool's workdir with direct argv or a single test command; this validation did not run.".to_owned());
+        return Err(format!("Python test resource cwd is ambiguous inside this shell/wrapper command. Use the tool's workdir with direct argv or a single test command; {VALIDATION_NOT_RUN}."));
     }
 
     let default_cache_candidate =
@@ -86,10 +89,10 @@ pub(crate) async fn acquire_python_test_resource(
     let deadline = Instant::now() + ADMISSION_TIMEOUT;
     let capacity = tokio::time::timeout_at(deadline, ADMISSION_WORKERS.acquire())
         .await
-        .map_err(|_| ADMISSION_TIMED_OUT.to_owned())?
-        .map_err(|_| "Python test resource admission unavailable; this validation did not run".to_owned())?;
+        .map_err(|_| admission_timed_out())?
+        .map_err(|_| format!("Python test resource admission unavailable; {VALIDATION_NOT_RUN}"))?;
     if Instant::now() >= deadline {
-        return Err(ADMISSION_TIMED_OUT.to_owned());
+        return Err(admission_timed_out());
     }
     let cwd = cwd.to_path_buf();
     let cancelled = CancellationToken::new();
@@ -100,7 +103,7 @@ pub(crate) async fn acquire_python_test_resource(
         let _capacity = capacity;
         let check_deadline = || {
             if worker_cancelled.is_cancelled() || Instant::now() >= deadline {
-                return Err(ADMISSION_TIMED_OUT.to_owned());
+                return Err(admission_timed_out());
             }
             Ok(())
         };
@@ -152,8 +155,8 @@ pub(crate) async fn acquire_python_test_resource(
     });
     let _abort_queued_worker = AbortOnDrop(acquisition.abort_handle());
     tokio::time::timeout_at(deadline, acquisition).await
-        .map_err(|_| ADMISSION_TIMED_OUT.to_owned())?
-        .map_err(|error| format!("Python test resource admission failed: {error}; this validation did not run"))?
+        .map_err(|_| admission_timed_out())?
+        .map_err(|error| format!("Python test resource admission failed: {error}; {VALIDATION_NOT_RUN}"))?
 }
 
 fn try_resource_lock(
@@ -177,7 +180,7 @@ fn try_resource_lock(
             "Python test resource busy: {resource}. This validation did not run. Resume the existing operation or wait for its owner to finish.",
         )),
         Err(std::fs::TryLockError::Error(error)) => Err(format!(
-            "cannot lock Python test resource: {error}; this validation did not run",
+            "cannot lock Python test resource: {error}; {VALIDATION_NOT_RUN}",
         )),
     }
 }
@@ -366,5 +369,5 @@ fn coordination_directory(
 }
 
 fn coordination_error(error: impl std::fmt::Display) -> String {
-    format!("cannot prepare Python test resource lock: {error}; this validation did not run")
+    format!("cannot prepare Python test resource lock: {error}; {VALIDATION_NOT_RUN}")
 }

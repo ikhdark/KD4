@@ -33,10 +33,7 @@ use crate::retention::eviction::retention_usage_locked_blocking;
 use crate::retention::index::{
     capture_retention_token, reject_stale_delta, tool_output_root_for_directory,
 };
-use crate::retention::locks::{
-    record_retention_sweep_permit_failure, retention_shared_lock_held,
-    retention_sweep_permit_blocking_with_deadline,
-};
+use crate::retention::locks::retention_shared_lock_held;
 #[cfg(windows)]
 use crate::immutable_snapshot_cache;
 use crate::snapshot::authentication::{
@@ -340,26 +337,16 @@ fn commit_attach_canonical_output_artifact(
 ) -> Result<CanonicalOutputArtifact, Box<StagedCanonicalOutput>> {
     let directory = &staged.directory;
     let id = staged.id;
-    let canonical = &staged.canonical;
     let existing_bytes = staged.existing_bytes.unwrap_or_default();
     let metadata_budget = staged.prepared.budget;
     let root = tool_output_root_for_directory(directory);
-    let lock_started = std::time::Instant::now();
-    let retention_permit =
-        retention_sweep_permit_blocking_with_deadline(&root, process_permit, Some(deadline));
-    record_slow_artifact_commit_phase(&root, "shared_lock", lock_started);
-    let _retention_permit = match retention_permit {
+    let _retention_permit = match super::commit_retention_permit(&root, process_permit, deadline) {
         Ok(permit) => permit,
-        Err(error) => {
-            record_retention_sweep_permit_failure(&root, &error);
-            return Ok(staged.failed(format!(
-                "failed to acquire canonical artifact retention lock: {error}"
-            )));
-        }
+        Err(error) => return Ok(staged.failed(error)),
     };
     let path = directory.join(format!("{id}.log"));
     if let Err(err) = reconcile_logical_artifact_transaction(&path) {
-        return Ok(staged.failed(format!("failed to reconcile artifact transactions: {err}")));
+        return Ok(staged.failed(super::reconciliation_error(err)));
     }
     let retention_started = std::time::Instant::now();
     let usage = enforce_retention_locked_blocking(
@@ -372,7 +359,7 @@ fn commit_attach_canonical_output_artifact(
     .map(|usage| usage.unwrap_or_else(|| retention_usage_locked_blocking(directory)));
     record_slow_artifact_commit_phase(&root, "retention", retention_started);
     let usage = match usage {
-        _ if !retention_shared_lock_held(&root) => Err("lost the canonical artifact retention lock"),
+        _ if !retention_shared_lock_held(&root) => Err(super::RETENTION_LOCK_LOST),
         other => other,
     };
     let usage = match usage {
@@ -385,7 +372,7 @@ fn commit_attach_canonical_output_artifact(
         .saturating_sub(usage.thread_bytes)
         .min(MAX_RETAINED_ARTIFACT_BYTES_TOTAL.saturating_sub(usage.global_bytes));
     if additional_available < metadata_budget {
-        return Ok(staged.failed("artifact metadata does not fit the retained-family budget".into()));
+        return Ok(staged.failed(super::METADATA_OVER_BUDGET.into()));
     }
     let retained_bytes = staged.prepared.retained_bytes
         .min(existing_bytes.saturating_add(additional_available.saturating_sub(metadata_budget)));
@@ -417,23 +404,14 @@ fn commit_attach_canonical_output_artifact(
     };
     if let Err(err) = begin_logical_artifact_transaction(&path, true) {
         reject_stale_delta(&retention_token);
-        return Ok(staged.failed(format!("failed to begin artifact transaction: {err}")));
+        return Ok(staged.failed(super::begin_transaction_error(err)));
     }
     match install_staged_logical_segments_blocking(&path, staged_segments, retained_bytes) {
         Ok(_) => {}
         Err((start, staged_path, err)) => {
             reject_stale_delta(&retention_token);
             let _ = reconcile_logical_artifact_transaction(&path);
-            return Ok(CanonicalOutputArtifact {
-                id: Some(id),
-                retained_bytes: start,
-                complete: false,
-                unavailable_ranges: vec![CanonicalByteRange::new(start, canonical.exact_bytes)],
-                error: Some(format!(
-                    "failed to install staged artifact segment `{}`: {err}",
-                    staged_path.display()
-                )),
-            });
+            return Ok(staged.failed_install(start, &staged_path, err));
         }
     }
     staged._stage_owner.pending_segments_installed = true;
@@ -444,7 +422,7 @@ fn commit_attach_canonical_output_artifact(
     if let Err(err) = write {
         let _ = reconcile_logical_artifact_transaction(&path);
         reject_stale_delta(&retention_token);
-        return Ok(staged.failed(format!("failed to write artifact metadata: {err}")));
+        return Ok(staged.failed(super::metadata_write_error(err)));
     }
     Ok(staged.finish_transaction(&path, &retention_token))
 }

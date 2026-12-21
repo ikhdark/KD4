@@ -72,10 +72,13 @@ impl PlanStore {
         // sources and structural retirement read it. Like a structural
         // replacement without retirement, set/resolve ignore a bare one
         // instead of failing a valid update into a full-plan retry.
-        if plan.is_none() && (!superseded.is_empty() || !scope_change_instructions.is_empty()
-            || !scope_change_refs.is_empty())
-        {
-            return Err("scope changes require a structural plan replacement; no changes were made".into());
+        let requests_scope_change = !superseded.is_empty()
+            || !scope_change_instructions.is_empty()
+            || !scope_change_refs.is_empty();
+        const STRUCTURAL_REQUIRED: &str =
+            "scope changes require a structural plan replacement; no changes were made";
+        if plan.is_none() && requests_scope_change {
+            return Err(STRUCTURAL_REQUIRED.into());
         }
         let revision = guard.revision().to_string();
         if !superseded.is_empty()
@@ -230,8 +233,8 @@ impl PlanStore {
         }
         let next = if let Some(plan) = plan {
             let mut steps = HashSet::new();
-            if plan.iter().any(|item| item.step.trim().is_empty()) {
-                return Err("plan step cannot be empty".into());
+            for item in &plan {
+                codex_protocol::plan_tool::validate_plan_step(&item.step)?;
             }
             if plan.iter().any(|item| !steps.insert(item.step.as_str())) {
                 return Err(
@@ -279,10 +282,8 @@ impl PlanStore {
                     }).collect(),
                 }
             } else {
-                if !superseded.is_empty() || !scope_change_instructions.is_empty()
-                    || !scope_change_refs.is_empty()
-                {
-                    return Err("scope changes require a structural plan replacement; no changes were made".into());
+                if requests_scope_change {
+                    return Err(STRUCTURAL_REQUIRED.into());
                 }
                 UpdatePlanArgs {
                     explanation,

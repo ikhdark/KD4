@@ -1,8 +1,6 @@
 //! Decide how to continue one settled request. Execution control owns the evidence;
 //! only the turn loop can admit another generation or publish a candidate.
 
-use codex_protocol::models::ContentItem;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SurfacedToolResult;
 use codex_protocol::protocol::TurnTimingGenerationPurpose;
 
@@ -218,24 +216,12 @@ pub(super) async fn record_convergence_decision(
     if let Some(text) = directive
         && (guard.is_some() || proven_loop_activated || turn_execution.admit_directive(&text))
     {
-        sess.record_conversation_items(
-            turn_context,
-            &[ResponseItem::Message {
-                id: None,
-                role: "developer".into(),
-                content: vec![ContentItem::InputText { text }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            }],
-        )
-        .await?;
-        sess.note_steering(turn_context, "developer_message", match guard {
-            Some(ConvergenceGuardKind::ProgressAssessment) => "progress_assessment",
-            Some(ConvergenceGuardKind::BatchingAdvice) => "batching_advice",
-            Some(ConvergenceGuardKind::WaitAdvice) => "wait_advice",
+        let kind = match guard {
+            Some(guard) => guard.steering_kind(),
             None if proven_loop_activated => "loop_recovery",
             None => "owner_notice",
-        }).await;
+        };
+        super::record_developer_steering(sess, turn_context, kind, text).await?;
         turn_context
             .turn_timing_state
             .record_no_progress_directive();

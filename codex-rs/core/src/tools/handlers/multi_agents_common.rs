@@ -25,13 +25,15 @@ pub(crate) fn function_arguments(payload: ToolPayload) -> Result<String, Functio
     }
 }
 
+fn serialization_error(tool_name: &str, err: serde_json::Error) -> JsonValue {
+    JsonValue::String(format!("failed to serialize {tool_name} result: {err}"))
+}
+
 pub(crate) fn tool_output_json_text<T>(value: &T, tool_name: &str) -> String
 where
     T: Serialize,
 {
-    serde_json::to_string(value).unwrap_or_else(|err| {
-        JsonValue::String(format!("failed to serialize {tool_name} result: {err}")).to_string()
-    })
+    serde_json::to_string(value).unwrap_or_else(|err| serialization_error(tool_name, err).to_string())
 }
 
 pub(crate) fn tool_output_response_item<T>(
@@ -52,9 +54,7 @@ pub(crate) fn tool_output_code_mode_result<T>(value: &T, tool_name: &str) -> Jso
 where
     T: Serialize,
 {
-    serde_json::to_value(value).unwrap_or_else(|err| {
-        JsonValue::String(format!("failed to serialize {tool_name} result: {err}"))
-    })
+    serde_json::to_value(value).unwrap_or_else(|err| serialization_error(tool_name, err))
 }
 
 pub(crate) fn tool_output_projection_metadata<T>(
@@ -75,24 +75,26 @@ const AGENT_CAPACITY_RECOVERY: &str =
      completion or capacity change before one targeted retry. Use queue-only send_message only \
      for information when no new turn is needed; it does not start work.";
 
-pub(crate) fn collab_spawn_error(err: CodexErr) -> FunctionCallError {
+fn collab_error(operation: &str, err: CodexErr) -> FunctionCallError {
     match err {
         err @ CodexErr::AgentLimitReached { .. } => FunctionCallError::RespondToModel(format!(
-            "collab spawn failed: {err}. {AGENT_CAPACITY_RECOVERY}"
+            "collab {operation} failed: {err}. {AGENT_CAPACITY_RECOVERY}"
         )),
         CodexErr::UnsupportedOperation(message) if message == "thread manager dropped" => {
             FunctionCallError::RespondToModel("collab manager unavailable".to_string())
         }
+        // The control layer's own text carries the retry or ownership guidance.
         CodexErr::UnsupportedOperation(message) => FunctionCallError::RespondToModel(message),
-        err => FunctionCallError::RespondToModel(format!("collab spawn failed: {err}")),
+        err => FunctionCallError::RespondToModel(format!("collab {operation} failed: {err}")),
     }
+}
+
+pub(crate) fn collab_spawn_error(err: CodexErr) -> FunctionCallError {
+    collab_error("spawn", err)
 }
 
 pub(crate) fn collab_agent_error(agent_id: ThreadId, err: CodexErr) -> FunctionCallError {
     match err {
-        err @ CodexErr::AgentLimitReached { .. } => FunctionCallError::RespondToModel(format!(
-            "collab tool failed: {err}. {AGENT_CAPACITY_RECOVERY}"
-        )),
         CodexErr::ThreadNotFound(id) => {
             FunctionCallError::RespondToModel(format!("agent with id {id} not found"))
         }
@@ -105,12 +107,7 @@ pub(crate) fn collab_agent_error(agent_id: ThreadId, err: CodexErr) -> FunctionC
             "agent with id {agent_id} is not running: its runtime ended after its live event stream closed early ({reason}), which is not evidence that its task failed. {} Do not spawn a duplicate agent or repeat its task.",
             codex_mcp::event_queue::DeliveryIncomplete::RECOVERY
         )),
-        CodexErr::UnsupportedOperation(message) if message == "thread manager dropped" => {
-            FunctionCallError::RespondToModel("collab manager unavailable".to_string())
-        }
-        // The control layer's own text carries the retry or ownership guidance.
-        CodexErr::UnsupportedOperation(message) => FunctionCallError::RespondToModel(message),
-        err => FunctionCallError::RespondToModel(format!("collab tool failed: {err}")),
+        err => collab_error("tool", err),
     }
 }
 

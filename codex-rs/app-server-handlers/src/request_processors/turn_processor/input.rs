@@ -3,7 +3,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind as CoreAdditionalContextKind;
-use crate::image_url::image_url_error;
+use codex_protocol::models::image_url_error;
 use crate::request_processors::AdditionalContextEntry;
 use crate::request_processors::AdditionalContextKind;
 use crate::request_processors::CodexErr;

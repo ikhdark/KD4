@@ -191,6 +191,8 @@ impl<'de> Deserialize<'de> for FunctionCallOutputPayload {
 }
 
 impl CallToolResult {
+    pub const ERROR_NOTICE: &str = "MCP tool reported an error.";
+
     pub fn from_result(result: Result<Self, String>) -> Self {
         match result {
             Ok(result) => result,
@@ -264,7 +266,7 @@ fn mcp_items_to_function_call_output_payload(
         items.insert(
             0,
             FunctionCallOutputContentItem::InputText {
-                text: "MCP tool reported an error.".to_string(),
+                text: CallToolResult::ERROR_NOTICE.to_string(),
             },
         );
     }

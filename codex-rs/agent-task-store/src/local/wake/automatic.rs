@@ -1,6 +1,15 @@
 //! Stage and commit automatic wake cursors together with delivery receipts.
 use crate::local::*;
 
+fn validate_cursor_keys(root_session_id: &str, consuming_agent_path: &str) -> StoreResult<()> {
+    if root_session_id.trim().is_empty() || consuming_agent_path.trim().is_empty() {
+        return Err(StoreError::InvalidAssignment(
+            "automatic wake cursor keys cannot be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl LocalAgentTaskStore {
     /// Prepare acquisition together with the preceding delivery receipt from
     /// the same cursor snapshot. A new cursor is not visible until commit.
@@ -9,11 +18,7 @@ impl LocalAgentTaskStore {
         root_session_id: String,
         consuming_agent_path: String,
     ) -> StoreResult<PreparedAutomaticWakeCursor<(Option<WakeEventId>, Option<String>)>> {
-        if root_session_id.trim().is_empty() || consuming_agent_path.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "automatic wake cursor keys cannot be empty".to_string(),
-            ));
-        }
+        validate_cursor_keys(&root_session_id, &consuming_agent_path)?;
         const SELECT_CURSOR: &str = "SELECT c.event_id, c.delivery_json,
                 o.wake_event_id IS NOT NULL AS observation_exists
              FROM automatic_wake_cursors c
@@ -123,11 +128,7 @@ impl LocalAgentTaskStore {
             .await?)
         }
 
-        if root_session_id.trim().is_empty() || consuming_agent_path.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "automatic wake cursor keys cannot be empty".to_string(),
-            ));
-        }
+        validate_cursor_keys(&root_session_id, &consuming_agent_path)?;
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "UPDATE automatic_wake_cursors SET updated_at = updated_at

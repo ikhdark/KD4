@@ -12,6 +12,26 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::TurnContextItem;
 
+pub(crate) fn render_permissions(
+    next: &TurnContext,
+    exec_policy: &Policy,
+    cwd: &std::path::Path,
+) -> String {
+    PermissionsInstructions::from_permission_profile(
+        &next.permission_profile,
+        next.approval_policy.value(),
+        ApprovalPromptContext::new(
+            next.model_info
+                .model_messages
+                .as_ref()
+                .and_then(|messages| messages.approvals.as_ref()),
+        ),
+        exec_policy,
+        cwd,
+    )
+    .render()
+}
+
 fn build_permissions_update_item(
     previous: Option<&TurnContextItem>,
     next: &TurnContext,
@@ -29,25 +49,11 @@ fn build_permissions_update_item(
         return None;
     }
 
-    let render = |cwd: &std::path::Path| {
-        PermissionsInstructions::from_permission_profile(
-            &next.permission_profile,
-            next.approval_policy.value(),
-            ApprovalPromptContext::new(
-                next.model_info
-                    .model_messages
-                    .as_ref()
-                    .and_then(|messages| messages.approvals.as_ref()),
-            ),
-            exec_policy,
-            cwd,
-        )
-        .render()
-    };
-    let instructions = render(next.cwd().as_path());
+    let instructions = render_permissions(next, exec_policy, next.cwd().as_path());
     // Relative deny globs and root exclusions can change with cwd even when the
     // stored profile does not. Avoid reinjecting cwd-independent instructions.
-    if settings_unchanged && instructions == render(prev.cwd.as_path()) {
+    if settings_unchanged && instructions == render_permissions(next, exec_policy, prev.cwd.as_path())
+    {
         return None;
     }
     Some(instructions)
@@ -75,9 +81,12 @@ pub(crate) fn build_personality_update_item(
             .map(|_| PersonalitySpecInstructions::reset().render());
     }
 
-    let model_info = &next.model_info;
-    let personality_message = personality_message_for(model_info, personality);
-    personality_message.map(|message| PersonalitySpecInstructions::new(message).render())
+    render_personality(next, personality)
+}
+
+pub(crate) fn render_personality(next: &TurnContext, personality: Personality) -> Option<String> {
+    personality_message_for(&next.model_info, personality)
+        .map(|message| PersonalitySpecInstructions::new(message).render())
 }
 
 pub(crate) fn personality_message_for(
@@ -170,10 +179,13 @@ pub(crate) fn merge_contextual_fragments(
 }
 
 fn build_text_message(role: &str, text_sections: Vec<String>) -> Option<ResponseItem> {
-    if text_sections.is_empty() {
-        return None;
-    }
+    (!text_sections.is_empty()).then(|| trusted_text_message(role, text_sections))
+}
 
+pub(crate) fn trusted_text_message(
+    role: &str,
+    text_sections: impl IntoIterator<Item = String>,
+) -> ResponseItem {
     let content = text_sections
         .into_iter()
         .map(|text| ContentItem::InputText { text })
@@ -187,7 +199,7 @@ fn build_text_message(role: &str, text_sections: Vec<String>) -> Option<Response
         internal_chat_message_metadata_passthrough: None,
     };
     crate::stable_context::mark_trusted_stable_context_item(&mut item);
-    Some(item)
+    item
 }
 
 pub(crate) fn build_settings_update_items(

@@ -325,7 +325,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
               remaining -= file.newline.length;
             }
             remaining -= part.length;
-            check(remaining >= 0, "preview exceeds 8 Mi UTF-16 units");
+            check(remaining >= 0, previewLimitMessage);
             file.parts.push(part);
             file.pending = pending;
           };

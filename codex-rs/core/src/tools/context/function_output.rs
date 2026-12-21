@@ -30,10 +30,24 @@ pub struct ToolSearchOutput {
     pub exact_name_ambiguity: Option<JsonValue>,
 }
 
+impl ToolSearchOutput {
+    pub(crate) fn serialization_error(err: serde_json::Error) -> String {
+        format!("failed to serialize tool_search output: {err}")
+    }
+
+    fn status(&self) -> CodeModeToolSearchStatus {
+        if self.search_complete {
+            CodeModeToolSearchStatus::Completed
+        } else {
+            CodeModeToolSearchStatus::Incomplete
+        }
+    }
+}
+
 impl ToolOutput for ToolSearchOutput {
     fn log_preview(&self) -> String {
         telemetry_preview_json(&self.tools)
-            .unwrap_or_else(|err| format!("failed to serialize tool_search output: {err}"))
+            .unwrap_or_else(Self::serialization_error)
     }
 
     fn success_for_logging(&self) -> bool {
@@ -41,27 +55,16 @@ impl ToolOutput for ToolSearchOutput {
     }
 
     fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
-        ResponseInputItem::ToolSearchOutput {
-            call_id: call_id.to_string(),
-            status: if self.search_complete {
-                "completed".to_string()
-            } else {
-                "incomplete".to_string()
-            },
-            execution: "client".to_string(),
-            tools: self.tools.clone(),
-            omitted_result_count: Some(self.omitted_result_count),
-        }
+        self.status().response_item(
+            call_id.to_string(),
+            self.tools.clone(),
+            Some(self.omitted_result_count),
+        )
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        let status = if self.search_complete {
-            CodeModeToolSearchStatus::Completed
-        } else {
-            CodeModeToolSearchStatus::Incomplete
-        };
         let mut result = code_mode_tool_search_result(
-            status,
+            self.status(),
             self.tools.clone(),
             Some(self.omitted_result_count),
         );

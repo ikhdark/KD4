@@ -39,6 +39,7 @@ const MAX_RETAINED_USER_IMAGE_BYTES: usize =
     MAX_PROMPT_IMAGE_SOURCE_BYTES / 3 * 4 + 4096;
 const COMPACT_IMAGE_OMISSION_MARKER: &str =
     "[codex-local-compaction omitted user images: limits exceeded]";
+const COMPACTION_PLAN_OPEN: &str = "<codex_internal_context source=\"compaction_plan\">";
 
 struct CompactedUserMessage<'a> {
     source_index: usize,
@@ -401,15 +402,7 @@ pub(super) fn inherited_image_omission_count(items: &[ResponseItem]) -> usize {
 
 /// Generated sidecars are context, not a new user turn that expires selected skills.
 pub(crate) fn compaction_context_message(text: String) -> ResponseItem {
-    let mut item = ResponseItem::Message {
-        id: None,
-        role: "user".to_string(),
-        content: vec![ContentItem::InputText { text }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    };
-    crate::stable_context::mark_trusted_stable_context_item(&mut item);
-    item
+    crate::context_manager::updates::trusted_text_message("user", [text])
 }
 
 /// Preserve the actual user requests and the latest
@@ -452,7 +445,7 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
                     || retain_latest_task_state_fragment(part, &mut seen_task_state))
                     && !(trusted
                         && matches!(part, ContentItem::InputText { text }
-                if text.starts_with("<codex_internal_context source=\"compaction_plan\">")
+                if text.starts_with(COMPACTION_PLAN_OPEN)
                     // Stripped startup envelopes include the AGENTS.md body these diffs apply to.
                     || crate::context::world_state::AgentsMdState::is_update_text(text)
                     || is_artifact_pin_text(text)))
@@ -724,7 +717,7 @@ pub(crate) fn insert_compaction_initial_context(
             content.retain(|part| {
                 !is_task_state_fragment(part)
                     && !matches!(part, ContentItem::InputText { text }
-                        if text.starts_with("<codex_internal_context source=\"compaction_plan\">"))
+                        if text.starts_with(COMPACTION_PLAN_OPEN))
             });
             !content.is_empty()
         });

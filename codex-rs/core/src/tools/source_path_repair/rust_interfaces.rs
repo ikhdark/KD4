@@ -578,11 +578,12 @@ fn spelling<'a>(node: Node<'_>, source: &'a str) -> Scan<&'a str> {
 }
 
 fn token(text: &str, out: &mut String) -> Scan<()> {
+    const TOO_LARGE: &str = "Rust declaration signature byte budget exceeded";
     if text.is_empty() {
         return Ok(());
     }
     if out.len() + text.len() + 1 > MAX_SIGNATURE_BYTES {
-        return Err("Rust declaration signature byte budget exceeded");
+        return Err(TOO_LARGE);
     }
     if !out.is_empty() {
         out.push(' ');
@@ -596,7 +597,7 @@ fn token(text: &str, out: &mut String) -> Scan<()> {
             out.push(ch);
         }
         if out.len() > MAX_SIGNATURE_BYTES {
-            return Err("Rust declaration signature byte budget exceeded");
+            return Err(TOO_LARGE);
         }
     }
     Ok(())

@@ -4,6 +4,7 @@ use crate::agents_md::RepositoryStableContextBundle;
 use crate::agents_md::discover_project_instructions_with_markers;
 use crate::agents_md::effective_project_root_markers;
 use crate::agents_md::load_project_instructions_with_fallback;
+use crate::agents_md::nonempty_user_instructions;
 use crate::config::Config;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
@@ -161,8 +162,7 @@ impl AgentsMdManager {
     pub(crate) fn new(user_instructions: Option<UserInstructions>) -> Self {
         Self {
             omission_recovery: None,
-            user_instructions: user_instructions
-                .filter(|instructions| !instructions.text.trim().is_empty()),
+            user_instructions: nonempty_user_instructions(user_instructions),
             refresh_gate: Semaphore::new(1),
             cache: Mutex::new(AgentsMdCache::default()),
             project_root_markers_cache: StdMutex::new(None),

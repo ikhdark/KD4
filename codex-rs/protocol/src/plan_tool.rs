@@ -76,7 +76,7 @@ impl<'de> Deserialize<'de> for UpdatePlanArgs {
     }
 }
 
-fn validate_plan_step(step: &str) -> Result<(), &'static str> {
+pub fn validate_plan_step(step: &str) -> Result<(), &'static str> {
     if step.trim().is_empty() {
         Err("plan step cannot be empty")
     } else {

@@ -49,18 +49,19 @@ impl UnifiedExecProcessManager {
         } else {
             None
         };
+        const RECOVERY: &str = "Poll the retained session; do not restart the command.";
         let notice = if error.is_some() {
             format!(
-                "Interaction admission ended after {:.3}s (deadline or cancellation). {state} Poll the retained session; do not restart the command.",
+                "Interaction admission ended after {:.3}s (deadline or cancellation). {state} {RECOVERY}",
                 wait_time.as_secs_f64()
             )
         } else if request.turn_handoff.is_some_and(CancellationToken::is_cancelled) {
             format!(
-                "Turn ended while queued. {state} No output was collected. Poll the retained session; do not restart the command."
+                "Turn ended while queued. {state} No output was collected. {RECOVERY}"
             )
         } else {
             format!(
-                "Interaction deadline expired after {:.3}s queued. {state} No input was requested. Poll the retained session; do not restart the command.",
+                "Interaction deadline expired after {:.3}s queued. {state} No input was requested. {RECOVERY}",
                 wait_time.as_secs_f64()
             )
         };

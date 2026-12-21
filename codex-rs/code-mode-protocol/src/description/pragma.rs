@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-const MAX_JS_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+const PRAGMA_FIELDS: &str = "`max_output_tokens`, `deliver`, and `persist`";
 pub const CODE_MODE_PRAGMA_PREFIX: &str = "// @exec:";
 
 #[derive(Debug, Default, Deserialize)]
@@ -49,23 +49,15 @@ pub fn parse_exec_source(input: &str) -> Result<ParsedExecSource<'_>, String> {
     };
 
     let directive = pragma.trim();
-    if directive.is_empty() {
-        return Err(
-            "exec pragma must be a JSON object with supported fields `max_output_tokens`, `deliver`, and `persist`"
-                .to_string(),
-        );
-    }
-
     if !directive.starts_with('{') {
-        return Err(
-            "exec pragma must be a JSON object with supported fields `max_output_tokens`, `deliver`, and `persist`"
-                .to_string(),
-        );
+        return Err(format!(
+            "exec pragma must be a JSON object with supported fields {PRAGMA_FIELDS}"
+        ));
     }
     let pragma: CodeModeExecPragma = serde_json::from_str(directive).map_err(|err| {
         if err.is_syntax() || err.is_eof() {
             format!(
-                "exec pragma must be valid JSON with supported fields `max_output_tokens`, `deliver`, and `persist`: {err}"
+                "exec pragma must be valid JSON with supported fields {PRAGMA_FIELDS}: {err}"
             )
         } else {
             format!("exec pragma has an invalid field value: {err}")
@@ -73,12 +65,12 @@ pub fn parse_exec_source(input: &str) -> Result<ParsedExecSource<'_>, String> {
     })?;
     if let Some(key) = pragma.unknown_fields.keys().next() {
         return Err(format!(
-            "exec pragma only supports `max_output_tokens`, `deliver`, and `persist`; got `{key}`"
+            "exec pragma only supports {PRAGMA_FIELDS}; got `{key}`"
         ));
     }
     if pragma.max_output_tokens.is_some_and(|max_output_tokens| {
         u64::try_from(max_output_tokens)
-            .map(|max_output_tokens| max_output_tokens > MAX_JS_SAFE_INTEGER)
+            .map(|max_output_tokens| max_output_tokens > crate::MAX_JS_SAFE_INTEGER)
             .unwrap_or(true)
     }) {
         return Err(

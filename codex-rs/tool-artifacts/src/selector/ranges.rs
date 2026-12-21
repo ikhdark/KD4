@@ -237,6 +237,12 @@ fn normalize_line_ranges_within_ceiling(
     normalized
 }
 
+pub(super) fn missing_line_index(selector: ToolOutputSelector, kind: &str) -> ToolOutputSelectorResult {
+    invalid_selector_result(selector, format!(
+        "{kind} indexing exceeds its bounded representation; exact byte selectors remain available"
+    ))
+}
+
 pub(crate) fn invalid_selector_result(
     selector: ToolOutputSelector,
     message: impl Into<String>,

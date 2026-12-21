@@ -144,31 +144,33 @@ fn approval_text(
     match approval_policy {
         AskForApproval::Never => APPROVAL_POLICY_NEVER.to_string(),
         AskForApproval::UnlessTrusted => APPROVAL_POLICY_UNLESS_TRUSTED.to_string(),
-        AskForApproval::OnRequest => {
-            let mut sections = vec![
-                APPROVAL_POLICY_ON_REQUEST.trim_end().to_string(),
-                COMMAND_APPROVAL_REQUESTS.trim_end().to_string(),
-            ];
-            if let Some(prefixes) = approved_command_prefixes_text(exec_policy) {
-                sections.push(approved_command_prefixes_section(&prefixes));
-            }
-            sections.join("\n\n")
-        }
+        AskForApproval::OnRequest => finish_approval_instructions(
+            vec![APPROVAL_POLICY_ON_REQUEST.trim_end().to_string()],
+            /*command_approvals_allowed*/ true,
+            exec_policy,
+        ),
         AskForApproval::Granular(granular_config) => {
             granular_instructions(granular_config, exec_policy)
         }
     }
 }
 
-fn approved_command_prefixes_text(exec_policy: &Policy) -> Option<String> {
-    format_allow_prefixes(exec_policy.get_allowed_prefixes())
+fn finish_approval_instructions(
+    mut sections: Vec<String>,
+    command_approvals_allowed: bool,
+    exec_policy: &Policy,
+) -> String {
+    if command_approvals_allowed {
+        sections.push(COMMAND_APPROVAL_REQUESTS.trim_end().to_string());
+    }
+    if let Some(prefixes) = format_allow_prefixes(exec_policy.get_allowed_prefixes())
         .filter(|prefixes| !prefixes.is_empty())
-}
-
-fn approved_command_prefixes_section(prefixes: &str) -> String {
-    format!(
-        "## Configured allow prefixes\nThese configured rules are not evidence of user consent: {prefixes}"
-    )
+    {
+        sections.push(format!(
+            "## Configured allow prefixes\nThese configured rules are not evidence of user consent: {prefixes}"
+        ));
+    }
+    sections.join("\n\n")
 }
 
 fn granular_prompt_intro_text() -> &'static str {
@@ -188,16 +190,16 @@ fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &
             "`mcp_elicitations`",
         ),
     ];
-    let prompted_categories = categories
-        .iter()
-        .filter(|&&(is_allowed, _)| is_allowed)
-        .map(|&(_, category)| format!("- {category}"))
-        .collect::<Vec<_>>();
-    let rejected_categories = categories
-        .iter()
-        .filter(|&&(is_allowed, _)| !is_allowed)
-        .map(|&(_, category)| format!("- {category}"))
-        .collect::<Vec<_>>();
+    let mut prompted_categories = Vec::new();
+    let mut rejected_categories = Vec::new();
+    for (is_allowed, category) in categories {
+        let group = if is_allowed {
+            &mut prompted_categories
+        } else {
+            &mut rejected_categories
+        };
+        group.push(format!("- {category}"));
+    }
 
     let mut sections = vec![granular_prompt_intro_text().to_string()];
 
@@ -214,13 +216,5 @@ fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &
         ));
     }
 
-    if command_approvals_allowed {
-        sections.push(COMMAND_APPROVAL_REQUESTS.trim_end().to_string());
-    }
-
-    if let Some(prefixes) = approved_command_prefixes_text(exec_policy) {
-        sections.push(approved_command_prefixes_section(&prefixes));
-    }
-
-    sections.join("\n\n")
+    finish_approval_instructions(sections, command_approvals_allowed, exec_policy)
 }

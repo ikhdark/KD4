@@ -373,13 +373,8 @@ impl ToolOutput for AbortedToolOutput {
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
         match payload {
-            ToolPayload::ToolSearch { .. } => ResponseInputItem::ToolSearchOutput {
-                call_id: call_id.to_string(),
-                status: "aborted".to_string(),
-                execution: "client".to_string(),
-                tools: Vec::new(),
-                omitted_result_count: None,
-            },
+            ToolPayload::ToolSearch { .. } => CodeModeToolSearchStatus::Aborted
+                .response_item(call_id.to_string(), Vec::new(), None),
             _ => function_tool_response(
                 call_id,
                 payload,

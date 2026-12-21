@@ -1,12 +1,14 @@
+use codex_tools::JsonSchema;
 use serde_json::json;
 
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_SELECTORS;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
-use crate::tools::handlers::read_tool_output_spec::file_selector_schema;
+use crate::tools::handlers::read_tool_output_spec::SYNTAX_ERROR_HELP;
 use crate::tools::handlers::read_tool_output_spec::read_tool_output_output_schema;
 
-pub(super) fn read_file_output_schema() -> serde_json::Value {
-    let mut output = read_tool_output_output_schema(file_selector_schema());
+pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Value {
+    // Only the echoed result variants relax input bounds; recipes retain the original schema.
+    let mut output = read_tool_output_output_schema(selector.clone());
     output["properties"]["results"]["description"] = json!(
         "Snapshot results are normalized: sorting, merging and deduplication can change order and count. Match echoed selectors and covered ranges, or use selector_bindings.selector_index and resolved_selectors for symbol/enclosing requests. Keep each result bound to its path and source hash; check status and completeness before using content. Sort resolved ranges before multi-range patches and recover only missing selections. Live byte pages instead carry each original selector_index."
     );
@@ -61,7 +63,7 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
             "arguments":{"type":"object", "properties":{
                 "path":{"type":"string"}, "if_file_revision":{"type":"string"},
                 "encoding":{"enum":["hex","base64"]},
-                "selectors":{"type":"array", "minItems":1, "maxItems":1, "items":file_selector_schema()}},
+                "selectors":{"type":"array", "minItems":1, "maxItems":1, "items":selector}},
                 "required":["path","encoding","selectors"], "additionalProperties":false}},
             "required":["tool","arguments"], "additionalProperties":false},
         "description":"Bounded original-byte preview recipes (at most 256 raw bytes); reread the current file, not a retained snapshot. Per-result byte-page recipes carry the observed file_revision; snapshot refusal recipes have no live-range revision yet."});
@@ -75,8 +77,6 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
             variant["properties"]["data_hex"] = json!({"type":"string", "description":"Lowercase hexadecimal of exactly canonical_range, two digits per source byte. Present only for encoding:hex; no text decoding."});
             variant["properties"]["selector_index"] = json!({"type":"integer", "minimum":0, "description":"Original selector index for live byte pages. I/O unions share one guarded revision; each result retains its own encoding boundaries."});
         }
-    }
-    if let Some(variants) = output["$defs"]["result"]["oneOf"].as_array_mut() {
         variants.push(json!({
             "type": "object",
             "properties": {
@@ -99,7 +99,7 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
         "tool":{"const":"read_file"}, "arguments":{"type":"object", "properties":{
             "path":{"type":"string"}, "if_file_revision":{"type":"string"},
             "encoding":{"type":"string", "enum":["hex","base64"]},
-            "selectors":{"type":"array", "minItems":1, "maxItems":64, "items":file_selector_schema()}},
+            "selectors":{"type":"array", "minItems":1, "maxItems":READ_TOOL_OUTPUT_MAX_SELECTORS, "items":selector}},
             "required":["path","if_file_revision","selectors"], "additionalProperties":false}},
         "required":["tool","arguments"], "additionalProperties":false,
         "description":"Read current, revision-guarded byte pages via read_file, NOT read_tool_output; a change refuses the page. No snapshot was retained."});
@@ -136,7 +136,7 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
         "Whether all source bytes are retained; omitted alongside retained_bytes only for inline-only reads with no artifact (false)."
     );
     output["properties"]["file_complete"] = json!({"type": "boolean", "description": "The returned exact bytes and hydrated ranges cover the whole selected source representation in this tool result. This is acquisition coverage, not proof that enclosing script output displayed every byte or that the model semantically reviewed it. Retention, match coordinates, and recovery selectors alone do not establish coverage."});
-    output["properties"]["selector_bindings"] = json!({"type":"array", "maxItems":64,
+    output["properties"]["selector_bindings"] = json!({"type":"array", "maxItems":READ_TOOL_OUTPUT_MAX_SELECTORS,
         "description":"Successful symbol/enclosing requests bound by their original zero-based selector index to exact snapshot ranges, before result sorting/merging. Resolution is not delivery: check results and completeness separately. Bound to canonical_sha256 (decoded UTF-8 for UTF-16); no source is duplicated. kind and optional qualified_name describe parser identity, not type resolution. Enclosure-only items and names over 1024 UTF-8 bytes omit qualified_name.",
         "items":{"type":"object", "properties":{
             "selector_index":{"type":"integer","minimum":0},
@@ -145,10 +145,10 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
             "parse_complete":{"type":"boolean","description":"Whether the parser indexed the whole source without syntax recovery; exact source delivery is separate."},
             "start_line":{"type":"integer","minimum":1},
             "end_line":{"type":"integer","minimum":1},
-            "syntax_error":{"const":true, "description":"The item or an owner header contains a parse error; its qualified identity or range may be wrong. Exact source delivery can still be complete."},
-            "resolved_selectors":{"type":"array","minItems":1,"maxItems":1,"items":file_selector_schema()}},
+            "syntax_error":{"const":true, "description":SYNTAX_ERROR_HELP},
+            "resolved_selectors":{"type":"array","minItems":1,"maxItems":1,"items":selector}},
             "required":["selector_index","resolved_selectors"],"additionalProperties":false}});
-    output["properties"]["selector_errors"] = json!({"type":"array", "maxItems":64,
+    output["properties"]["selector_errors"] = json!({"type":"array", "maxItems":READ_TOOL_OUTPUT_MAX_SELECTORS,
         "description":"Per-selector structural failures; successful results share this snapshot. Candidate selectors address exact source ranges or the outline; they do not establish symbol identity or enclosure.",
         "items":{"type":"object", "properties":{
             "selector_index":{"type":"integer","minimum":0}, "selector":{"type":"object","description":"Original selector when it fits; an excerpt otherwise. Use selector_index to retry the original."},
@@ -157,7 +157,7 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
             "status":{"const":"invalid_selector"}, "complete":{"const":false}, "message":{"type":"string"},
             "source_sha256":{"type":"string", "description":"Compatibility field for this diagnostic's canonical snapshot hash, not the original UTF-16 byte hash."}, "omitted_candidates":{"type":["integer","null"],"minimum":0,"description":"Undelivered candidates, or null if the scan was incomplete."},
             "candidates":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
-                "qualified_name":{"type":"string"}, "selector":file_selector_schema()},
+                "qualified_name":{"type":"string"}, "selector":selector},
                 "required":["qualified_name","selector"],"additionalProperties":false}}},
             "required":["selector_index","selector","status","complete","message","source_sha256","candidates","omitted_candidates"],
             "additionalProperties":false}});
@@ -166,21 +166,17 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
             "description":"Diagnostic entries omitted only from direct delivery to fit its exact budget; omitted diagnostics are not complete selector coverage."});
     }
     output["properties"]["delivery_note"] = json!({"type":"string"});
-    output["properties"]["criterion_evidence"] = json!({
-        "type":"object",
-        "description":"Optional task-owned native proof of complete original-byte current source acquisition. Not semantic correctness or permission to write.",
-        "properties":{
-            "call_id":{"type":"string"}, "workspace_id":{"type":"string"},
-            "evidence_epoch":{"type":"integer","minimum":0,"maximum":u64::MAX},
-            "kind":{"const":"source_inspection"}
-        },
-        "required":["call_id","workspace_id","evidence_epoch","kind"], "additionalProperties":false
-    });
+    // The proof has the same shape as recovery; file reads also advertise the epoch bound.
+    let proof = &mut output["properties"]["criterion_evidence"];
+    proof["description"] = json!(
+        "Optional task-owned native proof of complete original-byte current source acquisition. Not semantic correctness or permission to write."
+    );
+    proof["properties"]["evidence_epoch"]["maximum"] = json!(u64::MAX);
     output["properties"]["inspection_proof_error"] = json!({
         "type":"string", "description":"The source-proof owner did not record this acquisition. The returned content is separate."
     });
     output["properties"]["continuation"] =
-        serde_json::to_value(file_selector_schema()).unwrap_or_default();
+        serde_json::to_value(selector).unwrap_or_default();
     output["properties"]["recovery"] = json!({
         "type": "object",
         "description": "Immutable continuation hint: snapshot binds the retained selector representation; remaining_selectors lists the admitted first batch. Call tools.read_tool_output(recovery.arguments) when present; never rerun the producer. If omitted_selectors is nonzero, arguments may be absent. Batch uncovered selectors against snapshot.artifact_id: page continuation, incomplete rows' search value.missing_context, child_selectors for errors or empty search hydration (include any byte suffix through canonical_range.end), and continuations not covered by exact children. Limit successful search continuations to remaining matches on the requested page. Follow each recovery continuation. Completeness describes this receipt, not future recovery.",
@@ -193,14 +189,14 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
             "selection_complete": {"type":"boolean"},
             "file_complete": {"type":"boolean"},
             "retained_artifact_complete": {"type":"boolean"},
-            "remaining_selectors": {"type":"array", "maxItems":64, "items":file_selector_schema()},
+            "remaining_selectors": {"type":"array", "maxItems":READ_TOOL_OUTPUT_MAX_SELECTORS, "items":selector},
             "remaining_selector_source": {"const":"read_file_result_v1"},
             "omitted_selectors": {"type":"integer", "minimum":0},
             "arguments": {
                 "type": "object",
                 "properties": {
                     "artifact_id": {"type": "string"},
-                    "selectors": {"type": "array", "items": file_selector_schema(), "minItems": 1, "maxItems": 64},
+                    "selectors": {"type": "array", "items": selector, "minItems": 1, "maxItems": READ_TOOL_OUTPUT_MAX_SELECTORS},
                     "max_bytes": {"type":"integer", "minimum":1, "maximum":READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES,
                         "description":"Code-mode recipes retain the script payload budget; direct recipes keep the default display-sized cap."}
                 },
@@ -212,7 +208,7 @@ pub(super) fn read_file_output_schema() -> serde_json::Value {
         "additionalProperties": false
     });
     output["properties"]["page_selectors"] = json!({
-        "type": "array", "maxItems": 8, "items": file_selector_schema(),
+        "type": "array", "maxItems": 8, "items": selector,
         "description": "First up to eight independent pages of continuation, in source order. Fetch in parallel; continuation retains the full remaining extent."
     });
     output["properties"]["snapshot_error"] = json!({"type": "string", "description": "Snapshot storage failed; inline evidence is still valid, but no recovery handle or continuation is available."});

@@ -286,6 +286,9 @@ async fn observe_cell_termination(
         .await
         .unwrap_or_else(|_| Err("code-mode cell termination observation expired".to_string()))
     });
+    let observation_failure = |status: &str| {
+        format!("code-mode cell {cell_id} termination observation {status}; effects and buffered output are unknown")
+    };
     let observation = tokio::select! {
         biased;
         result = tokio::time::timeout(INTERRUPTED_CELL_TERMINATION_GRACE, &mut termination) => result,
@@ -294,9 +297,7 @@ async fn observe_cell_termination(
                 Some(cancellation) => cancellation.cancelled().await,
                 None => std::future::pending::<()>().await,
             }
-        } => return Err(format!(
-            "code-mode cell {cell_id} termination observation cancelled; the termination owner continues; effects and buffered output are unknown"
-        )),
+        } => return Err(observation_failure("cancelled; the termination owner continues")),
     };
     match observation {
         Ok(Ok(Ok(response))) => Ok(response),
@@ -316,9 +317,7 @@ async fn observe_cell_termination(
                 error = %join_error,
                 "code mode cell termination task failed"
             );
-            Err(format!(
-                "code-mode cell {cell_id} termination observation failed; effects and buffered output are unknown"
-            ))
+            Err(observation_failure("failed"))
         }
         Err(_) => {
             warn!(
@@ -327,9 +326,7 @@ async fn observe_cell_termination(
                 grace_ms = INTERRUPTED_CELL_TERMINATION_GRACE.as_millis(),
                 "timed out terminating code mode cell"
             );
-            Err(format!(
-                "code-mode cell {cell_id} termination observation timed out; effects and buffered output are unknown"
-            ))
+            Err(observation_failure("timed out"))
         }
     }
 }

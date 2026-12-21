@@ -49,12 +49,9 @@ use telemetry::emit_mcp_call_metrics;
 use telemetry::mcp_call_metric_outcome;
 use telemetry::record_mcp_result_span_telemetry;
 
-// Dropping the in-flight request stops local work, but the MCP transport does not
-// currently provide an acknowledgement that the remote server stopped too.
-const MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE: &str =
-    "MCP tool call aborted by user before dispatch; the remote tool was not invoked";
-const MCP_TOOL_CALL_CANCELLED_MESSAGE: &str =
-    "MCP tool call cancellation requested; remote completion status is unknown";
+pub(crate) fn mcp_owner_call_id(turn: &TurnContext, call_id: &str) -> String {
+    format!("{}/{call_id}", turn.sub_id)
+}
 
 /// Handles the specified tool call and dispatches the appropriate MCP tool-call
 /// item lifecycle events to the `Session`.
@@ -70,18 +67,18 @@ pub(crate) async fn handle_mcp_tool_call(
     let manager = step_context.mcp.manager();
     let sampled_server = tool_info.server_name.as_str();
     let sampled_tool_name = tool_info.tool.name.as_ref();
-    let owner_call_id = format!("{}/{call_id}", turn_context.sub_id);
+    let owner_call_id = mcp_owner_call_id(turn_context, &call_id);
     let failure_receipt = |failure: McpFailure| {
         failure.into_tool_failure(&owner_call_id, sampled_server, sampled_tool_name)
     };
     // Dispatch already parsed and validated the exact post-hook argument object.
-    let cancelled = |tool_input| HandledMcpToolCall {
-        result: CallToolResult::from_error_text(MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE.to_string()),
-        failure: Some(failure_receipt(McpFailure::not_admitted(
-            ToolFailureCode::Cancelled,
-            "cancelled_before_dispatch",
-        ))),
-        tool_input,
+    let cancelled = |tool_input| {
+        let (message, failure) = McpFailure::cancelled(false);
+        HandledMcpToolCall {
+            result: CallToolResult::from_error_text(message.to_string()),
+            failure: Some(failure_receipt(failure)),
+            tool_input,
+        }
     };
     if cancellation_token.is_cancelled() {
         return cancelled(arguments);
@@ -311,6 +308,25 @@ impl McpFailure {
         }
     }
 
+    // Dropping an in-flight request stops local work; MCP does not acknowledge remote cancellation.
+    fn cancelled(dispatched: bool) -> (&'static str, Self) {
+        if dispatched {
+            (
+                "MCP tool call cancellation requested; remote completion status is unknown",
+                Self {
+                    code: ToolFailureCode::Cancelled,
+                    phase: "cancelled_after_dispatch_attempt",
+                    state: McpFailureState::DispatchAttempted,
+                },
+            )
+        } else {
+            (
+                "MCP tool call aborted by user before dispatch; the remote tool was not invoked",
+                Self::not_admitted(ToolFailureCode::Cancelled, "cancelled_before_dispatch"),
+            )
+        }
+    }
+
     fn into_tool_failure(self, owner_call_id: &str, server: &str, tool: &str) -> ToolFailure {
         let (mut failure, dispatch) = match self.state {
             McpFailureState::NotAdmitted => {
@@ -371,22 +387,9 @@ impl McpToolCallOutcome {
     }
 
     fn cancelled(duration: Duration, dispatched: bool) -> Self {
-        let failure = if dispatched {
-            McpFailure {
-                code: ToolFailureCode::Cancelled,
-                phase: "cancelled_after_dispatch_attempt",
-                state: McpFailureState::DispatchAttempted,
-            }
-        } else {
-            McpFailure::not_admitted(ToolFailureCode::Cancelled, "cancelled_before_dispatch")
-        };
+        let (message, failure) = McpFailure::cancelled(dispatched);
         Self {
-            result: Err(if dispatched {
-                MCP_TOOL_CALL_CANCELLED_MESSAGE
-            } else {
-                MCP_TOOL_CALL_NOT_DISPATCHED_MESSAGE
-            }
-            .to_string()),
+            result: Err(message.to_string()),
             failure: Some(failure),
             duration,
             metric_duration: Some(duration),

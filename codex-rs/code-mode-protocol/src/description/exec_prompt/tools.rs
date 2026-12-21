@@ -15,14 +15,21 @@ pub(super) const DISCOVERY: &str = concat!(
     r#"Follow namespace_instructions_ref and operation rules."#,
 );
 
-pub(super) const HELPERS: &str = r#"Helpers (for an on-demand capability index, read `context:exec-reference`; for native tool contracts, use `resolve_tool`):"#;
+pub(super) const HELPERS: &str = concat!(
+    "Helpers (for an on-demand capability index, read `",
+    exec_reference_locator!(),
+    "`; for native tool contracts, use `resolve_tool`):",
+);
 
 const LAZY_NESTED_TOOL_SCHEMA_GUIDANCE: &str = r#"Stable built-in contracts may follow; external and omitted contracts remain lazy. Omission is not deactivation: resolve known exact names locally; calls still pass current authorization."#;
 
 pub(super) fn append_contracts(description: &mut String, direct_only_tool_names: &[String]) {
-    description.push_str(r#"
-- In `context:exec-reference` use json_pointer under /workflows: declared_workflows for run_graph/plan, batch_workflows for settled recipes, processes for finish_stdin.
-- For update_plan proof fields use its inventory section."#);
+    description.push_str(concat!(
+        "\n- In `",
+        exec_reference_locator!(),
+        "` use json_pointer under /workflows: declared_workflows for run_graph/plan, batch_workflows for settled recipes, processes for finish_stdin.\n",
+        "- For update_plan proof fields use its inventory section.",
+    ));
     if !direct_only_tool_names.is_empty() {
         description.push_str("\n\nDirect-only tools omitted from `ALL_TOOLS`: ");
         for (index, name) in direct_only_tool_names.iter().enumerate() {

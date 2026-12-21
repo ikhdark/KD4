@@ -62,30 +62,26 @@ pub struct StartedCell {
     initial_response: CodeModeSessionResultFuture<'static, RuntimeResponse>,
 }
 
+fn initial_response_lost(_: oneshot::error::RecvError) -> String {
+    RUNTIME_ENDED.to_string()
+}
+
 impl StartedCell {
     pub fn new(cell_id: CellId, initial_response_rx: oneshot::Receiver<RuntimeResponse>) -> Self {
-        Self {
+        Self::from_result_future(
             cell_id,
-            initial_response: Box::pin(async move {
-                initial_response_rx
-                    .await
-                    .map_err(|_| "exec runtime ended unexpectedly".to_string())
-            }),
-        }
+            Box::pin(async move { initial_response_rx.await.map_err(initial_response_lost) }),
+        )
     }
 
     pub fn from_result_receiver(
         cell_id: CellId,
         initial_response_rx: oneshot::Receiver<Result<RuntimeResponse, String>>,
     ) -> Self {
-        Self {
+        Self::from_result_future(
             cell_id,
-            initial_response: Box::pin(async move {
-                initial_response_rx
-                    .await
-                    .map_err(|_| "exec runtime ended unexpectedly".to_string())?
-            }),
-        }
+            Box::pin(async move { initial_response_rx.await.map_err(initial_response_lost)? }),
+        )
     }
 
     /// Keeps observation custody in the returned handle, without a forwarding task.
@@ -183,6 +179,11 @@ pub trait CodeModeSession: Send + Sync {
     /// dropping the future alone does not establish that cleanup has finished.
     fn shutdown<'a>(&'a self) -> CodeModeSessionResultFuture<'a, ()>;
 }
+
+pub const HOST_QUEUE_FULL: &str = "code-mode host outgoing queue is full";
+pub const RUNTIME_ENDED: &str = "exec runtime ended unexpectedly";
+pub const REQUEST_CANCELLED: &str = "code-mode request cancelled";
+pub const SESSION_SHUTTING_DOWN: &str = "code mode session is shutting down";
 
 /// Returned instead of running a cell when the host that ran a session's
 /// earlier cells exited. Its stored values died with it; running the cell on

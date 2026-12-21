@@ -255,6 +255,10 @@ pub(super) struct PatchWriteState<'a> {
     pub(super) created_parents: &'a mut CreatedParentJournal,
 }
 
+pub(super) fn write_context(path: &PathUri) -> String {
+    format!("Failed to write file {}", path.inferred_native_path_string())
+}
+
 pub(super) async fn write_file_with_missing_parent_retry(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
@@ -266,13 +270,10 @@ pub(super) async fn write_file_with_missing_parent_retry(
 ) -> anyhow::Result<Option<AppliedPatchWriteReceipt>> {
     let PatchWriteState { delta, retained_deletions, created_parents } = state;
     let AppliedPatchDelta { exact, manifest, .. } = delta;
-    match conditional_mutation_with_retention(fs, path, expected, Some(contents.clone()), retention.clone(), sandbox, exact, manifest).await {
-        Ok((receipt, file)) => {
-            if let (Some(file), Some(content)) = (file, expected) {
-                retained_deletions.entry(path.clone()).or_default().push((file, content.to_owned()));
-            }
-            Ok(receipt)
-        }
+    let first = conditional_mutation_with_retention(
+        fs, path, expected, Some(contents.clone()), retention.clone(), sandbox, exact, manifest,
+    ).await;
+    let result = match first {
         Err(err)
             if err
                 .downcast_ref::<io::Error>()
@@ -296,26 +297,14 @@ pub(super) async fn write_file_with_missing_parent_retry(
             }
             conditional_mutation_with_retention(fs, path, expected, Some(contents), retention, sandbox, exact, manifest)
                 .await
-                .map(|(receipt, file)| {
-                    if let (Some(file), Some(content)) = (file, expected) {
-                        retained_deletions.entry(path.clone()).or_default().push((file, content.to_owned()));
-                    }
-                    receipt
-                })
-                .with_context(|| {
-                    format!(
-                        "Failed to write file {}",
-                        path.inferred_native_path_string()
-                    )
-                })
         }
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "Failed to write file {}",
-                path.inferred_native_path_string()
-            )
-        }),
+        result => result,
+    };
+    let (receipt, file) = result.with_context(|| write_context(path))?;
+    if let (Some(file), Some(content)) = (file, expected) {
+        retained_deletions.entry(path.clone()).or_default().push((file, content.to_owned()));
     }
+    Ok(receipt)
 }
 
 #[derive(Debug, Error)]

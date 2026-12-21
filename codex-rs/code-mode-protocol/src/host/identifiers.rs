@@ -137,6 +137,10 @@ impl SessionId {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+
+    pub fn unknown_session_error(&self) -> String {
+        format!("unknown code-mode session {self}")
+    }
 }
 
 impl fmt::Display for SessionId {

@@ -83,6 +83,10 @@ use workspace_gate::WorkspaceGlobalHolders;
 
 pub(crate) const TOOL_RUNTIME_CLEANUP_DEADLINE: Duration = Duration::from_secs(30);
 
+pub(crate) fn workspace_admission_error(error: tokio::task::JoinError) -> String {
+    format!("workspace admission analysis failed: {error}")
+}
+
 tokio::task_local! {
     static WORKSPACE_BASELINE_READY: CancellationToken;
 }
@@ -362,11 +366,7 @@ impl ToolCallRuntime {
                         &step_context,
                     )
                     .await
-                    .map_err(|error| {
-                        FunctionCallError::Fatal(format!(
-                            "workspace admission analysis failed: {error}"
-                        ))
-                    })?,
+                    .map_err(|error| FunctionCallError::Fatal(workspace_admission_error(error)))?,
                 };
                 let mut workspace_admission_classification = native_file_classification(
                     admission,
@@ -411,11 +411,9 @@ impl ToolCallRuntime {
                             &step_context,
                         )
                         .await
-                        .map_err(|error| {
-                            FunctionCallError::Fatal(format!(
-                                "rewritten workspace admission analysis failed: {error}"
-                            ))
-                        })?;
+                        .map_err(|error| FunctionCallError::Fatal(format!(
+                            "rewritten {}", workspace_admission_error(error)
+                        )))?;
                     // A hook may turn a read into a writer. Never retain
                     // the original payload's admission proof after rewriting.
                     read_only = rewritten_read_only;

@@ -7,6 +7,14 @@ use std::collections::BTreeMap;
 
 mod receipts;
 
+/// The same authenticated reference is returned by request_user_input.
+pub(super) fn input_reference_schema() -> JsonSchema {
+    JsonSchema::object(BTreeMap::from([
+        ("input_id".into(), JsonSchema::string(None)),
+        ("sha256".into(), JsonSchema::string(None)),
+    ]), Some(vec!["input_id".into(), "sha256".into()]), Some(false.into()))
+}
+
 pub fn create_update_plan_tool() -> ToolSpec {
     let status = || JsonSchema::string_enum(
         vec![json!("pending"), json!("in_progress"), json!("completed")], None,
@@ -58,10 +66,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ]), Some(vec!["status".into()]), Some(false.into()))
     }, Some("Update statuses without replacing other rows. Provide exactly one non-null index or step_id per entry. The resulting checklist may have at most one in_progress step.".into()));
     updates.min_items = Some(1);
-    let reference = JsonSchema::object(BTreeMap::from([
-        ("input_id".into(), JsonSchema::string(None)),
-        ("sha256".into(), JsonSchema::string(None)),
-    ]), Some(vec!["input_id".into(), "sha256".into()]), Some(false.into()));
+    let reference = input_reference_schema();
     let pins = JsonSchema::array(JsonSchema::object(BTreeMap::from([
         ("text".into(), nonblank_text("Original nonblank requirement text; preserved independently of checklist rows.")),
         ("source".into(), reference.clone().allow_null()),
@@ -72,9 +77,10 @@ pub fn create_update_plan_tool() -> ToolSpec {
         pattern: Some(r"^[0-9a-f]{64}$".into()),
         ..JsonSchema::string(Some("Lowercase SHA-256.".into()))
     };
+    let evidence_reference = || bounded_text("Evidence reference (nonblank, up to 256 bytes).", 256);
     let necessity_evidence = JsonSchema {
         min_items: Some(1),
-        ..bounded_array(bounded_text("Evidence reference (nonblank, up to 256 bytes).", 256), None, 16)
+        ..bounded_array(evidence_reference(), None, 16)
     };
     let dependency_node = JsonSchema {
         all_of: Some(vec![
@@ -91,7 +97,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ]),
         ..JsonSchema::object(BTreeMap::from([
             ("id".into(), JsonSchema::string(Some("Retained native generation-N or tool executionId.".into()))),
-            ("evidenceRef".into(), bounded_text("Evidence reference (nonblank, up to 256 bytes).", 256)),
+            ("evidenceRef".into(), evidence_reference()),
             ("repeatOf".into(), JsonSchema::string(Some("A distinct retained native node; requires both identities.".into()))),
             ("workIdentity".into(), dependency_sha()),
             ("inputIdentity".into(), dependency_sha()),

@@ -129,7 +129,7 @@
     }
     return output({kind: "grouped", artifact_id: r.artifact_id, groups: [...groups.values()]}, full);
   }
-
+  const workspaceDetailsMissing = "Workspace metadata lacks member or dependency details";
   function cargoEdges(m, packageNameOrId) {
     if (!Array.isArray(m?.packages) || !Array.isArray(m.workspace_members)) {
       throw new TypeError("Expected complete Cargo metadata");
@@ -138,11 +138,11 @@
     const members = m.packages.filter(p => ids.has(p.id));
     if (members.length !== ids.size || new Set(members.map(p=>p.id)).size !== ids.size ||
         members.some(p=>typeof p.manifest_path!=="string" || !Array.isArray(p.dependencies))) {
-      throw new TypeError("Workspace metadata lacks member or dependency details");
+      throw new TypeError(workspaceDetailsMissing);
     }
     const exact = members.find(p=>p.id===packageNameOrId);
     const matches = exact ? [exact] : members.filter(p=>p.name===packageNameOrId);
-    if (matches.length !== 1) throw new TypeError("Expected a unique workspace package; use its Cargo ID");
+    if (matches.length !== 1) throw new TypeError(uniquePackageRequired);
     const selected = matches[0], path = p => p?.replaceAll("\\","/").replace(/\/$/,""),
       dir = p => path(p.manifest_path).replace(/\/[^/]+$/,"");
     // Match the path and name, not name alone (a registry crate may share it).
@@ -151,7 +151,7 @@
       .map(d=>({from:p.name, id:p.id, name:d.name, alias:d.rename??null, kind:d.kind??null,
         target:d.target??null, path:d.path??null, source:d.source??null})));
   }
-
+  const uniquePackageRequired = "Expected a unique workspace package; use its Cargo ID";
   // Match the single-package projection's order, including all outgoing edges.
   function cargoEdgesForPackages(m, keys) {
     if (!Array.isArray(keys) || !keys.length || keys.length > 64 ||
@@ -162,12 +162,12 @@
     const members = m.packages.filter(p => ids.has(p.id));
     if (members.length !== ids.size || new Set(members.map(p=>p.id)).size !== ids.size ||
         members.some(p=>typeof p.manifest_path!=="string" || !Array.isArray(p.dependencies)))
-      throw new TypeError("Workspace metadata lacks member or dependency details");
+      throw new TypeError(workspaceDetailsMissing);
     const exact = new Map(members.map(p=>[p.id,p]));
     const path = p => p.replaceAll("\\","/").replace(/\/$/,"");
     const selected = keys.map(k => {
       const matches = exact.has(k) ? [exact.get(k)] : members.filter(p=>p.name===k);
-      if (matches.length !== 1) throw new TypeError("Expected a unique workspace package; use its Cargo ID");
+      if (matches.length !== 1) throw new TypeError(uniquePackageRequired);
       return matches[0];
     });
     const incoming = new Map(), edges = new Map();
@@ -402,11 +402,11 @@
     const compact = evidenceJson(packet);
     return compact !== null && savesEvidenceTokens(plain, compact) ? packet : values;
   }
-
+  const invalidEvidenceSequence = "Invalid packed evidence sequence";
   function unpackEvidenceSequence(packet) {
     if (Array.isArray(packet)) return packet;
     if (packet === null || typeof packet !== "object")
-      throw new TypeError("Invalid packed evidence sequence");
+      throw new TypeError(invalidEvidenceSequence);
     if (Object.keys(packet).length === 1 && Array.isArray(packet.ranges) &&
         packet.ranges.length > 0 && packet.ranges.length <= 8192) {
       const values = [];
@@ -428,7 +428,7 @@
           Object.keys(row).length === row.length && [...row].every(cell => cell !== undefined))) {
       return rows.map(row => Object.fromEntries(columns.map((key, i) => [key, row[i]])));
     }
-    throw new TypeError("Invalid packed evidence sequence");
+    throw new TypeError(invalidEvidenceSequence);
   }
 
   // Narrow policy for workflows that define all stderr or a nonzero exit as

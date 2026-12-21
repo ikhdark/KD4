@@ -1,7 +1,9 @@
+use codex_protocol::config_types::Personality;
 use codex_protocol::error::Result as CoreResult;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelInstructionsVariables;
 use codex_protocol::openai_models::ModelMessages;
+use codex_protocol::openai_models::PERSONALITY_PLACEHOLDER;
 use codex_protocol::openai_models::TruncationMode;
 use codex_protocol::openai_models::TruncationPolicyConfig;
 
@@ -11,7 +13,6 @@ use codex_utils_output_truncation::approx_bytes_for_tokens;
 const LOCAL_FRIENDLY_TEMPLATE: &str =
     "You optimize for team morale and being a supportive teammate as much as code quality.";
 const LOCAL_PRAGMATIC_TEMPLATE: &str = "You are a deeply pragmatic, effective software engineer.";
-const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
 
 pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig) -> ModelInfo {
     if let Some(token_limit) = config.tool_output_token_limit {
@@ -35,14 +36,9 @@ pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig)
         model.uses_default_base_instructions = false;
         clear_instruction_messages(&mut model);
     } else {
-        if let Some(template) = model
-            .model_messages
-            .as_ref()
-            .and_then(|messages| messages.instructions_template.as_ref())
-        {
-            // Personality is emitted separately; retain the template's neutral policy
-            // even when personality is disabled, before clearing its style metadata.
-            let neutral = template.replace(PERSONALITY_PLACEHOLDER, "");
+        // Personality is emitted separately; retain the template's neutral policy
+        // even when personality is disabled, before clearing its style metadata.
+        if let Some(neutral) = model.render_instructions_template(Some(Personality::None)) {
             // Mirrored templates must not perturb established prompt/cache bytes.
             if neutral.trim() != model.base_instructions.trim() {
                 model.base_instructions = neutral;

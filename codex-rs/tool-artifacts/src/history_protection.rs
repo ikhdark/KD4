@@ -54,6 +54,10 @@ pub(super) enum ArtifactVerificationError {
 }
 
 impl ArtifactVerificationError {
+    fn invalid_id() -> Self {
+        Self::Invalid("invalid tool-output artifact id".to_string())
+    }
+
     pub(super) fn message(self) -> String {
         match self {
             Self::Invalid(message) | Self::Unavailable(message) => message,
@@ -80,9 +84,7 @@ pub(super) fn verify_tool_history_artifact_blocking(
         .file_stem()
         .and_then(|stem| stem.to_str())
         .and_then(|stem| stem.parse::<ToolOutputArtifactId>().ok())
-        .ok_or_else(|| {
-            ArtifactVerificationError::Invalid("invalid tool-output artifact id".to_string())
-        })?;
+        .ok_or_else(ArtifactVerificationError::invalid_id)?;
     let (mut metadata, snapshot, family_lease) =
         load_logical_metadata_with_snapshot(path, id).map_err(ArtifactVerificationError::read)?;
     if !metadata.coverage_complete()
@@ -186,11 +188,7 @@ async fn protect_tool_history_artifact_batch(
         let mut verified = Vec::new();
         for (id, (bytes, sha256)) in &references {
             let result = ToolOutputArtifactId::parse_canonical(id)
-                .ok_or_else(|| {
-                    ArtifactVerificationError::Invalid(
-                        "invalid tool-output artifact id".to_string(),
-                    )
-                })
+                .ok_or_else(ArtifactVerificationError::invalid_id)
                 .and_then(|_| {
                     verify_tool_history_artifact_blocking(
                         &verification_directory.join(format!("{id}.log")),
@@ -243,12 +241,13 @@ pub(super) fn publish_tool_history_protection(path: &Path) -> Result<(), String>
     let token = capture_retention_token(directory);
     let marker = active_tool_history_protection_path(path);
     let result = (|| {
+        let inspection_error = |error: std::io::Error| format!("failed to inspect artifact protection: {error}");
         match std::fs::symlink_metadata(&marker) {
             Ok(_) => {
                 let file = open_protection_marker(&marker)
                     .map_err(|error| format!("failed to open artifact protection: {error}"))?;
                 if !protection_marker_matches(file, ACTIVE_TOOL_HISTORY_PROTECTION_MARKER_BYTES)
-                    .map_err(|error| format!("failed to inspect artifact protection: {error}"))?
+                    .map_err(inspection_error)?
                 {
                     return Err("active tool-history protection marker is invalid".to_string());
                 }
@@ -257,7 +256,7 @@ pub(super) fn publish_tool_history_protection(path: &Path) -> Result<(), String>
                 create_new_protection_marker(&marker, ACTIVE_TOOL_HISTORY_PROTECTION_MARKER_BYTES)
                     .map_err(|error| format!("failed to protect artifact: {error}"))?;
             }
-            Err(error) => return Err(format!("failed to inspect artifact protection: {error}")),
+            Err(error) => return Err(inspection_error(error)),
         }
         sync_parent_directory(&marker)
             .map_err(|error| format!("failed to sync active tool-history protection: {error}"))?;
@@ -298,6 +297,9 @@ pub async fn prune_active_tool_history_artifact_protection(
         })?;
     let pruning: Result<Vec<PathBuf>, String> = (|| {
         let mut touched = Vec::new();
+        let directory_error = |error: std::io::Error| {
+            format!("failed to read active tool-history protection directory: {error}")
+        };
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -308,18 +310,10 @@ pub async fn prune_active_tool_history_artifact_protection(
                             "failed to inspect active tool-history protection directory: {error}"
                         ));
                     }
-                    Ok(_) => {
-                        return Err(format!(
-                            "failed to read active tool-history protection directory: {error}"
-                        ));
-                    }
+                    Ok(_) => return Err(directory_error(error)),
                 }
             }
-            Err(error) => {
-                return Err(format!(
-                    "failed to read active tool-history protection directory: {error}"
-                ));
-            }
+            Err(error) => return Err(directory_error(error)),
         };
         for entry in entries {
             let entry = entry.map_err(|error| format!("failed to read active tool-history protection entry: {error}"))?;

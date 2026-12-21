@@ -112,7 +112,7 @@ pub(crate) fn read_snapshot_payload<T>(
     } else {
         operation(&mut reader)
     };
-    result.map_err(|err| ReadToolOutputError::Io(format!("failed to read artifact: {err}")))
+    result.map_err(ReadToolOutputError::read_failed)
 }
 
 pub(crate) fn load_logical_metadata_with_snapshot(
@@ -203,10 +203,7 @@ pub(crate) fn load_logical_metadata_with_observation(
         limit.check_cancelled()?;
         // Raw captures need the actual length, not just the sidecar's claim.
         // Inspect this same file under the family lock, not a second path open.
-        let bytes = file
-            .metadata()
-            .map_err(|err| ReadToolOutputError::Io(format!("failed to inspect artifact: {err}")))?
-            .len();
+        let bytes = file.metadata().map_err(ReadToolOutputError::inspect_failed)?.len();
         limit.check_size(bytes)?;
         max_raw_bytes = max_raw_bytes.min(limit.max_bytes);
     }
@@ -291,10 +288,9 @@ pub(crate) fn visit_logical_range(
         limit.check_size(range.len())?;
     }
     if range.start > range.end || range.end > metadata.retained_bytes {
-        return Err(ReadToolOutputError::InvalidRange(format!(
-            "byte range must be within retained bytes 0..{}",
-            metadata.retained_bytes
-        )));
+        return Err(ReadToolOutputError::InvalidRange(
+            crate::retained_byte_range_message(metadata.retained_bytes),
+        ));
     }
     if metadata.retained_bytes > MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD.min(MAX_RETAINED_ARTIFACT_BYTES_TOTAL) {
         return Err(ReadToolOutputError::Corrupt("artifact exceeds its retained-byte limit".into()));
@@ -458,9 +454,7 @@ pub(crate) fn load_validated_logical_snapshot_with_limit(
     if !metadata.line_starts.is_empty()
         && canonical_line_starts(&snapshot).ok().as_ref() != Some(&metadata.line_starts)
     {
-        return Err(ReadToolOutputError::Corrupt(
-            "artifact line index does not match its validated snapshot".to_string(),
-        ));
+        return Err(ReadToolOutputError::invalid_line_index());
     }
     Ok(snapshot)
 }
@@ -469,10 +463,10 @@ pub(crate) fn validated_snapshot_range(
     snapshot: &[u8],
     range: CanonicalByteRange,
 ) -> Result<&[u8], ReadToolOutputError> {
-    let start = usize::try_from(range.start)
-        .map_err(|_| ReadToolOutputError::InvalidRange("byte range is too large".to_string()))?;
-    let end = usize::try_from(range.end)
-        .map_err(|_| ReadToolOutputError::InvalidRange("byte range is too large".to_string()))?;
+    let offset = |value: u64| usize::try_from(value)
+        .map_err(|_| ReadToolOutputError::InvalidRange("byte range is too large".to_string()));
+    let start = offset(range.start)?;
+    let end = offset(range.end)?;
     snapshot.get(start..end).ok_or_else(|| {
         ReadToolOutputError::InvalidRange(
             "byte range is outside the validated artifact snapshot".to_string(),

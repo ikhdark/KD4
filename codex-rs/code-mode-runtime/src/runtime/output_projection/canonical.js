@@ -32,12 +32,12 @@
     }
     return bytes;
   }
+  const integerRangeError = 'BigInt exceeds the exact JSON integer transport range';
   function canonicalReplacer(maxBytes) {
     let remaining = maxBytes, root = true;
     const parents = [];
-    // A batch can reference the same immutable body repeatedly. Cache only
-    // successfully counted strings, within this traversal and a small bound;
-    // every occurrence still spends its full encoded byte cost.
+    // Cache only successfully counted shared strings within this traversal and
+    // a small bound. Every occurrence still spends its full encoded byte cost.
     let stringCosts;
     let cachedChars = 0;
     const take = bytes => {
@@ -60,7 +60,7 @@
     return function bounded(key, item) {
       if (typeof item === 'bigint') {
         if (item < -9223372036854775808n || item > 18446744073709551615n)
-          throw new RangeError('BigInt exceeds the exact JSON integer transport range');
+          throw new RangeError(integerRangeError);
         item = rawJSON(item.toString());
       }
       // JSON unboxes these after its replacer. Do that once at the same point,

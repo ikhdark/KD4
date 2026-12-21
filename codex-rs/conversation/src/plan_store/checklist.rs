@@ -19,6 +19,9 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+const IN_PROGRESS_CONFLICT: &str =
+    "update_plan permits at most one in_progress step at a time; no changes were made.";
+
 /// An individual error section is capped by serialized bytes. Exact identities
 /// are never truncated; the enclosing view gives counts for omitted rows.
 #[derive(Serialize)]
@@ -70,7 +73,7 @@ impl PlanToolArgs {
             repair.push_lazy(|| serde_json::json!({"index": index, "step_preview": quoted_step(&item.step)}));
         }
         Err(format!(
-            "update_plan permits at most one in_progress step at a time; no changes were made. Keep exactly one and mark every other in_progress step completed if finished or pending if unfinished. Check the submitted plan for omitted rows: {}",
+            "{IN_PROGRESS_CONFLICT} Keep exactly one and mark every other in_progress step completed if finished or pending if unfinished. Check the submitted plan for omitted rows: {}",
             serde_json::json!(repair)
         ))
     }
@@ -451,6 +454,9 @@ pub(super) fn account_for_removed_steps(
             continued.insert(id.as_str());
         }
     }
+    let retirement = |step: &str, reason: &str| {
+        format!("Scope retirement proposal {}: {reason}", quoted_step(step))
+    };
     let mut dropped = HashSet::new();
     let mut records = Vec::new();
     for entry in superseded {
@@ -462,10 +468,7 @@ pub(super) fn account_for_removed_steps(
             {
                 return Err("an orphan must be continued or superseded with one non-empty reason, not both; no changes were made".into());
             }
-            records.push(format!(
-                "Scope retirement proposal {}: {reason}",
-                quoted_step(&orphan.text)
-            ));
+            records.push(retirement(&orphan.text, reason));
             continue;
         }
         let Some(original) = previous_by_id.get(entry.step_id.as_str()) else {
@@ -487,10 +490,7 @@ pub(super) fn account_for_removed_steps(
                 entry.step_id
             ));
         }
-        records.push(format!(
-            "Scope retirement proposal {}: {reason}",
-            quoted_step(&original.step)
-        ));
+        records.push(retirement(&original.step, reason));
     }
     let mut unaccounted = PlanRepairRows::default();
     for (id, item) in previous_steps.iter().filter(|(id, item)| {
@@ -572,7 +572,7 @@ fn in_progress_conflict(
         push(index, item, "pending");
     }
     format!(
-        "update_plan permits at most one in_progress step at a time; no changes were made. In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest full_v1 plan receipt and the submitted set for omitted rows. Repair rows at revision {revision}: {}",
+        "{IN_PROGRESS_CONFLICT} In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest full_v1 plan receipt and the submitted set for omitted rows. Repair rows at revision {revision}: {}",
         serde_json::json!(repair)
     )
 }

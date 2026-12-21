@@ -306,10 +306,7 @@ async fn resolve(
     }
     let result = if invocation.cancellation_token.is_cancelled() {
         Err("cancelled")
-    } else if args.path.starts_with("skill:")
-        || args.path.starts_with("context:")
-        || args.path.starts_with("git:")
-    {
+    } else if super::read_file::is_host_locator(&args.path) || args.path.starts_with("git:") {
         Err("unsupported_source")
     } else {
         expected_identity(invocation, &args, &mut value, recorded).await

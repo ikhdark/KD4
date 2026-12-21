@@ -209,54 +209,7 @@ fn render_schema(
                     // Include validation-only siblings too: a referenced type
                     // need not be restated beside its bounds. Otherwise those
                     // constraints silently bypass authoritative-schema recovery.
-                    let has_siblings = map.keys().any(|key| {
-                        matches!(
-                            key.as_str(),
-                            "type"
-                                | "properties"
-                                | "required"
-                                | "additionalProperties"
-                                | "items"
-                                | "prefixItems"
-                                | "const"
-                                | "enum"
-                                | "allOf"
-                                | "anyOf"
-                                | "oneOf"
-                                | "minimum"
-                                | "maximum"
-                                | "exclusiveMinimum"
-                                | "exclusiveMaximum"
-                                | "multipleOf"
-                                | "pattern"
-                                | "minLength"
-                                | "maxLength"
-                                | "format"
-                                | "minItems"
-                                | "maxItems"
-                                | "additionalItems"
-                                | "not"
-                                | "if"
-                                | "then"
-                                | "else"
-                                | "$dynamicRef"
-                                | "$recursiveRef"
-                                | "uniqueItems"
-                                | "contains"
-                                | "minContains"
-                                | "maxContains"
-                                | "unevaluatedItems"
-                                | "minProperties"
-                                | "maxProperties"
-                                | "patternProperties"
-                                | "propertyNames"
-                                | "unevaluatedProperties"
-                                | "dependentRequired"
-                                | "dependentSchemas"
-                                | "dependencies"
-                        )
-                    });
-                    return Ok(if dialect.is_empty() && has_siblings {
+                    return Ok(if dialect.is_empty() && keywords::has_validation_siblings(map) {
                         budget.incomplete = true;
                         format!(
                             "{rendered} /* $ref siblings not projected: schema dialect unspecified */"
@@ -510,8 +463,8 @@ struct BoundedLiteralWriter {
 
 fn write_typescript_literal(value: &JsonValue, writer: &mut BoundedLiteralWriter) -> std::io::Result<()> {
     match value {
-        JsonValue::Number(number) if number.as_i64().is_some_and(|number| number.unsigned_abs() > 9_007_199_254_740_991)
-            || number.as_u64().is_some_and(|number| number > 9_007_199_254_740_991) => write!(writer, "{number}n"),
+        JsonValue::Number(number) if number.as_i64().is_some_and(|number| number.unsigned_abs() > crate::MAX_JS_SAFE_INTEGER)
+            || number.as_u64().is_some_and(|number| number > crate::MAX_JS_SAFE_INTEGER) => write!(writer, "{number}n"),
         JsonValue::Array(values) => {
             writer.write_all(b"[")?;
             for (index, value) in values.iter().enumerate() {

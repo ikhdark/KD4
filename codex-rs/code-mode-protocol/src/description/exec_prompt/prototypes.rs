@@ -1,6 +1,11 @@
 //! Inline discovery and detailed contracts for the prototype workflows.
 
-pub(super) const GUIDANCE: &str = "- Large logs: await query_structured({paths,format:'jsonl',select:{alias:'/pointer'},filter?,group_by?,measures?,correlate_by?,limit?,after?}). See context:exec-reference /workflows/prototypes for query, register_workflow/run_workflow, verify_feature, revert_owned_changes and seal_workspace_build.";
+pub(super) const GUIDANCE: &str = concat!(
+    "- Large logs: await query_structured({paths,format:'jsonl',select:{alias:'/pointer'},filter?,group_by?,measures?,correlate_by?,limit?,after?}). ",
+    "See ",
+    exec_reference_locator!(),
+    " /workflows/prototypes for query, register_workflow/run_workflow, verify_feature, revert_owned_changes and seal_workspace_build.",
+);
 
 pub(super) fn prototypes() -> serde_json::Value {
     serde_json::json!({

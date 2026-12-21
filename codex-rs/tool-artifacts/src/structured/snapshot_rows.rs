@@ -8,7 +8,10 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{Format, MAX_DOCUMENT_BYTES, Rows};
+use super::{
+    Format, Rows, SELECTION_CANCELLED, check_document_size, delimited_reader, delimited_row,
+    json_rows, row_read_failed, skip_jsonl_rows,
+};
 
 /// Pure checkpoints owned by one immutable observation, never by a path or a
 /// caller-provided offset. The on-wire continuation still carries start_row.
@@ -98,7 +101,7 @@ pub(super) fn snapshot_rows<'a>(
     start_row: usize,
 ) -> Result<Rows<'a, StructuredDocumentReader<'a>>, String> {
     if cancelled(cancellation) {
-        return Err("structured selection cancelled".into());
+        return Err(SELECTION_CANCELLED.into());
     }
     if format == Format::Jsonl && !line_starts.is_empty() {
         let start = line_starts.get(start_row - 1).copied()
@@ -112,21 +115,10 @@ pub(super) fn snapshot_rows<'a>(
         // Snapshots without a dense line index can still be read. Check
         // cancellation between source rows while locating a legacy cursor.
         let mut reader = StructuredDocumentReader { input: Cursor::new(bytes), cancellation };
-        for _ in 1..start_row {
-            if cancelled(cancellation) {
-                return Err("structured selection cancelled".into());
-            }
-            match reader.skip_until(b'\n') {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) => return Err(format!("row read failed: {error}")),
-            }
-        }
+        skip_jsonl_rows(&mut reader, start_row - 1, cancellation)?;
         return Ok(Rows::Jsonl(reader));
     }
-    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err("JSON/CSV/TSV extraction supports at most 16 MiB; use JSONL for streaming logs".into());
-    }
+    check_document_size(bytes)?;
     if format == Format::Json {
         let reservation = snapshot_json_retention_reservation(bytes.len());
         let cache = cache.filter(|_| reservation != 0);
@@ -137,7 +129,7 @@ pub(super) fn snapshot_rows<'a>(
             let retain = cache.is_some() && fits_json_retention(&parsed, reservation, cancellation);
             // Never publish a cancellation-dependent failure in immutable state.
             if cancelled(cancellation) {
-                return Err("structured selection cancelled".into());
+                return Err(SELECTION_CANCELLED.into());
             }
             if let Some(cache) = cache.filter(|_| retain) {
                 Cow::Borrowed(cache.json.get_or_init(|| parsed).as_ref().map_err(Clone::clone)?)
@@ -145,45 +137,25 @@ pub(super) fn snapshot_rows<'a>(
                 Cow::Owned(parsed?)
             }
         };
-        let rows: Box<dyn Iterator<Item = Result<Cow<'a, Value>, String>> + 'a> = match ready {
-            Cow::Borrowed(document) => match document.pointer(pointer) {
-                Some(Value::Array(rows)) => Box::new(rows.iter().skip(start_row - 1).map(|row| Ok(Cow::Borrowed(row)))),
-                Some(row @ Value::Object(_)) => Box::new(std::iter::once(row).skip(start_row - 1).map(|row| Ok(Cow::Borrowed(row)))),
-                Some(_) => return Err("JSON rows pointer must select an array or object".into()),
-                None => return Err("JSON rows pointer was not found".into()),
-            },
-            Cow::Owned(mut document) => match document.pointer_mut(pointer).map(Value::take) {
-                Some(Value::Array(rows)) => Box::new(rows.into_iter().skip(start_row - 1).map(|row| Ok(Cow::Owned(row)))),
-                Some(row @ Value::Object(_)) => Box::new(std::iter::once(row).skip(start_row - 1).map(|row| Ok(Cow::Owned(row)))),
-                Some(_) => return Err("JSON rows pointer must select an array or object".into()),
-                None => return Err("JSON rows pointer was not found".into()),
-            },
-        };
-        return Ok(Rows::Document(rows));
+        return json_rows(ready, pointer, start_row - 1);
     }
-    let mut csv = csv::ReaderBuilder::new()
-        .delimiter(if format == Format::Tsv { b'\t' } else { b',' })
-        .from_reader(StructuredDocumentReader { input: Cursor::new(bytes), cancellation });
-    let headers = csv.headers().map_err(|error| format!("invalid header: {error}"))?.clone();
-    let mut seen = std::collections::BTreeSet::new();
-    if headers.is_empty()
-        || headers.iter().any(|header| header.is_empty() || !seen.insert(header))
-    {
-        return Err("CSV/TSV requires nonempty, unique column names".into());
-    }
+    let (mut csv, headers) = delimited_reader(
+        StructuredDocumentReader { input: Cursor::new(bytes), cancellation },
+        format,
+    )?;
     let checkpoints = cache.map(|cache| &cache.delimited[usize::from(format == Format::Tsv)]);
     let mut row = 1;
     if let Some((nearest, position)) = checkpoints.and_then(|entries| {
         entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .range(..=start_row).next_back().map(|(&row, position)| (row, position.clone()))
     }) {
-        csv.seek(position).map_err(|error| format!("row read failed: {error}"))?;
+        csv.seek(position).map_err(row_read_failed)?;
         row = nearest;
     }
     let mut record = csv::StringRecord::new();
     while row < start_row {
         if cancelled(cancellation) {
-            return Err("structured selection cancelled".into());
+            return Err(SELECTION_CANCELLED.into());
         }
         if matches!(csv.read_record(&mut record), Ok(false)) {
             return Ok(Rows::Document(Box::new(std::iter::empty())));
@@ -206,9 +178,7 @@ pub(super) fn snapshot_rows<'a>(
         match csv.read_record(&mut record) {
             Ok(false) => None,
             Err(error) => Some(Err(error.to_string())),
-            Ok(true) => Some(Ok(Cow::Owned(Value::Object(headers.iter().zip(record.iter())
-                .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
-                .collect())))),
+            Ok(true) => Some(Ok(Cow::Owned(delimited_row(&headers, &record)))),
         }
     }))))
 }
@@ -237,7 +207,7 @@ pub(super) struct StructuredDocumentReader<'a> {
 impl Read for StructuredDocumentReader<'_> {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
         if cancelled(self.cancellation) {
-            return Err(std::io::Error::other("structured selection cancelled"));
+            return Err(std::io::Error::other(SELECTION_CANCELLED));
         }
         let max = output.len().min(16 * 1024);
         self.input.read(&mut output[..max])
@@ -247,7 +217,7 @@ impl Read for StructuredDocumentReader<'_> {
 impl BufRead for StructuredDocumentReader<'_> {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         if cancelled(self.cancellation) {
-            return Err(std::io::Error::other("structured selection cancelled"));
+            return Err(std::io::Error::other(SELECTION_CANCELLED));
         }
         let bytes = self.input.fill_buf()?;
         Ok(match self.cancellation {

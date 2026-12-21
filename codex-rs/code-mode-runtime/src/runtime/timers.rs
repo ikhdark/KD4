@@ -177,12 +177,13 @@ pub(super) fn schedule_timeout(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
 ) -> Result<Option<u64>, String> {
+    const CALLBACK_REQUIRED: &str = "setTimeout expects a function callback";
     let callback = args.get(0);
     if !callback.is_function() {
-        return Err("setTimeout expects a function callback".to_string());
+        return Err(CALLBACK_REQUIRED.to_string());
     }
     let callback = v8::Local::<v8::Function>::try_from(callback)
-        .map_err(|_| "setTimeout expects a function callback".to_string())?;
+        .map_err(|_| CALLBACK_REQUIRED.to_string())?;
 
     let Some(delay) = args.get(1).number_value(scope) else {
         // Preserve the pending coercion exception, without registering work.
@@ -197,7 +198,7 @@ pub(super) fn schedule_timeout(
     let callback = v8::Global::new(scope, callback);
     let state = scope
         .get_slot_mut::<RuntimeState>()
-        .ok_or_else(|| "runtime state unavailable".to_string())?;
+        .ok_or_else(|| RuntimeState::UNAVAILABLE.to_string())?;
     if state.pending_timeouts.len() >= MAX_PENDING_TIMEOUTS_PER_CELL {
         return Err(format!(
             "code mode cell exceeded its limit of {MAX_PENDING_TIMEOUTS_PER_CELL} pending timers"
@@ -232,7 +233,7 @@ pub(super) fn clear_timeout(
     }
 
     let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
-        return Err("runtime state unavailable".to_string());
+        return Err(RuntimeState::UNAVAILABLE.to_string());
     };
     if state.pending_timeouts.remove(&timeout_id).is_some() {
         state.timer_scheduler.cancel(timeout_id);
@@ -247,7 +248,7 @@ pub(super) fn invoke_timeout_callback(
     let callback = {
         let state = scope
             .get_slot_mut::<RuntimeState>()
-            .ok_or_else(|| "runtime state unavailable".to_string())?;
+            .ok_or_else(|| RuntimeState::UNAVAILABLE.to_string())?;
         state.pending_timeouts.remove(&timeout_id)
     };
     let Some(callback) = callback else {
@@ -266,7 +267,7 @@ pub(super) fn invoke_timeout_callback(
         return Err(tc
             .exception()
             .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| "unknown code mode exception".to_string()));
+            .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string()));
     }
 
     Ok(ControlFlow::Continue(()))

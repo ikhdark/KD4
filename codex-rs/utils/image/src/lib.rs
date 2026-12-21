@@ -38,13 +38,13 @@ pub use crate::error::ImageProcessingError;
 /// sessions use ExecutorFileSystem's cancellable stable-snapshot reader instead.
 pub fn read_image_source(path: &Path) -> std::io::Result<Vec<u8>> {
     let metadata = std::fs::metadata(path)?;
-    inspect_image_source(&metadata)?;
+    validate_image_source(metadata.is_file(), metadata.len())?;
     let mut file = std::fs::File::open(path)?;
     read_opened_image_source(&mut file)
 }
 
-fn inspect_image_source(metadata: &std::fs::Metadata) -> std::io::Result<()> {
-    if !metadata.is_file() || metadata.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES as u64 {
+pub fn validate_image_source(is_file: bool, size: u64) -> std::io::Result<()> {
+    if !is_file || size > MAX_PROMPT_IMAGE_SOURCE_BYTES as u64 {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "image source must be a regular file no larger than 64 MiB",
@@ -59,7 +59,7 @@ fn inspect_image_source(metadata: &std::fs::Metadata) -> std::io::Result<()> {
 fn read_opened_image_source(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let before = file.metadata()?;
-    inspect_image_source(&before)?;
+    validate_image_source(before.is_file(), before.len())?;
     let mut bytes = Vec::new();
     file.by_ref()
         .take(MAX_PROMPT_IMAGE_SOURCE_BYTES as u64 + 1)

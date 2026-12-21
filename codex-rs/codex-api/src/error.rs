@@ -72,6 +72,17 @@ pub enum ApiError {
 const RECONNECTABLE_CLOSE_MARKER: &str = " (reconnectable close)";
 
 impl ApiError {
+    pub const DISPATCH_OUTCOME_UNKNOWN_CODE: &str = "dispatch_outcome_unknown";
+    pub const SEARCH_DEADLINE_CODE: &str = "search_deadline_exceeded";
+    pub const SEARCH_DECODE_DEADLINE_CODE: &str = "search_response_decode_deadline_exceeded";
+
+    pub(crate) fn dispatch_outcome_unknown(message: String) -> Self {
+        Self::ProviderFailure {
+            code: Some(Self::DISPATCH_OUTCOME_UNKNOWN_CODE.into()),
+            message,
+        }
+    }
+
     /// A complete frame violated the provider protocol; replay is not recovery.
     pub fn invalid_response(message: impl Into<String>) -> Self {
         Self::ProviderFailure {

@@ -54,6 +54,9 @@ pub(super) fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallErr
     use BuildRouteAwareHttpClientError as BuildError;
     use RouteAwareClientPoolError as PoolError;
 
+    const INVALID_ENDPOINT: &str =
+        "The provider endpoint configuration is invalid. Correct it before retrying.";
+
     let message = match error {
         RouteAwareRequestError::Timeout => return search_deadline_error(),
         RouteAwareRequestError::Route(PoolError::Resolve(_)) => {
@@ -74,12 +77,8 @@ pub(super) fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallErr
         RouteAwareRequestError::Route(PoolError::Build(_) | PoolError::BuildTask(_)) => {
             "Local HTTP client construction failed."
         }
-        RouteAwareRequestError::Build(_) => {
-            "The provider endpoint configuration is invalid. Correct it before retrying."
-        }
-        RouteAwareRequestError::Request(error) if error.is_builder() => {
-            "The provider endpoint configuration is invalid. Correct it before retrying."
-        }
+        RouteAwareRequestError::Build(_) => INVALID_ENDPOINT,
+        RouteAwareRequestError::Request(error) if error.is_builder() => INVALID_ENDPOINT,
         _ => "HTTP client setup did not finish successfully.",
     };
     setup_error(message)
@@ -97,21 +96,31 @@ pub(super) fn search_deadline_error() -> FunctionCallError {
 
 const SEARCH_CONTEXT_ERROR: &str = "Web search exceeded its context limit. Shorten the explicit commands or reduce recent conversation history, which is attached automatically and is not a command field.";
 const SEARCH_POLICY_ERROR: &str = "Web search was blocked by policy. Do not retry the same operation.";
-const GENERIC_REQUEST_REJECTION: &str =
-    "Web search rejected the request. Correct the commands or reduce the request before retrying.";
+
+fn replay_stopped(reason: &str) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!(
+        "{reason} Automatic replay was stopped to avoid duplicating the operation."
+    ))
+}
 
 pub(super) fn search_error(error: &ApiError) -> FunctionCallError {
     let message = match error {
-        ApiError::ProviderFailure { code: Some(code), .. } if code == "search_deadline_exceeded" => {
+        ApiError::ProviderFailure { code: Some(code), .. } if code == ApiError::SEARCH_DEADLINE_CODE => {
             return search_deadline_error();
         }
         ApiError::ProviderFailure { code: Some(code), .. }
-            if code == "search_response_decode_deadline_exceeded" =>
+            if code == ApiError::SEARCH_DECODE_DEADLINE_CODE =>
         {
-            "Web search received a response, but decoding did not finish within the operation deadline. Automatic replay was stopped to avoid duplicating the operation."
+            return replay_stopped(
+                "Web search received a response, but decoding did not finish within the operation deadline.",
+            );
         }
-        ApiError::ProviderFailure { code: Some(code), .. } if code == "dispatch_outcome_unknown" => {
-            "Web search may have run, but no complete response was received. Automatic replay was stopped to avoid duplicating the operation."
+        ApiError::ProviderFailure { code: Some(code), .. }
+            if code == ApiError::DISPATCH_OUTCOME_UNKNOWN_CODE =>
+        {
+            return replay_stopped(
+                "Web search may have run, but no complete response was received.",
+            );
         }
         ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
             if matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
@@ -201,11 +210,21 @@ pub(super) fn temporary_search_error(advice: Option<RetryAfter>) -> FunctionCall
     FunctionCallError::RespondToModel(message)
 }
 
+// Provider code, legacy message prefix, and the only reason exposed for either.
+const PARAMETER_ERRORS: &[(&str, &str, &str)] = &[
+    ("invalid_type", "Invalid type for '", "wrong value type"),
+    ("invalid_value", "Invalid value for '", "invalid value"),
+    ("missing_required_parameter", "Missing required parameter: '", "required value missing"),
+    ("unsupported_parameter", "Unsupported parameter: '", "unsupported parameter"),
+    ("unknown_parameter", "Unknown parameter: '", "unknown parameter"),
+    ("unsupported_value", "Unsupported value: '", "unsupported value"),
+];
+
 fn request_rejection(diagnostic: Option<&str>) -> String {
     // Provider bodies and messages can contain credentials, user input, or
     // instructions. Use them only to select fixed known fields and reasons.
     let Some(diagnostic) = diagnostic.filter(|text| text.len() <= 8 * 1024) else {
-        return GENERIC_REQUEST_REJECTION.to_string();
+        return rejection_message(None, None);
     };
     let value = serde_json::from_str::<Value>(diagnostic).ok();
     let error = value.as_ref().map(|value| value.get("error").unwrap_or(value));
@@ -233,16 +252,7 @@ fn request_rejection(diagnostic: Option<&str>) -> String {
     }
 
     let field = error.and_then(|error| error.get("param")?.as_str());
-    let from_message = [
-        ("Invalid type for '", "wrong value type"),
-        ("Invalid value for '", "invalid value"),
-        ("Missing required parameter: '", "required value missing"),
-        ("Unsupported parameter: '", "unsupported parameter"),
-        ("Unknown parameter: '", "unknown parameter"),
-        ("Unsupported value: '", "unsupported value"),
-    ]
-    .into_iter()
-    .find_map(|(prefix, reason)| {
+    let from_message = PARAMETER_ERRORS.iter().find_map(|&(_, prefix, reason)| {
         let (field, _) = message.strip_prefix(prefix)?.split_once('\'')?;
         Some((field, reason))
     });
@@ -250,30 +260,27 @@ fn request_rejection(diagnostic: Option<&str>) -> String {
         .and_then(search_field)
         .or_else(|| from_message.and_then(|(field, _)| search_field(field)));
     let reason = codes
-        .find_map(|code| {
-            Some(match code {
-                "invalid_type" => "wrong value type",
-                "invalid_value" => "invalid value",
-                "missing_required_parameter" => "required value missing",
-                "unsupported_parameter" => "unsupported parameter",
-                "unknown_parameter" => "unknown parameter",
-                "unsupported_value" => "unsupported value",
-                "string_above_max_length" | "array_above_max_length" | "request_too_large" => {
-                    "size limit exceeded"
-                }
-                "invalid_parameter" | "invalid_parameter_combination" => {
-                    "invalid parameter or combination"
-                }
-                _ => return None,
-            })
+        .find_map(|code| match code {
+            "string_above_max_length" | "array_above_max_length" | "request_too_large" => {
+                Some("size limit exceeded")
+            }
+            "invalid_parameter" | "invalid_parameter_combination" => {
+                Some("invalid parameter or combination")
+            }
+            _ => PARAMETER_ERRORS
+                .iter()
+                .find_map(|&(name, _, reason)| (name == code).then_some(reason)),
         })
         .or(from_message.map(|(_, reason)| reason));
+    rejection_message(field, reason)
+}
 
+fn rejection_message(field: Option<&str>, reason: Option<&str>) -> String {
     let reason = match (field, reason) {
         (Some(field), Some(reason)) => format!(" in `{field}` ({reason})"),
         (Some(field), None) => format!(" in `{field}`"),
         (None, Some(reason)) => format!(" ({reason})"),
-        (None, None) => return GENERIC_REQUEST_REJECTION.to_string(),
+        (None, None) => String::new(),
     };
     let next_step = match field {
         Some("input") => "Recent conversation history is attached automatically, separately from the explicit commands; reduce that history before retrying.",

@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use super::super::schema::CRITERION_STATUSES;
+use super::super::schema::RECEIPT_TEMPLATE_STATUSES;
 use crate::context::ContextualUserFragment;
 use crate::context::TaskCapsuleFragment;
 use codex_agent_task_store::Assignment;
@@ -261,53 +263,133 @@ async fn normalize_relevant_handles(
 
 // Select from the admitted contract, never the task name or objective text.
 // Independent review can also cover root-owned work without a sealed target.
-pub(super) fn typed_assignment_guidance(assignment: &Assignment) -> &'static str {
+fn typed_assignment_guidance(assignment: &Assignment) -> &'static str {
     match assignment.assignment_kind {
         AssignmentKind::ReadOnly if !assignment.independent_review => {
-            "\n\nInvestigator: Trace the question from the triggering input through the owner to the affected consumer. Distinguish observed facts from hypotheses, check competing explanations and cite the decisive locations. Report remaining uncertainty and the smallest useful next step."
+            "\n\nInvestigator: Trace the question from the triggering input through the owner to the affected consumer. \
+             Distinguish observed facts from hypotheses, check competing explanations and cite the decisive locations. \
+             Report remaining uncertainty and the smallest useful next step."
         }
         AssignmentKind::ScopedWrite => {
-            "\n\nImplementer: Trace the requested behavior to its owner, honor the assigned contract and preserve valid callers and user changes. Make the smallest complete scoped change. Inspect the final diff and verify both the affected behavior and what must stay unchanged. Report required changes beyond your scope to root."
+            "\n\nImplementer: Trace the requested behavior to its owner, honor the assigned contract and preserve valid callers and user changes. \
+             Make the smallest complete scoped change. \
+             Inspect the final diff and verify both the affected behavior and what must stay unchanged. \
+             Report required changes beyond your scope to root."
         }
         AssignmentKind::ReadOnly | AssignmentKind::Review => {
-            "\n\nReviewer: Independently compare the specified change with its baseline and requirements. Trace affected callers, failure paths and preserved behavior. For each confirmed defect give severity, location, trigger, observed or inferred impact and supporting evidence; distinguish pre-existing issues. Lead the receipt summary with the reviewed revision or attempt and your recommendation: changes needed, no defects found within stated coverage, or insufficient evidence. Identify material gaps. Completion describes your review, not target acceptance. Do not edit or set gates."
+            "\n\nReviewer: Independently compare the specified change with its baseline and requirements. \
+             Trace affected callers, failure paths and preserved behavior. \
+             For each confirmed defect give severity, location, trigger, observed or inferred impact and supporting evidence; \
+             distinguish pre-existing issues. \
+             Lead the receipt summary with the reviewed revision or attempt and your recommendation: changes needed, no defects found within stated coverage, or insufficient evidence. \
+             Identify material gaps. \
+             Completion describes your review, not target acceptance. \
+             Do not edit or set gates."
         }
     }
 }
 
-pub(super) const TYPED_READ_ONLY: &str = "\n\nRead-only: Commands are not sandboxed to this assignment. Use native reads or known non-mutating commands. Do not create report files, logs, caches or build outputs, even in scratch, or change shared state. If required evidence would need such effects, report the exact gap to root.";
-pub(super) const TYPED_RELATION_HANDOFF: &str = "\n\nGet the review target handoff with agent_task/get on your OWN assignment_id without attempt_id. Match the target's admitted attempt to its current sealed receipt before relying on it. Recover only needed fields via canonical_recovery and the supplied pointers. Reuse matching evidence from this read. Report missing or superseded targets to root; never silently judge a replacement attempt. Recheck relevant live source for drift.";
-pub(super) const TYPED_RECEIPT_LIFECYCLE: &str = "This is an explicit typed assignment. Before acting on a follow-up, use agent_task/get with your own assignment_id to recover the current attempt and effective contract; the immutable bootstrap may describe an earlier attempt. Otherwise use agent_task/get only for required handoffs, missing contract details or ambiguous evidence. Before your final response, call agent_task/submit_receipt with the actual outcome and available evidence; report missing validation honestly. A final response alone does not seal this typed assignment. Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; write_scope and prohibited_changes limit changes.";
-pub(super) const TYPED_DEPENDENCY_RECEIPTS: &str = "\n\nUse dependency_receipt_pins to identify the admitted prerequisite receipts. Fetch any not already supplied by exact assignment_id and attempt_id. If the pins are absent or you are resuming, use agent_task/get with your own assignment_id and read task.dependency_admissions (for compact results, use dependency_provenance.recovery_json_pointer with canonical_recovery.artifact_id via read_tool_output); do not substitute a prerequisite's latest attempt. These pins are historical, not current authorization.";
-pub(super) const TYPED_WRITABLE_VALIDATION: &str = "\n\nCommands are not sandboxed to your write scope. Use guarded apply_patch in the bound repository for edits, never shell writes. Check indirect effects before running commands; keep generated output and process effects within authorized limits. Use permitted native tools to verify your work. Run permitted checks assigned by the contract, including explicitly assigned builds or benchmarks, or one direct check of your changed files. The parent coordinates shared runs and owns remaining verification; report exact inputs and gaps. Do not search for fixtures, retained evidence, prior results or workloads the contract does not name; report that verification as not run. For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. Report failures and unperformed work honestly. Reports do not replace native source evidence or root acceptance.";
+const TYPED_READ_ONLY: &str =
+    "\n\nRead-only: Commands are not sandboxed to this assignment. \
+     Use native reads or known non-mutating commands. \
+     Do not create report files, logs, caches or build outputs, even in scratch, or change shared state. \
+     If required evidence would need such effects, report the exact gap to root.";
 
-/// The one mandatory call's argument shape with this assignment's criterion
-/// IDs. Every typed worker submits a receipt, so stating the shape once in
-/// the stable child instructions replaces a schema lookup per worker.
-pub(super) fn typed_receipt_arguments(assignment: &Assignment, attempt: &Attempt) -> String {
+const TYPED_RELATION_HANDOFF: &str =
+    "\n\nGet the review target handoff with agent_task/get on your OWN assignment_id without attempt_id. \
+     Match the target's admitted attempt to its current sealed receipt before relying on it. \
+     Recover only needed fields via canonical_recovery and the supplied pointers. \
+     Reuse matching evidence from this read. \
+     Report missing or superseded targets to root; \
+     never silently judge a replacement attempt. \
+     Recheck relevant live source for drift.";
+
+const TYPED_RECEIPT_LIFECYCLE: &str =
+    "This is an explicit typed assignment. \
+     Before acting on a follow-up, use agent_task/get with your own assignment_id to recover the current attempt and effective contract; \
+     the immutable bootstrap may describe an earlier attempt. \
+     Otherwise use agent_task/get only for required handoffs, missing contract details or ambiguous evidence. \
+     Before your final response, call agent_task/submit_receipt with the actual outcome and available evidence; \
+     report missing validation honestly. \
+     A final response alone does not seal this typed assignment. \
+     Your read_scope names primary inputs and overlap identity, not a read restriction: read and search any other relevant, permitted file; \
+     write_scope and prohibited_changes limit changes.";
+
+const TYPED_DEPENDENCY_RECEIPTS: &str =
+    "\n\nUse dependency_receipt_pins to identify the admitted prerequisite receipts. \
+     Fetch any not already supplied by exact assignment_id and attempt_id. \
+     If the pins are absent or you are resuming, use agent_task/get with your own assignment_id and read task.dependency_admissions (for compact results, use dependency_provenance.recovery_json_pointer with canonical_recovery.artifact_id via read_tool_output); \
+     do not substitute a prerequisite's latest attempt. \
+     These pins are historical, not current authorization.";
+
+const TYPED_WRITABLE_VALIDATION: &str =
+    "\n\nCommands are not sandboxed to your write scope. \
+     Use guarded apply_patch in the bound repository for edits, never shell writes. \
+     Check indirect effects before running commands; \
+     keep generated output and process effects within authorized limits. \
+     Use permitted native tools to verify your work. \
+     Run permitted checks assigned by the contract, including explicitly assigned builds or benchmarks, or one direct check of your changed files. \
+     The parent coordinates shared runs and owns remaining verification; \
+     report exact inputs and gaps. \
+     Do not search for fixtures, retained evidence, prior results or workloads the contract does not name; \
+     report that verification as not run. \
+     For report_only criteria, put the actual outcome, input identity and raw result or locator in criterion_results.evidence. \
+     Report failures and unperformed work honestly. \
+     Reports do not replace native source evidence or root acceptance.";
+
+// Keep receipt instructions in child configuration, not the canonical capsule.
+// Select access guidance and its matching receipt example together.
+pub(super) fn append_worker_instructions(
+    instructions: &mut String,
+    assignment: &Assignment,
+    attempt: &Attempt,
+) {
+    if !instructions.is_empty() {
+        instructions.push_str("\n\n");
+    }
+    instructions.push_str(TYPED_RECEIPT_LIFECYCLE);
+    instructions.push_str(typed_assignment_guidance(assignment));
+    let declared_changes = if assignment.write_scope.is_empty() {
+        instructions.push_str(TYPED_READ_ONLY);
+        serde_json::json!([])
+    } else {
+        instructions.push_str(TYPED_WRITABLE_VALIDATION);
+        serde_json::json!([{"path": "<repository-relative path>", "summary": "<change>"}])
+    };
+    if assignment.relation.is_some() {
+        instructions.push_str(TYPED_RELATION_HANDOFF);
+    }
+    if !assignment.dependencies.is_empty() {
+        instructions.push_str(TYPED_DEPENDENCY_RECEIPTS);
+    }
+
+    // Every typed worker submits a receipt. State the shape once with the
+    // admitted criterion IDs to avoid a separate schema lookup.
+    let criterion_status = CRITERION_STATUSES.join("|");
     let results = assignment
         .effective_criteria(attempt.amendment.as_ref())
         .iter()
         .map(|criterion| {
             serde_json::json!({
                 "criterion_id": criterion.id,
-                "status": "passed|failed|not_run",
+                "status": criterion_status,
                 "evidence": "<actual result or locator>",
             })
         })
         .collect::<Vec<_>>();
-    let declared_changes = if assignment.write_scope.is_empty() {
-        serde_json::json!([])
-    } else {
-        serde_json::json!([{"path": "<repository-relative path>", "summary": "<change>"}])
-    };
     let arguments = serde_json::json!({
-        "status": "completed|needs_main|blocked|failed",
+        "status": RECEIPT_TEMPLATE_STATUSES.join("|"),
         "summary": "<outcome>",
         "criterion_results": results,
         "declared_changes": declared_changes,
     });
-    format!(
-        "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; call it with these directly, without printing its description first (replace each placeholder; a correction may add criterion IDs but never removes the original IDs; declared_changes is [] when nothing changed; add blockers, risks or next_action only when they exist; omit validation_call_ids for auto-citation of unambiguous passing inspections on completed or needs_main receipts and current executions on completed receipts only; for other passing native criteria or ambiguous evidence supply criterion_results[].evidence_ref with call_id):\n{arguments}"
-    )
+    instructions.push_str(&format!(
+        "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; \
+         call it with these directly, without printing its description first (replace each placeholder; \
+         a correction may add criterion IDs but never removes the original IDs; \
+         declared_changes is [] when nothing changed; \
+         add blockers, risks or next_action only when they exist; \
+         omit validation_call_ids for auto-citation of unambiguous passing inspections on completed or needs_main receipts and current executions on completed receipts only; \
+         for other passing native criteria or ambiguous evidence supply criterion_results[].evidence_ref with call_id):\n{arguments}"
+    ));
 }

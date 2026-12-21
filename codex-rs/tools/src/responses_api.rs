@@ -116,15 +116,7 @@ impl LoadableToolSpec {
     pub fn callable_tool_names(&self) -> Vec<ToolName> {
         match self {
             Self::Function(tool) => vec![ToolName::plain(tool.name.clone())],
-            Self::Namespace(namespace) => namespace
-                .tools
-                .iter()
-                .map(|tool| match tool {
-                    ResponsesApiNamespaceTool::Function(tool) => {
-                        ToolName::namespaced(namespace.name.clone(), tool.name.clone())
-                    }
-                })
-                .collect(),
+            Self::Namespace(namespace) => namespace.callable_tool_names().collect(),
         }
     }
 }
@@ -134,6 +126,24 @@ pub struct ResponsesApiNamespace {
     pub name: String,
     pub description: String,
     pub tools: Vec<ResponsesApiNamespaceTool>,
+}
+
+impl ResponsesApiNamespace {
+    pub fn callable_tool_names(&self) -> impl Iterator<Item = ToolName> + '_ {
+        self.tools.iter().map(|tool| {
+            let ResponsesApiNamespaceTool::Function(tool) = tool;
+            ToolName::namespaced(self.name.clone(), tool.name.clone())
+        })
+    }
+
+    /// Keep equal names in registration order in both merged and wire schemas.
+    pub fn sort_tools_by_name(&mut self) {
+        self.tools.sort_by(|left, right| {
+            let ResponsesApiNamespaceTool::Function(left) = left;
+            let ResponsesApiNamespaceTool::Function(right) = right;
+            left.name.cmp(&right.name)
+        });
+    }
 }
 
 pub fn default_namespace_description(namespace_name: &str) -> String {

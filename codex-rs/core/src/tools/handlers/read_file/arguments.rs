@@ -66,10 +66,8 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
             filter.validate()?;
         }
         if let Some(revision) = &raw.revision {
-            if revision.trim().is_empty() || revision.contains(['\0', '\n', '\r']) {
-                return Err("revision must be a nonempty Git commit revision".into());
-            }
-            if raw.path.starts_with("skill:") || raw.path.starts_with("context:") {
+            codex_git_utils::validate_read_revision(revision)?;
+            if super::is_host_locator(&raw.path) {
                 return Err("revision is only supported for repository files".into());
             }
         }
@@ -86,8 +84,7 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
         let filesystem_bytes = || {
             raw.revision.is_none()
                 && if_source_hash.is_none()
-                && !raw.path.starts_with("skill:")
-                && !raw.path.starts_with("context:")
+                && !super::is_host_locator(&raw.path)
                 && selectors.as_ref().is_some_and(|selectors| {
                     !selectors.is_empty() && selectors.iter().all(|selector| {
                         matches!(selector, FileSelector::Exact(ToolOutputSelector::Bytes { .. }))

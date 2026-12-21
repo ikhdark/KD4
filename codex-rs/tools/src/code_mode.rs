@@ -20,6 +20,23 @@ impl CodeModeToolSearchStatus {
             Self::Aborted => "aborted",
         }
     }
+
+    pub const EXECUTION: &'static str = "client";
+
+    pub fn response_item(
+        self,
+        call_id: String,
+        tools: Vec<JsonValue>,
+        omitted_result_count: Option<usize>,
+    ) -> codex_protocol::models::ResponseInputItem {
+        codex_protocol::models::ResponseInputItem::ToolSearchOutput {
+            call_id,
+            status: self.as_str().to_string(),
+            execution: Self::EXECUTION.to_string(),
+            tools,
+            omitted_result_count,
+        }
+    }
 }
 
 pub fn code_mode_tool_search_result(
@@ -29,7 +46,7 @@ pub fn code_mode_tool_search_result(
 ) -> JsonValue {
     serde_json::json!({
         "status": status.as_str(),
-        "execution": "client",
+        "execution": CodeModeToolSearchStatus::EXECUTION,
         "search_complete": matches!(status, CodeModeToolSearchStatus::Completed),
         "tools": tools,
         "omitted_result_count": omitted_result_count,
@@ -39,14 +56,17 @@ pub fn code_mode_tool_search_result(
 const CODE_MODE_TOOL_SEARCH_RESULT_GUIDANCE: &str = "In code mode, inspect `status` and `search_complete` before reusing a discovery result. `completed` is complete; `incomplete` remains retryable, including bounded matches or an unavailable catalog even with zero omitted contracts. `omitted_result_count` counts omitted contracts when known; `aborted` has a null count. Reuse complete results only for the same catalog version, query, limit, scope, and permissions. Resolve returned or `activated_omitted_tools` names with `resolve_tool(name)`; repeat or refine discovery when enumeration is incomplete. A returned namespace tool is callable as `resolve_tool(\"<namespace>.<name>\")`.";
 
 pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
+    let completed = CodeModeToolSearchStatus::Completed.as_str();
+    let incomplete = CodeModeToolSearchStatus::Incomplete.as_str();
+    let aborted = CodeModeToolSearchStatus::Aborted.as_str();
     serde_json::json!({
         "type": "object",
         "properties": {
             "status": {
                 "type": "string",
-                "enum": ["completed", "incomplete", "aborted"]
+                "enum": [completed, incomplete, aborted]
             },
-            "execution": { "const": "client" },
+            "execution": { "const": CodeModeToolSearchStatus::EXECUTION },
             "search_complete": { "type": "boolean" },
             "tools": { "type": "array", "items": { "type": "object" } },
             "activated_omitted_tools": {
@@ -91,17 +111,17 @@ pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
         "required": ["status", "execution", "search_complete", "tools", "omitted_result_count"],
         "oneOf": [
             { "properties": {
-                "status": { "const": "completed" },
+                "status": { "const": completed },
                 "search_complete": { "const": true },
                 "omitted_result_count": { "type": "integer" }
             } },
             { "properties": {
-                "status": { "const": "incomplete" },
+                "status": { "const": incomplete },
                 "search_complete": { "const": false },
                 "omitted_result_count": { "type": "integer" }
             } },
             { "properties": {
-                "status": { "const": "aborted" },
+                "status": { "const": aborted },
                 "search_complete": { "const": false },
                 "omitted_result_count": { "type": "null" },
                 "tools": { "maxItems": 0 }
@@ -168,27 +188,23 @@ fn code_mode_tool_definitions_for_spec(
             .map(|schema| crate::json_schema::canonical_schema(schema.clone()))
             .or_else(|| serde_json::to_value(parameters).ok())
     };
+    let function = |tool: &crate::ResponsesApiTool, tool_name: ToolName, namespace: Option<&str>| {
+        let name = code_mode_name_for_tool_name(&tool_name);
+        eligible(&name).then(|| CodeModeToolDefinition {
+            input_schema: input_schema(&tool_name, &tool.parameters),
+            tool_name,
+            name,
+            description: tool.description.clone().into(),
+            kind: CodeModeToolKind::Function,
+            namespace_description: namespace.map(str::trim).filter(|s| !s.is_empty()).map(Into::into),
+            default_timeout_ms: None,
+            output_schema: tool.output_schema.as_ref().map(crate::ToolOutputSchema::to_value),
+        })
+    };
     match spec {
-        ToolSpec::Function(tool) => {
-            let tool_name = ToolName::plain(tool.name.clone());
-            let name = code_mode_name_for_tool_name(&tool_name);
-            if !eligible(&name) {
-                return Vec::new();
-            }
-            vec![CodeModeToolDefinition {
-                input_schema: input_schema(&tool_name, &tool.parameters),
-                tool_name,
-                name,
-                description: tool.description.clone().into(),
-                kind: CodeModeToolKind::Function,
-                namespace_description: None,
-                default_timeout_ms: None,
-                output_schema: tool
-                    .output_schema
-                    .as_ref()
-                    .map(crate::ToolOutputSchema::to_value),
-            }]
-        }
+        ToolSpec::Function(tool) => function(tool, ToolName::plain(tool.name.clone()), None)
+            .into_iter()
+            .collect(),
         ToolSpec::Freeform(tool) => {
             let tool_name = ToolName::plain(tool.name.clone());
             let name = code_mode_name_for_tool_name(&tool_name);
@@ -216,27 +232,10 @@ fn code_mode_tool_definitions_for_spec(
         ToolSpec::Namespace(namespace) => namespace
             .tools
             .iter()
-            .zip(spec.callable_tool_names())
+            .zip(namespace.callable_tool_names())
             .filter_map(|(tool, tool_name)| {
-                let name = code_mode_name_for_tool_name(&tool_name);
-                if !eligible(&name) {
-                    return None;
-                }
                 let ResponsesApiNamespaceTool::Function(tool) = tool;
-                Some(CodeModeToolDefinition {
-                    name,
-                    input_schema: input_schema(&tool_name, &tool.parameters),
-                    tool_name,
-                    description: tool.description.clone().into(),
-                    namespace_description: (!namespace.description.trim().is_empty())
-                        .then(|| namespace.description.trim().into()),
-                    kind: CodeModeToolKind::Function,
-                    default_timeout_ms: None,
-                    output_schema: tool
-                        .output_schema
-                        .as_ref()
-                        .map(crate::ToolOutputSchema::to_value),
-                })
+                function(tool, tool_name, Some(&namespace.description))
             })
             .collect(),
         ToolSpec::ToolSearch {
@@ -244,15 +243,15 @@ fn code_mode_tool_definitions_for_spec(
             parameters,
             ..
         } => vec![CodeModeToolDefinition {
-            tool_name: ToolName::plain("tool_search"),
-            name: "tool_search".to_string(),
+            tool_name: ToolName::plain(crate::TOOL_SEARCH_TOOL_NAME),
+            name: crate::TOOL_SEARCH_TOOL_NAME.to_string(),
             description: format!(
                 "{}\n\n{CODE_MODE_TOOL_SEARCH_RESULT_GUIDANCE}",
                 description.trim()
             )
             .into(),
             kind: CodeModeToolKind::Function,
-            input_schema: input_schema(&ToolName::plain("tool_search"), parameters),
+            input_schema: input_schema(&ToolName::plain(crate::TOOL_SEARCH_TOOL_NAME), parameters),
             namespace_description: None,
             default_timeout_ms: None,
             output_schema: Some(code_mode_tool_search_output_schema()),

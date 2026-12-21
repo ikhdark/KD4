@@ -429,10 +429,7 @@ pub(crate) fn exact_selector_result(
         );
     }
     if matches!(selector, ToolOutputSelector::Lines { .. }) && metadata.line_starts.is_empty() {
-        return invalid_selector_result(
-            selector,
-            "line indexing exceeds its bounded representation; exact byte selectors remain available",
-        );
+        return super::ranges::missing_line_index(selector, "line");
     }
     let (range, children, directory_value) = match selector_range_and_children(&selector, metadata)
     {
@@ -446,10 +443,14 @@ pub(crate) fn exact_selector_result(
             };
             let mut result = ToolOutputSelectorResult::state(selector, status);
             result.message = Some(match status {
-                ToolOutputSelectorStatus::NotFound => match hint {
-                    Some(hint) => format!("selector was not found; {hint}"),
-                    None => "selector was not found".to_string(),
-                },
+                ToolOutputSelectorStatus::NotFound => {
+                    let mut message = "selector was not found".to_owned();
+                    if let Some(hint) = hint {
+                        message.push_str("; ");
+                        message.push_str(&hint);
+                    }
+                    message
+                }
                 _ => "selector is invalid for this artifact".to_string(),
             });
             return result;

@@ -51,10 +51,7 @@ pub(super) async fn attach_missing_rg_path_advisory(
     else {
         return;
     };
-    response.repair_notice = Some(match response.repair_notice.take() {
-        Some(repair_notice) => format!("{repair_notice}\n\n{advisory}"),
-        None => advisory,
-    });
+    super::append_notice(&mut response.repair_notice, "\n\n", advisory);
 }
 
 pub(super) async fn attach_hidden_rg_directory_advisory(
@@ -107,8 +104,5 @@ pub(super) async fn attach_hidden_rg_directory_advisory(
         "rg_hidden_directories: no matches in the searched scope; without --hidden, rg skips hidden directories. Non-ignored candidates (bounded directory scan, not exhaustive):\n{}\nUse --hidden when these paths belong to the requested search scope.",
         visible.join("\n")
     );
-    response.repair_notice = Some(match response.repair_notice.take() {
-        Some(previous) => format!("{previous}\n\n{advisory}"),
-        None => advisory,
-    });
+    super::append_notice(&mut response.repair_notice, "\n\n", advisory);
 }

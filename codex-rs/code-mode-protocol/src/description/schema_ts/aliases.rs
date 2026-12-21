@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use super::super::metadata::TOOL_SEARCH_RESULT;
 use super::super::metadata::normalize_code_mode_identifier;
 use super::SharedFragments;
 use super::is_shared_fragment_candidate;
@@ -37,7 +38,7 @@ pub fn hoist_shared_fragments(
     candidates.sort_unstable_by(|(left, left_text, _), (right, right_text, _)| {
         right.cmp(left).then_with(|| left_text.cmp(right_text))
     });
-    let mut used: HashSet<String> = HashSet::from(["CodeModeToolSearchResult".to_string()]);
+    let mut used: HashSet<String> = HashSet::from([TOOL_SEARCH_RESULT.to_string()]);
     let mut declarations: Vec<(String, String)> = Vec::new();
     const OPTIMIZATION_BYTES: usize = 32 * 1024 * 1024;
     let mut work = OPTIMIZATION_BYTES.max(types.iter().map(|text| text.len()).sum());

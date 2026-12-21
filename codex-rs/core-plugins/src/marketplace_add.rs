@@ -57,6 +57,18 @@ pub enum MarketplaceAddError {
     Internal(String),
 }
 
+impl MarketplaceAddError {
+    fn changed_during_add() -> Self {
+        Self::InvalidRequest("marketplace changed during add; retry the request".to_string())
+    }
+
+    fn conflicting_source(marketplace_name: &str) -> Self {
+        Self::InvalidRequest(format!(
+            "marketplace '{marketplace_name}' is already added from a different source; remove it before adding this source"
+        ))
+    }
+}
+
 pub async fn add_marketplace(
     codex_home: PathBuf,
     requirements: ConfigRequirements,
@@ -139,11 +151,7 @@ fn add_marketplace_sync(
         let current =
             installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
                 .filter(|current| current.name == marketplace_name)
-                .ok_or_else(|| {
-                    MarketplaceAddError::InvalidRequest(
-                        "marketplace changed during add; retry the request".to_string(),
-                    )
-                })?;
+                .ok_or_else(MarketplaceAddError::changed_during_add)?;
         record_added_marketplace_entry(
             codex_home,
             &marketplace_name,
@@ -160,7 +168,7 @@ fn add_marketplace_sync(
         let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
             .map_err(|err| MarketplaceAddError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
         if validate_marketplace_source_root(path)? != marketplace_name {
-            return Err(MarketplaceAddError::InvalidRequest("marketplace changed during add; retry the request".to_string()));
+            return Err(MarketplaceAddError::changed_during_add());
         }
         if let Some(winner) =
             installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
@@ -169,9 +177,7 @@ fn add_marketplace_sync(
             return already_added_outcome(marketplace_name, &source, winner.root);
         }
         if find_marketplace_root_by_name(codex_home, &install_root, &marketplace_name)?.is_some() {
-            return Err(MarketplaceAddError::InvalidRequest(format!(
-                "marketplace '{marketplace_name}' is already added from a different source; remove it before adding this source"
-            )));
+            return Err(MarketplaceAddError::conflicting_source(&marketplace_name));
         }
         record_added_marketplace_entry(
             codex_home,
@@ -249,9 +255,7 @@ fn add_marketplace_sync(
         return already_added_outcome(marketplace_name, &source, destination);
     }
     if destination.exists() || existing_root.is_some() {
-        return Err(MarketplaceAddError::InvalidRequest(format!(
-            "marketplace '{marketplace_name}' is already added from a different source; remove it before adding this source"
-        )));
+        return Err(MarketplaceAddError::conflicting_source(&marketplace_name));
     }
     let _publication =
         lock_marketplace_publication(&install_root, &marketplace_name).map_err(|err| {

@@ -41,6 +41,11 @@ mod environment;
 /// Text of an HTML document: block structure as lines, markup removed.
 mod html_text;
 mod locators;
+
+pub(super) fn is_host_locator(path: &str) -> bool {
+    path.starts_with(codex_core_skills::SKILL_CATALOG_LOCATOR_PREFIX) || path.starts_with("context:")
+}
+
 mod projection;
 mod ranges;
 mod spec;
@@ -62,6 +67,10 @@ pub(super) use projection::source_inspection_selectors;
 pub(crate) use spec::eager_read_file_description;
 
 pub(crate) struct ReadFileHandler;
+
+fn read_cancelled() -> FunctionCallError {
+    FunctionCallError::RespondToModel("read_file cancelled".into())
+}
 
 enum EnvironmentFileRead {
     Snapshot((String, String, String, String)),
@@ -145,9 +154,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 ));
             }
             if invocation.cancellation_token.is_cancelled() {
-                return Err(FunctionCallError::RespondToModel(
-                    "read_file cancelled".to_string(),
-                ));
+                return Err(read_cancelled());
             }
             let turn = &invocation.step_context.turn;
             let fixture = codex_sandboxing::retrieval_fixture();
@@ -175,7 +182,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             let (contents, resolved_path, environment_id, canonical_uri) = if let Some(fixture) = fixture {
                 if args.revision.is_some() || args.if_file_revision.is_some()
                     || args.encoding.is_some() || args.resume_filter.is_some()
-                    || args.path.starts_with("context:") || args.path.starts_with("skill:")
+                    || is_host_locator(&args.path)
                 {
                     return Err(FunctionCallError::RespondToModel(
                         "fixture reads support only UTF-8 file snapshots".into(),
@@ -211,7 +218,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 crate::tools::parallel::wait_for_workspace_baseline().await;
                 let cwd = environment.native_cwd();
                 let source = tokio::select! {
-                    _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("read_file cancelled".into())),
+                    _ = invocation.cancellation_token.cancelled() => return Err(read_cancelled()),
                     source = codex_git_utils::read_historical_file(cwd.to_path_buf(), args.path.clone(), revision.clone(), MAX_FILE_BYTES) => source.map_err(FunctionCallError::RespondToModel)?,
                 };
                 let root = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(&source.repository_root)
@@ -245,9 +252,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 }
             };
             if invocation.cancellation_token.is_cancelled() {
-                return Err(FunctionCallError::RespondToModel(
-                    "read_file cancelled".to_string(),
-                ));
+                return Err(read_cancelled());
             }
             let thread_id = invocation.session.thread_id.to_string();
             let explicit_selection = args.selectors.is_some();

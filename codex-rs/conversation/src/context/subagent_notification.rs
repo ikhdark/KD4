@@ -27,7 +27,7 @@ impl ContextualUserFragment for SubagentNotification {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        ("<subagent_notification>", "</subagent_notification>")
+        codex_context_fragments::user_context::SUBAGENT_NOTIFICATION
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {

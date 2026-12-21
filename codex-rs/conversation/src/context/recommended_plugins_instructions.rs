@@ -40,7 +40,7 @@ impl ContextualUserFragment for RecommendedPluginsInstructions {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        ("<recommended_plugins>", "</recommended_plugins>")
+        codex_context_fragments::user_context::RECOMMENDED_PLUGINS
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {

@@ -28,6 +28,7 @@ use manifest::component_from_text;
 use manifest::semantic_id;
 use crate::context::UserInstructions;
 use crate::context::world_state::AgentsMdState;
+use codex_context_fragments::is_trusted_stable_context_id;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -35,18 +36,14 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-const SKILLS_USAGE_OPEN_TAG: &str = "<skills_usage_instructions>";
 pub const SKILL_CATALOG_REMOVED: &str = "<skills_instructions state=\"removed\" />";
 pub const SKILL_USAGE_REMOVED: &str = "<skills_usage_instructions state=\"removed\" />";
 pub(crate) const PERMISSIONS_REMOVED: &str = "<permissions instructions state=\"removed\" />";
 pub(crate) const ENVIRONMENT_REMOVED: &str = "<environment_context state=\"removed\" />";
 pub(crate) const SUBAGENTS_REMOVED: &str = "<subagents_context state=\"removed\" />";
-const SKILL_OPEN_TAG: &str = "<skill>";
 const REPOSITORY_OPEN_TAG: &str = UserInstructions::OPEN_MARKER;
 const REPOSITORY_CLOSE_TAG: &str = UserInstructions::CLOSE_MARKER;
 const REPOSITORY_REMOVAL_NOTICE: &str = AgentsMdState::REMOVAL_NOTICE;
-const LEGACY_REPOSITORY_OBSERVATION_BODY: &str =
-    "<INSTRUCTIONS>\nThe previously provided instruction body is unchanged.\n</INSTRUCTIONS>";
 const ROOT_COORDINATOR_PREFIX: &str =
     "You are `/root`, the primary agent in a team of agents collaborating";
 const ROOT_ORCHESTRATION_OPEN_TAG: &str = "<root_orchestration_instructions>";
@@ -58,7 +55,6 @@ const DEVELOPER_INSTRUCTIONS_REMOVED_MARKER: &str =
 const MULTI_AGENT_USAGE_HINT_PRESENT_MARKER: &str = "<multi_agent_usage_hint state=\"present\" />";
 const MULTI_AGENT_USAGE_HINT_REMOVED_MARKER: &str = "<multi_agent_usage_hint state=\"removed\" />";
 const TRUSTED_STABLE_CONTEXT_ITEM_ID_BASE: &str = "msg_sctx";
-const TRUSTED_STABLE_CONTEXT_ITEM_ID_PREFIX: &str = "msg_sctx_";
 
 pub fn turn_contribution_text(index: usize, text: &str) -> String {
     format!(
@@ -85,11 +81,6 @@ pub fn mark_trusted_stable_context_item(item: &mut ResponseItem) {
         return;
     }
     *id = Some(ResponseItemId::new(TRUSTED_STABLE_CONTEXT_ITEM_ID_BASE));
-}
-
-fn is_trusted_stable_context_id(id: &ResponseItemId) -> bool {
-    id.as_str()
-        .starts_with(TRUSTED_STABLE_CONTEXT_ITEM_ID_PREFIX)
 }
 
 /// Keep provider IDs outside the namespaces reserved for local context, user input,

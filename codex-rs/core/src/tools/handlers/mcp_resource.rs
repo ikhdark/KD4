@@ -223,8 +223,9 @@ struct ListResourcesArgs {
 
 impl ListResourcesArgs {
     fn normalize(self) -> Result<Self, FunctionCallError> {
-        let server = normalize_optional_selector("server", self.server)?;
-        let cursor = validate_optional_opaque_selector("cursor", self.cursor)?;
+        let server = validate_optional_selector("server", self.server)?
+            .map(|server| server.trim().to_string());
+        let cursor = validate_optional_selector("cursor", self.cursor)?;
         ensure_cursor_has_server(server.as_deref(), cursor.as_deref())?;
         if self.page_only && server.is_none() {
             return Err(settled_recovery_failure(FunctionCallError::RespondToModel(
@@ -447,42 +448,18 @@ where
     result.map(boxed_tool_output)
 }
 
-fn normalize_optional_string(input: Option<String>) -> Option<String> {
-    input.and_then(|value| {
-        let trimmed = value.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    })
-}
-
 fn normalize_required_string(field: &str, value: String) -> Result<String, FunctionCallError> {
-    match normalize_optional_string(Some(value)) {
-        Some(normalized) => Ok(normalized),
-        None => Err(settled_recovery_failure(FunctionCallError::RespondToModel(format!(
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(settled_recovery_failure(FunctionCallError::RespondToModel(format!(
             "{field} must be provided"
-        )))),
+        ))));
     }
+    Ok(value.to_string())
 }
 
-fn normalize_optional_selector(
-    field: &str,
-    value: Option<String>,
-) -> Result<Option<String>, FunctionCallError> {
-    value
-        .map(|value| {
-            normalize_optional_string(Some(value)).ok_or_else(|| {
-                settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-                    "{field} must not be blank; omit it to use the default behavior"
-                )))
-            })
-        })
-        .transpose()
-}
-
-fn validate_optional_opaque_selector(
+// Only the server name is normalized. Cursor and prefix bytes are opaque.
+fn validate_optional_selector(
     field: &str,
     value: Option<String>,
 ) -> Result<Option<String>, FunctionCallError> {
@@ -632,49 +609,54 @@ fn serialize_value_with_server<T: Serialize>(
 ) -> Result<Value, FunctionCallError> {
     let mut value = serde_json::to_value(value).map_err(resource_serialization_error)?;
     let Value::Object(object) = &mut value else {
-        return Err(FunctionCallError::RespondToModel(
-            "failed to serialize MCP resource response: expected an object".to_string(),
-        ));
+        return Err(resource_serialization_error("expected an object"));
     };
     object.insert("server".to_string(), Value::String(server.to_string()));
     Ok(value)
 }
 
-fn resource_serialization_error(err: serde_json::Error) -> FunctionCallError {
+fn resource_serialization_error(err: impl std::fmt::Display) -> FunctionCallError {
     FunctionCallError::RespondToModel(format!("failed to serialize MCP resource response: {err}"))
 }
 
-fn parse_arguments(raw_args: &str) -> Result<Option<Value>, FunctionCallError> {
-    if raw_args.trim().is_empty() {
-        Ok(None)
-    } else {
-        let value: Value = serde_json::from_str(raw_args).map_err(|err| {
-            settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-                "failed to parse function arguments: {err}"
-            )))
-        })?;
-        if value.is_null() {
-            Ok(None)
-        } else {
-            Ok(Some(value))
-        }
+fn argument_error(err: impl std::fmt::Display) -> FunctionCallError {
+    settled_recovery_failure(FunctionCallError::RespondToModel(format!(
+        "failed to parse function arguments: {err}"
+    )))
+}
+
+fn parse_arguments(payload: &ToolPayload, tool: &str) -> Result<Option<Value>, FunctionCallError> {
+    let ToolPayload::Function { arguments } = payload else {
+        return Err(settled_recovery_failure(FunctionCallError::RespondToModel(format!(
+            "{tool} handler received unsupported payload"
+        ))));
+    };
+    if arguments.trim().is_empty() {
+        return Ok(None);
     }
+    let value: Value = serde_json::from_str(arguments).map_err(argument_error)?;
+    Ok((!value.is_null()).then_some(value))
+}
+
+fn take_selector<T: DeserializeOwned>(
+    selectors: &mut Option<Value>,
+    key: &str,
+) -> Result<Option<T>, FunctionCallError> {
+    selectors
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|object| object.remove(key))
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(argument_error)
 }
 
 fn parse_args<T>(arguments: Option<Value>) -> Result<T, FunctionCallError>
 where
     T: DeserializeOwned,
 {
-    match arguments {
-        Some(value) => serde_json::from_value(value).map_err(|err| {
-            settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-                "failed to parse function arguments: {err}"
-            )))
-        }),
-        None => Err(settled_recovery_failure(FunctionCallError::RespondToModel(
-            "failed to parse function arguments: expected value".to_string(),
-        ))),
-    }
+    let value = arguments.ok_or_else(|| argument_error("expected value"))?;
+    serde_json::from_value(value).map_err(argument_error)
 }
 
 fn parse_args_with_default<T>(arguments: Option<Value>) -> Result<T, FunctionCallError>

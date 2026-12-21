@@ -161,7 +161,7 @@ impl ConnectionDriver {
             return true;
         }
         if caller_cancellation.is_cancelled() || response_tx.is_closed() {
-            let _ = response_tx.send(Err("code-mode request cancelled".to_string()));
+            let _ = response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
             return true;
         }
         let mut replacement = None;
@@ -232,7 +232,7 @@ impl ConnectionDriver {
             }
         };
         if caller_cancellation.is_cancelled() || response_tx.is_closed() {
-            let _ = response_tx.send(Err("code-mode request cancelled".to_string()));
+            let _ = response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
             return true;
         }
         // Record the possibility before publishing any wire or catalog
@@ -301,7 +301,7 @@ impl ConnectionDriver {
             }
         };
         if caller_cancellation.is_cancelled() || response_tx.is_closed() {
-            let _ = response_tx.send(Err("code-mode request cancelled".to_string()));
+            let _ = response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
             return true;
         }
         if self.requests.has_cancelled_wait(&session, &request.cell_id) {

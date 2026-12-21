@@ -21,11 +21,10 @@ pub fn pack_evidence_sequence(values: &[Value]) -> Option<Value> {
         return None;
     }
     if values.iter().all(Value::is_number) {
-        const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
         let mut ranges: Vec<[u64; 2]> = Vec::new();
         for value in values {
             let id = value.as_u64()?;
-            if id > MAX_SAFE_INTEGER {
+            if id > crate::MAX_JS_SAFE_INTEGER {
                 return None;
             }
             if let Some(last) = ranges.last_mut() {
@@ -56,6 +55,15 @@ pub fn pack_evidence_sequence(values: &[Value]) -> Option<Value> {
         columns.iter().map(|key| row.get(*key)).collect::<Option<Vec<_>>>()
     }).collect::<Option<Vec<_>>>()?;
     Some(serde_json::json!({"columns":columns,"rows":rows}))
+}
+
+fn is_read_tool(tool: &ToolName) -> bool {
+    tool.namespace.is_none() && matches!(tool.name.as_str(), "read_file" | "read_tool_output")
+}
+
+fn is_command_tool(tool: &ToolName) -> bool {
+    tool.namespace.is_none()
+        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
 }
 
 /// Display-only envelope projection, never for execution or storage.
@@ -96,11 +104,9 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
     let capsule = task_read
         .then(|| agent_tasks::task_without_repeated_capsule_values(raw))
         .flatten();
-    let local_text_tool = tool.namespace.is_none()
-        && matches!(
-            tool.name.as_str(),
-            "read_file" | "read_tool_output" | "exec_command" | "cargo_workspace" | "write_stdin"
-        );
+    let command = is_command_tool(tool);
+    let read = is_read_tool(tool);
+    let local_text_tool = command || read;
     if !local_text_tool && tool.namespace.is_none() && !tool.name.starts_with("mcp__") {
         // Plain-named task reads get the same first-attempt history rule as
         // namespaced ones; other plain tools stay unprojected.
@@ -145,8 +151,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
                     item["type"] == "text" && item.get("text").is_some_and(Value::is_string)
                 })
             });
-    let command_streams = tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
+    let command_streams = command
         && (object.get("streams_complete") == Some(&Value::Bool(true))
             || object.get("stream_chunks_complete") == Some(&Value::Bool(true)))
         && object.get("stdout").is_some_and(Value::is_string)
@@ -183,11 +188,9 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
         }).collect();
         projected.insert("content".into(), Value::Array(retained));
     }
-    if tool.namespace.is_none() && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin") {
+    if command {
         commands::project_command(tool, object, &mut projected);
-    } else if tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "read_file" | "read_tool_output")
-    {
+    } else if read {
         reads::project_read(tool, raw, object, &mut projected);
     }
     omit_first_attempt_history(&mut projected);
@@ -344,8 +347,7 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
             receipts::change_columns(printed);
         }
     }
-    if tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
+    if is_command_tool(tool)
         && let Some(object) = projected.as_object_mut()
     {
         compact_failed_action_echoes(raw, object);
@@ -359,14 +361,12 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
     {
         object.insert("entries".into(), table);
     }
-    if tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "read_file" | "read_tool_output")
+    if is_read_tool(tool)
         && let Some(object) = projected.as_object_mut()
     {
         reads::compact_printed_read(tool, raw, complete_read, object);
     }
-    if tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
+    if is_command_tool(tool)
         && raw["execution_state"] == "exited"
         && raw["exit_code"] == 0
         && raw["session_id"].is_null()

@@ -46,6 +46,9 @@ struct BlockedReviewResponse {
     required_action: String,
 }
 
+const RESUME_REVIEW_ACTION: &str =
+    "If review is still requested, use available evidence and resume or re-run the review.";
+
 enum ReviewOutcome {
     Completed(ReviewOutputEvent),
     Blocked(BlockedReviewResponse),
@@ -68,7 +71,7 @@ impl ReviewOutcome {
             TurnAbortReason::Interrupted => (
                 IncompleteReviewStatus::Interrupted,
                 "The reviewer turn was interrupted before producing an accepted result.",
-                "If review is still requested, use available evidence and resume or re-run the review.",
+                RESUME_REVIEW_ACTION,
             ),
             TurnAbortReason::Replaced => (
                 IncompleteReviewStatus::Interrupted,
@@ -78,7 +81,7 @@ impl ReviewOutcome {
             TurnAbortReason::ReviewEnded => (
                 IncompleteReviewStatus::Interrupted,
                 "The review ended before producing an accepted result.",
-                "If review is still requested, use available evidence and resume or re-run the review.",
+                RESUME_REVIEW_ACTION,
             ),
             TurnAbortReason::BudgetLimited => (
                 IncompleteReviewStatus::Interrupted,
@@ -320,7 +323,7 @@ impl SessionTask for ReviewTask {
                 outcome.unwrap_or_else(|| ReviewOutcome::Incomplete {
                     status: IncompleteReviewStatus::Interrupted,
                     reason: "The review stopped before producing an accepted result.".to_owned(),
-                    required_action: "If review is still requested, use available evidence and resume or re-run the review.",
+                    required_action: RESUME_REVIEW_ACTION,
                     emit_diagnostic: true,
                 })
             };

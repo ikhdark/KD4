@@ -65,6 +65,9 @@ pub async fn read_ranges(
             codex_protocol::tool_failure::ToolFailureCode::Failed, message,
         ).with_completed_execution(),
     );
+    let cancelled = || error("read_file cancelled".into());
+    let missing_size = || error("missing byte-range file size".into());
+    let missing_rows = || error("missing byte-range rows".into());
     let selectors = args.selectors.filter(|selectors| !selectors.is_empty())
         .ok_or_else(|| error("Files over 8 MiB require bounded bytes selectors; no whole-file snapshot is acquired.".into()))?;
     if args.if_source_hash.is_some() {
@@ -108,7 +111,7 @@ pub async fn read_ranges(
         for (start, end) in merged {
             let read = tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => return Err(error("read_file cancelled".into())),
+                _ = cancellation_token.cancelled() => return Err(cancelled()),
                 read = fs.read_file_range(path, start, (end - start) as usize, revision.as_deref(), Some(sandbox)) =>
                     read.map_err(|err| error(format!("unable to read byte range: {err}")))?,
             };
@@ -131,7 +134,7 @@ pub async fn read_ranges(
             let offset = (start - base).min(bytes.len() as u64) as usize;
             let len = (planned_end - start).min(bytes.len().saturating_sub(offset) as u64) as usize;
             let bytes = &bytes[offset..offset + len];
-            let size = file_bytes.ok_or_else(|| error("missing byte-range file size".into()))?;
+            let size = file_bytes.ok_or_else(missing_size)?;
             // A merged read can begin before EOF even when one of its
             // original selectors starts beyond it. Preserve the standalone
             // range refusal; only the end may clamp to EOF.
@@ -156,7 +159,7 @@ pub async fn read_ranges(
         }
     }
     if cancellation_token.is_cancelled() {
-        return Err(error("read_file cancelled".into()));
+        return Err(cancelled());
     }
     let mut output = json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
@@ -194,14 +197,14 @@ pub async fn read_ranges(
         .ok_or_else(|| error("invalid byte-range output".into()))?
         .remove("readback_sha256");
     let mut keep = output["results"].as_array()
-        .ok_or_else(|| error("missing byte-range rows".into()))?.len();
+        .ok_or_else(missing_rows)?.len();
     while keep > 1 {
         if cancellation_token.is_cancelled() {
-            return Err(error("read_file cancelled".into()));
+            return Err(cancelled());
         }
         keep = keep.div_ceil(2).min(keep - 1);
         output["results"].as_array_mut()
-            .ok_or_else(|| error("missing byte-range rows".into()))?
+            .ok_or_else(missing_rows)?
             .truncate(keep);
         update(&mut output)?;
         if fits(&output) {
@@ -210,7 +213,7 @@ pub async fn read_ranges(
     }
 
     if let Some(first) = output["results"].get(0) {
-        let size = file_bytes.ok_or_else(|| error("missing byte-range file size".into()))?;
+        let size = file_bytes.ok_or_else(missing_size)?;
         let selected_end = requested[0].1.min(size);
         let bytes = if let Some(body) = first["text"].as_str() {
             body.as_bytes().to_vec()
@@ -224,7 +227,7 @@ pub async fn read_ranges(
         let mut len = bytes.len();
         while len > 1 {
             if cancellation_token.is_cancelled() {
-                return Err(error("read_file cancelled".into()));
+                return Err(cancelled());
             }
             len = len.div_ceil(2).min(len - 1);
             output["results"][0] = range_row(

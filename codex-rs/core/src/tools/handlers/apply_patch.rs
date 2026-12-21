@@ -198,6 +198,33 @@ async fn read_snapshot_note(
     note
 }
 
+fn unsupported_patch_payload() -> FunctionCallError {
+    FunctionCallError::RespondToModel("apply_patch handler received unsupported payload".into())
+}
+
+// Before parsing there is no manifest. After environment selection use the
+// unattempted endpoints. Cancellation and fatal errors stay with their owners.
+fn project_patch_error(
+    error: FunctionCallError,
+    cancellation: &tokio_util::sync::CancellationToken,
+    delta: &codex_apply_patch::AppliedPatchDelta,
+    operation_id: String,
+    environment_id: Option<String>,
+) -> Result<ApplyPatchToolOutput, FunctionCallError> {
+    let (text, failure) = match error {
+        FunctionCallError::Structured(failure) if !cancellation.is_cancelled() => {
+            (failure.message.clone(), Some(*failure))
+        }
+        FunctionCallError::RespondToModel(text) if !cancellation.is_cancelled() => (text, None),
+        error => return Err(error),
+    };
+    let output = ApplyPatchToolOutput::from_delta(text, false, delta, operation_id, environment_id);
+    Ok(match failure {
+        Some(failure) => output.with_failure(failure),
+        None => output,
+    })
+}
+
 impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("apply_patch")
@@ -214,9 +241,7 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
     fn handle(&self, mut invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let ToolPayload::Custom { input } = &invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "apply_patch handler received unsupported payload".to_string(),
-                ));
+                return Err(unsupported_patch_payload());
             };
             let original = input.clone();
             let (declared_id, patch) = operations::split(input)?;
@@ -247,24 +272,12 @@ impl ToolExecutor<ToolInvocation> for ApplyPatchHandler {
                 let cancellation = invocation.cancellation_token.clone();
                 let mut cancelled_waiting_for_workspace = false;
                 let checkpoint = operation.native_checkpoint(operation_id.clone());
-                let result = match handler.handle_call(invocation, &mut cancelled_waiting_for_workspace, checkpoint).await {
-                    Err(FunctionCallError::Structured(failure)) if !cancellation.is_cancelled() => {
-                        Ok(ApplyPatchToolOutput::from_delta(
-                            failure.message.clone(), false, &Default::default(), operation_id.clone(), None,
-                        ).with_failure(*failure))
-                    }
-                    Err(FunctionCallError::RespondToModel(text)) if !cancellation.is_cancelled() => {
-                        Ok(ApplyPatchToolOutput::from_delta(
-                            text,
-                            false,
-                            &Default::default(),
-                            operation_id.clone(),
-                            None,
-                        ))
-                    }
-                    result => result,
-                };
-                let mut result = result;
+                let mut result = handler
+                    .handle_call(invocation, &mut cancelled_waiting_for_workspace, checkpoint)
+                    .await
+                    .or_else(|error| {
+                        project_patch_error(error, &cancellation, &Default::default(), operation_id.clone(), None)
+                    });
                 let receipt = match &mut result {
                     Ok(output) => {
                         output.operation_id = operation_id;
@@ -314,9 +327,7 @@ impl ApplyPatchHandler {
         let turn = Arc::clone(&step_context.turn);
 
         let ToolPayload::Custom { input: patch_input } = payload else {
-            return Err(FunctionCallError::RespondToModel(
-                "apply_patch handler received unsupported payload".to_string(),
-            ));
+            return Err(unsupported_patch_payload());
         };
         let retry = if retries::is_retry(&patch_input) {
             Some(
@@ -597,11 +608,7 @@ impl ApplyPatchHandler {
                             "edits_result_of_hunk": mismatch.edits_result_of_hunk,
                         })).collect::<Vec<_>>(),
                     }));
-                    // A receipt replays the submitted revision guards, so only a
-                    // fresh reconciled patch can recover from a stale guard.
-                    let guard_mismatch = parse_error.is_revision_guard_mismatch();
-                    let retry = (!guard_mismatch
-                        && retries::validate_retry_hunks(&requested_hunks).is_ok()).then(|| {
+                    let retry = retries::can_offer_retry(&requested_hunks, parse_error.is_revision_guard_mismatch()).then(|| {
                         session.services.retained_patches.lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .retain(&retained_input, &turn_environment.environment_id,
@@ -643,19 +650,9 @@ impl ApplyPatchHandler {
                 .session_telemetry
                 .histogram(name, value, &[("outcome", outcome)]);
         }
-        match result {
-            Err(FunctionCallError::Structured(failure)) if !cancellation.is_cancelled() => {
-                Ok(ApplyPatchToolOutput::from_delta(
-                    failure.message.clone(), false, &unattempted, call_id, response_environment_id,
-                ).with_failure(*failure))
-            }
-            Err(FunctionCallError::RespondToModel(text)) if !cancellation.is_cancelled() => {
-                Ok(ApplyPatchToolOutput::from_delta(
-                    text, false, &unattempted, call_id, response_environment_id,
-                ))
-            }
-            result => result,
-        }
+        result.or_else(|error| {
+            project_patch_error(error, &cancellation, &unattempted, call_id, response_environment_id)
+        })
     }
 }
 
@@ -804,7 +801,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 .as_str()
                 .expect("retained replacement id");
             invocation.payload = ToolPayload::Custom {
-                input: operations::with_id(&format!("*** Begin Patch\n*** Retry Patch: {id}\n*** End Patch"), operation_id.as_deref())?,
+                input: operations::with_id(&retries::retry_input(id, ""), operation_id.as_deref())?,
             };
             drop(retained);
             return Ok(invocation);

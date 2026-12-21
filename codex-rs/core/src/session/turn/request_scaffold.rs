@@ -11,9 +11,6 @@ use crate::agents_md::RepositoryStableContextBundle;
 use crate::client_common::Prompt;
 use crate::client_common::PromptDigests;
 use crate::client_common::ToolSchemaArtifact;
-use crate::context::ApprovalPromptContext;
-use crate::context::ContextualUserFragment;
-use crate::context::PermissionsInstructions;
 use crate::context::PromptContextCategory;
 use crate::context_manager::PreparedPromptInput;
 use crate::session::session::Session;
@@ -135,21 +132,11 @@ impl RequestScaffold {
             let Some(exec_policy) = exec_policy else {
                 unreachable!("permissions scaffold requires the current exec policy");
             };
-            let permissions = PermissionsInstructions::from_permission_profile(
-                &step_context.turn.permission_profile,
-                step_context.turn.approval_policy.value(),
-                ApprovalPromptContext::new(
-                    step_context
-                        .turn
-                        .model_info
-                        .model_messages
-                        .as_ref()
-                        .and_then(|messages| messages.approvals.as_ref()),
-                ),
+            let permissions = crate::context_manager::updates::render_permissions(
+                &step_context.turn,
                 exec_policy,
                 step_context.turn.cwd(),
-            )
-            .render();
+            );
             exact_provenance_fragments
                 .push((permissions, PromptContextCategory::EnvironmentPermissions));
         }

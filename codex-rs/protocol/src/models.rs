@@ -16,7 +16,7 @@ mod tool_output;
 
 pub use input::{
     AgentMessageInputContent, ContentItem, DEFAULT_IMAGE_DETAIL, ImageDetail, ImageUrlKind,
-    LocalImagePreparation, ResponseInputItem, VIEW_IMAGE_TOOL_NAME, classify_image_url,
+    LocalImagePreparation, ResponseInputItem, VIEW_IMAGE_TOOL_NAME, classify_image_url, image_url_error,
     is_image_close_tag_text, is_image_open_tag_text, is_local_image_close_tag_text,
     is_local_image_open_tag_text, local_image_content_items_from_acquired_bytes,
     local_image_content_items_with_label_number, local_image_label_text,

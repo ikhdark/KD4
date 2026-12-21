@@ -1,4 +1,5 @@
 pub(crate) use codex_conversation::plan_store::{
+    APPROVE_REDUCTION_INDEX,
     PlanExecutionSnapshot,
     PlanHistoryReplay,
     PlanLineage,

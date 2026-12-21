@@ -24,14 +24,12 @@ pub(super) use compaction::compact_exact_failed_command_streams;
 pub(super) use compaction::is_complete_text_read;
 pub(super) use compaction::is_complete_structured_read;
 
+const SERIALIZATION_FAILURE: &str = "<nested result could not be serialized>";
+
 pub(super) fn bounded_serialized_json(value: &JsonValue) -> (String, bool, usize) {
     let mut writer = BoundedJsonWriter::new(MAX_RETAINED_NESTED_RESULT_BYTES);
     if serde_json::to_writer(&mut writer, value).is_err() {
-        return (
-            "<nested result could not be serialized>".to_string(),
-            false,
-            0,
-        );
+        return (SERIALIZATION_FAILURE.to_string(), false, 0);
     }
     writer.finish()
 }
@@ -57,11 +55,7 @@ pub(super) fn bounded_failed_nested_json(value: &JsonValue) -> (String, bool, us
     let mut writer = BoundedJsonWriter::new(MAX_RETAINED_NESTED_RESULT_BYTES);
     writer.tail_limit = budget.1;
     if serde_json::to_writer(&mut writer, value).is_err() {
-        return (
-            "<nested result could not be serialized>".to_string(),
-            false,
-            0,
-        );
+        return (SERIALIZATION_FAILURE.to_string(), false, 0);
     }
     if writer.total_bytes <= writer.limit {
         return writer.finish();
@@ -345,6 +339,34 @@ pub(super) struct FailedDispatchRetention {
     pub(super) transport_receipt: Option<JsonValue>,
 }
 
+pub(super) fn retention_failure(output: &str, output_truncated: bool) -> JsonValue {
+    serde_json::json!({
+        "output": output,
+        "output_truncated": output_truncated,
+        "recovery_available": !output_truncated,
+        "notice": "Canonical retention failed; do not replay effects.",
+    })
+}
+
+pub(super) async fn settle_packet_recovery(
+    exec: &ExecContext,
+    cell_id: &CellId,
+    packet_ordinal: usize,
+    settlement: JsonValue,
+) {
+    if !exec.session.services.code_mode_service.record_packet_recovery(
+        cell_id, packet_ordinal, settlement.clone(),
+    ) {
+        // Do not recreate a closed runtime cell. The already-issued
+        // artifact id resolves successful storage; failures get an
+        // explicit terminal settlement rather than permanent pending.
+        exec.session.send_event(&exec.turn,
+            codex_protocol::protocol::EventMsg::Warning(codex_protocol::protocol::WarningEvent {
+                message: format!("Settled retained result for closed Code Mode cell {cell_id}: {settlement}. Do not replay effects."),
+            })).await;
+    }
+}
+
 pub(super) fn retain_failed_dispatch_result(
     exec: &ExecContext,
     cell_id: &CellId,
@@ -435,20 +457,11 @@ pub(super) fn retain_failed_dispatch_result(
         {
             return;
         } else {
-            serde_json::json!({"output":retained_output, "output_truncated":output_truncated,
-                "recovery_available":!output_truncated,
-                "notice":"Canonical retention failed; do not replay effects."})
+            retention_failure(&retained_output, output_truncated)
         };
         let settlement = serde_json::json!({"call_id":nested_call_id, "tool_name":tool_name,
             "failed":true, "outcome":outcome});
-        if !retention_exec.session.services.code_mode_service.record_packet_recovery(
-            &retention_cell, packet_ordinal, settlement.clone(),
-        ) {
-            retention_exec.session.send_event(&retention_exec.turn,
-                codex_protocol::protocol::EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                    message: format!("Settled retained result for closed Code Mode cell {retention_cell}: {settlement}. Do not replay effects."),
-                })).await;
-        }
+        settle_packet_recovery(&retention_exec, &retention_cell, packet_ordinal, settlement).await;
     };
     Some(FailedDispatchRetention {
         work: retention.boxed(),
@@ -597,6 +610,11 @@ pub(super) fn unique_reported_native_failure(results: &[CodeModeNestedResultEvid
     matches.next().is_none().then_some(ordinal)
 }
 
+pub(super) fn script_error_body(error: &str) -> Option<&str> {
+    error.strip_prefix("Error: ")
+        .or_else(|| error.strip_prefix("Unhandled promise rejection: Error: "))
+}
+
 /// Match the complete display identity, not a lossy bounded excerpt. Reuse
 /// the classifier's decoded envelope and stream comparison without allocating
 /// another diagnostic string. Canonical receipts never serialize this sidecar.
@@ -604,9 +622,7 @@ fn nested_failure_already_reported(result: &CodeModeNestedResultEvidence, error:
     let Some(identity) = result.failure_identity.as_ref() else {
         return error.contains(result.output.as_str());
     };
-    let Some(body) = error.strip_prefix("Error: ")
-        .or_else(|| error.strip_prefix("Unhandled promise rejection: Error: "))
-    else {
+    let Some(body) = script_error_body(error) else {
         return false;
     };
     struct MatchPrefix<'a>(&'a [u8]);

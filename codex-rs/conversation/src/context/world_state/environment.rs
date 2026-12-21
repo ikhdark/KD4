@@ -236,7 +236,7 @@ impl ContextualUserFragment for EnvironmentTimeState {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        ("<environment_time>", "</environment_time>")
+        codex_context_fragments::user_context::ENVIRONMENT_TIME
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {

@@ -445,6 +445,8 @@ pub(crate) fn edit(
             path.inferred_native_path_string()
         ))
     };
+    let overlap = || invalid("replacement matches overlap across chunks");
+    let overflow = || invalid("replacement output size overflows");
     if chunks.len() > MAX_OPERATIONS {
         work.exhausted = true;
         return Err(invalid(&format!(
@@ -459,10 +461,7 @@ pub(crate) fn edit(
         let (expected, hash) = parse_descriptor(chunk).map_err(|reason| invalid(&reason))?;
         if !hash.matches(current) {
             work.reported_guards.insert(hash.as_str().to_owned());
-            return Err(ApplyPatchError::RevisionGuardMismatch(format!(
-                "codex-replace revision guard failed for {}: expected {hash}, current {current}. Re-read and reconcile before submitting a fresh patch.",
-                path.inferred_native_path_string()
-            )));
+            return Err(ApplyPatchError::stale_chunk_revision("codex-replace", path, &hash, current));
         }
         if !is_literal_pair(chunk) {
             return Err(invalid(
@@ -509,11 +508,11 @@ pub(crate) fn edit(
             // bytes cannot exceed the source length.
             removed_bytes = removed_bytes
                 .checked_add(observed * needle.len())
-                .ok_or_else(|| invalid("replacement matches overlap across chunks"))?;
+                .ok_or_else(overlap)?;
             inserted_bytes = observed
                 .checked_mul(replacement.len())
                 .and_then(|bytes| inserted_bytes.checked_add(bytes))
-                .ok_or_else(|| invalid("replacement output size overflows"))?;
+                .ok_or_else(overflow)?;
             replacements.push((needle, replacement));
         }
     }
@@ -523,10 +522,10 @@ pub(crate) fn edit(
     let kept_bytes = source
         .len()
         .checked_sub(removed_bytes)
-        .ok_or_else(|| invalid("replacement matches overlap across chunks"))?;
+        .ok_or_else(overlap)?;
     let output_bytes = kept_bytes
         .checked_add(inserted_bytes)
-        .ok_or_else(|| invalid("replacement output size overflows"))?;
+        .ok_or_else(overflow)?;
     let output_limit = MAX_OUTPUT_BYTES.max(source.len());
     if output_bytes > output_limit {
         return Err(invalid(&format!(
@@ -576,7 +575,7 @@ pub(crate) fn edit(
         }
         iteration += 1;
         if start < cursor {
-            return Err(invalid("replacement matches overlap across chunks"));
+            return Err(overlap());
         }
         let (needle, replacement) = &replacements[index];
         // The exact output size includes all removals, including later sites.
@@ -584,7 +583,7 @@ pub(crate) fn edit(
         // sites already make the projected length impossible.
         if let Some(result) = &mut result {
             if start - cursor + replacement.len() > output_bytes - result.len() {
-                return Err(invalid("replacement matches overlap across chunks"));
+                return Err(overlap());
             }
             result.push_str(&source[cursor..start]);
             result.push_str(replacement);

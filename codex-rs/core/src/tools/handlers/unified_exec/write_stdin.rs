@@ -11,6 +11,7 @@ use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use crate::unified_exec::WriteStdinRequest;
+use crate::unified_exec::process_inventory::observation_error;
 use codex_async_utils::OrCancelExt;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TerminalInteractionEvent;
@@ -228,7 +229,7 @@ impl WriteStdinHandler {
                         "status_only": true, "session_id": args.session_id, "incarnation": incarnation,
                         "status": if receipt["process_exited"] == true { "exited" } else { "uncertain" },
                         "exit_code": receipt["exit_code"],
-                        "error": receipt["error"].as_str().map(|error| error.chars().take(1024).collect::<String>()),
+                        "error": receipt["error"].as_str().map(observation_error),
                         "completion_provenance": receipt["completion_provenance"],
                         "output_drained": receipt["output_drained"],
                         "output_reference": receipt["output_reference"],
@@ -482,7 +483,7 @@ impl WriteStdinHandler {
                 if let Some(event) = interaction(&output.event_call_id, output.process_id)
                     && !publish_failure_interaction(&session, &turn, bound, event).await
                 {
-                    super::append_failure_notice(&mut output, unconfirmed_interaction_publication().into());
+                    super::append_notice(&mut output.repair_notice, "\n", unconfirmed_interaction_publication());
                 }
                 return Ok(boxed_tool_output(*output));
             }
@@ -651,10 +652,6 @@ impl WriteStdinHandler {
     }
 }
 
-fn default_write_stdin_yield_time_ms() -> u64 {
-    250
-}
-
 fn owner_wait_yield_time_ms(
     chars: &str,
     requested_yield_time_ms: Option<u64>,
@@ -672,7 +669,7 @@ fn owner_wait_yield_time_ms(
             DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
         })
     } else {
-        requested_yield_time_ms.unwrap_or_else(default_write_stdin_yield_time_ms)
+        requested_yield_time_ms.unwrap_or(super::DEFAULT_WRITE_STDIN_YIELD_TIME_MS)
     }
 }
 

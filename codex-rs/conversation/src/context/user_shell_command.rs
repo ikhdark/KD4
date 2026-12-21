@@ -37,7 +37,7 @@ impl ContextualUserFragment for UserShellCommand {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        ("<user_shell_command>", "</user_shell_command>")
+        codex_context_fragments::user_context::SHELL_COMMAND
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {

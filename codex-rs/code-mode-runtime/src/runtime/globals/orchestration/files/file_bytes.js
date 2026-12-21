@@ -28,11 +28,11 @@ function installFileBytes({owned, nativeCall, patchHash, fileOptions}) {
     const hex = Uint8Array.prototype.toHex.call(bytes);
     const r = await nativeCall(helper, branch, () => readRawHex(path, Math.max(1, size)));
     const end = Math.min(r.file_bytes, Math.max(1, size));
-    if (!coversRawHex(r, end))
-      throw Object.assign(new Error("complete file bytes did not match"), { evidence: r });
+    const mismatch = () => Object.assign(new Error("complete file bytes did not match"), { evidence: r });
+    if (!coversRawHex(r, end)) throw mismatch();
     const actual = r.results[0].data_hex;
     if (r.file_bytes !== size || actual !== hex) {
-      const error = Object.assign(new Error("complete file bytes did not match"), { evidence: r });
+      const error = mismatch();
       // A longer file need not be reread: this range covers the common prefix.
       // Compare the captured expectation, not the caller's potentially mutated array.
       if (!/[^0-9a-f]/.test(actual)) {

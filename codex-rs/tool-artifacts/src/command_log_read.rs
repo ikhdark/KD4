@@ -135,6 +135,10 @@ pub async fn read_command_log_with_limits(
             serde_json::to_value(super::invalid_selector_result(selector.clone(), message))
                 .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))
         };
+        let line_past_end = |selector: &ToolOutputSelector| {
+            invalid(selector, "line range starts beyond the retained log".into())
+        };
+        let reader_unavailable = || super::ReadToolOutputError::Io("command log reader unavailable".into());
         let omitted = |selector: &ToolOutputSelector| {
             serde_json::to_value(super::ToolOutputSelectorResult::state(
                 selector.clone(), super::ToolOutputSelectorStatus::AggregateOmitted,
@@ -185,16 +189,18 @@ pub async fn read_command_log_with_limits(
                 // budget after literal candidate discovery on the retained bytes.
                 let limit = super::MAX_RAW_OUTPUT_ARTIFACT_BYTES;
                 let selected = if metadata.len() > limit as u64 {
-                    super::invalid_selector_result(selector.clone(), match &ceiling {
+                    let limited = |advice: std::fmt::Arguments<'_>| {
+                        format!("search is limited to {limit} retained bytes; use {advice}")
+                    };
+                    let message = match &ceiling {
                         // The ceiling hint owns what a narrower rerun may do.
-                        Some(_) => format!(
-                            "search is limited to {limit} retained bytes; use exact byte/line selections of this artifact's retained prefix. {}",
-                            super::COMMAND_LOG_CEILING_RECOVERY_HINT
-                        ),
-                        None => format!(
-                            "search is limited to {limit} retained bytes; use exact byte/line selections of this artifact, never rerun its producer"
-                        ),
-                    })
+                        Some(_) => limited(format_args!(
+                            "exact byte/line selections of this artifact's retained prefix. {}",
+                            super::COMMAND_LOG_CEILING_RECOVERY_HINT,
+                        )),
+                        None => limited(format_args!("{}", crate::selector::search::exact_selection_hint!())),
+                    };
+                    super::invalid_selector_result(selector.clone(), message)
                 } else if remaining == 0 {
                     match super::search_argument_error(selector, metadata.len()) {
                         Some(message) => super::invalid_selector_result(selector.clone(), message),
@@ -259,7 +265,7 @@ pub async fn read_command_log_with_limits(
                             selector.clone(), capture_complete, cancellation, capacity,
                             |start_row| position_command_jsonl_reader(
                                 file, cancellation, start_row, identity.bytes, &mut line_index,
-                            ).map_err(|error| format!("row read failed: {error}")),
+                            ).map_err(super::structured::row_read_failed),
                         );
                         check_cancelled()?;
                         retain_command_log_index(identity, line_index);
@@ -294,9 +300,7 @@ pub async fn read_command_log_with_limits(
             }
             if let ToolOutputSelector::Bytes { start, end } = selector {
                 if start > end || *start > metadata.len() {
-                    results.push(invalid(selector, format!(
-                        "byte range must be within retained bytes 0..{}", metadata.len()
-                    ))?);
+                    results.push(invalid(selector, super::retained_byte_range_message(metadata.len()))?);
                     continue;
                 }
                 // Match the indexed artifact owner: an oversized upper bound
@@ -314,7 +318,7 @@ pub async fn read_command_log_with_limits(
                 continue;
             }
             if *start as u64 > metadata.len().max(1) {
-                results.push(invalid(selector, "line range starts beyond the retained log".into())?);
+                results.push(line_past_end(selector)?);
                 continue;
             }
             ranges.push((*start, *end));
@@ -350,9 +354,7 @@ pub async fn read_command_log_with_limits(
                 }
                 break;
             }
-            let reader = reader.as_mut().ok_or_else(|| {
-                super::ReadToolOutputError::Io("command log reader unavailable".into())
-            })?;
+            let reader = reader.as_mut().ok_or_else(reader_unavailable)?;
             let mut end = first_end;
             let mut valid_start = None;
             let mut consumed = 0;
@@ -388,10 +390,9 @@ pub async fn read_command_log_with_limits(
                     end = end.max(candidate_end);
                     line_index.record(scanned_line, offset);
                 } else {
-                    results.push(invalid(
-                        &ToolOutputSelector::Lines { start: candidate, end: candidate_end },
-                        "line range starts beyond the retained log".into(),
-                    )?);
+                    results.push(line_past_end(&ToolOutputSelector::Lines {
+                        start: candidate, end: candidate_end,
+                    })?);
                 }
             }
             pending = &pending[consumed..];
@@ -485,9 +486,7 @@ pub async fn read_command_log_with_limits(
             let count = (end - start).min(remaining as u64) as usize;
             let mut bytes = vec![0; count];
             if count != 0 {
-                let reader = reader.as_mut().ok_or_else(|| {
-                    super::ReadToolOutputError::Io("command log reader unavailable".into())
-                })?;
+                let reader = reader.as_mut().ok_or_else(reader_unavailable)?;
                 reader.seek(SeekFrom::Start(start)).map_err(io_error)?;
                 reader.read_exact(&mut bytes).map_err(io_error)?;
             }

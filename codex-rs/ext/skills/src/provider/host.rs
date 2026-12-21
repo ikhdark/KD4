@@ -21,6 +21,10 @@ use crate::provider::SkillReadRequest;
 
 const HOST_AUTHORITY_ID: &str = "host";
 
+fn missing_host_snapshot() -> SkillProviderError {
+    SkillProviderError::new("host skill provider requires a host skills snapshot")
+}
+
 type SnapshotCatalog = (Weak<HostSkillsSnapshot>, Arc<OnceCell<Arc<SkillCatalog>>>);
 
 /// Host-owned skill provider backed by an immutable service snapshot.
@@ -45,11 +49,7 @@ impl SkillProvider for HostSkillProvider {
 
     fn list_shared(&self, query: SkillListQuery) -> SkillProviderFuture<'_, Arc<SkillCatalog>> {
         Box::pin(async move {
-            let Some(host_snapshot) = query.host_snapshot else {
-                return Err(SkillProviderError::new(
-                    "host skill provider requires a host skills snapshot",
-                ));
-            };
+            let host_snapshot = query.host_snapshot.ok_or_else(missing_host_snapshot)?;
 
             let slot = {
                 let mut catalogs = self
@@ -89,11 +89,7 @@ impl SkillProvider for HostSkillProvider {
                     "host skill provider cannot read this authority",
                 ));
             }
-            let Some(host_snapshot) = request.host_snapshot else {
-                return Err(SkillProviderError::new(
-                    "host skill provider requires a host skills snapshot",
-                ));
-            };
+            let host_snapshot = request.host_snapshot.ok_or_else(missing_host_snapshot)?;
             let Some(skill) = host_skill_metadata(&host_snapshot, &request.resource) else {
                 return Err(SkillProviderError::new(format!(
                     "host skill resource is not loaded: {}",
@@ -210,7 +206,7 @@ fn catalog_entry_from_skill(
     let display_path = skill_path.replace('\\', "/");
     #[cfg(not(windows))]
     let display_path = skill_path.clone();
-    let locator = format!("skill:{}", codex_core_skills::skill_catalog_id(skill));
+    let locator = skill.catalog_locator();
     let package = if skill.source.is_some() { locator.clone() } else { skill_path.clone() };
     let mut entry = SkillCatalogEntry::new(
         SkillPackageId(package),

@@ -159,12 +159,13 @@ fn parse_mcp_output_image(
         return Err(format!("image only accepts MCP image blocks, got \"{kind}\"").into());
     }
     let data = image_property(scope, object, "data")?;
+    const EXPECTED_DATA: &str = "image expected MCP image data";
     let data = v8::Local::<v8::String>::try_from(data)
-        .map_err(|_| "image expected MCP image data".to_string())?;
+        .map_err(|_| EXPECTED_DATA.to_string())?;
     // Reject before Rust conversion even when the raw MCP payload is huge.
     let data = copy_image_url(scope, data, 160)?;
     if data.is_empty() {
-        return Err("image expected MCP image data".to_string().into());
+        return Err(EXPECTED_DATA.to_string().into());
     }
     let mime = image_property(scope, object, "mimeType")?;
     let mime = if mime.is_undefined() {
@@ -207,7 +208,7 @@ fn parse_mcp_output_image(
     Ok((image_url, detail))
 }
 
-fn parse_image_detail_value<'s>(
+pub(in crate::runtime) fn parse_image_detail_value<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: Option<v8::Local<'s, v8::Value>>,
 ) -> Result<Option<String>, String> {

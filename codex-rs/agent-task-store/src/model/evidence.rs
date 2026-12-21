@@ -47,6 +47,8 @@ pub(crate) type NativeInputFingerprints = std::collections::BTreeMap<
 >;
 
 impl NativeCommandResult {
+    pub const REVISION_MISMATCH: &'static str = "source or binary revision no longer matches the retained receipt";
+
     pub fn is_success(&self, call_id: &str) -> bool {
         self.kind == "native_command_execution_v1"
             && self.call_id == call_id
@@ -146,14 +148,14 @@ impl NativeCommandResult {
                 let digest = fs.checksum_file(&uri, false, sandbox).await.ok().flatten()
                     .filter(|digest| digest.file_bytes <= limit).ok_or("bound input unavailable or changed while reading")?;
                 if fs.canonicalize(&uri, sandbox).await.ok().and_then(|value| value.to_abs_path().ok()).as_ref() != Some(&canonical) {
-                    return Err("source or binary revision no longer matches the retained receipt");
+                    return Err(Self::REVISION_MISMATCH);
                 }
                 let fingerprint = Self::input_fingerprint(&digest);
                 fingerprints.insert(path.clone(), (fingerprint.clone(), digest.file_bytes));
                 (fingerprint, digest.file_bytes)
             };
             if bytes > limit || fingerprint != *expected {
-                return Err("source or binary revision no longer matches the retained receipt");
+                return Err(Self::REVISION_MISMATCH);
             }
             remaining -= bytes;
         }

@@ -551,16 +551,17 @@ impl AgentTaskCoordinator {
     }
 
     pub(crate) fn root_actor(&self) -> StoreResult<TaskActor> {
-        let root = self.root_session_id().ok_or_else(|| {
+        self.required_root_session_id().map(TaskActor::RootSession)
+    }
+
+    fn required_root_session_id(&self) -> StoreResult<String> {
+        self.root_session_id().ok_or_else(|| {
             StoreError::InvalidAssignment("task coordinator is not initialized".to_string())
-        })?;
-        Ok(TaskActor::RootSession(root))
+        })
     }
 
     fn require_root_scope(&self, requested: &str) -> StoreResult<()> {
-        let expected = self.root_session_id().ok_or_else(|| {
-            StoreError::InvalidAssignment("task coordinator is not initialized".to_string())
-        })?;
+        let expected = self.required_root_session_id()?;
         if expected != requested {
             return Err(StoreError::RootSessionMismatch {
                 expected,

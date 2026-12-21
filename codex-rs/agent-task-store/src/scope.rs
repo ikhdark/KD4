@@ -80,27 +80,35 @@ pub fn repository_workspace_id(repo_root: &Path) -> StoreResult<String> {
     Ok(repository_identity(repo_root)?.workspace_id)
 }
 
+fn git_metadata_exists(path: &Path) -> StoreResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StoreError::InvalidScope(format!(
+            "Git metadata {} cannot be inspected: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_git_metadata(path: &Path) -> StoreResult<String> {
+    std::fs::read_to_string(path).map_err(|error| {
+        StoreError::InvalidScope(format!(
+            "Git metadata {} cannot be read: {error}",
+            path.display()
+        ))
+    })
+}
+
 fn git_common_directory(canonical_root: &Path) -> StoreResult<Option<PathBuf>> {
     let dot_git = canonical_root.join(".git");
-    match std::fs::symlink_metadata(&dot_git) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(StoreError::InvalidScope(format!(
-                "Git metadata {} cannot be inspected: {error}",
-                dot_git.display()
-            )));
-        }
+    if !git_metadata_exists(&dot_git)? {
+        return Ok(None);
     }
     if dot_git.is_dir() {
         return Ok(Some(dot_git));
     }
-    let marker = std::fs::read_to_string(&dot_git).map_err(|error| {
-        StoreError::InvalidScope(format!(
-            "Git metadata {} cannot be read: {error}",
-            dot_git.display()
-        ))
-    })?;
+    let marker = read_git_metadata(&dot_git)?;
     let git_dir = marker
         .lines()
         .find_map(|line| line.trim().strip_prefix("gitdir:"))
@@ -119,24 +127,10 @@ fn git_common_directory(canonical_root: &Path) -> StoreResult<Option<PathBuf>> {
         canonical_root.join(git_dir)
     };
     let common_path = git_dir.join("commondir");
-    match std::fs::symlink_metadata(&common_path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some(git_dir));
-        }
-        Err(error) => {
-            return Err(StoreError::InvalidScope(format!(
-                "Git metadata {} cannot be inspected: {error}",
-                common_path.display()
-            )));
-        }
+    if !git_metadata_exists(&common_path)? {
+        return Ok(Some(git_dir));
     }
-    let common = std::fs::read_to_string(&common_path).map_err(|error| {
-        StoreError::InvalidScope(format!(
-            "Git metadata {} cannot be read: {error}",
-            common_path.display()
-        ))
-    })?;
+    let common = read_git_metadata(&common_path)?;
     let common = common.trim();
     if common.is_empty() {
         return Err(StoreError::InvalidScope(format!(
@@ -234,16 +228,16 @@ pub(crate) fn require_normalized_write_path(path: &str) -> StoreResult<()> {
 }
 
 fn normalize_lexically(path: &str) -> StoreResult<String> {
+    let empty_path = || StoreError::InvalidScope(
+        "scope path cannot be empty; use \".\" for the repository root".to_string(),
+    );
+    let absolute_path = || StoreError::InvalidScope(format!("absolute scope path is not allowed: {path}"));
     if path.trim().is_empty() {
-        return Err(StoreError::InvalidScope(
-            "scope path cannot be empty; use \".\" for the repository root".to_string(),
-        ));
+        return Err(empty_path());
     }
     let candidate = Path::new(path);
     if candidate.is_absolute() {
-        return Err(StoreError::InvalidScope(format!(
-            "absolute scope path is not allowed: {path}"
-        )));
+        return Err(absolute_path());
     }
 
     let mut components = Vec::new();
@@ -262,9 +256,7 @@ fn normalize_lexically(path: &str) -> StoreResult<String> {
                 )));
             }
             Component::Prefix(_) | Component::RootDir => {
-                return Err(StoreError::InvalidScope(format!(
-                    "absolute scope path is not allowed: {path}"
-                )));
+                return Err(absolute_path());
             }
         }
     }
@@ -272,9 +264,7 @@ fn normalize_lexically(path: &str) -> StoreResult<String> {
         return Ok(".".to_string());
     }
     if components.is_empty() {
-        return Err(StoreError::InvalidScope(
-            "scope path cannot be empty; use \".\" for the repository root".to_string(),
-        ));
+        return Err(empty_path());
     }
     Ok(components.join("/"))
 }

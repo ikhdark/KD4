@@ -19,6 +19,10 @@ const EXTERNAL_CONTEXT_OPEN: &str = "<external_context source=\"";
 const EXTERNAL_CONTEXT_BODY_START: &str = "\" kind=\"untrusted\">\n";
 const EXTERNAL_CONTEXT_CLOSE: &str = "\n</external_context>";
 
+fn external_context_body(source: &str, body: &str) -> String {
+    format!("{EXTERNAL_CONTEXT_OPEN}{source}{EXTERNAL_CONTEXT_BODY_START}{body}{EXTERNAL_CONTEXT_CLOSE}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdditionalContextUserFragment {
     key: String,
@@ -34,7 +38,7 @@ impl AdditionalContextUserFragment {
     pub fn render_value(key: &str, value: &str) -> String {
         let source = escape_attr_value_with_byte_budget(key);
         let body = escape_text_with_byte_budget(value);
-        format!("{EXTERNAL_CONTEXT_OPEN}{source}{EXTERNAL_CONTEXT_BODY_START}{body}{EXTERNAL_CONTEXT_CLOSE}")
+        external_context_body(&source, &body)
     }
 
     /// Whether rendering this untrusted value would omit source text.
@@ -100,11 +104,8 @@ impl ContextualUserFragment for AdditionalContextUserFragment {
         }
 
         let body = escape_text_with_byte_budget(&self.value);
-        (body.len() <= allowance).then(|| {
-            std::borrow::Cow::Owned(format!(
-                "{EXTERNAL_CONTEXT_OPEN}{source}{EXTERNAL_CONTEXT_BODY_START}{body}{EXTERNAL_CONTEXT_CLOSE}"
-            ))
-        })
+        (body.len() <= allowance)
+            .then(|| std::borrow::Cow::Owned(external_context_body(&source, &body)))
     }
 }
 

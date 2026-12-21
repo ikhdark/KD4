@@ -41,10 +41,7 @@ use crate::retention::index::{
     RetentionIndexToken, capture_retention_token, publish_known_remove,
     reject_stale_delta, tool_output_root_for_directory,
 };
-use crate::retention::locks::{
-    record_retention_sweep_permit_failure, retention_shared_lock_held,
-    retention_sweep_permit_blocking_with_deadline,
-};
+use crate::retention::locks::retention_shared_lock_held;
 use crate::snapshot::authentication::{
     load_logical_metadata_with_snapshot, load_validated_logical_snapshot,
 };
@@ -235,7 +232,7 @@ fn stage_create_canonical_output_artifact(
             retained_bytes: 0,
             complete: false,
             unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some(format!("failed to create `{}`: {err}", directory.display())),
+            error: Some(crate::artifact_creation_error(&directory, err)),
         });
     }
     let staged_end = metadata_budget
@@ -356,6 +353,10 @@ fn stage_shared_source_backing(owner: &StageOwner, backing: &str, canonical: &Ca
         range:CanonicalByteRange::new(0, canonical.exact_bytes), path:staged, shared:true }], lease))
 }
 
+fn invalid_protected_artifact(protection: ArtifactProtection) -> String {
+    format!("{} artifact is incomplete or has an invalid digest", protection.label())
+}
+
 fn commit_create_canonical_output_artifact(
     mut staged: StagedCanonicalOutput,
     process_permit: OwnedSemaphorePermit,
@@ -375,22 +376,13 @@ fn commit_create_canonical_output_artifact(
     };
     let metadata_budget = staged.prepared.budget;
     let root = tool_output_root_for_directory(directory);
-    let lock_started = std::time::Instant::now();
-    let retention_permit =
-        retention_sweep_permit_blocking_with_deadline(&root, process_permit, Some(deadline));
-    record_slow_artifact_commit_phase(&root, "shared_lock", lock_started);
-    let _retention_permit = match retention_permit {
+    let _retention_permit = match super::commit_retention_permit(&root, process_permit, deadline) {
         Ok(permit) => permit,
-        Err(error) => {
-            record_retention_sweep_permit_failure(&root, &error);
-            return Ok(failed(format!(
-                "failed to acquire canonical artifact retention lock: {error}"
-            )));
-        }
+        Err(error) => return Ok(failed(error)),
     };
     let path = directory.join(format!("{id}.log"));
     if let Err(err) = reconcile_logical_artifact_transaction(&path) {
-        return Ok(failed(format!("failed to reconcile artifact transactions: {err}")));
+        return Ok(failed(super::reconciliation_error(err)));
     }
     let occupied = if require_vacant {
         logical_artifact_family_exists(&path)
@@ -467,10 +459,7 @@ fn commit_create_canonical_output_artifact(
     if let Some(protection) = protection
         && !protected_source
     {
-        return Ok(staged.failed(format!(
-            "{} artifact is incomplete or has an invalid digest",
-            protection.label(),
-        )));
+        return Ok(staged.failed(invalid_protected_artifact(protection)));
     }
     let retention_started = std::time::Instant::now();
     let usage = if protected_source {
@@ -486,7 +475,7 @@ fn commit_create_canonical_output_artifact(
     };
     record_slow_artifact_commit_phase(&root, "retention", retention_started);
     let usage = match usage {
-        _ if !retention_shared_lock_held(&root) => Err("lost the canonical artifact retention lock"),
+        _ if !retention_shared_lock_held(&root) => Err(super::RETENTION_LOCK_LOST),
         other => other,
     };
     let usage = match usage {
@@ -502,7 +491,7 @@ fn commit_create_canonical_output_artifact(
             .min(MAX_RETAINED_ARTIFACT_BYTES_TOTAL.saturating_sub(usage.global_bytes)),
     );
     if available < metadata_budget {
-        return Ok(failed("artifact metadata does not fit the retained-family budget".into()));
+        return Ok(failed(super::METADATA_OVER_BUDGET.into()));
     }
     let retained_bytes = staged.prepared.retained_bytes
         .min(available.saturating_sub(metadata_budget));
@@ -517,29 +506,20 @@ fn commit_create_canonical_output_artifact(
     let staged_segments = std::mem::take(&mut staged.segments);
     if let Err(err) = begin_logical_artifact_transaction(&path, false) {
         reject_stale_delta(&retention_token);
-        return Ok(failed(format!("failed to begin artifact transaction: {err}")));
+        return Ok(failed(super::begin_transaction_error(err)));
     }
     match install_staged_logical_segments_blocking(&path, staged_segments, retained_bytes) {
         Ok(_) => {}
         Err((start, staged_path, err)) => {
             rollback_logical_artifact_creation(&retention_token, &path);
-            return Ok(CanonicalOutputArtifact {
-                id: Some(id),
-                retained_bytes: start,
-                complete: false,
-                unavailable_ranges: vec![CanonicalByteRange::new(start, canonical.exact_bytes)],
-                error: Some(format!(
-                    "failed to install staged artifact segment `{}`: {err}",
-                    staged_path.display()
-                )),
-            });
+            return Ok(staged.failed_install(start, &staged_path, err));
         }
     }
 
     staged._stage_owner.pending_segments_installed = true;
     if let Err(err) = write_bytes_atomically(&logical_metadata_path(&path), &staged.prepared.metadata_bytes) {
         rollback_logical_artifact_creation(&retention_token, &path);
-        return Ok(failed(format!("failed to write artifact metadata: {err}")));
+        return Ok(failed(super::metadata_write_error(err)));
     }
     // The installed segments are the bytes this worker just wrote and synced.
     // Do not reacquire the global lock and read/hash them again for protection.
@@ -552,10 +532,7 @@ fn commit_create_canonical_output_artifact(
         {
             create_new_protection_marker(&protection.path(&path), protection.marker_bytes())
         } else {
-            Err(std::io::Error::other(format!(
-                "{} artifact is incomplete or has an invalid digest",
-                protection.label(),
-            )))
+            Err(std::io::Error::other(invalid_protected_artifact(protection)))
         };
         if let Err(err) = protected {
             rollback_logical_artifact_creation(&retention_token, &path);

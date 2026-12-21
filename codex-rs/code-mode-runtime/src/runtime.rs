@@ -238,6 +238,8 @@ impl std::io::Write for JsonByteCounter {
 }
 
 impl RuntimeState {
+    const UNAVAILABLE: &str = "runtime state unavailable";
+
     pub(super) fn outstanding_callbacks(&self) -> usize {
         self.pending_tool_calls.len() + self.pending_notifications.len()
     }

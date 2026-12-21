@@ -17,8 +17,6 @@ use crate::tools::exposure::DynamicToolExposureIdentity;
 use crate::tools::exposure::GoalSurfaceState;
 use crate::tools::exposure::ToolExposureIdentity;
 use crate::tools::router::ToolRouterParams;
-use crate::tools::router::ToolSuggestCandidates;
-use crate::tools::router::ToolSuggestPresentation;
 use crate::tools::router::extension_tool_surface_revision;
 use crate::tools::router::extension_tool_surface_snapshot;
 use crate::tools::spec_plan::search_tool_enabled;
@@ -29,6 +27,7 @@ use codex_core_plugins::PluginLoadOutcome;
 use codex_core_plugins::RecommendedPluginCandidatesInput;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_tools::DiscoverablePluginInfo;
 use codex_tools::ToolName;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -69,7 +68,7 @@ async fn cached_tool_suggest_candidates(
     sess: &Session,
     turn_context: &TurnContext,
     loaded_plugins: &PluginLoadOutcome,
-) -> Option<ToolSuggestCandidates> {
+) -> Option<Vec<DiscoverablePluginInfo>> {
     let auth = sess.services.auth_manager.auth().await;
     let plugins_config = turn_context.config.plugins_config_input();
     sess.services
@@ -80,10 +79,6 @@ async fn cached_tool_suggest_candidates(
             auth: auth.as_ref(),
             disabled_tools: &turn_context.config.tool_suggest.disabled_tools,
             app_server_client_name: turn_context.app_server_client_name.as_deref(),
-        })
-        .map(|tools| ToolSuggestCandidates {
-            tools,
-            presentation: ToolSuggestPresentation::RecommendationContext,
         })
 }
 

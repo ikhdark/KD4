@@ -174,7 +174,7 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
         } else if let Some(Some(source)) = self.unmatched.remove(&key)
             && !crate::tool_occurrence::is_missing_result(response)
             && !output.and_then(|output| output.body.to_text()).is_some_and(|text|
-                text == "Tool execution completed, but its full result could not be preserved for model delivery.")
+                text == crate::tools::registry::UNAVAILABLE_MODEL_PROJECTION)
         {
             // Only the next typed item can be an adjacent host receipt. The
             // active-turn cutoff and EOF finish with no following item.

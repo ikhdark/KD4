@@ -3,52 +3,49 @@ use crate::agent_communication::{AgentCommunicationContext, AgentCommunicationKi
 use codex_agent_task_store::{AssignmentId, AttemptId, EditIntent, TaskActor};
 use codex_protocol::ThreadId;
 use codex_tools::JsonToolOutput;
-use codex_tools::{JsonSchema, ResponsesApiTool, ToolSpec};
-use std::collections::BTreeMap;
+use codex_tools::{JsonSchema, ToolSpec};
+
+const TOOL: &str = "declare_edit_intents";
 
 pub(crate) struct Handler;
 
 impl ToolExecutor<ToolInvocation> for Handler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("declare_edit_intents")
+        ToolName::plain(TOOL)
     }
     fn spec(&self) -> ToolSpec {
-        let region = JsonSchema::object(
-            BTreeMap::from([
-                (
-                    "start".into(),
-                    JsonSchema {
-                        minimum: Some(1.into()),
-                        ..JsonSchema::integer(None)
-                    },
-                ),
-                (
-                    "end".into(),
-                    JsonSchema {
-                        minimum: Some(1.into()),
-                        ..JsonSchema::integer(None)
-                    },
-                ),
-            ]),
-            Some(vec!["start".into(), "end".into()]),
-            Some(false.into()),
+        let line = || JsonSchema {
+            minimum: Some(1.into()),
+            ..JsonSchema::integer(None)
+        };
+        let region = schema::object_schema([("start", line()), ("end", line())], &["start", "end"]);
+        let intent = schema::object_schema(
+            [
+                ("path", JsonSchema::string(Some("Repository-relative declared edit path, not authority to edit.".into()))),
+                ("base_revision", JsonSchema::string(Some("Exact declared source hash or immutable revision; not authenticated by this declaration.".into()))),
+                ("region", region),
+            ],
+            &["path", "base_revision"],
         );
-        let intent = JsonSchema::object(BTreeMap::from([
-            ("path".into(), JsonSchema::string(Some("Repository-relative declared edit path, not authority to edit.".into()))),
-            ("base_revision".into(), JsonSchema::string(Some("Exact declared source hash or immutable revision; not authenticated by this declaration.".into()))),
-            ("region".into(), region),
-        ]), Some(vec!["path".into(), "base_revision".into()]), Some(false.into()));
-        ToolSpec::Function(ResponsesApiTool {
-            name: "declare_edit_intents".into(),
-            description: "Replace advisory edit intentions for an active assignment/attempt. Declare exact paths, optional inclusive line regions (omit for whole file), and base revisions before editing; use intents:[] to retire them. Overlapping active declarations identify competing assignments and notify reachable peers. Different bases have incomparable regions and warn conservatively. Terminal/superseded attempts are excluded. Declarations are not locks, freshness checks, scope grants or overwrite permission; revalidate actual edit guards before publication.".into(),
-            strict: false, defer_loading: None,
-            parameters: JsonSchema::object(BTreeMap::from([
-                ("assignment_id".into(), JsonSchema::string(None)),
-                ("expected_attempt_id".into(), JsonSchema::string(None)),
-                ("intents".into(), JsonSchema { max_items: Some(128), ..JsonSchema::array(intent, None) }),
-            ]), Some(vec!["assignment_id".into(), "expected_attempt_id".into(), "intents".into()]), Some(false.into())),
-            output_schema: None,
-        })
+        schema::function_spec(
+            TOOL,
+            "Replace advisory edit intentions for an active assignment/attempt. \
+             Declare exact paths, optional inclusive line regions (omit for whole file), and base revisions before editing; \
+             use intents:[] to retire them. \
+             Overlapping active declarations identify competing assignments and notify reachable peers. \
+             Different bases have incomparable regions and warn conservatively. \
+             Terminal/superseded attempts are excluded. \
+             Declarations are not locks, freshness checks, scope grants or overwrite permission; \
+             revalidate actual edit guards before publication.",
+            schema::object_schema(
+                [
+                    ("assignment_id", JsonSchema::string(None)),
+                    ("expected_attempt_id", JsonSchema::string(None)),
+                    ("intents", JsonSchema { max_items: Some(128), ..JsonSchema::array(intent, None) }),
+                ],
+                &["assignment_id", "expected_attempt_id", "intents"],
+            ),
+        )
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
@@ -94,12 +91,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     args.intents,
                 )
                 .await
-                .map_err(|error| {
-                    FunctionCallError::RespondToModel(format!(
-                        "declare_edit_intents: {}",
-                        task_store_error_detail("declare_edit_intents", error)
-                    ))
-                })?;
+                .map_err(|error| task_store_context_error(TOOL, TOOL, error))?;
             let author = invocation
                 .step_context
                 .turn
@@ -138,8 +130,8 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     control.ensure_agent_in_tree(thread_id).await.map_err(|e| e.to_string())?;
                     let text = advisory_text.get_or_init(|| {
                         let warnings = serde_json::to_string(&warnings).map_err(|e| e.to_string())?;
-                        Ok::<_, String>(format!("Advisory edit-intent overlap with assignment {}, attempt {}: {}. Declarations are not locks or overwrite permission; reconcile current bytes before publishing.",
-                            args.assignment_id, args.expected_attempt_id, warnings))
+                        Ok::<_, String>(format!("Advisory edit-intent overlap with assignment {}, attempt {}: {}. {}; reconcile current bytes before publishing.",
+                            args.assignment_id, args.expected_attempt_id, warnings, codex_agent_task_store::EditIntentWarning::AUTHORITY_NOTICE))
                     }).clone()?;
                     let mut communication = communication_from_plaintext_message(author.clone(), recipient, text);
                     communication.trigger_turn = false;

@@ -1,4 +1,3 @@
-use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 
@@ -76,54 +75,36 @@ pub trait ContextualUserFragment {
     }
 
     fn render(&self) -> String {
-        let (start_marker, end_marker) = self.markers();
-        let body = self.body();
-        if start_marker.is_empty() && end_marker.is_empty() {
-            return body.into_owned();
-        }
-
-        format!("{start_marker}{body}{end_marker}")
+        render_body(self.markers(), self.body())
     }
 
     fn into(self) -> ResponseItem
     where
         Self: Sized,
     {
-        ResponseItem::Message {
-            id: None,
-            role: self.role().to_string(),
-            content: vec![ContentItem::InputText {
-                text: self.render(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        }
+        ContextualUserFragment::into(crate::RenderedContextFragment::new(self.role(), self.render()))
     }
 
     fn into_boxed_response_item(self: Box<Self>) -> ResponseItem {
-        ResponseItem::Message {
-            id: None,
-            role: self.role().to_string(),
-            content: vec![ContentItem::InputText {
-                text: self.render(),
-            }],
-            phase: None,
-            internal_chat_message_metadata_passthrough: None,
-        }
+        ContextualUserFragment::into(crate::RenderedContextFragment::new(self.role(), self.render()))
     }
 
     fn into_response_input_item(self) -> ResponseInputItem
     where
         Self: Sized,
     {
-        ResponseInputItem::Message {
-            role: self.role().to_string(),
-            content: vec![ContentItem::InputText {
-                text: self.render(),
-            }],
-            phase: None,
-        }
+        crate::RenderedContextFragment::new(self.role(), self.render()).into_response_input_item()
     }
+}
+
+pub(crate) fn render_body(
+    (start_marker, end_marker): (&str, &str),
+    body: std::borrow::Cow<'_, str>,
+) -> String {
+    if start_marker.is_empty() && end_marker.is_empty() {
+        return body.into_owned();
+    }
+    format!("{start_marker}{body}{end_marker}")
 }
 
 pub(crate) fn matches_marked_text(start_marker: &str, end_marker: &str, text: &str) -> bool {
@@ -154,10 +135,9 @@ pub(crate) fn matches_marked_text(start_marker: &str, end_marker: &str, text: &s
     // marker before the final one may be followed by actual user instructions.
     let body = &trimmed[start_marker.len()..end];
     let end_marker = end_marker.as_bytes();
-    if matches!(
-        start_marker,
-        "<task_capsule_v1>" | "<subagent_notification>" | "<codex_task_state>"
-    ) && body.trim_start().starts_with('{')
+    use crate::user_context::{SUBAGENT_NOTIFICATION, TASK_CAPSULE, TASK_STATE};
+    if [TASK_CAPSULE.0, SUBAGENT_NOTIFICATION.0, TASK_STATE.0].contains(&start_marker)
+        && body.trim_start().starts_with('{')
     {
         // Only valid JSON can make an internal marker part of a string.
         return serde_json::from_str::<serde::de::IgnoredAny>(body.trim()).is_ok();

@@ -83,7 +83,7 @@ pub struct ToolRouter {
     planning_warnings: Vec<String>,
     exposure_identity: ToolExposureIdentity,
     resolved_planning_identity: Option<ResolvedToolPlanningIdentity>,
-    pub(crate) tool_suggest_candidates: Option<ToolSuggestCandidates>,
+    pub(crate) tool_suggest_candidates: Option<Vec<DiscoverablePluginInfo>>,
     pub(crate) tool_search_sources: String,
     tool_search_handler: Option<Arc<super::handlers::ToolSearchHandler>>,
     manifest_cache: Mutex<ToolManifestCache>,
@@ -101,7 +101,7 @@ struct ResolvedToolPlanningIdentity {
 pub(crate) struct ToolRouterParams<'a> {
     pub(crate) mcp_tools: Option<Vec<ToolInfo>>,
     pub(crate) deferred_mcp_tools: Option<Vec<ToolInfo>>,
-    pub(crate) tool_suggest_candidates: Option<ToolSuggestCandidates>,
+    pub(crate) tool_suggest_candidates: Option<Vec<DiscoverablePluginInfo>>,
     pub(crate) extension_tool_executors: Vec<Arc<dyn ToolExecutor<ExtensionToolCall>>>,
     pub(crate) dynamic_tools: &'a [DynamicToolSpec],
     pub(crate) exposure_identity: ToolExposureIdentity,
@@ -119,18 +119,6 @@ impl Drop for ToolDispatchCompletionGuard {
             let _ = self.0.try_complete();
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ToolSuggestPresentation {
-    ListTool,
-    RecommendationContext,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ToolSuggestCandidates {
-    pub(crate) tools: Vec<DiscoverablePluginInfo>,
-    pub(crate) presentation: ToolSuggestPresentation,
 }
 
 impl ToolRouter {
@@ -179,26 +167,8 @@ impl ToolRouter {
             Some((sources, handler)) => (Some(sources), Some(handler)),
             None => (None, None),
         };
-        let mut tool_search_sources = search_sources.unwrap_or_else(|| {
-            let search_infos = registry
-                .manifest_entries()
-                .into_iter()
-                .filter(|tool| tool.exposure() == codex_tools::ToolExposure::Deferred)
-                .filter_map(|tool| {
-                    Some((
-                        tool.search_info_ref()?,
-                        tool.authorization_class().native_capability_group(),
-                    ))
-                })
-                .collect::<Vec<_>>();
-            if search_infos.is_empty() {
-                String::new()
-            } else {
-                crate::tools::handlers::tool_search_spec::render_tool_search_sources(
-                    search_infos.iter().copied(),
-                )
-            }
-        });
+        let mut tool_search_sources = search_sources
+            .unwrap_or_else(|| super::spec_plan::registered_search_sources(&registry, None));
         // Keep installed-but-rejected capabilities visible through the existing
         // source notice even when no callable survived registration.
         for warning in planning_warnings
@@ -607,13 +577,14 @@ pub(super) async fn authorize_bound_typed_tool_call(
                 tool_name.name
             ))
         })?;
+    let inactive_attempt = || FunctionCallError::RequiredOperationBlocked(format!(
+        "{}: the bound typed assignment attempt is no longer active",
+        tool_name.name
+    ));
     if authorization.current_attempt.attempt_id != binding.attempt_id
         || authorization.current_attempt.state != AttemptState::Active
     {
-        return Err(FunctionCallError::RequiredOperationBlocked(format!(
-            "{}: the bound typed assignment attempt is no longer active",
-            tool_name.name
-        )));
+        return Err(inactive_attempt());
     }
 
     crate::agent::task_capabilities::authorize_assignment_tool(
@@ -635,10 +606,7 @@ pub(super) async fn authorize_bound_typed_tool_call(
             ))
         })?;
     if !heartbeated {
-        return Err(FunctionCallError::RequiredOperationBlocked(format!(
-            "{}: the bound typed assignment attempt is no longer active",
-            tool_name.name
-        )));
+        return Err(inactive_attempt());
     }
     Ok(())
 }

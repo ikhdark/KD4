@@ -38,7 +38,6 @@ use codex_tools::ToolCall as ExtensionToolCall;
 use codex_tools::ToolExecutor;
 use codex_tools::ToolName;
 use codex_tools::can_request_original_image_detail;
-use codex_tools::collect_request_plugin_install_entries;
 use std::sync::Arc;
 use tracing::instrument;
 use tracing::warn;
@@ -298,32 +297,23 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
     // KD4 has no sandbox: commands and file tools already run with full access,
     // so the legacy `request_permissions` tool is not offered.
 
-    if let Some(candidates) = context
-            .tool_suggest_candidates
-            .filter(|candidates| !candidates.tools.is_empty())
-    {
-        if candidates.presentation == crate::tools::router::ToolSuggestPresentation::ListTool {
+    // An empty recommendation set suppresses installation; only an absent
+    // recommendation source permits on-demand discovery.
+    let request = match context.tool_suggest_candidates {
+        Some([]) => None,
+        Some(tools) => Some(RequestPluginInstallHandler::Recommended(tools.to_vec())),
+        None => {
             planned_tools.add_with_exposure_and_authorization_class(
-                ListAvailablePluginsToInstallHandler::new(collect_request_plugin_install_entries(
-                    &candidates.tools,
-                )),
+                ListAvailablePluginsToInstallHandler,
                 searchable,
                 TypedToolClass::ReadSearch,
             );
+            Some(RequestPluginInstallHandler::OnDemand)
         }
+    };
+    if let Some(request) = request {
         planned_tools.add_with_exposure_and_authorization_class(
-            RequestPluginInstallHandler::new(candidates.tools.clone(), candidates.presentation),
-            searchable,
-            TypedToolClass::DynamicExternal,
-        );
-    } else if context.tool_suggest_candidates.is_none() {
-        planned_tools.add_with_exposure_and_authorization_class(
-            ListAvailablePluginsToInstallHandler::on_demand(),
-            searchable,
-            TypedToolClass::ReadSearch,
-        );
-        planned_tools.add_with_exposure_and_authorization_class(
-            RequestPluginInstallHandler::on_demand(),
+            request,
             searchable,
             TypedToolClass::DynamicExternal,
         );

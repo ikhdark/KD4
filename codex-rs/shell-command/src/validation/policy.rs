@@ -48,6 +48,8 @@ pub enum ValidationPolicyClassification {
 }
 
 impl ValidationPolicyClassification {
+    pub const TEST_CREATION_REFUSAL: &str = "Full .5 prohibits creating test-framework code.";
+
     pub fn is_validation(self) -> bool {
         matches!(self, Self::TargetedCompilation | Self::Benchmark | Self::Tooling | Self::Tests | Self::TestCreation | Self::Checks | Self::Restricted)
     }
@@ -57,7 +59,7 @@ impl ValidationPolicyClassification {
     pub fn full_dot_five_refusal(self) -> Option<&'static str> {
         match self {
             Self::Tests => Some("Full .5 prohibits test execution, including test workflows and wrappers."),
-            Self::TestCreation => Some("Full .5 prohibits creating test-framework code."),
+            Self::TestCreation => Some(Self::TEST_CREATION_REFUSAL),
             _ => None,
         }
     }

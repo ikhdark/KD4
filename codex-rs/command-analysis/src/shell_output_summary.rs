@@ -314,7 +314,7 @@ pub fn summarize_shell_output_with_source(
     let gap_bytes: usize = selected
         .windows(2)
         .filter(|pair| pair[1].0 != pair[0].0 + 1)
-        .map(|pair| format!("\n... [{} lines omitted]", pair[1].0 - pair[0].0 - 1).len())
+        .map(|pair| 1 + omitted_lines_marker(pair[1].0 - pair[0].0 - 1).len())
         .sum();
     let prefixes: usize = selected
         .iter()
@@ -475,6 +475,11 @@ pub fn summarize_shell_output_with_source(
 const SUMMARY_HEADING: &str = "Shell output summary:";
 const FIRST_OMITTED_GROUP_LABEL: &str = "first omitted group at lines";
 const SELECTED_LINES_HEADING: &str = "Selected output lines:";
+const SUMMARY_CAPPED: &str = "[summary capped]";
+
+fn omitted_lines_marker(count: usize) -> String {
+    format!("... [{count} lines omitted]")
+}
 
 fn render_selected_lines(
     mut builder: SummaryBuilder,
@@ -516,10 +521,7 @@ fn render_selected_lines(
         let before_gap = (builder.text.len(), builder.lines);
         if let Some(previous_index) = previous
             && index != previous_index + 1
-            && !builder.push_line(format!(
-                "... [{} lines omitted]",
-                index - previous_index - 1
-            ))
+            && !builder.push_line(omitted_lines_marker(index - previous_index - 1))
         {
             builder.text.truncate(before_gap.0);
             builder.lines = before_gap.1;
@@ -630,11 +632,11 @@ impl SummaryBuilder {
             "\n- emitted_source_lines: {emitted_source_lines}\n- omitted_source_lines: {}",
             original_lines.saturating_sub(emitted_source_lines),
         );
-        if self.capped && !self.text.ends_with("[summary capped]") {
+        if self.capped && !self.text.ends_with(SUMMARY_CAPPED) {
             if !self.text.is_empty() {
                 self.text.push('\n');
             }
-            self.text.push_str("[summary capped]");
+            self.text.push_str(SUMMARY_CAPPED);
         }
         Some(self.text)
     }

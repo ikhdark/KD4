@@ -74,25 +74,24 @@ impl RequestUserInputHandler {
         if args.questions.iter().any(|question| question.id.starts_with(SCOPE_REDUCTION_QUESTION_PREFIX)) {
             return Err(scope_reduction_error("the generated question ID namespace is reserved"));
         }
-        let reduction_question = if let Some(reduction) = scope_reduction {
-            if handoff.is_some() || args.questions.len() != 1
-                || turn.session_source.is_non_root_agent()
-                || invocation.source != ToolCallSource::Direct
-            {
+        let direct_root = !turn.session_source.is_non_root_agent()
+            && invocation.source == ToolCallSource::Direct;
+        let (reduction_question, handoff) = match (scope_reduction, handoff) {
+            (Some(reduction), None) if direct_root && args.questions.len() == 1 => {
+                let question = session.services.plan_store.scope_reduction_question(
+                    &reduction.expected_revision, reduction.target_ids,
+                ).await.map_err(|error| scope_reduction_error(&error))?;
+                (Some(question), None)
+            }
+            (Some(_), _) => {
                 return Err(scope_reduction_error("requires one declared question in a direct root tool call and cannot be combined with artifact handoff"));
             }
-            Some(session.services.plan_store.scope_reduction_question(
-                &reduction.expected_revision, reduction.target_ids,
-            ).await.map_err(|error| scope_reduction_error(&error))?)
-        } else {
-            None
-        };
-        let offered = if let Some(artifacts) = handoff.as_ref() {
-            if turn.session_source.is_non_root_agent()
-                || invocation.source != ToolCallSource::Direct
-            {
+            (None, Some(_)) if !direct_root => {
                 return Err(handoff_error("artifact handoff requires the ordinary root turn"));
             }
+            (None, handoff) => (None, handoff),
+        };
+        let offered = if let Some(artifacts) = handoff.as_ref() {
             let [question] = args.questions.as_mut_slice() else {
                 return Err(handoff_error("artifact handoff requires one question"));
             };
@@ -163,7 +162,6 @@ impl RequestUserInputHandler {
                     "answers": {},
                     "interrupted": false,
                     "disposition": "skipped",
-                    "artifact_handoff": receipt,
                 });
                 return Ok(input_output(content, None, Some(receipt)));
             }
@@ -181,7 +179,7 @@ impl RequestUserInputHandler {
             })?;
             let mut provenance = inputs.reconciliation_value();
             if !reduction_question.as_ref().is_some_and(|question| {
-                selected_option(question, &response) == Some(1)
+                selected_option(question, &response) == Some(crate::plan_store::APPROVE_REDUCTION_INDEX as usize)
             }) && let Some(fields) = provenance.as_object_mut()
             {
                 fields.remove("scope_reduction_approval");
@@ -213,7 +211,6 @@ impl RequestUserInputHandler {
                         "sha256":artifact.sha256,
                         "size":artifact.bytes_hashed,
                     });
-                    content["artifact_handoff"] = receipt.clone();
                     return Ok(input_output(content, decision_id, Some(receipt)));
                 }
                 content["artifact_handoff"] = serde_json::json!({"status":"artifact_state_changed"});
@@ -226,18 +223,19 @@ impl RequestUserInputHandler {
 }
 
 fn input_output(
-    content: serde_json::Value,
+    mut content: serde_json::Value,
     decision_id: Option<String>,
     receipt: Option<serde_json::Value>,
 ) -> Box<dyn crate::tools::context::ToolOutput> {
-    let output = JsonToolOutput::new(content);
     let mut signal = serde_json::Map::new();
     if let Some(id) = decision_id {
         signal.insert("accepted_decision_id".into(), id.into());
     }
     if let Some(receipt) = receipt {
         signal.insert("artifact_handoff_completion".into(), receipt.to_string().into());
+        content["artifact_handoff"] = receipt;
     }
+    let output = JsonToolOutput::new(content);
     if signal.is_empty() {
         boxed_tool_output(output)
     } else {
@@ -380,10 +378,11 @@ fn parse_user_input_with_header_fallback(
         ) else {
             continue;
         };
-        if header.chars().nth(12).is_none() {
+        if !codex_protocol::request_user_input::question_header_too_long(header) {
             continue;
         }
-        let short = format!("{}…", header.chars().take(11).collect::<String>());
+        let prefix_len = codex_protocol::request_user_input::MAX_QUESTION_HEADER_CHARS - 1;
+        let short = format!("{}…", header.chars().take(prefix_len).collect::<String>());
         let full_prompt = format!("{header}\n\n{prompt}");
         question["header"] = short.into();
         question["question"] = full_prompt.into();

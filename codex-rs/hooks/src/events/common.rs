@@ -155,6 +155,11 @@ pub(super) fn decision_output(result: &CommandRunResult) -> Result<DecisionOutpu
     }
 }
 
+pub(super) fn missing_block_feedback(event: HookEventName, expected: &str) -> String {
+    let event = event.as_pascal_case_label();
+    format!("{event} hook exited with code 2 but did not write {expected} to stderr")
+}
+
 fn exit_error_message(exit_code: Option<i32>, stderr: &str) -> String {
     let message = match exit_code {
         Some(exit_code) => format!("hook exited with code {exit_code}"),

@@ -15,6 +15,7 @@ use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
 
 const COMPLETION_MESSAGE_MAX_TOKENS: usize = 4_000;
+pub(crate) const NO_AUTHORED_REPORT: &str = "No authored report was delivered.";
 
 pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     (control, codex_home): (&crate::agent::AgentControl, &std::path::Path),
@@ -182,7 +183,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
             return Some(format_bounded_inter_agent_completion_message(
                 task_name,
                 sender,
-                last_agent_message.as_deref().unwrap_or("No authored report was delivered."),
+                last_agent_message.as_deref().unwrap_or(NO_AUTHORED_REPORT),
                 false,
                 receipt,
                 Some(&protected),

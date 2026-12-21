@@ -100,7 +100,7 @@ pub(super) async fn drive_reader<R: AsyncRead + Unpin>(
             // Its failure path owns notification of every pending operation.
             _ = cancellation.cancelled() => return Ok(()),
             result = events.send(DriverEvent::HostMessage(Box::new(message))) => {
-                result.map_err(|_| "code-mode connection driver closed".to_string())?;
+                result.map_err(|_| super::CONNECTION_DRIVER_CLOSED.to_string())?;
             }
         }
     }

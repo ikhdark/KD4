@@ -32,28 +32,28 @@ pub(crate) fn executor_skills_world_state_sections(
     } else {
         executor_skills_world_state_section(catalog, include_instructions)
     }];
-    let status = if incomplete {
-        "incomplete"
+    let (status, status_body) = if incomplete {
+        ("incomplete", INCOMPLETE_EXECUTOR_SKILLS_BODY)
     } else if include_instructions {
-        "complete"
+        (
+            "complete",
+            "\n## Skills discovery update\nSelected-environment skill discovery completed. The earlier incomplete-discovery notice and partial listing no longer apply; use the current skills listing.\n",
+        )
     } else {
-        "hidden"
-    };
-    let status_body = if incomplete {
-        INCOMPLETE_EXECUTOR_SKILLS_BODY
-    } else if include_instructions {
-        "\n## Skills discovery update\nSelected-environment skill discovery completed. The earlier incomplete-discovery notice and partial listing no longer apply; use the current skills listing.\n"
-    } else {
-        "\n## Skills discovery update\nThe earlier discovery notice and partial listing no longer apply. Selected-environment skills are not listed automatically; this does not disable them.\n"
+        (
+            "hidden",
+            "\n## Skills discovery update\nThe earlier discovery notice and partial listing no longer apply. Selected-environment skills are not listed automatically; this does not disable them.\n",
+        )
     };
     let status_fragment = move || RenderedWorldStateFragment::new(
         "developer",
         ("<environment_skills_discovery>", "</environment_skills_discovery>"),
         status_body,
     );
+    let discovery_snapshot = json!({"status": status, "body": status_body});
     let discovery = WorldStateSectionContribution::new(
         SKILLS_DISCOVERY_WORLD_STATE_ID,
-        json!({"status": status, "body": status_body}),
+        discovery_snapshot.clone(),
         move |previous| {
             let prior = match previous {
                 PreviousWorldStateSection::Known(value) => value.get("status").and_then(serde_json::Value::as_str),
@@ -63,7 +63,7 @@ pub(crate) fn executor_skills_world_state_sections(
             (prior != Some(status) && (incomplete || prior == Some("incomplete")))
                 .then(status_fragment)
         },
-    ).with_budget_fallback(json!({"status": status, "body": status_body}), status_fragment());
+    ).with_budget_fallback(discovery_snapshot, status_fragment());
     sections.push(if incomplete {
         discovery.with_retained_fragment_matcher(move |role, text| {
             role == "developer" && text.contains(status_body)
@@ -141,17 +141,18 @@ pub(crate) fn executor_skills_world_state_section(
         "hiddenOnly": hidden_only,
     });
     let retained_body = body.clone();
-    let fallback_snapshot = if body.is_some() {
-        json!({"includeInstructions": include_instructions, "catalogDeferred": true})
+    let (fallback_snapshot, fallback_body) = if body.is_some() {
+        (
+            json!({"includeInstructions": include_instructions, "catalogDeferred": true}),
+            DEFERRED_EXECUTOR_SKILLS_BODY,
+        )
     } else {
-        snapshot.clone()
-    };
-    let fallback_body = if body.is_some() {
-        DEFERRED_EXECUTOR_SKILLS_BODY
-    } else if hidden_only || !include_instructions {
-        HIDDEN_EXECUTOR_SKILLS_BODY
-    } else {
-        NO_EXECUTOR_SKILLS_BODY
+        let notice = if hidden_only || !include_instructions {
+            HIDDEN_EXECUTOR_SKILLS_BODY
+        } else {
+            NO_EXECUTOR_SKILLS_BODY
+        };
+        (snapshot.clone(), notice)
     };
 
     let contribution =
@@ -178,8 +179,7 @@ pub(crate) fn executor_skills_world_state_section(
             let body = match body.as_deref() {
                 Some(body) => body,
                 None if previous_is_absent => return None,
-                None if hidden_only || !include_instructions => HIDDEN_EXECUTOR_SKILLS_BODY,
-                None => NO_EXECUTOR_SKILLS_BODY,
+                None => fallback_body,
             };
             Some(RenderedWorldStateFragment::new(
                 "developer",

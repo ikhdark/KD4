@@ -1,78 +1,32 @@
 //! Shared rollback eligibility for model reconstruction and client history.
-use crate::AdditionalContextUserFragment;
-use crate::ContextualUserFragment;
-use crate::fragment::matches_marked_text;
 use crate::is_code_mode_notification_id;
-use codex_protocol::items::parse_hook_prompt_fragment;
-use codex_protocol::models::ContentItem;
+use crate::user_context::is_contextual_user_message_content;
+use codex_protocol::ResponseItemId;
 use codex_protocol::models::ResponseItem;
+
+pub fn is_trusted_stable_context_id(id: &ResponseItemId) -> bool {
+    id.as_str().starts_with("msg_sctx_")
+}
+
+pub fn is_user_input_item_id(id: &str) -> bool {
+    id.starts_with("msg_user_")
+}
 
 pub fn is_user_turn_boundary(item: &ResponseItem) -> bool {
     match item {
         // This durable namespace is reserved at provider ingress and assigned
         // only by trusted context producers. Text alone is not provenance.
         ResponseItem::Message { id: Some(id), .. }
-            if id.as_str().starts_with("msg_sctx_") => false,
+            if is_trusted_stable_context_id(id) => false,
         ResponseItem::Message { id: Some(id), role, .. }
             if role == "user" && is_code_mode_notification_id(id) => false,
         ResponseItem::AgentMessage { .. } => true,
         ResponseItem::Message {
             id, role, content, ..
         } if role == "user" => {
-            id.as_ref().is_some_and(|id| id.starts_with("msg_user_"))
-                || content.is_empty()
-                || !content.iter().all(|part| {
-                    matches!(part,
-                    ContentItem::InputText { text } if is_contextual_user_text(text))
-                })
+            id.as_ref().is_some_and(|id| is_user_input_item_id(id))
+                || !is_contextual_user_message_content(content)
         }
         _ => false,
     }
-}
-
-fn is_contextual_user_text(text: &str) -> bool {
-    const MARKERS: &[(&str, &str)] = &[
-        ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
-        ("<environment_context>", "</environment_context>"),
-        ("<environment_time>", "</environment_time>"),
-        ("<subagents_context>", "</subagents_context>"),
-        ("<skill>", "</skill>"),
-        ("<skills_instructions>", "</skills_instructions>"),
-        ("<user_shell_command>", "</user_shell_command>"),
-        ("<turn_aborted>", "</turn_aborted>"),
-        ("<subagent_notification>", "</subagent_notification>"),
-        ("<recommended_plugins>", "</recommended_plugins>"),
-        ("<task_capsule_v1>", "</task_capsule_v1>"),
-        ("<codex_task_state>", "</codex_task_state>"),
-    ];
-    MARKERS
-        .iter()
-        .any(|(open, close)| matches_marked_text(open, close, text))
-        || parse_hook_prompt_fragment(text).is_some()
-        || AdditionalContextUserFragment::matches_text(text)
-        || is_internal_context(text.trim())
-}
-
-fn is_internal_context(text: &str) -> bool {
-    const OPEN: &str = "<codex_internal_context";
-    const CLOSE: &str = "</codex_internal_context>";
-    if let Some(body) = text
-        .strip_prefix("<goal_context>")
-        .and_then(|body| body.strip_suffix("</goal_context>"))
-    {
-        return !body.contains("<goal_context>") && !body.contains("</goal_context>");
-    }
-    let Some((source, body)) = text
-        .strip_prefix(OPEN)
-        .and_then(|rest| rest.strip_prefix(" source=\""))
-        .and_then(|rest| rest.split_once("\">"))
-    else {
-        return false;
-    };
-    let mut chars = source.chars();
-    chars.next().is_some_and(|ch| ch.is_ascii_lowercase())
-        && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
-        && body
-            .strip_suffix(CLOSE)
-            .is_some_and(|body| !body.contains(OPEN) && !body.contains(CLOSE))
 }

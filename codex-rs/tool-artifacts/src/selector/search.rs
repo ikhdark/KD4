@@ -27,6 +27,14 @@ use crate::selector::ranges::{invalid_selector_result, selector_range, selector_
 
 const ARTIFACT_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 
+// The candidate matcher returns a static error; use the same literal in formatted refusals.
+macro_rules! exact_selection_hint {
+    () => {
+        "exact byte/line selections of this artifact, never rerun its producer"
+    };
+}
+pub(crate) use exact_selection_hint;
+
 /// A priced hydration fragment. Keep its envelope separate from the body so
 /// rejected pages never allocate or serialize the underlying source.
 struct SearchHydration {
@@ -276,8 +284,7 @@ pub(crate) fn search_logical_artifact(
         return invalid_selector_result(selector, RECOVERY_SELECTION_CANCELLED);
     }
     if metadata.line_starts.is_empty() {
-        return invalid_selector_result(selector,
-            "line/search indexing exceeds its bounded representation; exact byte selectors remain available");
+        return super::ranges::missing_line_index(selector, "line/search");
     }
     let (query, regex, start_byte, max_results, context_lines, case_insensitive, enclosing, exact_match_count) =
         match &selector {
@@ -321,7 +328,9 @@ pub(crate) fn search_logical_artifact(
             }
             if candidates.is_none() {
                 return invalid_selector_result(selector, format!(
-                    "regex search above {ARTIFACT_REGEX_MAX_SEARCH_BYTES} retained bytes requires a bounded literal prefilter on at most {MAX_RAW_OUTPUT_ARTIFACT_BYTES} bytes; use literal search or exact byte/line selections of this artifact, never rerun its producer"
+                    "regex search above {ARTIFACT_REGEX_MAX_SEARCH_BYTES} retained bytes requires a bounded literal prefilter on at most {MAX_RAW_OUTPUT_ARTIFACT_BYTES} bytes; \
+                     use literal search or {}",
+                    exact_selection_hint!(),
                 ));
             }
         }

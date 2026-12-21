@@ -289,7 +289,10 @@ fn parse_completed(
                 });
                 feedback_messages_for_model.push(reason);
             } else {
-                let reason = "PostToolUse hook exited with code 2 but did not write feedback to stderr".to_string();
+                let reason = common::missing_block_feedback(
+                    HookEventName::PostToolUse,
+                    "feedback",
+                );
                 feedback_messages_for_model.push(reason.clone());
                 entries.push(HookOutputEntry {
                     kind: HookOutputEntryKind::Error,

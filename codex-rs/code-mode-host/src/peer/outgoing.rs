@@ -119,7 +119,7 @@ impl HostPeer {
         }
         let budget = Arc::clone(budget);
         let job = tokio::select! {
-            _ = self.disconnected.cancelled() => return Err(PeerSendError::Unavailable("code-mode client connection closed".into())),
+            _ = self.disconnected.cancelled() => return Err(PeerSendError::Unavailable(super::CLIENT_CONNECTION_CLOSED.into())),
             result = Arc::clone(&self.encode_jobs).acquire_owned() => result
                 .map_err(|err| PeerSendError::Unavailable(err.to_string()))?,
         };
@@ -131,7 +131,7 @@ impl HostPeer {
         // If the observer goes away, the real worker still owns its job and
         // data slot. Encoded byte charges then survive through queue delivery.
         tokio::select! {
-            _ = self.disconnected.cancelled() => Err(PeerSendError::Unavailable("code-mode client connection closed".into())),
+            _ = self.disconnected.cancelled() => Err(PeerSendError::Unavailable(super::CLIENT_CONNECTION_CLOSED.into())),
             result = encoding => match result {
                 Ok(frame) => frame,
                 Err(err) => {
@@ -229,15 +229,14 @@ impl HostPeer {
         match self.outgoing_tx.try_send(frame) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.fail("code-mode host outgoing queue is full".to_string());
-                Err(PeerSendError::Unavailable(
-                    "code-mode host outgoing queue is full".to_string(),
-                ))
+                let message = codex_code_mode_protocol::HOST_QUEUE_FULL;
+                self.fail(message.to_string());
+                Err(PeerSendError::Unavailable(message.to_string()))
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.disconnect();
                 Err(PeerSendError::Unavailable(
-                    "code-mode client connection closed".to_string(),
+                    super::CLIENT_CONNECTION_CLOSED.to_string(),
                 ))
             }
         }

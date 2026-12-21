@@ -117,7 +117,7 @@ impl ContextualUserFragment for SubagentsState {
     }
 
     fn type_markers() -> (&'static str, &'static str) {
-        ("<subagents_context>", "</subagents_context>")
+        codex_context_fragments::user_context::SUBAGENTS
     }
 
     fn body(&self) -> std::borrow::Cow<'_, str> {

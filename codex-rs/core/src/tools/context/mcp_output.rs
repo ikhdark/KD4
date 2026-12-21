@@ -51,7 +51,7 @@ impl ToolOutput for McpToolOutput {
         let payload = self.provider_payload();
         telemetry_preview_body(&payload.body).unwrap_or_else(|| {
             telemetry_preview_json(&self.result.content)
-                .unwrap_or_else(|err| format!("failed to serialize mcp result: {err}"))
+                .unwrap_or_else(codex_tools::mcp_serialization_error)
         })
     }
 
@@ -93,7 +93,7 @@ impl ToolOutput for McpToolOutput {
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
         let mut value = self.raw_json_projection().map_or_else(
-            |err| JsonValue::String(format!("failed to serialize mcp result: {err}")),
+            |err| JsonValue::String(codex_tools::mcp_serialization_error(err)),
             Clone::clone,
         );
         if let Some(failure) = &self.failure {

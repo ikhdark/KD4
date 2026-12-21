@@ -20,34 +20,19 @@ use codex_protocol::user_input::UserInput;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::context::ContextualUserFragment;
+use crate::context::ModelSwitchInstructions;
+use crate::context::PermissionsInstructions;
+use crate::context::PersonalitySpecInstructions;
 use crate::context::SKILLS_USAGE_INSTRUCTIONS_OPEN_TAG;
-use crate::context::is_contextual_user_fragment;
+pub use codex_context_fragments::is_user_input_item_id;
+use codex_context_fragments::user_context::is_contextual_user_message_content;
 use crate::context::parse_visible_hook_prompt_message;
 
 // Only accepted user-input ingestion assigns this durable origin marker.
 // Generic legacy `msg_` IDs also belong to host context (including hooks), so
 // their content-based classification must remain unchanged.
 pub const USER_INPUT_ITEM_ID_BASE: &str = "msg_user";
-
-pub fn is_user_input_item_id(id: &str) -> bool {
-    id.starts_with("msg_user_")
-}
-
-const CONTEXTUAL_DEVELOPER_PREFIXES: &[&str] = &[
-    "<permissions instructions>",
-    "<model_switch>",
-    APPS_INSTRUCTIONS_OPEN_TAG,
-    MULTI_AGENT_MODE_OPEN_TAG,
-    PLUGINS_INSTRUCTIONS_OPEN_TAG,
-    SKILLS_INSTRUCTIONS_OPEN_TAG,
-    SKILLS_USAGE_INSTRUCTIONS_OPEN_TAG,
-    "<personality_spec>",
-];
-
-pub(crate) fn is_contextual_user_message_content(message: &[ContentItem]) -> bool {
-    // A contextual fragment must not hide ordinary text or images in the same message.
-    !message.is_empty() && message.iter().all(is_contextual_user_fragment)
-}
 
 pub fn is_contextual_user_message(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { id, role, content, .. }
@@ -81,7 +66,18 @@ fn is_contextual_dev_fragment(content_item: &ContentItem) -> bool {
     };
 
     let trimmed = text.trim_start();
-    CONTEXTUAL_DEVELOPER_PREFIXES.iter().any(|prefix| {
+    [
+        PermissionsInstructions::type_markers().0,
+        ModelSwitchInstructions::type_markers().0,
+        APPS_INSTRUCTIONS_OPEN_TAG,
+        MULTI_AGENT_MODE_OPEN_TAG,
+        PLUGINS_INSTRUCTIONS_OPEN_TAG,
+        SKILLS_INSTRUCTIONS_OPEN_TAG,
+        SKILLS_USAGE_INSTRUCTIONS_OPEN_TAG,
+        PersonalitySpecInstructions::type_markers().0,
+    ]
+    .iter()
+    .any(|prefix| {
         trimmed
             .get(..prefix.len())
             .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))

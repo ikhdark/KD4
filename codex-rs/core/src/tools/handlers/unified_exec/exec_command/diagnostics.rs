@@ -4,6 +4,10 @@ use crate::tools::context::ExecCommandToolOutput;
 use codex_command_analysis::command_shape::powershell_script_failure_advisory;
 use crate::unified_exec::UnifiedExecError;
 
+pub(super) fn analysis_failure(stage: &str, error: impl std::fmt::Display) -> FunctionCallError {
+    super::command_not_started(format!("command {stage} worker failed: {error}"))
+}
+
 pub(in super::super) fn attach_powershell_failure_advisory(
     response: &mut ExecCommandToolOutput,
     shell_wrapper_is_owned: bool,
@@ -23,10 +27,7 @@ pub(in super::super) fn attach_powershell_failure_advisory(
         )
     };
     if let Some(advisory) = advisory {
-        response.repair_notice = Some(match response.repair_notice.take() {
-            Some(repair_notice) => format!("{repair_notice}\n\n{advisory}"),
-            None => advisory.to_string(),
-        });
+        super::super::append_notice(&mut response.repair_notice, "\n\n", advisory);
     }
 }
 

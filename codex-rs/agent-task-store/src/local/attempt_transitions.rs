@@ -175,11 +175,7 @@ impl LocalAgentTaskStore {
         reason: String,
     ) -> StoreResult<AgentReceipt> {
         actor.require_root()?;
-        if reason.trim().is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "abandonment reason cannot be empty".to_string(),
-            ));
-        }
+        crate::model::validate_nonempty("abandonment reason", &reason)?;
         let mut transaction = self.pool.begin().await?;
         lock_assignment_tx(&mut transaction, assignment_id).await?;
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;

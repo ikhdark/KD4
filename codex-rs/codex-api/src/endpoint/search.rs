@@ -1,4 +1,5 @@
 use crate::auth::SharedAuthProvider;
+use crate::endpoint::session::SEARCH_REPLAY_STOPPED;
 use crate::endpoint::session::EndpointSession;
 use crate::endpoint::session::process_json_response;
 use crate::endpoint::session::search_deadline_before_dispatch;
@@ -101,8 +102,10 @@ impl<T: HttpTransport> SearchClient<T> {
 
 fn search_response_decode_deadline_exceeded() -> ApiError {
     ApiError::ProviderFailure {
-        code: Some("search_response_decode_deadline_exceeded".into()),
-        message: "Search received a response, but decoding did not finish within the operation deadline. Automatic replay was stopped.".into(),
+        code: Some(ApiError::SEARCH_DECODE_DEADLINE_CODE.into()),
+        message: format!(
+            "Search received a response, but decoding did not finish within the operation deadline. {SEARCH_REPLAY_STOPPED}"
+        ),
     }
 }
 

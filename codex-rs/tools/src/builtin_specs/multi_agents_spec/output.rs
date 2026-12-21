@@ -81,6 +81,12 @@ pub(super) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
         "type": "string",
         "enum": ["single_writer", "root_owned"]
     });
+    let write_scope = json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}},
+        "required": ["path", "recursive"],
+        "additionalProperties": false
+    });
     let mut spawned = json!({
         "type": "object",
         "properties": {
@@ -106,8 +112,8 @@ pub(super) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
                         "deliverable_overlap": {"type": "boolean"},
                         "contract_overlap": {"type": "boolean"},
                         "scope_overlap": {"type": "boolean"},
-                        "existing_write_scope": {"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}}, "required": ["path", "recursive"], "additionalProperties": false},
-                        "requested_write_scope": {"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}}, "required": ["path", "recursive"], "additionalProperties": false},
+                        "existing_write_scope": write_scope,
+                        "requested_write_scope": write_scope,
                         "next_action": {"type": "string"}
                     },
                     "required": ["assignment_id", "attempt_id", "task_name", "agent_path", "thread_id", "kind", "objective_matches", "deliverable_overlap", "contract_overlap", "scope_overlap", "existing_write_scope", "requested_write_scope", "next_action"],

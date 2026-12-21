@@ -173,9 +173,7 @@ impl ToolCallRuntime {
                     call.payload.clone(),
                     &self.step_context,
                     !command_dependencies_at_dispatch,
-                ).await.map_err(|error| CodexErr::Fatal(format!(
-                    "workspace admission analysis failed: {error}"
-                )))?,
+                ).await.map_err(|error| CodexErr::Fatal(workspace_admission_error(error)))?,
             };
             let workspace_call_classification = native_file_classification(
                 workspace_call_classification, call.tool_name.name.as_str(), &call.payload,

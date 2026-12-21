@@ -1,9 +1,7 @@
 use std::borrow::Cow;
 
-use crate::model::SKILL_CATALOG_LOCATOR_PREFIX;
 use crate::model::SkillLoadOutcome;
 use crate::model::SkillMetadata;
-use crate::model::skill_catalog_id;
 use codex_otel::SessionTelemetry;
 use codex_otel::THREAD_SKILLS_DESCRIPTION_TRUNCATED_CHARS_METRIC;
 use codex_otel::THREAD_SKILLS_ENABLED_TOTAL_METRIC;
@@ -34,16 +32,16 @@ pub fn rendered_skill_line_name(line: &str) -> Option<&str> {
 }
 
 pub fn render_available_skills_body(skill_lines: &[String]) -> String {
-    let capacity = "\n## Skills\n".len()
+    const TITLE: &str = "\n## Skills\n";
+    const LIST_HEADING: &str = "\n### Available skills\n";
+    let capacity = TITLE.len()
         + SKILLS_INTRO_WITH_ABSOLUTE_PATHS.len()
-        + 1
-        + "### Available skills\n".len()
+        + LIST_HEADING.len()
         + skill_lines.iter().map(|line| line.len() + 1).sum::<usize>();
     let mut rendered = String::with_capacity(capacity);
-    rendered.push_str("\n## Skills\n");
+    rendered.push_str(TITLE);
     rendered.push_str(SKILLS_INTRO_WITH_ABSOLUTE_PATHS);
-    rendered.push('\n');
-    rendered.push_str("### Available skills\n");
+    rendered.push_str(LIST_HEADING);
     for line in skill_lines {
         rendered.push_str(line);
         rendered.push('\n');
@@ -194,15 +192,9 @@ fn build_available_skills_from_lines(
 
     let (skill_lines, report) = render_skill_lines_from_lines(skill_lines, total_count, budget);
     let warning_message = if report.omitted_count > 0 {
-        let skill_word = if report.omitted_count == 1 {
-            "skill"
-        } else {
-            "skills"
-        };
-        let verb = if report.omitted_count == 1 {
-            "was"
-        } else {
-            "were"
+        let (skill_word, verb) = match report.omitted_count {
+            1 => ("skill", "was"),
+            _ => ("skills", "were"),
         };
         Some(format!(
             "{} {} additional {} {} omitted before final index rendering.",
@@ -475,7 +467,7 @@ impl<'a> SkillLine<'a> {
             description,
             original_description_chars,
             retained_source_chars,
-            path: format!("{SKILL_CATALOG_LOCATOR_PREFIX}{}", skill_catalog_id(skill)),
+            path: skill.catalog_locator(),
         }
     }
 

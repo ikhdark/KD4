@@ -1,6 +1,14 @@
 //! Compose the stable exec description and reference index. Keep each topic's
 //! inline guidance and detailed workflow contracts in the same module.
 
+// Keep both public prompts and the helper index on the parser's exact locator.
+// concat! requires a literal, not a reference to the public constant.
+macro_rules! exec_reference_locator {
+    () => {
+        "context:exec-reference"
+    };
+}
+
 mod batches;
 mod cell;
 mod edits;
@@ -11,7 +19,7 @@ mod sources;
 mod tools;
 
 /// The compatibility locator indexes executable helpers and native contracts.
-pub const EXEC_REFERENCE_LOCATOR: &str = "context:exec-reference";
+pub const EXEC_REFERENCE_LOCATOR: &str = exec_reference_locator!();
 
 pub fn exec_helper_index() -> String {
     static INDEX: std::sync::OnceLock<String> = std::sync::OnceLock::new();

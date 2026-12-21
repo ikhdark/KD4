@@ -15,6 +15,12 @@ use super::WaitOutcome;
 use super::deadline_elapsed;
 use super::wait_until_deadline;
 
+pub(super) const MISSING_CURSOR: &str = "wait_agent durable wake omitted its cursor revision";
+
+fn changed_revision(assignment_id: &AssignmentId) -> String {
+    format!("assignment {assignment_id} changed revision during durable wake pagination")
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum WakePageAcceptance {
     Accepted,
@@ -116,9 +122,7 @@ impl WakeEventDrain {
                 continue;
             };
             if current != accepted {
-                return WakePageAcceptance::FailOpen(format!(
-                    "assignment {assignment_id} changed revision during durable wake pagination"
-                ));
+                return WakePageAcceptance::FailOpen(changed_revision(assignment_id));
             }
         }
 
@@ -176,9 +180,7 @@ impl WakeEventDrain {
                 return Err("durable wake pagination lost an assignment revision".to_string());
             };
             if current != accepted {
-                return Err(format!(
-                    "assignment {assignment_id} changed revision during durable wake pagination"
-                ));
+                return Err(changed_revision(assignment_id));
             }
         }
         Ok(())
@@ -210,7 +212,7 @@ pub(super) fn prove_durable_forward_progress(
         return Err("wait_agent durable wake contained no advancing event".to_string());
     }
     let Some(latest) = wake_read.latest_event_id else {
-        return Err("wait_agent durable wake omitted its cursor revision".to_string());
+        return Err(MISSING_CURSOR.to_string());
     };
     if cursor == Some(latest) {
         return Err("wait_agent durable wake repeated its cursor identity".to_string());

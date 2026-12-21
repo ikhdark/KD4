@@ -1,14 +1,14 @@
 function installReviewPagination(reviewBudget) {
-  // Rejoin the bounded preview and the exact overflow from the same
-  // verified snapshots. Headers can be absent after the section cap,
-  // while a large skipped body can precede a smaller visible one.
+  // Rejoin the bounded preview and exact overflow from the same verified snapshots.
+  // The section cap can omit headers; a skipped large body can precede a smaller visible one.
+  const reviewRecovery = "; inspect original rows and review.readbacks";
   Object.defineProperty(review_patch, "sections", {
     value: function sections(file) {
       const view = file.changed;
       if (view?.complete) return view.sections;
       if (!Array.isArray(view?.remaining)) {
         if (file.complete) return file.sections;
-        throw new Error("missing edit headers; inspect original rows and review.readbacks");
+        throw new Error("missing edit headers" + reviewRecovery);
       }
       const rest = view.remaining;
       let next = 0;
@@ -17,11 +17,11 @@ function installReviewPagination(reviewBudget) {
         const body = rest[next++];
         if (!body || body.before.start !== section.before.start || body.after.start !== section.after.start ||
             body.before.count !== section.before.count || body.after.count !== section.after.count)
-          throw new Error("mismatched edit overflow; inspect original rows and review.readbacks");
+          throw new Error("mismatched edit overflow" + reviewRecovery);
         return {...body, text_included:true};
       });
       if (rest.length - next !== view.omitted)
-        throw new Error("incomplete edit overflow; inspect original rows and review.readbacks");
+        throw new Error("incomplete edit overflow" + reviewRecovery);
       for (; next < rest.length; next++) result.push({...rest[next], text_included:true});
       return result;
     },

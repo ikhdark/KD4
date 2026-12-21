@@ -606,7 +606,7 @@ impl AttemptAmendment {
 
 }
 
-fn validate_nonempty(field: &str, value: &str) -> StoreResult<()> {
+pub(crate) fn validate_nonempty(field: &str, value: &str) -> StoreResult<()> {
     if value.trim().is_empty() {
         return Err(StoreError::InvalidAssignment(format!(
             "{field} cannot be empty"

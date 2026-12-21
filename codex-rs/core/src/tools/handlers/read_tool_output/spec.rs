@@ -22,56 +22,108 @@ pub(crate) const READ_TOOL_OUTPUT_MAX_BYTES: usize = 16_384;
 pub(crate) const READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES: usize = 1024 * 1024;
 pub(crate) const READ_TOOL_OUTPUT_MAX_SELECTORS: usize = 64;
 
+pub(crate) const ITEM_LANGUAGES: &str = "Rust/Python/JavaScript/TypeScript/TSX/PowerShell";
+pub(crate) const SYNTAX_ERROR_HELP: &str = concat!(
+    "The item or an owner header contains a parse error; ",
+    "its qualified identity or range may be wrong. ",
+    "Exact source delivery can still be complete.",
+);
+
+// Shared literals expand inside concat! so both projections keep their original formatting.
+macro_rules! recovery_help {
+    (intro) => { "Read a saved tool-output snapshot without rerunning the tool" };
+    (search) => { "a complete search page can still have more matches. " };
+    (line) => { "A line that cannot fit returns an exact byte continuation " };
+    (replay) => { "rerun the producer merely to recover output." };
+}
+
 /// Eager prompt projection of the recovery contract; resolve_tool keeps the complete text.
-pub(crate) const EAGER_READ_TOOL_OUTPUT_DESCRIPTION: &str = "Read a saved tool-output snapshot without rerunning the tool: `await tools.read_tool_output({artifact_id, selectors:[{kind:\"lines\",start:1978,end:1978},{kind:\"search\",query:\"x\"}]})`, with artifact_id from recovery.arguments, raw_output_artifact_id or output_reference. For known records select them directly and batch the selections; recovery.arguments, when present, is a bounded recipe, not necessarily all omitted ranges. Check omitted_selectors for file snapshots. Use complete:true with status:\"ok\" on each results[] row; it echoes its selector and holds exact text or data_base64, so a line keeps its terminator (often CRLF on Windows; trim it when the line itself is the value), or for search value.hydrated_ranges. For either reader, optional value.utf16_slices.in_match_order gives [result index, hydration index (null for top-level text), JS slice start, end] per hit; a complete search page can still have more matches. Command logs take bytes, lines, tail, search and structured selectors, not section or json_pointer; wait for command capture to finalize using the existing live handle. A line that cannot fit returns an exact byte continuation in this artifact; use it rather than read_file. For needed gaps, keep successful siblings and continue in-cell: follow command-log row continuations or snapshot remaining_selectors while continuation_stop.resumable holds. Report non-resumable gaps; page completion need not exhaust a search or structured result. Print only needed evidence, and never rerun the producer merely to recover output. Use `resolve_tool(\"read_tool_output\").section(\"selection_receipt\")` for delivery fields, `section(\"structured\")` for structured selectors, and `section(\"arguments\")` for source_thread_id, audit_only and exact limits.";
+pub(crate) const EAGER_READ_TOOL_OUTPUT_DESCRIPTION: &str = concat!(
+    recovery_help!(intro),
+    ": `await tools.read_tool_output({artifact_id, selectors:[{kind:\"lines\",start:1978,end:1978},{kind:\"search\",query:\"x\"}]})`, with artifact_id from recovery.arguments, raw_output_artifact_id or output_reference. ",
+    "For known records select them directly and batch the selections; ",
+    "recovery.arguments, when present, is a bounded recipe, not necessarily all omitted ranges. ",
+    "Check omitted_selectors for file snapshots. ",
+    "Use complete:true with status:\"ok\" on each results[] row; ",
+    "it echoes its selector and holds exact text or data_base64, so a line keeps its terminator (often CRLF on Windows; ",
+    "trim it when the line itself is the value), or for search value.hydrated_ranges. ",
+    "For either reader, optional value.utf16_slices.in_match_order gives [result index, hydration index (null for top-level text), JS slice start, end] per hit; ",
+    recovery_help!(search),
+    "Command logs take bytes, lines, tail, search and structured selectors, not section or json_pointer; ",
+    "wait for command capture to finalize using the existing live handle. ",
+    recovery_help!(line),
+    "in this artifact; ",
+    "use it rather than read_file. ",
+    "For needed gaps, keep successful siblings and continue in-cell: follow command-log row continuations or snapshot remaining_selectors while continuation_stop.resumable holds. ",
+    "Report non-resumable gaps; ",
+    "page completion need not exhaust a search or structured result. ",
+    "Print only needed evidence, and never ",
+    recovery_help!(replay),
+    " Use `resolve_tool(\"read_tool_output\").section(\"selection_receipt\")` for delivery fields, `section(\"structured\")` for structured selectors, and `section(\"arguments\")` for source_thread_id, audit_only and exact limits.",
+);
 
 pub(crate) fn tool_output_selector_schema() -> JsonSchema {
-    let mut schema = selector_schema();
-    if let Some(variants) = &mut schema.one_of {
-        variants.push(selector_variant(
-            "tail",
-            BTreeMap::from([
-                ("lines".into(), bounded_integer(1, ARTIFACT_TAIL_MAX_LINES as u64,
-                    format!("Last LF-delimited lines; default {ARTIFACT_TAIL_DEFAULT_LINES}, cap {ARTIFACT_TAIL_MAX_LINES}. Nonempty unterminated EOF counts as a line; a final LF adds no empty line. CRLF bytes are preserved."))),
-                ("max_bytes".into(), bounded_integer(1, ARTIFACT_TAIL_MAX_BYTES as u64,
-                    format!("Maximum suffix source bytes; default {ARTIFACT_TAIL_DEFAULT_BYTES}, cap {ARTIFACT_TAIL_MAX_BYTES}, also limited by the call's remaining max_bytes. Command logs seek to this EOF window plus at most one lookbehind byte; snapshots reuse authenticated bytes. A clipped first line is returned, with exact canonical_range and base64 for split UTF-8/binary. value reports lines_returned, first_line_partial, last_line_unterminated, requested_lines_complete and window_bytes. complete means the bounded suffix was delivered, not that all requested lines fit. child_selectors address the preceding prefix without auto-fetching it."))),
-            ]),
-            vec![],
-        ));
-    }
-    schema
+    selector_schema(format!(
+        concat!(
+            "Stable section ID advertised by the original projection. ",
+            "A {ITEM_LANGUAGES}, Markdown or TOML snapshot with retained structural metadata supports id outline for source-bound item IDs; ",
+            "select a returned ID for exact source. ",
+            "Standalone symbol and enclosing selectors require read_file.",
+        ),
+        ITEM_LANGUAGES = ITEM_LANGUAGES,
+    ))
 }
 
 pub(crate) fn file_selector_schema() -> JsonSchema {
-    let mut schema = tool_output_selector_schema();
-    if let Some(variants) = &mut schema.one_of
-        && let Some(section) = variants.iter_mut().find(|variant| {
-            variant
-                .properties
-                .as_ref()
-                .and_then(|properties| properties.get("kind"))
-                .and_then(|kind| kind.enum_values.as_ref())
-                .is_some_and(|values| values == &[serde_json::json!("section")])
-        })
-        && let Some(id) = section
-            .properties
-            .as_mut()
-            .and_then(|properties| properties.get_mut("id"))
-    {
-        id.description = Some("Use outline to list Rust/Python/JavaScript/TypeScript/TSX/PowerShell items, Markdown headings or explicit TOML tables, then a returned ID for exact source. TOML (.toml ≤256 KiB) spans each header to the next header or EOF; repeated array members have distinct IDs. An outline page gives names, signatures, lines, tests, explicit module paths and unverified linked_path_candidates, or heading titles, levels, parent IDs and exact heading/section byte ranges. Duplicate Markdown titles have distinct IDs; ATX/Setext headings are recognized outside code blocks. Imports are not listed as definitions; the first page summarizes up to 16 indexed import runs as import_ranges. Verify module candidates through the selected filesystem only when following them. IDs are source-hash-bound; read_tool_output preserves them on the original snapshot. Ordinary reads do not parse code.".to_string());
-    }
+    let mut schema = selector_schema(format!(
+        concat!(
+            "Use outline to list {ITEM_LANGUAGES} items, Markdown headings or explicit TOML tables, then a returned ID for exact source. ",
+            "TOML (.toml ≤256 KiB) spans each header to the next header or EOF; ",
+            "repeated array members have distinct IDs. ",
+            "An outline page gives names, signatures, lines, tests, explicit module paths and unverified linked_path_candidates, or heading titles, levels, parent IDs and exact heading/section byte ranges. ",
+            "Duplicate Markdown titles have distinct IDs; ",
+            "ATX/Setext headings are recognized outside code blocks. ",
+            "Imports are not listed as definitions; ",
+            "the first page summarizes up to 16 indexed import runs as import_ranges. ",
+            "Verify module candidates through the selected filesystem only when following them. ",
+            "IDs are source-hash-bound; ",
+            "read_tool_output preserves them on the original snapshot. ",
+            "Ordinary reads do not parse code.",
+        ),
+        ITEM_LANGUAGES = ITEM_LANGUAGES,
+    ));
     if let Some(variants) = &mut schema.one_of {
         variants.push(selector_variant(
             "symbol",
             BTreeMap::from([("name".to_string(), JsonSchema::string(Some(
-                "Unique Rust/Python/JavaScript/TypeScript/TSX/PowerShell item name, optionally qualified (Type::method, <Type as Trait>::method, module::Type::method, or Class.method). PowerShell (.ps1/.psm1) names ignore case; use Outer.Inner or Class.Member and retain scope prefixes. Exact qualified names precede suffix matches. Rust impl blocks use impl Type or impl Trait for Type, optionally module-qualified; duplicate blocks remain ambiguous. Batch known symbols and enclosing searches to avoid search-then-read calls. No type resolution or macro expansion; text hits are not semantic references.".to_string(),
+                format!(
+                    concat!(
+                        "Unique {ITEM_LANGUAGES} item name, optionally qualified (Type::method, <Type as Trait>::method, module::Type::method, or Class.method). ",
+                        "PowerShell (.ps1/.psm1) names ignore case; ",
+                        "use Outer.Inner or Class.Member and retain scope prefixes. ",
+                        "Exact qualified names precede suffix matches. ",
+                        "Rust impl blocks use impl Type or impl Trait for Type, optionally module-qualified; ",
+                        "duplicate blocks remain ambiguous. ",
+                        "Batch known symbols and enclosing searches to avoid search-then-read calls. ",
+                        "No type resolution or macro expansion; ",
+                        "text hits are not semantic references.",
+                    ),
+                    ITEM_LANGUAGES = ITEM_LANGUAGES,
+                ),
             )))]),
             vec!["name"],
         ));
         variants.push(selector_variant(
             "enclosing",
             BTreeMap::from([("line".to_string(), bounded_integer(1, u64::MAX,
-                "One-based line in the smallest enclosing Rust/Python/JavaScript/TypeScript/TSX/PowerShell item. Resolves to the item's byte range, including Rust docs/attributes or Python decorators, not necessarily whole lines. Use a symbol or another line if ambiguous.".to_string(),
+                format!(
+                    concat!(
+                        "One-based line in the smallest enclosing {ITEM_LANGUAGES} item. ",
+                        "Resolves to the item's byte range, including Rust docs/attributes or Python decorators, not necessarily whole lines. ",
+                        "Use a symbol or another line if ambiguous.",
+                    ),
+                    ITEM_LANGUAGES = ITEM_LANGUAGES,
+                ),
             ))]),
             vec!["line"],
         ));
@@ -79,7 +131,7 @@ pub(crate) fn file_selector_schema() -> JsonSchema {
     schema
 }
 
-fn selector_schema() -> JsonSchema {
+fn selector_schema(section_help: String) -> JsonSchema {
     let mut variants = vec![
         selector_variant(
             "bytes",
@@ -114,9 +166,7 @@ fn selector_schema() -> JsonSchema {
         "section",
         BTreeMap::from([(
             "id".to_string(),
-            JsonSchema::string(Some(
-                "Stable section ID advertised by the original projection. A Rust/Python/JavaScript/TypeScript/TSX/PowerShell, Markdown or TOML snapshot with retained structural metadata supports id outline for source-bound item IDs; select a returned ID for exact source. Standalone symbol and enclosing selectors require read_file.".to_string(),
-            )),
+            JsonSchema::string(Some(section_help)),
         )]),
         vec!["id"],
     ));
@@ -172,7 +222,16 @@ fn selector_schema() -> JsonSchema {
                     ),
                     (
                         "enclosing".to_string(),
-                        JsonSchema::boolean(Some("Also hydrate complete enclosing Rust/Python/JavaScript/TypeScript/TSX/PowerShell items for this bounded page; defaults to false. Continuations preserve this option. Non-item hits retain ordinary context; check enclosing_complete and selector errors.".to_string())),
+                        JsonSchema::boolean(Some(format!(
+                            concat!(
+                                "Also hydrate complete enclosing {ITEM_LANGUAGES} items for this bounded page; ",
+                                "defaults to false. ",
+                                "Continuations preserve this option. ",
+                                "Non-item hits retain ordinary context; ",
+                                "check enclosing_complete and selector errors.",
+                            ),
+                            ITEM_LANGUAGES = ITEM_LANGUAGES,
+                        ))),
                     ),
                     (
                         "start_byte".to_string(),
@@ -206,10 +265,24 @@ fn selector_schema() -> JsonSchema {
                 vec!["query"],
             )
     );
+    variants.push(selector_variant(
+        "tail",
+        BTreeMap::from([
+            ("lines".into(), bounded_integer(1, ARTIFACT_TAIL_MAX_LINES as u64,
+                format!("Last LF-delimited lines; default {ARTIFACT_TAIL_DEFAULT_LINES}, cap {ARTIFACT_TAIL_MAX_LINES}. Nonempty unterminated EOF counts as a line; a final LF adds no empty line. CRLF bytes are preserved."))),
+            ("max_bytes".into(), bounded_integer(1, ARTIFACT_TAIL_MAX_BYTES as u64,
+                format!("Maximum suffix source bytes; default {ARTIFACT_TAIL_DEFAULT_BYTES}, cap {ARTIFACT_TAIL_MAX_BYTES}, also limited by the call's remaining max_bytes. Command logs seek to this EOF window plus at most one lookbehind byte; snapshots reuse authenticated bytes. A clipped first line is returned, with exact canonical_range and base64 for split UTF-8/binary. value reports lines_returned, first_line_partial, last_line_unterminated, requested_lines_complete and window_bytes. complete means the bounded suffix was delivered, not that all requested lines fit. child_selectors address the preceding prefix without auto-fetching it."))),
+        ]),
+        vec![],
+    ));
     JsonSchema::one_of(
         variants,
         Some("Ordered search or exact-select operations over the original artifact.".to_string()),
     )
+}
+
+pub(crate) fn selection_batch(selector: JsonSchema, description: String) -> JsonSchema {
+    bounded_array(selector, 1, READ_TOOL_OUTPUT_MAX_SELECTORS as u64, description)
 }
 
 pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
@@ -217,10 +290,8 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
     let artifact_id = JsonSchema::string(Some(
         "Opaque UUID retained by this thread, or by the verified descendant named by source_thread_id.".to_string(),
     ));
-    let selectors = bounded_array(
+    let selectors = selection_batch(
         selector_schema.clone(),
-        1,
-        READ_TOOL_OUTPUT_MAX_SELECTORS as u64,
         "Snapshot selections are normalized in canonical order; duplicates and overlapping or adjacent same-kind ranges may merge within limits.".to_string(),
     );
 
@@ -239,7 +310,52 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
 
     ToolSpec::Function(ResponsesApiTool {
         name: READ_TOOL_OUTPUT_TOOL_NAME.to_string(),
-        description: "Read a saved tool-output snapshot without rerunning the tool. Artifacts default to this thread. An ancestor may supply source_thread_id to read a verified descendant's retained evidence without waking it; peers, ancestors and unrelated threads remain inaccessible. Keep source_thread_id on every continuation. An ID alone grants no access. Batch known searches or selections in one call to share authenticated snapshot validation. With neither selectors nor audit_only, read the bounded first line window. Search results include matching text in results[].value.hydrated_ranges; a complete search page can still have more matches. Returns exact text or data_base64 for arbitrary bytes up to max_bytes plus continuation metadata; a selected line keeps its terminator (often CRLF on Windows), so trim it when the line itself is the value; complete indicates requested-selection delivery, not full capture or current workspace freshness. Command logs and indexed snapshots share bounded fixed-string/regex search, match coordinates, context and continuations. Command-log search is limited to 16 MiB retained bytes (regex verification: 1 MiB); larger logs retain streaming bytes, lines, bounded tail and structured extraction. tail selects the last lines within a byte cap; its exact canonical_range and partial-line metadata permit prefix recovery through child_selectors without automatic prefix reads. Command logs do not support section or json_pointer. Command capture must finalize before reading; resume its live handle first. A line that cannot fit returns an exact byte continuation for the remaining selection in this same artifact; use that continuation rather than read_file, which requires a bounded whole-file text snapshot. Source snapshots retain advanced selectors. UTF-16 read_file snapshots retain decoded UTF-8 without the BOM: every recovery selector and canonical_sha256/canonical_bytes addresses that decoded snapshot, not original UTF-16 bytes, code units or the original-byte source_sha256. Capture gaps and disk failures remain explicitly incomplete. A raw command log can still deliver retained bytes when canonical_sha256 is null; those bytes do not establish authenticated producer identity. Check retained_artifact_complete. For command logs follow per-result continuation even on a complete page if more results are needed. For snapshots check continuation_stop.reason/resumable; remaining_selectors lists the exact unfinished selections across all siblings; preserve successful siblings and recover only required missing selections. For known records, select their ranges/searches directly; an advertised whole-log recovery is not a requirement to read unrelated bytes. Recover task-required missing selections in-cell before returning; follow their resumable continuations while ranges advance, and report non-resumable failures or gaps instead of looping. For a required full 753-line diff with lines 1-24 delivered, recover lines 25-753 from the saved artifact in that same cell. Consume pages in-script and print only needed evidence to avoid another enclosing display truncation; do not raise default limits or dump huge results. Never rerun the producer merely to recover output.".to_string(),
+        description: concat!(
+            recovery_help!(intro),
+            ". ",
+            "Artifacts default to this thread. ",
+            "An ancestor may supply source_thread_id to read a verified descendant's retained evidence without waking it; ",
+            "peers, ancestors and unrelated threads remain inaccessible. ",
+            "Keep source_thread_id on every continuation. ",
+            "An ID alone grants no access. ",
+            "Batch known searches or selections in one call to share authenticated snapshot validation. ",
+            "With neither selectors nor audit_only, read the bounded first line window. ",
+            "Search results include matching text in results[].value.hydrated_ranges; ",
+            recovery_help!(search),
+            "Returns exact text or data_base64 for arbitrary bytes up to max_bytes plus continuation metadata; ",
+            "a selected line keeps its terminator (often CRLF on Windows), so trim it when the line itself is the value; ",
+            "complete indicates requested-selection delivery, not full capture or current workspace freshness. ",
+            "Command logs and indexed snapshots share bounded fixed-string/regex search, match coordinates, context and continuations. ",
+            "Command-log search is limited to 16 MiB retained bytes (regex verification: 1 MiB); ",
+            "larger logs retain streaming bytes, lines, bounded tail and structured extraction. ",
+            "tail selects the last lines within a byte cap; ",
+            "its exact canonical_range and partial-line metadata permit prefix recovery through child_selectors without automatic prefix reads. ",
+            "Command logs do not support section or json_pointer. ",
+            "Command capture must finalize before reading; ",
+            "resume its live handle first. ",
+            recovery_help!(line),
+            "for the remaining selection in this same artifact; ",
+            "use that continuation rather than read_file, which requires a bounded whole-file text snapshot. ",
+            "Source snapshots retain advanced selectors. ",
+            "UTF-16 read_file snapshots retain decoded UTF-8 without the BOM: every recovery selector and canonical_sha256/canonical_bytes addresses that decoded snapshot, not original UTF-16 bytes, code units or the original-byte source_sha256. ",
+            "Capture gaps and disk failures remain explicitly incomplete. ",
+            "A raw command log can still deliver retained bytes when canonical_sha256 is null; ",
+            "those bytes do not establish authenticated producer identity. ",
+            "Check retained_artifact_complete. ",
+            "For command logs follow per-result continuation even on a complete page if more results are needed. ",
+            "For snapshots check continuation_stop.reason/resumable; ",
+            "remaining_selectors lists the exact unfinished selections across all siblings; ",
+            "preserve successful siblings and recover only required missing selections. ",
+            "For known records, select their ranges/searches directly; ",
+            "an advertised whole-log recovery is not a requirement to read unrelated bytes. ",
+            "Recover task-required missing selections in-cell before returning; ",
+            "follow their resumable continuations while ranges advance, and report non-resumable failures or gaps instead of looping. ",
+            "For a required full 753-line diff with lines 1-24 delivered, recover lines 25-753 from the saved artifact in that same cell. ",
+            "Consume pages in-script and print only needed evidence to avoid another enclosing display truncation; ",
+            "do not raise default limits or dump huge results. ",
+            "Never ",
+            recovery_help!(replay),
+        ).to_string(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {

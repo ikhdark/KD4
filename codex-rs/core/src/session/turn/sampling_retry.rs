@@ -38,10 +38,9 @@ use crate::turn_timing::ContinuationCause;
 use crate::turn_timing::TurnLocalPhase;
 use crate::turn_timing::TurnTimingGuard;
 
-use super::ContextNoticeUpdate;
 use super::SamplingRequestResult;
 use super::prepare_sampling_prompt_for_client;
-use super::record_context_notice_if_changed;
+use super::request_context::record_tool_search_sources;
 use super::request_scaffold::build_projected_prompt_from_scaffold;
 use super::sampling_attempt::SamplingAttemptProgress;
 use super::sampling_attempt::try_run_sampling_request;
@@ -153,13 +152,7 @@ pub(super) fn run_sampling_request<'a>(
         // still rebuild while ordinary tool continuations reuse the same registry.
         *prebuilt_router = Some(Arc::clone(&router));
         drop(router_preparation_guard);
-        record_context_notice_if_changed(
-            sess.as_ref(),
-            turn_context.as_ref(),
-            "tool_search_sources",
-            ContextNoticeUpdate::Upsert(router.tool_search_sources()),
-        )
-        .await?;
+        record_tool_search_sources(&sess, &turn_context, &router).await?;
         let prepared_input = prepare_input.await?;
         let mut prepared_history = prepared_input.history_extent();
         let mut omitted_restored_user_images = prepared_input.omitted_restored_user_images();
@@ -459,13 +452,7 @@ pub(super) fn run_sampling_request<'a>(
                         CodexErr::Fatal("recovery step router was already finalized".to_string())
                     })?;
                 *prebuilt_router = Some(Arc::clone(&router));
-                record_context_notice_if_changed(
-                    sess.as_ref(),
-                    turn_context.as_ref(),
-                    "tool_search_sources",
-                    ContextNoticeUpdate::Upsert(router.tool_search_sources()),
-                )
-                .await?;
+                record_tool_search_sources(&sess, &turn_context, &router).await?;
                 // This rebuilt attempt already captured fresh world state. Stage its delta
                 // before taking history so the prompt and the retry's tools share it.
                 *world_state = sess

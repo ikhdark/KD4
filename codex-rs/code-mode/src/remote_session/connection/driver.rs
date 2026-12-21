@@ -39,6 +39,8 @@ mod request_tracker;
 mod responses;
 mod session_registry;
 
+use codex_code_mode_protocol::REQUEST_CANCELLED;
+
 struct ClientToolCatalog {
     revision: u64,
     tools: Arc<[codex_code_mode_protocol::ToolDefinition]>,
@@ -246,7 +248,7 @@ impl ConnectionDriver {
             let ready = tokio::select! {
                 biased;
                 _ = self.lifecycle.cancellation.cancelled() => {
-                    self.fail("code-mode host connection closed".to_string());
+                    self.fail(super::HOST_CONNECTION_CLOSED.to_string());
                     return;
                 }
                 waited = async {
@@ -414,7 +416,7 @@ impl ConnectionDriver {
         match self.outgoing_tx.try_send(DriverOutgoingFrame::plain(frame)) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.fail("code-mode host outgoing queue is full".to_string());
+                self.fail(codex_code_mode_protocol::HOST_QUEUE_FULL.to_string());
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {

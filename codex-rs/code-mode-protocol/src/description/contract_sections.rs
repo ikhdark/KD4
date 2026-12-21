@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use super::metadata::render_code_mode_tool_declaration;
+use super::metadata::DECLARATION_HEADER;
+use super::metadata::append_single_declaration;
+use super::metadata::render_definition_declaration;
 
 /// Divides the core from its sections inside the one `description` string V1 hosts transport.
 const SECTION_SEPARATOR: char = '\u{1e}';
@@ -19,6 +21,7 @@ const CORE_PROSE_BYTES: usize = 1_500;
 const CORE_RESULT_BYTES: usize = 1_200;
 /// Keeps a few sections together under a cell's default display budget.
 const SECTION_BYTES: usize = 12_000;
+const FULL_CORE_NOTICE: &str = "See section(\"full_core\") for the declaration and overview.";
 
 pub(super) fn exceeds_whole_contract(bytes: usize) -> bool {
     bytes > WHOLE_CONTRACT_BYTES
@@ -33,6 +36,18 @@ pub(super) fn sanitize_contract_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+pub(super) fn trimmed_guidance(description: Option<&str>) -> Option<&str> {
+    description.map(str::trim).filter(|text| !text.is_empty())
+}
+
+pub(crate) fn namespace_guidance(description: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+    trimmed_guidance(description).map(sanitize_contract_text)
+}
+
+pub(crate) fn strip_namespace_guidance<'a>(description: &'a str, guidance: &str) -> Option<&'a str> {
+    description.strip_prefix(guidance)?.strip_prefix("\n\n")
+}
+
 /// What `.description` returns: the whole contract, or the core of a sectioned one.
 pub fn contract_core(description: &str) -> &str {
     description
@@ -40,21 +55,19 @@ pub fn contract_core(description: &str) -> &str {
         .map_or(description, |(core, _)| core)
 }
 
-pub fn contract_section<'a>(description: &'a str, name: &str) -> Option<&'a str> {
+fn sections(description: &str) -> impl Iterator<Item = (&str, &str)> {
     description
         .split(SECTION_SEPARATOR)
         .skip(1)
-        .find_map(|section| {
-            let (section_name, text) = section.split_once('\n')?;
-            (section_name == name).then_some(text)
-        })
+        .filter_map(|section| section.split_once('\n'))
+}
+
+pub fn contract_section<'a>(description: &'a str, name: &str) -> Option<&'a str> {
+    sections(description).find_map(|(key, text)| (key == name).then_some(text))
 }
 
 pub fn contract_section_names(description: &str) -> impl Iterator<Item = &str> {
-    description
-        .split(SECTION_SEPARATOR)
-        .skip(1)
-        .filter_map(|section| section.split_once('\n').map(|(name, _)| name))
+    sections(description).map(|(name, _)| name)
 }
 
 /// Append to the core, leaving the sections that follow it in place.
@@ -72,7 +85,7 @@ pub fn append_to_contract_core(description: &str, note: &str) -> String {
     }
     // Preserve the complete original core rather than truncate any contract.
     push_section(&mut sections, "full_core", core.to_owned());
-    format!("See section(\"full_core\") for the declaration and overview.{NOTICE}{}{}",
+    format!("{FULL_CORE_NOTICE}{NOTICE}{}{}",
         &description[core.len()..], encode_sections(sections))
 }
 
@@ -96,12 +109,11 @@ pub(super) fn render_sectioned_contract(parts: ContractParts<'_>) -> String {
     let (core_prose, mut sections) = split_prose(parts.prose, &reserved);
     let mut compact_input = keep_first_comment_sentences(parts.input_type);
     let compact_output = keep_first_comment_sentences(parts.output_type);
-    let mut inline_result = compact_output.len() <= CORE_RESULT_BYTES;
-    let mut inline_input = compact_input.len() <= 1_500;
     let compact_arguments = with_aliases(parts.aliases, keep_first_comment_sentences, &compact_input);
     let compact_result = with_aliases(parts.aliases, keep_first_comment_sentences, &compact_output);
-    inline_input &= compact_arguments.len() <= 1_500;
-    inline_result &= compact_result.len() <= CORE_RESULT_BYTES;
+    // Each projection includes its complete compact type after the aliases.
+    let inline_input = compact_arguments.len() <= 1_500;
+    let inline_result = compact_result.len() <= CORE_RESULT_BYTES;
     let full_arguments = with_aliases(parts.aliases, str::to_owned, parts.input_type);
     if !inline_input || compact_arguments != full_arguments {
         push_section(&mut sections, "arguments", full_arguments);
@@ -128,7 +140,7 @@ pub(super) fn render_sectioned_contract(parts: ContractParts<'_>) -> String {
         }
     }
     core.push_str(&core_prose);
-    core.push_str("\n\nexec tool declaration:\n```ts\n");
+    core.push_str(DECLARATION_HEADER);
     if !inline_input {
         core.push_str("type ToolArguments = unknown; // See section(\"arguments\").\n");
     }
@@ -142,21 +154,18 @@ pub(super) fn render_sectioned_contract(parts: ContractParts<'_>) -> String {
         core.push_str(&keep_first_comment_sentences(alias));
         core.push('\n');
     }
-    let result_type = if parts.tool_name == "tool_search" {
-        core.push_str(&format!("type CodeModeToolSearchResult = {core_result};\n"));
-        "CodeModeToolSearchResult"
-    } else {
-        core_result
-    };
-    core.push_str(&format!(
-        "declare const tools: {{ {} }};\n```",
-        render_code_mode_tool_declaration(
-            parts.tool_name, parts.input_name, compact_input, result_type.to_owned(), false,
-        ),
-    ));
+    let declaration = render_definition_declaration(
+        parts.tool_name,
+        parts.input_name,
+        &compact_input,
+        core_result,
+        &mut core,
+        false,
+    );
+    append_single_declaration(&mut core, &declaration);
     if core.len() > WHOLE_CONTRACT_BYTES - 250 {
         push_section(&mut sections, "full_core", core);
-        core = "See section(\"full_core\") for the declaration and overview.".to_owned();
+        core = FULL_CORE_NOTICE.to_owned();
     }
     if !sections.is_empty() {
         core.push_str("\n\nDetail sections: use `resolve_tool(name).section()` for the full index and `text(resolve_tool(name).section(\"<section>\"))` to print one. Available: ");
@@ -399,20 +408,27 @@ fn split_prose(prose: &str, reserved: &BTreeSet<&str>) -> (String, Vec<(String, 
 }
 
 fn push_section(sections: &mut Vec<(String, String)>, name: &str, text: String) {
+    let mut part = 1;
+    let mut push = |body: String| {
+        let mut label = if part == 1 {
+            name.to_owned()
+        } else {
+            format!("{name}_{part}")
+        };
+        while sections.iter().any(|(existing, _)| *existing == label) {
+            part += 1;
+            label = format!("{name}_{part}");
+        }
+        sections.push((label, body));
+        part += 1;
+    };
     if text.len() <= SECTION_BYTES {
         if !text.is_empty() {
-            let mut label = name.to_owned();
-            let mut part = 1;
-            while sections.iter().any(|(existing, _)| *existing == label) {
-                part += 1;
-                label = format!("{name}_{part}");
-            }
-            sections.push((label, text));
+            push(text);
         }
         return;
     }
     let mut rest = text.as_str();
-    let mut part = 1;
     while !rest.is_empty() {
         let (head, tail) = if rest.len() <= SECTION_BYTES {
             (rest, "")
@@ -427,17 +443,7 @@ fn push_section(sections: &mut Vec<(String, String)>, name: &str, text: String) 
                 .unwrap_or(window.len());
             rest.split_at(cut)
         };
-        let mut label = if part == 1 {
-            name.to_owned()
-        } else {
-            format!("{name}_{part}")
-        };
-        while sections.iter().any(|(existing, _)| *existing == label) {
-            part += 1;
-            label = format!("{name}_{part}");
-        }
-        sections.push((label, head.to_owned()));
+        push(head.to_owned());
         rest = tail;
-        part += 1;
     }
 }

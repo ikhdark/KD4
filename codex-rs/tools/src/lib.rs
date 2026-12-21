@@ -108,6 +108,7 @@ pub use tool_output::ToolOutputSkipDisposition;
 pub use tool_output::ToolProjectionInclusion;
 pub use tool_output::ToolProjectionSection;
 pub use tool_output::ToolProjectionV1;
+pub use tool_output::mcp_serialization_error;
 pub use tool_output::telemetry_preview;
 pub use tool_output::telemetry_preview_body;
 pub use tool_output::telemetry_preview_json;

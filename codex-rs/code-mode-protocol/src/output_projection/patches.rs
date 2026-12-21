@@ -3,14 +3,18 @@ use serde_json::Value;
 use super::compact_failed_action_echoes;
 use super::omit_first_attempt_history;
 
+const VERIFICATION_PREFIX: &str = "apply_patch verification failed: ";
+
+fn refused_without_effects(raw: &Value) -> bool {
+    raw["success"] == false
+        && raw["tool_failure"]["execution_state"] == "not_started"
+        && raw["tool_failure"]["effects"] == "none"
+}
+
 /// No-op refusals can repeat the complete before image for each unapplied
 /// file. Keep the retry plan, status, independent state and diagnostics.
 pub(super) fn compact_refused_patch(raw: &Value, printed: &mut Value) {
-    if raw["success"] != false
-        || raw["changes_exact"] != true
-        || raw["tool_failure"]["execution_state"] != "not_started"
-        || raw["tool_failure"]["effects"] != "none"
-    {
+    if !refused_without_effects(raw) || raw["changes_exact"] != true {
         return;
     }
     if let Some(manifest) = printed.get_mut("manifest").and_then(Value::as_array_mut) {
@@ -56,11 +60,9 @@ pub(super) fn patch_without_repeated_summary(raw: &Value) -> Option<Value> {
         && generic_patch_summary(text, changes)
     {
         projected.shift_remove("text");
-    } else if raw["success"] == false
-        && raw["tool_failure"]["execution_state"] == "not_started"
-        && raw["tool_failure"]["effects"] == "none"
+    } else if refused_without_effects(raw)
         && let Some(diagnostic) = raw["text"].as_str()
-            .and_then(|text| text.strip_prefix("apply_patch verification failed: "))
+            .and_then(|text| text.strip_prefix(VERIFICATION_PREFIX))
     {
         let details = &raw["tool_failure"]["details"];
         let owner_diagnostic = details["owner_diagnostic"].as_str();
@@ -88,10 +90,7 @@ pub(super) fn patch_without_repeated_summary(raw: &Value) -> Option<Value> {
 /// Display each typed conflict body once without hiding unique repair notes
 /// or changing the native patch receipt.
 pub(super) fn reference_printed_patch_conflict_duplicates(raw: &Value, projected: &mut Value) {
-    if raw["success"] != false
-        || raw["tool_failure"]["execution_state"] != "not_started"
-        || raw["tool_failure"]["effects"] != "none"
-    {
+    if !refused_without_effects(raw) {
         return;
     }
     let guard_report_path = "/tool_failure/details/revision_guard_diagnostic";
@@ -99,11 +98,11 @@ pub(super) fn reference_printed_patch_conflict_duplicates(raw: &Value, projected
         && projected.pointer(guard_report_path).and_then(Value::as_str) == Some(report)
         && let Some(text) = projected["text"].as_str()
         && let Some(suffix) = text
-            .strip_prefix("apply_patch verification failed: ")
+            .strip_prefix(VERIFICATION_PREFIX)
             .and_then(|body| body.strip_prefix(report))
     {
         let reference = serde_json::json!({
-            "prefix": "apply_patch verification failed: ",
+            "prefix": VERIFICATION_PREFIX,
             "same_as": "tool_failure.details.revision_guard_diagnostic",
             "suffix": suffix,
         });

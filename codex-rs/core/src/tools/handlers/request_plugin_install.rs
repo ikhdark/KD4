@@ -1,4 +1,4 @@
-pub(crate) mod spec;
+mod spec;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,6 @@ use codex_protocol::protocol::WarningEvent;
 use codex_rmcp_client::ElicitationAction;
 use codex_rmcp_client::ElicitationResponse;
 use codex_tools::DiscoverablePluginInfo;
-use codex_tools::LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME;
 use codex_tools::REQUEST_PLUGIN_INSTALL_PERSIST_ALWAYS_VALUE;
 use codex_tools::REQUEST_PLUGIN_INSTALL_PERSIST_KEY;
 use codex_tools::REQUEST_PLUGIN_INSTALL_TOOL_NAME;
@@ -39,10 +38,8 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
-use crate::tools::handlers::request_plugin_install_spec::create_request_plugin_install_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
-use crate::tools::router::ToolSuggestPresentation;
 
 const PLUGIN_MCP_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -60,31 +57,9 @@ struct RequestPluginInstallOutput {
     completion_verification_error: Option<&'static str>,
 }
 
-pub struct RequestPluginInstallHandler {
-    discoverable_tools: Vec<DiscoverablePluginInfo>,
-    presentation: ToolSuggestPresentation,
-    on_demand: bool,
-}
-
-impl RequestPluginInstallHandler {
-    pub(crate) fn new(
-        discoverable_tools: Vec<DiscoverablePluginInfo>,
-        presentation: ToolSuggestPresentation,
-    ) -> Self {
-        Self {
-            discoverable_tools,
-            presentation,
-            on_demand: false,
-        }
-    }
-
-    pub(crate) fn on_demand() -> Self {
-        Self {
-            discoverable_tools: Vec::new(),
-            presentation: ToolSuggestPresentation::ListTool,
-            on_demand: true,
-        }
-    }
+pub enum RequestPluginInstallHandler {
+    OnDemand,
+    Recommended(Vec<DiscoverablePluginInfo>),
 }
 
 impl ToolExecutor<ToolInvocation> for RequestPluginInstallHandler {
@@ -93,7 +68,7 @@ impl ToolExecutor<ToolInvocation> for RequestPluginInstallHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_request_plugin_install_tool(self.presentation)
+        spec::create_request_plugin_install_tool(self)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -128,14 +103,14 @@ impl RequestPluginInstallHandler {
             }
         };
 
-        let (requested_tool_id, suggest_reason) = match self.presentation {
-            ToolSuggestPresentation::ListTool => {
+        let (requested_tool_id, suggest_reason, source) = match self {
+            Self::OnDemand => {
                 let args: RequestPluginInstallArgs = parse_arguments(&arguments)?;
-                (args.tool_id, args.suggest_reason)
+                (args.tool_id, args.suggest_reason, PluginInstallRequestSource::LegacyDiscovery)
             }
-            ToolSuggestPresentation::RecommendationContext => {
+            Self::Recommended(_) => {
                 let args: RecommendedPluginInstallArgs = parse_arguments(&arguments)?;
-                (args.plugin_id, args.suggest_reason)
+                (args.plugin_id, args.suggest_reason, PluginInstallRequestSource::EndpointRecommendation)
             }
         };
         let suggest_reason = suggest_reason.trim();
@@ -150,10 +125,9 @@ impl RequestPluginInstallHandler {
             ));
         }
 
-        let candidates = if self.on_demand {
-            discover_plugin_install_candidates(session.as_ref(), step_context.as_ref()).await?
-        } else {
-            self.discoverable_tools.clone()
+        let candidates = match self {
+            Self::OnDemand => discover_plugin_install_candidates(session.as_ref(), step_context.as_ref()).await?,
+            Self::Recommended(tools) => tools.clone(),
         };
         let discoverable_tools = filter_request_plugin_install_discoverable_tools_for_client(
             candidates,
@@ -164,31 +138,11 @@ impl RequestPluginInstallHandler {
             .into_iter()
             .find(|tool| tool.id() == requested_tool_id)
             .ok_or_else(|| {
-                let (argument_name, source) = match self.presentation {
-                    ToolSuggestPresentation::ListTool => (
-                        "tool_id",
-                        format!(
-                            "the discoverable tools returned by {LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME}"
-                        ),
-                    ),
-                    ToolSuggestPresentation::RecommendationContext => (
-                        "plugin_id",
-                        "the entries in the <recommended_plugins> list".to_string(),
-                    ),
-                };
-                FunctionCallError::RespondToModel(format!(
-                    "{argument_name} must match one of {source}"
-                ))
+                FunctionCallError::RespondToModel(self.unknown_plugin_message())
             })?;
 
         let suggestion_id = format!("request_plugin_install_{call_id}");
         {
-            let source = match self.presentation {
-                ToolSuggestPresentation::ListTool => PluginInstallRequestSource::LegacyDiscovery,
-                ToolSuggestPresentation::RecommendationContext => {
-                    PluginInstallRequestSource::EndpointRecommendation
-                }
-            };
             session
                 .services
                 .analytics_events_client

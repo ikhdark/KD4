@@ -32,6 +32,8 @@ pub(super) struct CatalogState {
 }
 
 impl CatalogState {
+    const CLOSING: &'static str = "code-mode session is closing; no cell started";
+
     pub(super) fn prepare(
         &mut self,
         session_id: &SessionId,
@@ -41,7 +43,7 @@ impl CatalogState {
         catalog: Option<WireToolCatalog>,
     ) -> Result<Option<(WireToolCatalog, CatalogTurn)>, String> {
         if self.sessions.get(session_id).is_some_and(|entry| entry.closing) {
-            return Err("code-mode session is closing; no cell started".to_string());
+            return Err(Self::CLOSING.to_string());
         }
         if bytes != 0 {
             // Bound even legacy inline definitions and pending revisions.
@@ -60,7 +62,7 @@ impl CatalogState {
         catalog: &WireToolCatalog,
     ) -> Result<Option<ToolDefinitions>, String> {
         let entry = self.sessions.get(session_id).filter(|entry| !entry.closing)
-            .ok_or_else(|| "code-mode session is closing; no cell started".to_string())?;
+            .ok_or_else(|| Self::CLOSING.to_string())?;
         match entry.registration.as_ref() {
             Some((revision, _)) if catalog.register && catalog.revision <= *revision =>
                 Err("stale tool catalog registration; no cell started".to_string()),
@@ -152,7 +154,7 @@ impl CatalogTurn {
     pub(super) async fn wait(&self, cancellation: &CancellationToken) -> Result<(), String> {
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => Err("code-mode request cancelled".to_string()),
+            _ = cancellation.cancelled() => Err(super::REQUEST_CANCELLED.to_string()),
             _ = self.ready.notified() => Ok(()),
         }
     }

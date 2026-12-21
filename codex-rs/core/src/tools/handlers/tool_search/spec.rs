@@ -6,6 +6,8 @@ use codex_tools::ToolSpec;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use super::MAX_TOOL_SEARCH_LIMIT;
+
 pub(crate) fn create_tool_search_tool(default_limit: usize) -> ToolSpec {
     let properties = BTreeMap::from([
         (
@@ -19,9 +21,13 @@ pub(crate) fn create_tool_search_tool(default_limit: usize) -> ToolSpec {
             "limit".to_string(),
             JsonSchema {
                 minimum: Some(serde_json::Number::from(1_u64)),
-                maximum: Some(serde_json::Number::from(64_u64)),
+                maximum: Some(serde_json::Number::from(MAX_TOOL_SEARCH_LIMIT)),
                 ..JsonSchema::integer(Some(format!(
-                    "Maximum number of relevant tools to return and activate. Weak matches return names only, without activation; refine the query or resolve an exact name. Must be an integer from 1 through 64. Defaults to {default_limit}, except an entire query uniquely identifying one callable defaults to that callable only. An explicit limit preserves broader requests."
+                    "Maximum number of relevant tools to return and activate. \
+                    Weak matches return names only, without activation; refine the query or resolve an exact name. \
+                    Must be an integer from 1 through {MAX_TOOL_SEARCH_LIMIT}. \
+                    Defaults to {default_limit}, except an entire query uniquely identifying one callable defaults to that callable only. \
+                    An explicit limit preserves broader requests."
                 )))
             },
         ),
@@ -31,7 +37,7 @@ pub(crate) fn create_tool_search_tool(default_limit: usize) -> ToolSpec {
         "# Tool discovery\n\nSearches deferred tool metadata with BM25. Discovery runs inside exec: matches can be resolved and invoked in the same cell when their arguments are already known, and activated capabilities stay available inside exec. Discovery never adds top-level tools. Inside exec, an exact deferred-tool name may be resolved and called without a prior search; the router resolves and activates that registered capability atomically.\n\nRepeated discovery is allowed. Reuse a previous enumeration only when it was complete and the catalog version, query (including limit), scope, and permissions match. Failed or incomplete discovery remains retryable; refine the query or increase the limit for omitted matches, and resolve exact names for omitted contracts.\n\nAvailable sources are listed in the latest <tool_search_sources> context message, not in this stable contract. Use `{TOOL_SEARCH_TOOL_NAME}` to discover or disambiguate deferred capabilities. For MCP tool discovery, always use `{TOOL_SEARCH_TOOL_NAME}` instead of `mcp_resources`."
     );
     ToolSpec::ToolSearch {
-        execution: "client".to_string(),
+        execution: codex_tools::CodeModeToolSearchStatus::EXECUTION.to_string(),
         description,
         parameters: JsonSchema::object(
             properties,
@@ -118,7 +124,7 @@ pub(crate) fn render_tool_search_sources<'a>(
                 scope_label("")
             )
         } else {
-            "None currently enabled.".to_string()
+            String::new()
         }
     } else {
         let mut source_descriptions = source_descriptions

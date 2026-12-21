@@ -74,6 +74,8 @@ struct LegacyAgentsMd {
 }
 
 impl AgentsMdState {
+    pub(crate) const OBSERVATION_MARKERS: (&'static str, &'static str) =
+        ("<repository_observation>", "</repository_observation>");
     pub const REMOVAL_NOTICE: &str =
         "The previously provided AGENTS.md instructions no longer apply.";
 
@@ -253,7 +255,7 @@ impl WorldStateSection for AgentsMdState {
                 parse_update(text).is_some()
                     || text.split_once("<INSTRUCTIONS>\n").is_some_and(|(_, body)| {
                         body.trim_end()
-                            .strip_suffix("</INSTRUCTIONS>")
+                            .strip_suffix(UserInstructions::CLOSE_MARKER)
                             .is_some_and(|body| body.trim() != Self::REMOVAL_NOTICE)
                     })
             })
@@ -280,7 +282,7 @@ impl WorldStateSection for AgentsMdState {
             } else {
                 if observation.is_none()
                     && role == "developer"
-                    && text.starts_with("<repository_observation>")
+                    && text.starts_with(Self::OBSERVATION_MARKERS.0)
                 {
                     observation = Some(text);
                 }
@@ -501,18 +503,19 @@ fn retains_full_instructions(previous: &AgentsMdSnapshot, retained: &str) -> boo
 }
 
 fn observation_text(snapshot: &AgentsMdSnapshot) -> String {
+    let (open, close) = AgentsMdState::OBSERVATION_MARKERS;
+    const NO_RETRY: &str = "No automatic retry is requested.";
     if snapshot.text.is_none() && snapshot.freshness == AgentsMdFreshness::Refreshed {
-        return concat!(
-            "<repository_observation>\n",
+        const EMPTY_SNAPSHOT: &str = concat!(
             "The current harness AGENTS.md snapshot supplies no instructions. ",
             "This is an observed empty snapshot, not a missing discovery result. ",
-            "It does not cover nested directories.\n</repository_observation>",
-        )
-        .to_string();
+            "It does not cover nested directories.",
+        );
+        return format!("{open}\n{EMPTY_SNAPSHOT}\n{close}");
     }
     if snapshot.text.is_none() && snapshot.freshness != AgentsMdFreshness::Refreshed {
         return format!(
-            "<repository_observation>\nAGENTS.md observation unavailable: {} This is not an instruction removal. Previously accepted instructions retain their original scope; applicability to a new scope is unverified. No automatic retry is requested.\n</repository_observation>",
+            "{open}\nAGENTS.md observation unavailable: {} This is not an instruction removal. Previously accepted instructions retain their original scope; applicability to a new scope is unverified. {NO_RETRY}\n{close}",
             snapshot.freshness.model_visible_description(),
         );
     }
@@ -525,7 +528,7 @@ fn observation_text(snapshot: &AgentsMdSnapshot) -> String {
         String::new()
     };
     format!(
-        "<repository_observation>\nAGENTS.md observation: {} Body/scope sha256: {}. This is not an instruction removal. Previously accepted instructions retain their stated scope.{global_supersession} No automatic retry is requested.\n</repository_observation>",
+        "{open}\nAGENTS.md observation: {} Body/scope sha256: {}. This is not an instruction removal. Previously accepted instructions retain their stated scope.{global_supersession} {NO_RETRY}\n{close}",
         snapshot.freshness.model_visible_description(),
         hex::encode(Sha256::digest(identity)),
     )
@@ -543,7 +546,7 @@ fn instruction_body(snapshot: &AgentsMdSnapshot) -> Option<&str> {
 fn is_substantive_delivery(role: &str, text: &str) -> bool {
     role == "user"
         && ((UserInstructions::matches_text(text)
-            && !text.contains("<INSTRUCTIONS>\nThe previously provided instruction body is unchanged.\n</INSTRUCTIONS>"))
+            && !text.contains(UserInstructions::LEGACY_OBSERVATION_BODY))
             || parse_update(text).is_some())
 }
 

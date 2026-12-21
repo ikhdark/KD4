@@ -36,6 +36,7 @@ pub use error::PatchCandidateLocation;
 pub use error::PatchContextMismatch;
 pub use error::PatchContextMismatchKind;
 pub use error::PreflightEndpointFailure;
+pub use execution::UNCHANGED_SUMMARY;
 use execution::apply_hunks_with_verified_action;
 pub use parser::Hunk;
 pub use parser::FileRevisionGuard;
@@ -488,22 +489,30 @@ impl AppliedPatch {
     }
 }
 
-/// Print the summary of changes in git-style format.
-/// Write a summary of changes to the given writer.
+fn print_summary_header(out: &mut impl std::io::Write) -> std::io::Result<()> {
+    writeln!(out, "Success. Updated the following files:")
+}
+
+fn print_update(
+    out: &mut impl std::io::Write,
+    path: &std::path::Path,
+    destination: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    match destination {
+        Some(dest) => writeln!(out, "M {} -> {}", path.display(), dest.display()),
+        None => writeln!(out, "M {}", path.display()),
+    }
+}
+
+/// Print the requested changes in git-style format.
 pub fn print_summary(hunks: &[Hunk], out: &mut impl std::io::Write) -> std::io::Result<()> {
-    writeln!(out, "Success. Updated the following files:")?;
+    print_summary_header(out)?;
     for hunk in hunks {
         match hunk {
             Hunk::AddFile { path, .. } => writeln!(out, "A {}", path.display())?,
             Hunk::DeleteFile { path } => writeln!(out, "D {}", path.display())?,
-            Hunk::UpdateFile {
-                path, move_path, ..
-            } => {
-                if let Some(destination) = move_path {
-                    writeln!(out, "M {} -> {}", path.display(), destination.display())?;
-                } else {
-                    writeln!(out, "M {}", path.display())?;
-                }
+            Hunk::UpdateFile { path, move_path, .. } => {
+                print_update(out, path, move_path.as_deref())?;
             }
         }
     }

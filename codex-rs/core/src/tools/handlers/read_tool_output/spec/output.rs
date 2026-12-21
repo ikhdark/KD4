@@ -1,6 +1,9 @@
 use codex_tools::JsonSchema;
 use serde_json::Number;
 
+use super::ITEM_LANGUAGES;
+use super::SYNTAX_ERROR_HELP;
+
 pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) -> serde_json::Value {
     // Invalid selectors are echoed in error results, so output coordinates must
     // describe the parsed unsigned values without imposing input validity bounds.
@@ -126,12 +129,19 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                                 "end_byte": {"type": "integer", "minimum": 0},
                                 "enclosing_item": {
                                     "type": "object",
-                                    "description": "With enclosing:true, the smallest Rust/Python/JavaScript/TypeScript/TSX/PowerShell item containing the hit; parser-derived, not type resolution. Absent for imports and hits outside any item.",
+                                    "description": format!(
+                                        concat!(
+                                            "With enclosing:true, the smallest {ITEM_LANGUAGES} item containing the hit; ",
+                                            "parser-derived, not type resolution. ",
+                                            "Absent for imports and hits outside any item.",
+                                        ),
+                                        ITEM_LANGUAGES = ITEM_LANGUAGES,
+                                    ),
                                     "properties": {
                                         "qualified_name": {"type": "string", "description": "Absent for enclosure-only items such as anonymous callbacks."}, "kind": {"type": "string"},
                                         "start_line": {"type": "integer", "minimum": 1},
                                         "end_line": {"type": "integer", "minimum": 1},
-                                        "syntax_error": {"const": true, "description": "The item or an owner header contains a parse error; its qualified identity or range may be wrong. Exact source delivery can still be complete."}
+                                        "syntax_error": {"const": true, "description": SYNTAX_ERROR_HELP}
                                     },
                                     "required": ["kind", "start_line", "end_line"],
                                     "additionalProperties": false

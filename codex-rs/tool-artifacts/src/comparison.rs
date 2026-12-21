@@ -265,12 +265,10 @@ async fn load_authenticated_comparison_prefix(
         limit.check_cancelled()?;
         verify_logical_payload_digest(&metadata, &hex::encode(digest.finalize()))?;
         if !valid_lines || lines.next().is_some() {
-            return Err(ReadToolOutputError::Corrupt(
-                "artifact line index does not match its validated snapshot".into(),
-            ));
+            return Err(ReadToolOutputError::invalid_line_index());
         }
         Ok(Input::from_logical(&metadata, prefix))
-    }).await.map_err(|err| ReadToolOutputError::Io(format!("failed to read artifact: {err}")))?
+    }).await.map_err(ReadToolOutputError::read_failed)?
 }
 
 pub async fn compare_artifacts(

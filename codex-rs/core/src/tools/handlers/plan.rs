@@ -51,10 +51,18 @@ impl DirectInventorySelection {
     }
 }
 
+const STATUS_RECEIPT: &str = "status_v1";
+const FULL_RECEIPT: &str = "full_v1";
+
+enum PlanReceipt {
+    Standard,
+    Status { checked: bool },
+    Full,
+}
+
 pub struct PlanToolOutput {
-    status_v1: bool,
+    receipt: PlanReceipt,
     changed: Vec<(String, StepStatus)>,
-    full_v1: bool,
     direct_inventory_summary: Option<DirectInventorySelection>,
     current_plan: UpdatePlanArgs,
     effect: PlanUpdateEffect,
@@ -72,9 +80,11 @@ impl PlanToolOutput {
     fn response_result(&self, direct_inventory_summary: Option<&DirectInventorySelection>) -> JsonValue {
         // Project both lookup paths from the same owner, even on a compact
         // request that falls back to a structural display result.
-        let (mut response, obligations) = if self.status_v1 {
+        let status_v1 = matches!(self.receipt, PlanReceipt::Status { .. })
+            && (self.effect == PlanUpdateEffect::StatusOnly || self.effect.is_no_progress());
+        let (mut response, obligations) = if status_v1 {
             let response = serde_json::json!({
-                "receipt": "status_v1", "effect": self.effect.as_str(),
+                "receipt": STATUS_RECEIPT, "effect": self.effect.as_str(),
                 "revision": self.revision,
                 "completion_authority": crate::plan_store::checklist_completion_authority(),
             });
@@ -85,7 +95,7 @@ impl PlanToolOutput {
         };
         response["changed"] = serde_json::json!(self.changed);
         response["unresolved"] = serde_json::json!(obligations.unresolved);
-        if self.status_v1 {
+        if status_v1 {
             response["obligations"] = serde_json::json!(obligations);
         }
         if response["obligations"].is_object() {
@@ -106,7 +116,7 @@ impl PlanToolOutput {
         view: &PlanToolResponse,
         direct_inventory_summary: Option<&DirectInventorySelection>,
     ) -> JsonValue {
-        let step_revisions = self.full_v1.then(|| {
+        let step_revisions = matches!(self.receipt, PlanReceipt::Full).then(|| {
             view.step_ids
                 .iter()
                 .map(|id| (id, self.lineage.step_revision(id)))
@@ -116,7 +126,7 @@ impl PlanToolOutput {
         if let Some(fields) = response.as_object_mut() {
             // This is a display projection, not a full replay authority.
             if let Some(step_revisions) = step_revisions {
-                fields.insert("receipt".into(), serde_json::json!("full_v1"));
+                fields.insert("receipt".into(), serde_json::json!(FULL_RECEIPT));
                 fields.insert("step_revisions".into(), serde_json::json!(step_revisions));
             }
             fields.insert("pinned_requirements".into(), serde_json::json!(self.lineage.pinned_requirements()));
@@ -256,9 +266,10 @@ impl PlanHandler {
             }
         };
 
-        let mut arguments: JsonValue = serde_json::from_str(arguments).map_err(|error| {
+        let invalid_arguments = |error: serde_json::Error| {
             no_effects(format!("failed to parse function arguments: {error}"))
-        })?;
+        };
+        let mut arguments: JsonValue = serde_json::from_str(arguments).map_err(invalid_arguments)?;
         if let Some(args) = arguments.as_object_mut().and_then(|args| args.remove("report_blocked")) {
             let expected_revision = arguments.as_object().filter(|args| args.len() == 1)
                 .and_then(|args| args.get("expected_revision"))
@@ -281,16 +292,19 @@ impl PlanHandler {
         } = invocation;
         let turn = Arc::clone(&step_context.turn);
         let receipt = arguments.as_object_mut().and_then(|obj| obj.remove("receipt"));
-        let (status_v1, full_v1) = match receipt.as_ref().map(JsonValue::as_str) {
-            None => (false, false),
-            Some(Some("status_v1" | "checked_status_v1")) => (true, false),
-            Some(Some("full_v1")) => (false, true),
+        let receipt = match receipt.as_ref().map(JsonValue::as_str) {
+            None => PlanReceipt::Standard,
+            Some(Some(STATUS_RECEIPT)) => PlanReceipt::Status { checked: false },
+            Some(Some("checked_status_v1")) => PlanReceipt::Status { checked: true },
+            Some(Some(FULL_RECEIPT)) => PlanReceipt::Full,
             _ => return Err(no_effects("unknown plan receipt format".into())),
         };
         // Direct routine receipts retain the full checklist for history
         // projection, but need not replay every unrelated inventory row.
         // These IDs only select output after the store validates and stages it.
-        let direct_inventory_summary = if receipt.is_none() && source == ToolCallSource::Direct {
+        let direct_inventory_summary = if matches!(receipt, PlanReceipt::Standard)
+            && source == ToolCallSource::Direct
+        {
             if let Some(inventory) = arguments.get("inventory").and_then(JsonValue::as_object) {
                 Some(DirectInventorySelection::from_request(inventory))
             } else if arguments.get("set").is_some_and(JsonValue::is_array) {
@@ -305,14 +319,10 @@ impl PlanHandler {
             .map(|packet| turn.turn_timing_state.validate_measurement_annotations(&packet))
             .transpose().map_err(no_effects)?;
         let mut requested_args =
-            serde_json::from_value::<PlanToolArgs>(arguments).map_err(|error| {
-                no_effects(format!(
-                    "failed to parse function arguments: {error}"
-                ))
-            })?;
+            serde_json::from_value::<PlanToolArgs>(arguments).map_err(invalid_arguments)?;
         requested_args.sampling_revision = step_context.plan_sampling_revision.clone();
         requested_args.anchor_work_input = true;
-        requested_args.checked_delivery = receipt.as_ref().and_then(JsonValue::as_str) == Some("checked_status_v1")
+        requested_args.checked_delivery = matches!(receipt, PlanReceipt::Status { checked: true })
             && measurements.is_none()
             && !turn.session_source.is_non_root_agent()
             && matches!(&source, ToolCallSource::CodeMode { cell_id, .. }
@@ -411,9 +421,7 @@ impl PlanHandler {
                         ).await.ok_or_else(cancelled)?
                             .map_err(|error| no_effects(format!("cannot resolve native follow-up ownership: {error}; no changes were made")))?;
                         if owned {
-                            return Err(no_effects(format!(
-                                "inventory ID {id:?}: exact native follow-up settlement is owner-managed; no changes were made"
-                            )));
+                            return Err(no_effects(crate::plan_store::PlanLineage::native_followup_refusal(&id)));
                         }
                     }
                 }
@@ -503,11 +511,8 @@ impl PlanHandler {
                 ),
             ).await.ok_or_else(cancelled)?.map_err(no_effects)?;
             let output = PlanToolOutput {
-                status_v1: status_v1
-                    && (staged.update.effect == PlanUpdateEffect::StatusOnly
-                        || staged.update.effect.is_no_progress()),
+                receipt,
                 changed: staged.changed_step_states(),
-                full_v1,
                 direct_inventory_summary,
                 current_plan: staged.update.current.clone(),
                 effect: staged.update.effect,
@@ -586,7 +591,7 @@ impl CoreToolRuntime for PlanHandler {
                 observed_result: Some(observation.clone()),
             };
         }
-        match result.filter(|value| value.get("current_plan").is_some() || value.get("receipt").and_then(JsonValue::as_str) == Some("status_v1")) {
+        match result.filter(|value| value.get("current_plan").is_some() || value.get("receipt").and_then(JsonValue::as_str) == Some(STATUS_RECEIPT)) {
             Some(result) => crate::tools::context::ToolEffectRecovery::committed(result.clone()),
             None => crate::tools::context::ToolEffectRecovery::unknown(result, error),
         }

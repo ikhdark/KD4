@@ -5,6 +5,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::AGENTS_MD_SEPARATOR;
+use super::INSTRUCTION_ENTRY_SEPARATOR;
 use super::InstructionProvenance;
 use super::LoadedAgentsMd;
 use super::RepositoryStableContextBundle;
@@ -174,7 +175,7 @@ impl LoadedAgentsMd {
                 let separator = if starts_project {
                     AGENTS_MD_SEPARATOR
                 } else {
-                    "\n\n"
+                    INSTRUCTION_ENTRY_SEPARATOR
                 };
                 output.push_str(separator);
             }

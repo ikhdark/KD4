@@ -1,3 +1,7 @@
+use codex_protocol::request_user_input::MAX_QUESTIONS;
+use codex_protocol::request_user_input::MAX_QUESTION_HEADER_CHARS;
+use codex_protocol::request_user_input::MAX_QUESTION_OPTIONS;
+use codex_protocol::request_user_input::MIN_QUESTION_OPTIONS;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::validation::nonblank_text_schema_pattern;
 use crate::JsonSchema;
@@ -27,11 +31,10 @@ pub fn create_request_user_input_tool() -> ToolSpec {
             Some(vec!["label".to_string(), "description".to_string()]),
             Some(false.into()),
         ), Some(
-            "Provide 2-4 meaningful, mutually exclusive choices; do not add filler options. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option in this list; the client will add a free-form \"Other\" option automatically."
-                .to_string(),
+            format!("Provide {MIN_QUESTION_OPTIONS}-{MAX_QUESTION_OPTIONS} meaningful, mutually exclusive choices; do not add filler options. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option in this list; the client will add a free-form \"Other\" option automatically."),
         ));
-    options_schema.min_items = Some(2);
-    options_schema.max_items = Some(4);
+    options_schema.min_items = Some(MIN_QUESTION_OPTIONS as u64);
+    options_schema.max_items = Some(MAX_QUESTION_OPTIONS as u64);
 
     let question_props = BTreeMap::from([
         (
@@ -46,9 +49,9 @@ pub fn create_request_user_input_tool() -> ToolSpec {
         (
             "header".to_string(),
             JsonSchema {
-                max_length: Some(12),
+                max_length: Some(MAX_QUESTION_HEADER_CHARS as u64),
                 ..JsonSchema::string(Some(
-                    "Short header label shown in the UI (12 or fewer chars).".to_string(),
+                    format!("Short header label shown in the UI ({MAX_QUESTION_HEADER_CHARS} or fewer chars)."),
                 ))
             },
         ),
@@ -75,7 +78,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
         Some("Questions to show the user. Prefer one; question IDs must be unique.".to_string()),
     );
     questions_schema.min_items = Some(1);
-    questions_schema.max_items = Some(3);
+    questions_schema.max_items = Some(MAX_QUESTIONS as u64);
 
     let artifact = JsonSchema::object(
         BTreeMap::from([
@@ -178,6 +181,11 @@ pub fn create_request_user_input_tool() -> ToolSpec {
         Some(false.into()),
     );
 
+    let scope_reduction_approval = JsonSchema {
+        description: Some("Copy this exact reference for each approved superseded ID in update_plan. Only the shown revision and exact target set are authorized.".into()),
+        ..super::plan_spec::input_reference_schema()
+    };
+
     ToolSpec::Function(ResponsesApiTool {
         name: REQUEST_USER_INPUT_TOOL_NAME.to_string(),
         description: "Request user input for one to three short questions. Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. The dedicated artifact picker has separate dismissal and timeout behavior. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. Only the interactive root may call directly for artifact handoff or scope reduction. To propose reducing authorized plan scope, use scope_reduction with one declared question and the exact revision and target IDs; the host renders the effects and approval options. Neither free-form text nor a timeout, dismissal, or refusal can authorize retirement. Without approval continue all original actionable work. The scope reduction choice does not change scope until the matching update_plan succeeds. If explicit consent is required for another decision and the tool is unavailable, ask in a message and wait.".into(),
@@ -245,27 +253,10 @@ pub fn create_request_user_input_tool() -> ToolSpec {
                     "properties": {
                         "scope_change_refs": {
                             "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "input_id": { "type": "string" },
-                                    "sha256": { "type": "string" }
-                                },
-                                "required": ["input_id", "sha256"],
-                                "additionalProperties": false
-                            }
+                            "items": super::plan_spec::input_reference_schema()
                         },
                         "scope_change_reviewed_revision": { "type": "string" },
-                        "scope_reduction_approval": {
-                            "type": "object",
-                            "description": "Copy this exact reference for each approved superseded ID in update_plan. Only the shown revision and exact target set are authorized.",
-                            "properties": {
-                                "input_id": { "type": "string" },
-                                "sha256": { "type": "string" }
-                            },
-                            "required": ["input_id", "sha256"],
-                            "additionalProperties": false
-                        }
+                        "scope_reduction_approval": scope_reduction_approval
                     },
                     "required": ["scope_change_refs", "scope_change_reviewed_revision"],
                     "additionalProperties": false

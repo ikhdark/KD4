@@ -128,8 +128,8 @@ fn collect_missing_call_outputs_with_pairs(
                     ResponseItem::ToolSearchOutput {
                         id: synthetic_output_id("tso", id.as_deref()),
                         call_id: Some(call_id.clone()),
-                        status: "incomplete".to_string(),
-                        execution: "client".to_string(),
+                        status: codex_tools::CodeModeToolSearchStatus::Incomplete.as_str().to_string(),
+                        execution: codex_tools::CodeModeToolSearchStatus::EXECUTION.to_string(),
                         tools: Vec::new(),
                         omitted_result_count: None,
                         internal_chat_message_metadata_passthrough: None,

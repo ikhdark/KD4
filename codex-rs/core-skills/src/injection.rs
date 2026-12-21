@@ -113,6 +113,13 @@ pub async fn plan_skill_injections_with_resolved(
     let mut available = body_limit;
     let read = |index: usize| async move {
         let skill = &mentioned_skills[index];
+        let check_body_limit = |body: &str| {
+            if body.len() > body_limit {
+                Err(format!("skill exceeds the {body_limit} byte instruction limit"))
+            } else {
+                Ok(())
+            }
+        };
         let id = skill_catalog_id(skill);
         let mut owner_delivered = false;
         let mut complete = true;
@@ -125,10 +132,8 @@ pub async fn plan_skill_injections_with_resolved(
                         complete = fragment.revision.is_some();
                     }
                     match &resolution.body {
-                        Ok(body) if body.len() > body_limit => Err(format!(
-                            "skill exceeds the {body_limit} byte instruction limit"
-                        )),
-                        result => result.clone(),
+                        Ok(body) => check_body_limit(body).map(|()| body.clone()),
+                        Err(error) => Err(error.clone()),
                     }
                 }
                 None => Err("Selected host skill was not admitted by its owner".to_string()),
@@ -142,13 +147,7 @@ pub async fn plan_skill_injections_with_resolved(
                 .read_skill_text_prefix(skill, body_limit + 4)
                 .await
                 .map_err(|error| error.to_string())
-                .and_then(|body| {
-                    if body.len() > body_limit {
-                        Err(format!("skill exceeds the {body_limit} byte instruction limit"))
-                    } else {
-                        Ok(body)
-                    }
-                })
+                .and_then(|body| check_body_limit(&body).map(|()| body))
         } else {
             read_skill_without_outcome(skill, body_limit).await
         };
@@ -249,11 +248,8 @@ async fn read_skill_without_outcome(
     let bytes = fs
         .read_file_bounded(&path, max_bytes, /*sandbox*/ None)
         .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| {
-            format!("skill exceeds the {max_bytes} byte read limit or changed while being read")
-        })?;
-    String::from_utf8(bytes).map_err(|_| "skill is not UTF-8 text".to_string())
+        .map_err(|error| error.to_string())?;
+    crate::model::decode_bounded_skill_text(bytes, max_bytes).map_err(|error| error.to_string())
 }
 
 /// Apply the observability portion of a previously resolved skill plan exactly once.

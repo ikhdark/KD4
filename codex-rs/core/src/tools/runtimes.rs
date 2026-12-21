@@ -175,7 +175,7 @@ pub(crate) fn build_sandbox_command(
 ) -> Result<SandboxCommand, ToolError> {
     let (program, args) = command
         .split_first()
-        .ok_or_else(|| ToolError::Rejected("command args are empty".to_string()))?;
+        .ok_or_else(|| ToolError::Rejected(crate::exec::EMPTY_COMMAND.to_string()))?;
     Ok(SandboxCommand {
         program: program.clone().into(),
         args: args.to_vec(),

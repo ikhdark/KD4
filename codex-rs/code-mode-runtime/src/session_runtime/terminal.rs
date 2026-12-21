@@ -30,6 +30,7 @@ pub(super) const TERMINAL_CELL_CACHE_CAPACITY: usize = 256;
 pub(super) const TERMINAL_CELL_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const TERMINAL_REPLAY_MAX_BYTES: usize = 128 * 1024 * 1024;
 const TERMINAL_COPY_BYTES_LIMIT: usize = 256 * 1024 * 1024;
+const NO_REPLAY: &str = "do not replay its effects";
 static TERMINAL_COPY_BYTES: Semaphore = Semaphore::const_new(TERMINAL_COPY_BYTES_LIMIT);
 static TERMINAL_COPY_JOBS: Semaphore = Semaphore::const_new(4);
 
@@ -137,11 +138,11 @@ impl CachedCellEvent {
                         None => "ended",
                     };
                     Error::Runtime(format!(
-                        "terminal cell result is unavailable: {error}; the cell {state}; do not replay its effects"
+                        "terminal cell result is unavailable: {error}; the cell {state}; {NO_REPLAY}"
                     ))
                 })
                 .and_then(|file| serde_json::from_reader(BufReader::new(file)).map_err(|error| Error::Runtime(
-                    format!("terminal cell result cannot be decoded: {error}; do not replay its effects")
+                    format!("terminal cell result cannot be decoded: {error}; {NO_REPLAY}")
                 ))),
             Self::Spilled(None, ..) => Err(Error::ShuttingDown),
         }
@@ -489,7 +490,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                     return Err(actor_error(cell_id, CellError::ObservationReleased)),
                 _ = self.inner.shutdown_token.cancelled() => return Err(Error::ShuttingDown),
                 settled = worker => settled.map_err(|error| Error::Runtime(format!(
-                    "terminal cell recovery failed: {error}; do not replay its effects"
+                    "terminal cell recovery failed: {error}; {NO_REPLAY}"
                 )))?,
             }
         };

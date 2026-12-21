@@ -97,9 +97,11 @@ pub(super) async fn process_json_response<T: Send + 'static>(
     }
 }
 
+pub(super) const SEARCH_REPLAY_STOPPED: &str = "Automatic replay was stopped.";
+
 pub(super) fn search_deadline_before_dispatch() -> ApiError {
     ApiError::ProviderFailure {
-        code: Some("search_deadline_exceeded".into()),
+        code: Some(ApiError::SEARCH_DEADLINE_CODE.into()),
         message: "Search deadline expired before a request was dispatched.".into(),
     }
 }
@@ -119,14 +121,11 @@ fn dispatch_outcome_is_unknown(error: &TransportError) -> bool {
 
 fn unknown_dispatch_outcome(error: TransportError, bounded_search: bool) -> ApiError {
     let message = if bounded_search {
-        format!("Search may have been dispatched; its outcome is unknown ({error}). Automatic replay was stopped.")
+        format!("Search may have been dispatched; its outcome is unknown ({error}). {SEARCH_REPLAY_STOPPED}")
     } else {
         format!("Request outcome is unknown after dispatch ({error}); automatic replay was stopped.")
     };
-    ApiError::ProviderFailure {
-        code: Some("dispatch_outcome_unknown".into()),
-        message,
-    }
+    ApiError::dispatch_outcome_unknown(message)
 }
 
 async fn prepare_request(request: Request) -> Result<Request, TransportError> {

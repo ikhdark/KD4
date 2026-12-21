@@ -399,6 +399,18 @@ pub enum ReadToolOutputError {
 }
 
 impl ReadToolOutputError {
+    fn read_failed(err: impl fmt::Display) -> Self {
+        Self::Io(format!("failed to read artifact: {err}"))
+    }
+
+    fn inspect_failed(err: std::io::Error) -> Self {
+        Self::Io(format!("failed to inspect artifact: {err}"))
+    }
+
+    fn invalid_line_index() -> Self {
+        Self::Corrupt("artifact line index does not match its validated snapshot".into())
+    }
+
     pub fn for_model(&self) -> String {
         match self {
             Self::InvalidArtifactId => "artifact_id must be a UUID".to_string(),
@@ -407,18 +419,26 @@ impl ReadToolOutputError {
             Self::StillWriting => ARTIFACT_WRITING_MESSAGE.to_string(),
             // The descendant hint uses the same live-subtree relation that
             // admits `source_thread_id`; that call re-verifies it.
-            Self::OwnedByOtherThread {
-                owner_thread_id,
-                known_descendant: true,
-            } => format!(
-                "artifact handle was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; this ownership hint does not authenticate its bytes or retention. To recover it, call read_tool_output again with source_thread_id \"{owner_thread_id}\" and the same artifact_id and selectors; that call re-verifies the descendant lineage. Output already in context remains usable. Do not replay its producer."
-            ),
-            Self::OwnedByOtherThread {
-                owner_thread_id,
-                known_descendant: false,
-            } => format!(
-                "artifact handle was found in another thread ({owner_thread_id}), not this one; this ownership hint does not authenticate its bytes or retention. For a verified descendant, use read_tool_output with source_thread_id; otherwise ask the owner for the needed evidence; output already in context remains usable. Do not replay its producer."
-            ),
+            Self::OwnedByOtherThread { owner_thread_id, known_descendant } => {
+                let message = |relation: &str, recovery: fmt::Arguments<'_>| {
+                    format!(
+                        "artifact handle was found in another thread ({owner_thread_id}{relation}), not this one; this ownership hint does not authenticate its bytes or retention. \
+                         {recovery} \
+                         Do not replay its producer."
+                    )
+                };
+                if *known_descendant {
+                    message(", a descendant agent of this thread", format_args!(
+                        "To recover it, call read_tool_output again with source_thread_id \"{owner_thread_id}\" and the same artifact_id and selectors; that call re-verifies the descendant lineage. \
+                         Output already in context remains usable."
+                    ))
+                } else {
+                    message("", format_args!(
+                        "For a verified descendant, use read_tool_output with source_thread_id; \
+                         otherwise ask the owner for the needed evidence; output already in context remains usable."
+                    ))
+                }
+            }
         }
     }
 }
@@ -478,13 +498,19 @@ fn open_regular_artifact(path: &Path) -> Result<(File, u64), ReadToolOutputError
     options.read(true);
     configure_no_follow_open(&mut options);
     let file = options.open(path).map_err(map_artifact_open_error)?;
-    let metadata = file
-        .metadata()
-        .map_err(|err| ReadToolOutputError::Io(format!("failed to inspect artifact: {err}")))?;
+    let metadata = file.metadata().map_err(ReadToolOutputError::inspect_failed)?;
     if !metadata.is_file() || metadata_is_reparse_point(&metadata) {
         return Err(ReadToolOutputError::Expired);
     }
     Ok((file, metadata.len()))
+}
+
+fn retained_byte_range_message(retained_bytes: u64) -> String {
+    format!("byte range must be within retained bytes 0..{retained_bytes}")
+}
+
+fn artifact_creation_error(path: &Path, err: std::io::Error) -> String {
+    format!("failed to create `{}`: {err}", path.display())
 }
 
 fn map_artifact_open_error(error: std::io::Error) -> ReadToolOutputError {

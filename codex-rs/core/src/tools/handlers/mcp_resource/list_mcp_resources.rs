@@ -1,6 +1,5 @@
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
-use crate::tools::context::ToolPayload;
 use codex_tools::builtin_specs::create_list_mcp_resources_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -8,7 +7,6 @@ use codex_protocol::protocol::McpInvocation;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use serde::Deserialize;
-use serde_json::Value;
 
 use super::list_mcp_resource_templates::list_resource_templates;
 use super::ListResourcesArgs;
@@ -19,7 +17,8 @@ use super::parse_args_with_default;
 use super::parse_arguments;
 use super::serialize_function_output;
 use super::take_server_result;
-use super::validate_optional_opaque_selector;
+use super::take_selector;
+use super::validate_optional_selector;
 
 pub struct ListMcpResourcesHandler;
 
@@ -33,7 +32,7 @@ enum ResourceListKind {
 
 impl ToolExecutor<ToolInvocation> for ListMcpResourcesHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain("list_mcp_resources")
+        ToolName::plain(Self::TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
@@ -50,46 +49,21 @@ impl ToolExecutor<ToolInvocation> for ListMcpResourcesHandler {
 }
 
 impl ListMcpResourcesHandler {
+    const TOOL_NAME: &'static str = "list_mcp_resources";
+
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
-        let arguments = match &invocation.payload {
-            ToolPayload::Function { arguments } => parse_arguments(arguments)?,
-            _ => {
-                return Err(super::settled_recovery_failure(FunctionCallError::RespondToModel(
-                    "list_mcp_resources handler received unsupported payload".to_string(),
-                )));
-            }
-        };
+        let arguments = parse_arguments(&invocation.payload, Self::TOOL_NAME)?;
         // Keep the original arguments for lifecycle evidence; only the selector
         // decoder omits the canonical front door's operation discriminator.
         let mut selectors = arguments.clone();
-        let kind: ResourceListKind = selectors
-            .as_mut()
-            .and_then(Value::as_object_mut)
-            .and_then(|object| object.remove("kind"))
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|err| {
-                super::settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-                    "failed to parse function arguments: {err}"
-                )))
-            })?
-            .unwrap_or_default();
-        let stop_after_uri_prefix = selectors
-            .as_mut()
-            .and_then(Value::as_object_mut)
-            .and_then(|object| object.remove("stop_after_uri_prefix"))
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|err| {
-                super::settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-                    "failed to parse function arguments: {err}"
-                )))
-            })?;
-        let stop_after_uri_prefix =
-            validate_optional_opaque_selector("stop_after_uri_prefix", stop_after_uri_prefix)?;
+        let kind = take_selector::<ResourceListKind>(&mut selectors, "kind")?.unwrap_or_default();
+        let stop_after_uri_prefix = validate_optional_selector(
+            "stop_after_uri_prefix",
+            take_selector(&mut selectors, "stop_after_uri_prefix")?,
+        )?;
         let args: ListResourcesArgs = parse_args_with_default(selectors)?;
         let args = args.normalize()?;
         if stop_after_uri_prefix.is_some()
@@ -127,7 +101,7 @@ impl ListMcpResourcesHandler {
 
         let invocation = McpInvocation {
             server: server.clone().unwrap_or_else(|| "codex".to_string()),
-            tool: "list_mcp_resources".to_string(),
+            tool: Self::TOOL_NAME.to_string(),
             arguments,
         };
 

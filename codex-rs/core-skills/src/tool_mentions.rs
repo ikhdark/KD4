@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::SKILL_CATALOG_LOCATOR_PREFIX;
+use crate::loader::SKILLS_FILENAME;
 use codex_plugin::mention_syntax::TOOL_MENTION_SIGIL;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathConvention;
@@ -53,7 +54,6 @@ const APP_PATH_PREFIX: &str = "app://";
 const MCP_PATH_PREFIX: &str = "mcp://";
 const PLUGIN_PATH_PREFIX: &str = "plugin://";
 pub(crate) const SKILL_PATH_PREFIX: &str = "skill://";
-const SKILL_FILENAME: &str = "SKILL.md";
 
 pub fn tool_kind_for_path(path: &str) -> ToolMentionKind {
     if path.starts_with(APP_PATH_PREFIX) {
@@ -85,7 +85,7 @@ fn is_skill_filename(path: &str) -> bool {
     convention
         .path_segments(path)
         .next_back()
-        .is_some_and(|file_name| file_name.eq_ignore_ascii_case(SKILL_FILENAME))
+        .is_some_and(|file_name| file_name.eq_ignore_ascii_case(SKILLS_FILENAME))
 }
 
 pub fn app_id_from_path(path: &str) -> Option<&str> {

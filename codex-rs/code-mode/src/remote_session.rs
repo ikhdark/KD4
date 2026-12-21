@@ -35,6 +35,7 @@ mod connection;
 mod host_pool;
 mod lifecycle;
 
+use codex_code_mode_protocol::SESSION_SHUTTING_DOWN;
 const LOST_CELL_WAIT_NOTICE: &str = "The Code Mode host process exited and was replaced. The requested cell belongs to the lost runtime, so a live-cell wait cannot establish its final outcome. It may have completed nested effects; do not replay the cell. Recover supported terminal receipts and reconcile uncertain effects. If durability was enabled, request `// @exec: {\"persist\":true}` in the first replacement cell before storing anything. Check notices and listKeys(); rebuild only missing state.";
 
 type ShutdownResultReceiver = watch::Receiver<Option<Result<(), String>>>;
@@ -255,7 +256,7 @@ impl ProcessOwnedCodeModeSession {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.inner.shutdown_requested.load(Ordering::Acquire) {
-                return Err("code mode session is shutting down".into());
+                return Err(SESSION_SHUTTING_DOWN.into());
             }
             prune_pending_waits(&mut waits, key.0);
             if !waits.contains_key(&key)

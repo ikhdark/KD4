@@ -35,7 +35,7 @@ use std::io;
 use std::sync::Arc;
 use tracing::error;
 
-const SKILLS_FILENAME: &str = "SKILL.md";
+pub(crate) const SKILLS_FILENAME: &str = "SKILL.md";
 const SKILLS_METADATA_DIR: &str = "agents";
 const SKILLS_METADATA_FILENAME: &str = "openai.yaml";
 const MAX_QUALIFIED_NAME_LEN: usize = 128;

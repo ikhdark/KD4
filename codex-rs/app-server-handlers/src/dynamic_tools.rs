@@ -10,6 +10,11 @@ use tracing::error;
 use crate::outgoing_message::PendingClientRequest;
 use crate::server_request_error::is_turn_transition_server_request_error;
 
+const UNKNOWN_REPLY_GUIDANCE: &str = concat!(
+    "execution outcome unknown. ",
+    "Check the operation's state before retrying.",
+);
+
 pub(crate) async fn on_call_response(
     turn_id: String,
     call_id: String,
@@ -23,7 +28,7 @@ pub(crate) async fn on_call_response(
             error!("request failed with client error code: {}", err.code);
             DynamicToolOutcome::Unknown {
                 message: format!(
-                    "dynamic tool client error (code {}); execution outcome unknown. Check the operation's state before retrying.",
+                    "dynamic tool client error (code {}); {UNKNOWN_REPLY_GUIDANCE}",
                     err.code
                 ),
             }
@@ -31,7 +36,7 @@ pub(crate) async fn on_call_response(
         Err(err) => {
             error!("request failed: {err:?}");
             DynamicToolOutcome::Unknown {
-                message: "dynamic tool reply lost; execution outcome unknown. Check the operation's state before retrying.".into(),
+                message: format!("dynamic tool reply lost; {UNKNOWN_REPLY_GUIDANCE}"),
             }
         }
     };

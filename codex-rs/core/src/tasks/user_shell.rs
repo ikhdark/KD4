@@ -146,9 +146,7 @@ pub(crate) async fn execute_user_shell_command(
             _ = tokio::time::sleep(Duration::from_millis(USER_SHELL_TIMEOUT_MS)) => {
                 Err("command timed out before starting".into())
             }
-            result = starting.wait_until_ready() => result.map_err(|error| {
-                format!("The local execution environment failed to start: {error}")
-            }),
+            result = starting.wait_until_ready() => result.map_err(crate::tools::handlers::environment_startup_error),
         };
         ready = match startup {
             Ok(environment) => environment,
